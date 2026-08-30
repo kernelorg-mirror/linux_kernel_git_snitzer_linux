@@ -1909,6 +1909,7 @@ static const struct svc_procedure nfsd_procedures3[22] = {
 		.pc_ressize	= sizeof(struct nfsd3_writeres),
 		.pc_cachetype	= RC_REPLBUFF,
 		.pc_xdrressize	= NFS3_WRITE3res_sz,
+		.pc_xdr_bvec	= true,
 		.pc_name	= "WRITE",
 	},
 	[NFSPROC3_CREATE] = {
