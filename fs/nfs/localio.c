@@ -43,6 +43,9 @@ struct nfs_local_kiocb {
 	short int		end_iter_index;
 	atomic_t		n_iters;
 	struct nfs_dio_split	split;
+	/* A synchronous write is persisted once, after all its segments */
+	bool			sync;
+	bool			datasync;
 	/* End mostly DIO-specific members */
 };
 
@@ -890,6 +893,27 @@ static void nfs_local_vfs_getattr(struct nfs_local_kiocb *iocb)
 	fattr->du.nfs3.used = stat.blocks << 9;
 }
 
+/*
+ * Persist a synchronous write once all of its segments are written; see
+ * nfs_local_call_write().  Runs at completion, in process context, whether
+ * the last segment completed inline or through AIO.
+ */
+static void nfs_local_write_sync(struct nfs_local_kiocb *iocb)
+{
+	struct nfs_pgio_header *hdr = iocb->hdr;
+	loff_t start = hdr->args.offset;
+	int status;
+
+	if (!iocb->sync || hdr->task.tk_status < 0 || !hdr->res.count)
+		return;
+	status = vfs_fsync_range(iocb->kiocb.ki_filp, start,
+				 start + hdr->res.count - 1, iocb->datasync);
+	if (status < 0) {
+		hdr->res.op_status = nfs_localio_errno_to_nfs4_stat(status);
+		hdr->task.tk_status = status;
+	}
+}
+
 static void nfs_local_write_done(struct nfs_local_kiocb *iocb)
 {
 	struct nfs_pgio_header *hdr = iocb->hdr;
@@ -908,6 +932,7 @@ static void nfs_local_write_done(struct nfs_local_kiocb *iocb)
 
 static inline void nfs_local_write_iocb_done(struct nfs_local_kiocb *iocb)
 {
+	nfs_local_write_sync(iocb);
 	nfs_local_write_done(iocb);
 	if (test_bit(NFS_IOHDR_ODIRECT, &iocb->hdr->flags))
 		iocb->hdr->fattr.valid = 0;
@@ -933,7 +958,15 @@ static void nfs_local_write_aio_complete(struct kiocb *kiocb, long ret)
 	if (unlikely(!nfs_local_pgio_done(iocb, ret)))
 		return;
 
-	nfs_local_pgio_aio_complete(iocb); /* Calls nfs_local_write_aio_complete_work */
+	/*
+	 * A synchronous write still owes its fsync, which must not run on
+	 * nfsiod, a WQ_MEM_RECLAIM workqueue: the file system may flush its
+	 * own unreclaimable workqueues to complete it, see
+	 * nfs_local_defer_io().  Complete on the LOCALIO write queue instead.
+	 */
+	INIT_WORK(&iocb->work, iocb->aio_complete_work);
+	queue_work(iocb->sync ? nfslocaliod_workqueue : nfsiod_workqueue,
+		   &iocb->work);
 }
 
 static void nfs_local_call_write(struct work_struct *work)
@@ -943,25 +976,42 @@ static void nfs_local_call_write(struct work_struct *work)
 	struct file *filp = iocb->kiocb.ki_filp;
 	unsigned long old_flags = current->flags;
 	ssize_t status;
-	int n_iters, sync_flags;
+	int n_iters, stable;
 
 	current->flags |= PF_LOCAL_THROTTLE | PF_MEMALLOC_NOIO;
 
 	file_start_write(filp);
-	sync_flags = iocb->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
+	/*
+	 * A synchronous write (client FILE_SYNC/DATA_SYNC, or the stability a
+	 * direct write is given in nfs_local_iters_init()) that was split is
+	 * persisted once, after all of its segments, by
+	 * nfs_local_write_sync(), rather than by generic_write_sync() after
+	 * each of them: one cache flush and log force instead of up to three.
+	 * That sync writes back the buffered DONTCACHE segments, so they do
+	 * not kick DONTCACHE writeback.  An unsplit write keeps its stability
+	 * flags, see nfs_dio_sync_flags().
+	 */
+	stable = iocb->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
 	n_iters = atomic_read(&iocb->n_iters);
+	iocb->sync = nfs_dio_sync_flags(&iocb->split, stable) & IOCB_DSYNC;
+	iocb->datasync = !(stable & IOCB_SYNC);
 	for (int i = 0; i < n_iters ; i++) {
 		struct nfs_dio_seg *seg = &iocb->split.segs[i];
 		size_t expected;
 
-		iocb->kiocb.ki_flags = seg->flags | sync_flags;
-		/*
-		 * Briefly keep a page this segment may share with a subsequent
-		 * write, so that write need not read it back, as
-		 * nfsd_direct_write() does.
-		 */
-		if (seg->flags & IOCB_DONTCACHE)
+		iocb->kiocb.ki_flags = seg->flags & ~(IOCB_DSYNC | IOCB_SYNC);
+		if (!iocb->sync)
+			iocb->kiocb.ki_flags |= stable;
+		if (seg->flags & IOCB_DONTCACHE) {
+			/*
+			 * Briefly keep a page this segment may share with a
+			 * subsequent write, so that write need not read it
+			 * back, as nfsd_direct_write() does.
+			 */
 			iocb->kiocb.ki_flags |= IOCB_DONTCACHE_DELAYED;
+			if (iocb->sync)
+				iocb->kiocb.ki_flags |= IOCB_DONTCACHE_NOKICK;
+		}
 		/* Only use AIO completion if the direct segment is last */
 		if ((seg->flags & IOCB_DIRECT) && i == iocb->end_iter_index) {
 			iocb->kiocb.ki_complete = nfs_local_write_aio_complete;
