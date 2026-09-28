@@ -316,6 +316,7 @@ enum {
 	RQ_DROPME,		/* drop current reply */
 	RQ_VICTIM,		/* Have agreed to shut down */
 	RQ_DATA,		/* request has data */
+	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 };
 
 #define SVC_NET(rqst) (rqst->rq_xprt ? rqst->rq_xprt->xpt_net : rqst->rq_bc_net)
@@ -514,6 +515,7 @@ int		   svc_rqst_arg_iter_init(struct svc_rqst *rqstp,
 void		   svc_rqst_arg_flush(struct svc_rqst *rqstp, size_t len);
 bool		   svc_rqst_set_arg_len(struct svc_rqst *rqstp,
 					unsigned int len);
+void		   svc_rqst_release_payload(struct svc_rqst *rqstp);
 int		   svc_new_thread(struct svc_serv *serv, struct svc_pool *pool);
 void		   svc_exit_thread(struct svc_rqst *);
 struct svc_serv *  svc_create_pooled(struct svc_program *prog,
