@@ -334,11 +334,8 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 		goto no_dio;
 	}
 	/*
-	 * Also mark the direct middle DONTCACHE: the file system may fall
-	 * back to buffered I/O on its own (e.g. XFS on -ENOTBLK when it
-	 * cannot invalidate page cache that a concurrent buffered prefix or
-	 * suffix of an adjacent write just dirtied), and it reuses this kiocb
-	 * to do so.  On the direct path itself the flag is inert.
+	 * IOCB_DONTCACHE matters only if the file system falls back to
+	 * buffered I/O (-ENOTBLK).
 	 */
 	split->segs[nsegs++].flags |= IOCB_DIRECT | dontcache_flags;
 	disposition = NFS_DIO_DIRECT;
