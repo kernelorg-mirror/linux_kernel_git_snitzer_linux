@@ -116,36 +116,39 @@ But NFSD DIRECT does handle misaligned IO in terms of O_DIRECT as best
 it can:
 
 Misaligned READ:
-    If NFSD_IO_DIRECT is used, expand any misaligned READ to the next
-    DIO-aligned block (on either end of the READ). The expanded READ is
-    verified to have proper offset/len (logical_block_size) and
-    dma_alignment checking.
+    If NFSD_IO_DIRECT is used, expand a misaligned READ to the next
+    DIO-aligned block (on either end of the READ), except as noted
+    below. The expanded READ is verified to have proper offset/len
+    (logical_block_size) and dma_alignment checking.
 
-    A READ smaller than dio_read_offset_align is not expanded: it would
-    read one or two whole alignment units to return less than one unit
-    of data. It is issued as DONTCACHE buffered IO instead (normal
-    buffered IO if the filesystem lacks FOP_DONTCACHE).
+    A READ smaller than the file system's DIO read offset alignment
+    (statx dio_read_offset_align, or dio_offset_align on a file system
+    that does not report STATX_DIO_READ_ALIGN) is not expanded: it
+    would read one or two whole alignment units to return less than
+    one unit of data. It is issued as DONTCACHE buffered IO instead
+    (normal buffered IO if the filesystem lacks FOP_DONTCACHE).
 
 Misaligned WRITE:
-    If NFSD_IO_DIRECT is used, split any misaligned WRITE into a start,
-    middle and end as needed. The large middle segment is DIO-aligned
-    and the start and/or end are misaligned. Buffered IO is used for the
-    misaligned segments and O_DIRECT is used for the middle DIO-aligned
-    segment. A misaligned start or end segment runs to the nearest page
-    boundary inside the WRITE, not just to the nearest DIO-aligned
-    offset, so the O_DIRECT segment never shares a page with a buffered
-    one; a start or end that is already DIO-aligned gets no buffered
-    segment at all. If the filesystem supports FOP_DONTCACHE, the
-    O_DIRECT segment is marked DONTCACHE, and so are the misaligned
-    segments unless direct_misaligned_dontcache is N (below). The flag
-    has no effect on the O_DIRECT segment unless the filesystem services
-    it with buffered IO instead, as XFS does when it cannot invalidate
-    page cache that overlaps the segment. The iomap_dio_invalidate_fail
-    trace event reports such a fallback. A split FILE_SYNC or DATA_SYNC
-    WRITE is persisted once, after all of its segments are written, not
-    once per segment.
+    If NFSD_IO_DIRECT is used, NFSD splits a misaligned WRITE into a
+    start, middle and end as needed (see below for when it does not).
+    The large middle segment is DIO-aligned and the start and/or end
+    are misaligned. Buffered IO is used for the misaligned segments and
+    O_DIRECT is used for the middle DIO-aligned segment. A misaligned
+    start or end segment runs to the nearest page boundary inside the
+    WRITE, not just to the nearest DIO-aligned offset, so the O_DIRECT
+    segment never shares a page with a buffered one; a start or end
+    that is already DIO-aligned gets no buffered segment at all. If the
+    filesystem supports FOP_DONTCACHE, the O_DIRECT segment is marked
+    DONTCACHE, and so are the misaligned segments unless
+    direct_misaligned_dontcache is N (below). The flag has no effect on
+    the O_DIRECT segment unless the filesystem services it with buffered
+    IO instead, as XFS does when it cannot invalidate page cache that
+    overlaps the segment. The iomap_dio_invalidate_fail trace event
+    reports such a fallback. A split FILE_SYNC or DATA_SYNC WRITE is
+    persisted once, after all of its segments are written, not once per
+    segment.
 
-    If NFSD does not split a misaligned WRITE, it issues the whole WRITE
+    If NFSD does not split a WRITE, it issues the whole WRITE
     as a single DONTCACHE buffered IO (normal buffered IO if the
     filesystem lacks FOP_DONTCACHE or direct_misaligned_dontcache is N).
     NFSD does not split a WRITE when:
@@ -154,30 +157,33 @@ Misaligned WRITE:
     - the WRITE is smaller than the larger of the offset and memory
       alignments;
     - the WRITE has a misaligned start or end and its DIO-aligned middle
-      is smaller than /sys/kernel/debug/nfsd/direct_misaligned_min_bytes
-      bytes (default 8192);
-    - the WRITE payload is not aligned in memory to the block device's
-      dma_alignment, so the middle cannot be O_DIRECT either.
+      is empty or smaller than
+      /sys/kernel/debug/nfsd/direct_misaligned_min_bytes (default 8192);
+    - the DIO-aligned middle does not start at a memory address aligned
+      to the block device's dma_alignment, so the middle cannot be
+      issued as O_DIRECT.
 
-    Writing N to /sys/kernel/debug/nfsd/direct_misaligned_dontcache
-    (default Y) issues the start and end segments, and a WRITE that is
-    not split, as normal buffered IO instead of DONTCACHE, which suits a
-    workload that reads back or rewrites what it just wrote.
+    /sys/kernel/debug/nfsd/direct_misaligned_dontcache (default Y)
+    controls the DONTCACHE marking of the buffered segments described
+    above. Set it to N for a workload that reads back or rewrites what
+    it just wrote.
 
     The page holding a start or end segment is shared with the
     neighbouring WRITE, which may arrive before, after or at the same
     time, from any client. So that the second WRITE to such a page does
-    not have to read it back from disk, NFSD puts an empty page there
-    immediately before writing a start or end segment, if there is not
-    one already, without marking it DONTCACHE. The WRITE that finds the
-    page already there marks it DONTCACHE once it has written it, and
-    the writeback that then cleans it drops it. A page whose neighbouring
-    WRITE never arrives stays cached until it is reclaimed. The first and
-    last pages of a WRITE that is not split are handled the same way.
+    not have to read it back from disk, the page cache keeps a page an
+    uncached write covers only partly, unmarked, for the write that
+    completes it. NFSD asks, immediately before writing a start or end
+    segment, whether the neighbouring WRITE has already written its
+    part; if it has, NFSD marks the page DONTCACHE once its own WRITE,
+    including its fsync, is complete, and the page is dropped. A page
+    whose neighbouring WRITE never arrives, or arrives at the same time,
+    stays cached until it is reclaimed. The first and last pages of a
+    WRITE that is not split are handled the same way.
 
     None of this applies when the start and end segments are normal
-    buffered IO, or when the filesystem's block size is larger than the
-    page size.
+    buffered IO, or for a filesystem that does not use iomap for
+    buffered writes.
 
 Tracing:
     The nfsd_read_direct trace event shows how NFSD expands any

@@ -1174,10 +1174,7 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct nfsd_file *nf,
 	/* When dio_read_offset_align is zero, dio is not supported */
 	if (!nf->nf_dio_read_offset_align)
 		return false;
-	/*
-	 * A READ smaller than that alignment is not worth expanding to one
-	 * or two whole alignment units.
-	 */
+	/* Not worth rounding a READ this small out to whole alignment units */
 	if (count < nf->nf_dio_read_offset_align)
 		return false;
 	if (rqstp->rq_res.page_len)
@@ -1340,13 +1337,11 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					  nvecs, kiocb, *cnt, &split);
 
 	/*
-	 * Persist a synchronous WRITE once, after all of its segments.  A
-	 * WRITE issued whole as direct I/O keeps IOCB_DSYNC, so iomap can
-	 * still complete a DATA_SYNC overwrite with FUA writes.
+	 * Persist a split synchronous WRITE once, after all of its
+	 * segments. An unsplit WRITE keeps IOCB_DSYNC: its one segment,
+	 * direct or buffered, is already persisted exactly once.
 	 */
-	sync_flags = kiocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC);
-	if (nsegs == 1 && (split.segs[0].flags & IOCB_DIRECT))
-		sync_flags = 0;
+	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {

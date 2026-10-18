@@ -876,17 +876,15 @@ static void nfs_local_call_write(struct work_struct *work)
 	file_start_write(filp);
 	/*
 	 * A synchronous write (client FILE_SYNC/DATA_SYNC, or the stability a
-	 * direct write is given in nfs_local_iters_init()) is persisted once,
-	 * after all of its segments, by nfs_local_write_sync(), rather than
-	 * by generic_write_sync() after each of them: one cache flush and log
-	 * force instead of up to three.  A write issued whole as direct I/O
-	 * keeps its stability flags instead, so iomap can still complete a
-	 * DATA_SYNC overwrite with FUA writes.
+	 * direct write is given in nfs_local_iters_init()) that was split is
+	 * persisted once, after all of its segments, by
+	 * nfs_local_write_sync(), rather than by generic_write_sync() after
+	 * each of them: one cache flush and log force instead of up to three.
+	 * An unsplit write keeps its stability flags, see nfs_dio_sync_flags().
 	 */
 	stable = iocb->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
 	n_iters = atomic_read(&iocb->n_iters);
-	iocb->sync = (stable & IOCB_DSYNC) &&
-		     !(n_iters == 1 && (iocb->split.segs[0].flags & IOCB_DIRECT));
+	iocb->sync = nfs_dio_sync_flags(&iocb->split, stable) & IOCB_DSYNC;
 	iocb->datasync = !(stable & IOCB_SYNC);
 	for (int i = 0; i < n_iters ; i++) {
 		struct nfs_dio_seg *seg = &iocb->split.segs[i];
