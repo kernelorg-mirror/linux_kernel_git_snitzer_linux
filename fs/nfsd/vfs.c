@@ -1518,9 +1518,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * flush. The sync writes back the buffered DONTCACHE segments, so
 	 * they do not kick DONTCACHE writeback.
 	 */
-	sync_flags = kiocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC);
-	if (nsegs == 1)
-		sync_flags = 0;
+	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
