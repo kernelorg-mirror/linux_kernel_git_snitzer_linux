@@ -143,10 +143,9 @@ Misaligned WRITE:
     direct_misaligned_dontcache is N (below). The flag has no effect on
     the O_DIRECT segment unless the filesystem services it with buffered
     IO instead, as XFS does when it cannot invalidate page cache that
-    overlaps the segment. The iomap_dio_invalidate_fail trace event
-    reports such a fallback. A split FILE_SYNC or DATA_SYNC WRITE is
-    persisted once, after all of its segments are written, not once per
-    segment.
+    overlaps the segment (see iomap_dio_invalidate_fail under Tracing).
+    A split FILE_SYNC or DATA_SYNC WRITE is persisted once, after all of
+    its segments are written, not once per segment.
 
     If NFSD does not split a WRITE, it issues the whole WRITE
     as a single DONTCACHE buffered IO (normal buffered IO if the
@@ -186,11 +185,29 @@ Misaligned WRITE:
     buffered writes.
 
 Tracing:
-    The nfsd_read_direct trace event shows how NFSD expands any
-    misaligned READ to the next DIO-aligned block (on either end of the
-    original READ, as needed). A READ that is serviced with buffered IO
+    The nfsd_read_direct trace event marks a READ that NFSD issues as
+    O_DIRECT. It records the offset and length the client requested.
+    NFSD expands a misaligned READ to the next DIO-aligned block (on
+    either end of the original READ, as needed); the filesystem's own
+    event, xfs_file_direct_read on XFS, shows the expanded range that
+    is actually issued. A READ that is serviced with buffered IO
     instead emits nfsd_read_dontcache (DONTCACHE buffered IO) or
-    nfsd_read_vector (normal buffered IO).
+    nfsd_read_vector (normal buffered IO), in any IO mode, or
+    nfsd_read_splice when NFSD uses splice, which only NFSD_IO_BUFFERED
+    mode permits.
+
+    In NFSD_IO_DIRECT mode, a READ that is not issued as O_DIRECT also
+    emits an event, where NFSD makes that decision, naming the reason::
+
+      nfsd_read_dio_no_alignment  the filesystem advertises no DIO read
+                                  alignment
+      nfsd_read_dio_too_small     smaller than the DIO read offset
+                                  alignment
+      nfsd_read_dio_pages_in_use  an earlier operation in the same
+                                  COMPOUND already put data in the
+                                  reply's pages
+      nfsd_read_dio_not_last_op   an NFSv4 READ that is not the last
+                                  operation of its COMPOUND
 
     This combination of trace events is useful for READs::
 
@@ -199,42 +216,57 @@ Tracing:
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_read_direct/enable
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_read_io_done/enable
       echo 1 > /sys/kernel/tracing/events/xfs/xfs_file_direct_read/enable
+      for e in /sys/kernel/tracing/events/nfsd/nfsd_read_dio_*; do
+              echo 1 > $e/enable
+      done
 
-    The nfsd_write_dio_split trace event is emitted once per WRITE in a
-    DIRECT IO mode, before any IO is issued. It records the alignments
-    the filesystem advertised, the payload's offset in its first page,
-    the sizes of the start, middle and end segments, and a
-    disposition::
+    In NFSD_IO_DIRECT mode, each WRITE emits one event, where NFSD
+    decides whether to split it, naming the outcome. Each records the
+    alignments the filesystem advertised, the sizes of the start,
+    middle and end segments (zero where not yet computed), and the
+    offset within its page at which the middle segment starts, which is
+    what the memory alignment test checks (for a decision made before
+    the middle is placed, the offset at which the payload starts)::
 
-      direct          the aligned middle segment uses O_DIRECT
-      mem_misaligned  payload memory is misaligned; not split
-      no_alignment    the filesystem advertises no DIO alignment; not split
-      too_small       smaller than the larger of the offset and memory
-                      alignments; not split
-      no_middle       no aligned middle, or a misaligned start or end
-                      with a middle smaller than
-                      direct_misaligned_min_bytes bytes; not split
+      nfsd_write_dio_direct          split: the aligned middle segment
+                                     uses O_DIRECT
+      nfsd_write_dio_no_alignment    the filesystem advertises no DIO
+                                     alignment; not split
+      nfsd_write_dio_too_small       smaller than the larger of the
+                                     offset and memory alignments; not
+                                     split
+      nfsd_write_dio_no_middle       no aligned middle, or a misaligned
+                                     start or end with a middle smaller
+                                     than direct_misaligned_min_bytes
+                                     bytes; not split
+      nfsd_write_dio_mem_misaligned  the middle does not start at a
+                                     memory address aligned to the
+                                     block device's dma_alignment; not
+                                     split
 
-    dontcache=1 means any buffered segment is issued DONTCACHE: the start
-    and end segments of a split WRITE, or the whole of a WRITE that is
-    not split. It is 0 when direct_misaligned_dontcache is N or the
-    filesystem lacks FOP_DONTCACHE, and is reported even for a WRITE
-    that has no buffered segment.
+    Enabling all of them but nfsd_write_dio_direct shows only the WRITEs
+    that are not split, and why.
 
-    Each segment then emits nfsd_write_direct (O_DIRECT),
+    Each segment of a WRITE in NFSD_IO_DIRECT mode, and each WRITE in
+    the other modes, emits nfsd_write_direct (O_DIRECT),
     nfsd_write_dontcache (DONTCACHE buffered IO) or nfsd_write_vector
     (normal buffered IO).
 
     This combination of trace events is useful for WRITEs::
 
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_opened/enable
-      echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_dio_split/enable
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_direct/enable
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_dontcache/enable
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_vector/enable
       echo 1 > /sys/kernel/tracing/events/nfsd/nfsd_write_io_done/enable
       echo 1 > /sys/kernel/tracing/events/xfs/xfs_file_direct_write/enable
       echo 1 > /sys/kernel/tracing/events/iomap/iomap_dio_invalidate_fail/enable
+      for e in /sys/kernel/tracing/events/nfsd/nfsd_write_dio_*; do
+              echo 1 > $e/enable
+      done
 
-    iomap_dio_invalidate_fail reports an O_DIRECT middle segment that
-    the filesystem serviced with buffered IO instead.
+    iomap_dio_invalidate_fail reports one reason a filesystem services
+    an O_DIRECT segment with buffered IO instead: page cache over the
+    segment that it could not invalidate. Only a filesystem that uses
+    iomap for direct IO emits it, and other fallbacks, such as ext4's
+    own, are not traced.

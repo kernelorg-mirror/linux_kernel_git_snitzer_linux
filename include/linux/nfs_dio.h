@@ -58,6 +58,12 @@ struct nfs_dio_split {
 	bool			dontcache;
 	/* the three candidate segments' byte counts, for tracing */
 	size_t			prefix, middle, suffix;
+	/*
+	 * Where the middle starts in its page, which is what the memory
+	 * alignment test checks, or where the payload starts if the middle
+	 * was not placed; for tracing.
+	 */
+	u32			mem_offset;
 };
 
 /*

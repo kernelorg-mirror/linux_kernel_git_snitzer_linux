@@ -173,6 +173,7 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	size_t prefix = 0, middle = 0, suffix = 0;
 	unsigned int dontcache_flags = 0;
 	unsigned int buffered_flags = 0;
+	u32 mem_offset = nvecs ? bvec->bv_offset : 0;
 	enum nfs_dio_disposition disposition;
 	unsigned int nsegs = 0;
 	u32 cut;
@@ -266,6 +267,8 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	 * middle, so issue the entire payload as a single buffered segment:
 	 * splitting would only turn one buffered I/O into three.
 	 */
+	mem_offset = split->segs[nsegs].iter.bvec->bv_offset +
+		     split->segs[nsegs].iter.iov_offset;
 	if (!nfs_dio_iter_aligned(&split->segs[nsegs].iter, mem_align,
 				  offset_align)) {
 		disposition = NFS_DIO_MEM_MISALIGNED;
@@ -305,6 +308,7 @@ out:
 	split->prefix = prefix;
 	split->middle = middle;
 	split->suffix = suffix;
+	split->mem_offset = mem_offset;
 }
 EXPORT_SYMBOL_GPL(nfs_dio_split);
 

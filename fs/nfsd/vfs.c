@@ -1168,24 +1168,39 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				eof, host_err);
 }
 
-static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct nfsd_file *nf,
+static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				struct nfsd_file *nf, loff_t offset,
 				unsigned long count)
 {
+	u32 offset_align = nf->nf_dio_read_offset_align;
+
 	/* When dio_read_offset_align is zero, dio is not supported */
-	if (!nf->nf_dio_read_offset_align)
+	if (!offset_align) {
+		trace_nfsd_read_dio_no_alignment(rqstp, fhp, offset, count,
+						 offset_align);
 		return false;
+	}
 	/* Not worth rounding a READ this small out to whole alignment units */
-	if (count < nf->nf_dio_read_offset_align)
+	if (count < offset_align) {
+		trace_nfsd_read_dio_too_small(rqstp, fhp, offset, count,
+					      offset_align);
 		return false;
-	if (rqstp->rq_res.page_len)
+	}
+	if (rqstp->rq_res.page_len) {
+		trace_nfsd_read_dio_pages_in_use(rqstp, fhp, offset, count,
+						 offset_align);
 		return false;
+	}
 #ifdef CONFIG_NFSD_V4
 	/*
 	 * The xdr_stream encoder ignores rq_res.page_base, so an operation
 	 * encoded after a direct read would overwrite the payload's tail.
 	 */
-	if (rqstp->rq_vers == 4 && !nfsd4_last_compound_op(rqstp))
+	if (rqstp->rq_vers == 4 && !nfsd4_last_compound_op(rqstp)) {
+		trace_nfsd_read_dio_not_last_op(rqstp, fhp, offset, count,
+						offset_align);
 		return false;
+	}
 #endif
 	return true;
 }
@@ -1223,7 +1238,7 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	case NFSD_IO_BUFFERED:
 		break;
 	case NFSD_IO_DIRECT:
-		if (nfsd_direct_read_ok(rqstp, nf, *count))
+		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
 						count, eof);
 		fallthrough;
@@ -1249,10 +1264,10 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		base = 0;
 	}
 
-	if (kiocb.ki_flags & IOCB_DONTCACHE)
-		trace_nfsd_read_dontcache(rqstp, fhp, offset, *count - total);
-	else
-		trace_nfsd_read_vector(rqstp, fhp, offset, *count - total);
+	trace_nfsd_read_vector(rqstp, fhp, offset, *count - total,
+			       kiocb.ki_flags);
+	trace_nfsd_read_dontcache(rqstp, fhp, offset, *count - total,
+				  kiocb.ki_flags);
 	iov_iter_bvec(&iter, ITER_DEST, rqstp->rq_bvec, v, *count - total);
 	host_err = vfs_iocb_iter_read(file, &kiocb, &iter);
 	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err);
@@ -1295,6 +1310,48 @@ static int wait_for_concurrent_writes(struct file *file)
 	return err;
 }
 
+/* Report nfs_dio_split()'s decision on a WRITE: one event per outcome */
+static void nfsd_trace_write_dio(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				 loff_t offset, unsigned long total,
+				 const struct nfs_dio_policy *policy,
+				 const struct nfs_dio_split *split)
+{
+	u32 oa = policy->offset_align, ma = policy->mem_align;
+
+	switch (split->disposition) {
+	case NFS_DIO_DIRECT:
+		trace_nfsd_write_dio_direct(rqstp, fhp, offset, total, oa, ma,
+					    split->mem_offset, split->prefix,
+					    split->middle, split->suffix);
+		break;
+	case NFS_DIO_NO_ALIGNMENT:
+		trace_nfsd_write_dio_no_alignment(rqstp, fhp, offset, total,
+						  oa, ma, split->mem_offset,
+						  split->prefix, split->middle,
+						  split->suffix);
+		break;
+	case NFS_DIO_TOO_SMALL:
+		trace_nfsd_write_dio_too_small(rqstp, fhp, offset, total, oa,
+					       ma, split->mem_offset,
+					       split->prefix, split->middle,
+					       split->suffix);
+		break;
+	case NFS_DIO_NO_MIDDLE:
+		trace_nfsd_write_dio_no_middle(rqstp, fhp, offset, total, oa,
+					       ma, split->mem_offset,
+					       split->prefix, split->middle,
+					       split->suffix);
+		break;
+	case NFS_DIO_MEM_MISALIGNED:
+		trace_nfsd_write_dio_mem_misaligned(rqstp, fhp, offset, total,
+						    oa, ma, split->mem_offset,
+						    split->prefix,
+						    split->middle,
+						    split->suffix);
+		break;
+	}
+}
+
 static unsigned int
 nfsd_write_dio_iters_init(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			  struct nfsd_file *nf, struct bio_vec *bvec,
@@ -1310,11 +1367,7 @@ nfsd_write_dio_iters_init(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	nfs_dio_split(nf->nf_file, &policy, ITER_SOURCE, bvec, nvecs,
 		      iocb->ki_pos, total, iocb->ki_flags, split);
-	trace_nfsd_write_dio_split(rqstp, fhp, iocb->ki_pos, total,
-				   policy.offset_align, policy.mem_align,
-				   nvecs ? bvec->bv_offset : 0, split->prefix,
-				   split->middle, split->suffix,
-				   split->disposition, split->dontcache);
+	nfsd_trace_write_dio(rqstp, fhp, iocb->ki_pos, total, &policy, split);
 	return split->nsegs;
 }
 
@@ -1348,15 +1401,12 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		struct nfs_dio_seg *seg = &split.segs[i];
 
 		kiocb->ki_flags = seg->flags & ~sync_flags;
-		if (kiocb->ki_flags & IOCB_DIRECT)
-			trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
-						seg->iter.count);
-		else if (kiocb->ki_flags & IOCB_DONTCACHE)
-			trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
-						   seg->iter.count);
-		else
-			trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
-						seg->iter.count);
+		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
+					seg->iter.count, kiocb->ki_flags);
+		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
+					   seg->iter.count, kiocb->ki_flags);
+		trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
+					seg->iter.count, kiocb->ki_flags);
 
 		expected = iov_iter_count(&seg->iter);
 		nfs_dio_seg_hold(file, seg, kiocb->ki_pos, expected,
@@ -1470,6 +1520,10 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			kiocb.ki_flags |= IOCB_DONTCACHE;
 		fallthrough;
 	case NFSD_IO_BUFFERED:
+		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
+					   kiocb.ki_flags);
+		trace_nfsd_write_vector(rqstp, fhp, offset, *cnt,
+					kiocb.ki_flags);
 		iov_iter_bvec(&iter, ITER_SOURCE, rqstp->rq_bvec, nvecs, *cnt);
 		host_err = vfs_iocb_iter_write(file, &kiocb, &iter);
 		if (host_err < 0)
