@@ -79,11 +79,6 @@ static void collect_wb_stats(struct wb_stats *stats,
 
 	stats->nr_writeback += wb_stat(wb, WB_WRITEBACK);
 	stats->nr_reclaimable += wb_stat(wb, WB_RECLAIMABLE);
-	/*
-	 * Sum the per-cpu batches: the dontcache flusher targets this
-	 * counter via wb_stat_sum() and small backlogs would otherwise
-	 * read as zero here.
-	 */
 	stats->nr_dontcache_dirty += wb_stat_sum(wb, WB_DONTCACHE_DIRTY);
 	stats->nr_dirtied += wb_stat(wb, WB_DIRTIED);
 	stats->nr_written += wb_stat(wb, WB_WRITTEN);

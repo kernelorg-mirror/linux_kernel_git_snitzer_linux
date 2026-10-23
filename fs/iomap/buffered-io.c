@@ -803,17 +803,21 @@ struct folio *iomap_get_folio(struct iomap_iter *iter, loff_t pos, size_t len)
 	if (iter->flags & IOMAP_NOWAIT)
 		fgp |= FGP_NOWAIT;
 	if (iter->flags & IOMAP_DONTCACHE) {
+		size_t unit = mapping_min_folio_nrbytes(iter->inode->i_mapping);
+		size_t off = pos & (unit - 1);
+
 		fgp |= FGP_DONTCACHE;
 		/*
-		 * A page this write covers only partly is shared with a
-		 * neighbouring write: get it as a single page, which is
-		 * kept until the write that completes it.
+		 * The smallest folio the mapping allows, a page or a block
+		 * where the block is larger, that this write covers only
+		 * partly is shared with a neighbouring write: get it as just
+		 * that, which is kept until the write that completes it.
 		 */
-		if (offset_in_page(pos) || len < PAGE_SIZE) {
+		if (off || len < unit) {
 			fgp |= FGP_DONTCACHE_EDGE;
 			if (iter->flags & IOMAP_DONTCACHE_DEFER)
 				fgp |= FGP_DONTCACHE_DEFER;
-			len = min_t(size_t, len, PAGE_SIZE - offset_in_page(pos));
+			len = min_t(size_t, len, unit - off);
 		}
 	}
 	fgp |= fgf_set_order(len);
