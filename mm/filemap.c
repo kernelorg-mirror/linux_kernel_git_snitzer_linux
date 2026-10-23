@@ -1655,11 +1655,13 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  *
  * folio_account_dirtied() counts a folio under the i_pages lock, in the
  * section that sets its dirty tag, after PG_dirty has been set without the
- * folio lock, and every path that uncounts a dirty folio holds the folio
- * lock.  So with the folio locked and the i_pages lock held, the dirty tag,
- * not PG_dirty, says whether the folio has been counted: a dirtier past
- * folio_test_set_dirty() but not yet counting finds the flag set and adds
- * the folio itself.
+ * folio lock.  Every path that uncounts a dirty folio holds the folio lock.
+ * So with the folio locked and the i_pages lock held, the folio is counted
+ * when both PG_dirty and the dirty tag are set.  PG_dirty alone is not
+ * enough: a dirtier past folio_test_set_dirty() but not yet counting finds
+ * the flag set and adds the folio itself.  The tag alone is not enough
+ * either: __folio_cancel_dirty() uncounts a folio and clears PG_dirty, but
+ * leaves the tag until writeback or truncation clears it.
  */
 void folio_mark_dropbehind(struct folio *folio)
 {
@@ -1676,7 +1678,8 @@ void folio_mark_dropbehind(struct folio *folio)
 	}
 	xa_lock_irqsave(&mapping->i_pages, flags);
 	folio_set_dropbehind(folio);
-	if (xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
+	if (folio_test_dirty(folio) &&
+	    xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
 		wb_stat_mod(inode_to_wb(mapping->host), WB_DONTCACHE_DIRTY,
 			    folio_nr_pages(folio));
 	xa_unlock_irqrestore(&mapping->i_pages, flags);
@@ -2050,12 +2053,15 @@ out:
  *
  * folio_account_dirtied() counts a dropbehind folio under the i_pages lock,
  * in the section that sets its dirty tag, after PG_dirty has been set
- * without the folio lock, and every path that uncounts a dirty folio holds
- * the folio lock.  So with the folio locked and the i_pages lock held, the
- * dirty tag, not PG_dirty, says whether the folio is counted: a dirtier past
- * folio_test_set_dirty() but not yet counting finds the flag clear and does
- * not count it.  A folio another task has locked keeps the flag, as it
- * would have had this lookup not run.
+ * without the folio lock.  Every path that uncounts a dirty folio holds the
+ * folio lock.  So with the folio locked and the i_pages lock held, the folio
+ * is counted when both PG_dirty and the dirty tag are set.  PG_dirty alone
+ * is not enough: a dirtier past folio_test_set_dirty() but not yet counting
+ * finds the flag clear and does not count the folio.  The tag alone is not
+ * enough either: __folio_cancel_dirty() uncounts a folio and clears
+ * PG_dirty, but leaves the tag until writeback or truncation clears it.  A
+ * folio another task has locked keeps the flag, as it would have had this
+ * lookup not run.
  */
 static void filemap_clear_dropbehind(struct address_space *mapping,
 				     struct folio *folio, bool locked)
@@ -2073,7 +2079,7 @@ static void filemap_clear_dropbehind(struct address_space *mapping,
 		goto out;
 	}
 	xa_lock_irqsave(&mapping->i_pages, flags);
-	if (folio_test_clear_dropbehind(folio) &&
+	if (folio_test_clear_dropbehind(folio) && folio_test_dirty(folio) &&
 	    xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
 		wb_stat_mod(inode_to_wb(mapping->host), WB_DONTCACHE_DIRTY,
 			    -folio_nr_pages(folio));

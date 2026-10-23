@@ -67,12 +67,13 @@ struct nfs_dio_split {
 };
 
 /*
- * The pages a segment holds for its neighbour across its write; filled in by
+ * The units a segment holds for its neighbour across its write; filled in by
  * nfs_dio_seg_hold() before the write, consumed by nfs_dio_seg_release()
  * after it.
  */
 struct nfs_dio_seg_hold {
 	loff_t	first, last;
+	size_t	first_len;	/* the segment's bytes in its first unit */
 	bool	complete_first, complete_last;
 };
 

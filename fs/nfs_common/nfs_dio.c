@@ -64,25 +64,27 @@ nfs_dio_iter_aligned(const struct iov_iter *iter, u32 mem_align, u32 len_align)
 }
 
 /**
- * nfs_dio_seg_hold - note the pages a segment shares, right before writing it
+ * nfs_dio_seg_hold - note the units a segment shares, right before writing it
  * @file: the file being written
  * @seg: the segment about to be written
  * @pos: file offset the segment starts at
  * @len: bytes the segment will write
  * @hold: filled in for nfs_dio_seg_release()
  *
- * A segment shares its first page with the previous write if it does not
- * start on a page boundary, and its last page with the next one if it does
- * not end on one; a page it covers entirely is its own.  A segment within one
- * page may share it with both.  Such a page is shared by exactly two writes,
- * which may arrive in either order, from different clients, at the same time.
- * The page cache keeps it, unmarked, for the write that completes it; the
- * segment is issued IOCB_DONTCACHE_DEFER so that this write, not the page
- * cache, marks it, and only once the whole write, its sync included, is
- * complete (nfs_dio_seg_release()).
+ * The unit two writes share is the smallest folio the mapping allows: a
+ * page, or a block where the block is larger than a page.  A segment shares
+ * its first unit with the previous write if it does not start on a unit
+ * boundary, and its last unit with the next one if it does not end on one; a
+ * unit it covers entirely is its own.  A segment within one unit may share it
+ * with both.  Such a unit is shared by exactly two writes, which may arrive
+ * in either order, from different clients, at the same time.  The page cache
+ * keeps it, unmarked, for the write that completes it; the segment is issued
+ * IOCB_DONTCACHE_DEFER so that this write, not the page cache, marks it, and
+ * only once the whole write, its sync included, is complete
+ * (nfs_dio_seg_release()).
  *
  * Ask whether the neighbour has written its part immediately before writing
- * the page, not when the write is split: asking earlier would give the
+ * the unit, not when the write is split: asking earlier would give the
  * neighbour the time a direct middle takes to write its part and find this
  * write's part missing.  Nothing is held across the write.
  */
@@ -96,15 +98,18 @@ void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
 	hold->complete_first = false;
 	hold->complete_last = false;
 	if (seg->claim && len) {
-		bool one_page = (hold->first >> PAGE_SHIFT) ==
-				(hold->last >> PAGE_SHIFT);
-		bool head = hold->first & ~PAGE_MASK;
-		bool tail = (hold->last + 1) & ~PAGE_MASK;
+		size_t unit = mapping_min_folio_nrbytes(mapping);
+		loff_t mask = ~(loff_t)(unit - 1);
+		bool one_unit = (hold->first & mask) == (hold->last & mask);
+		bool head = hold->first & (unit - 1);
+		bool tail = (hold->last + 1) & (unit - 1);
 
-		if (head || (one_page && tail))
+		hold->first_len = min_t(size_t, len,
+					unit - (hold->first & (unit - 1)));
+		if (head || (one_unit && tail))
 			hold->complete_first =
 				filemap_dontcache_edge_completes(mapping, hold->first);
-		if (!one_page && tail)
+		if (!one_unit && tail)
 			hold->complete_last =
 				filemap_dontcache_edge_completes(mapping, hold->last);
 	}
@@ -112,23 +117,25 @@ void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
 EXPORT_SYMBOL_GPL(nfs_dio_seg_hold);
 
 /**
- * nfs_dio_seg_release - mark the pages a written segment shares
+ * nfs_dio_seg_release - mark the units a written segment shares
  * @file: the file being written
  * @hold: what nfs_dio_seg_hold() took
  * @written: bytes the segment's write wrote
  *
  * Call once the whole write the segment belongs to is complete, including
- * its fsync if it has one: a page marked while still dirty is counted as
- * DONTCACHE dirty and wakes the DONTCACHE writeback kick.  Pages this write
- * was the second of the two partners to write are marked for dropping; a
- * short write did not reach its last page, which is left alone.
+ * its fsync if it has one: a unit marked while still dirty is counted as
+ * DONTCACHE dirty and wakes the DONTCACHE writeback kick.  Units this write
+ * was the second of the two partners to write are marked for dropping.  A
+ * short write that stopped inside the segment's first unit has not written
+ * its part of that edge, and one that did not reach the last unit has not
+ * written its part of that one; such an edge is left alone.
  */
 void nfs_dio_seg_release(struct file *file, const struct nfs_dio_seg_hold *hold,
 			 size_t written)
 {
 	struct address_space *mapping = file->f_mapping;
 
-	if (hold->complete_first && written)
+	if (hold->complete_first && written >= hold->first_len)
 		filemap_dontcache_edge_complete(mapping, hold->first);
 	if (hold->complete_last && written == hold->last - hold->first + 1)
 		filemap_dontcache_edge_complete(mapping, hold->last);
