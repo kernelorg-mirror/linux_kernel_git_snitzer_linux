@@ -1699,31 +1699,81 @@ static bool filemap_dontcache_edge_unit(struct address_space *mapping,
 }
 
 /**
+ * folio_dontcache_edge_written - has the neighbouring write written its part?
+ * @folio: a locked folio, the edge two uncached writes share
+ * @pos: file offset of the first byte this write covers in @folio
+ * @len: bytes this write covers in @folio
+ *
+ * An uptodate folio has.  Where the file system tracks uptodate per block, a
+ * folio is uptodate only once all its blocks are, so the folio a write is
+ * about to complete is not yet uptodate.  Its neighbour has then written its
+ * part if every block that this write does not cover in full is uptodate.
+ *
+ * Return: true if @folio is an edge unit and its neighbour has written its
+ * part of it.
+ */
+bool folio_dontcache_edge_written(struct folio *folio, loff_t pos, size_t len)
+{
+	struct address_space *mapping = folio->mapping;
+	size_t size = folio_size(folio);
+	size_t from, to, bs;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+
+	if (!mapping || !filemap_dontcache_edge_unit(mapping, folio))
+		return false;
+	if (folio_test_uptodate(folio))
+		return true;
+	if (!mapping->a_ops->is_partially_uptodate)
+		return false;
+
+	/* The blocks this write covers in full are [from, to). */
+	bs = i_blocksize(mapping->host);
+	from = offset_in_folio(folio, pos);
+	to = min(from + len, size);
+	from = round_up(from, bs);
+	to = round_down(to, bs);
+	if (from && !mapping->a_ops->is_partially_uptodate(folio, 0, from))
+		return false;
+	if (to < size &&
+	    !mapping->a_ops->is_partially_uptodate(folio, to, size - to))
+		return false;
+	return true;
+}
+EXPORT_SYMBOL_GPL(folio_dontcache_edge_written);
+
+/**
  * filemap_dontcache_edge_completes - will this write complete a shared page?
  * @mapping: the file's mapping
- * @pos: any byte offset within the page
+ * @pos: file offset of the first byte the write covers in the page
+ * @len: bytes the write covers in the page
  *
  * For an uncached writer that completes the pages it covers only partly
  * itself (IOCB_DONTCACHE_DEFER).  Call right before writing such a page: it
- * is in the page cache and uptodate when the neighbouring write has already
- * written its part, and this write then completes it.  Two writes that
- * arrive together may both find it absent; the page is then left cached,
- * unmarked, until reclaim.
+ * is in the page cache, with the neighbouring write's part written, when
+ * that write came first, and this write then completes it (see
+ * folio_dontcache_edge_written()).  Two writes that arrive together may both
+ * find it absent.  The page is then left cached, unmarked, until reclaim.
  *
  * Return: true if the caller is to call filemap_dontcache_edge_complete()
  * once its write, including any sync of it, is done.
  */
-bool filemap_dontcache_edge_completes(struct address_space *mapping, loff_t pos)
+bool filemap_dontcache_edge_completes(struct address_space *mapping,
+				      loff_t pos, size_t len)
 {
 	struct folio *folio;
 	bool ret;
 
-	/* FGP_DONTCACHE: a plain lookup would clear a drop-behind mark. */
-	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_DONTCACHE, 0);
+	/*
+	 * FGP_DONTCACHE: a plain lookup would clear a drop-behind mark.
+	 * FGP_LOCK: the per-block state of the folio is read under its lock.
+	 */
+	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
+				    FGP_LOCK | FGP_DONTCACHE, 0);
 	if (IS_ERR(folio))
 		return false;
-	ret = folio_test_uptodate(folio) &&
-	      filemap_dontcache_edge_unit(mapping, folio);
+	ret = folio_dontcache_edge_written(folio, pos, len);
+	folio_unlock(folio);
 	folio_put(folio);
 	return ret;
 }
@@ -1734,33 +1784,49 @@ EXPORT_SYMBOL_GPL(filemap_dontcache_edge_completes);
  * @mapping: the file's mapping
  * @pos: any byte offset within the page
  *
- * Mark the page drop-behind.  If it is already written back, drop it now;
- * otherwise the writeback that cleans it drops it.  A dirty page marked here
- * counts as DONTCACHE dirty and wakes the DONTCACHE writeback kick, so a
- * caller that syncs its write calls this after the sync.  A folio larger
- * than the smallest the mapping allows is left as it is: it holds more than
- * the two writes' page, and it cannot be dropped in part.
+ * A page already written back is dropped now.  A dirty page is marked
+ * drop-behind, counts as DONTCACHE dirty, and the DONTCACHE writeback kick
+ * is woken, so the writeback that cleans it drops it.  A caller that syncs
+ * its write calls this after the sync.  A page that is clean but mapped is
+ * marked for the writeback that cleans a later store through the mapping.
+ * A folio larger than the smallest the mapping allows is left as it is: it
+ * holds more than the two writes' page, and it cannot be dropped in part.
  */
 void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 {
 	struct folio *folio;
+	bool kick = false;
 
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
 				    FGP_LOCK | FGP_DONTCACHE, 0);
 	if (IS_ERR(folio))
 		return;
-	if (filemap_dontcache_edge_unit(mapping, folio)) {
+	if (!filemap_dontcache_edge_unit(mapping, folio))
+		goto out;
+	/*
+	 * A writeback already in flight was submitted without the mark, and
+	 * its completion would not drop the folio.  Wait for it.
+	 */
+	folio_wait_writeback(folio);
+	if (folio_test_dirty(folio)) {
 		folio_mark_dropbehind(folio);
+		kick = true;
+	} else if (folio_mapped(folio)) {
+		folio_mark_dropbehind(folio);
+	} else {
 		/*
-		 * Drop it now if it is already clean, with the lock still
-		 * held: folio_end_dropbehind() would take it again with a
-		 * trylock, and a folio another task locks in between would
-		 * be left for reclaim, no writeback being left to drop it.
+		 * Drop it now, with the lock still held, and without a mark.
+		 * A mark set here and cleared again outside the i_pages lock
+		 * could miss a store through a mapping that counts the folio
+		 * as DONTCACHE dirty in between.
 		 */
-		filemap_end_dropbehind(folio);
+		folio_unmap_invalidate(mapping, folio, 0);
 	}
+out:
 	folio_unlock(folio);
 	folio_put(folio);
+	if (kick)
+		filemap_dontcache_kick_writeback(mapping);
 }
 EXPORT_SYMBOL_GPL(filemap_dontcache_edge_complete);
 
