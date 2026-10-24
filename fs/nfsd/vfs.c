@@ -362,7 +362,7 @@ __nfsd_lookup(struct svc_rqst *rqstp, struct svc_fh *fhp, const char *name,
 	 * an NFSv4 stateid op uses the new filehandle without fh_verify().
 	 */
 	if (!err && crossed && nfsd_v4client(rqstp))
-		err = nfserrno(nfsd_setuser(&rqstp->rq_cred, exp));
+		err = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred, exp));
 
 	dput(dentry);
 	exp_put(exp);

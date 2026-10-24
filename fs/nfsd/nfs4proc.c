@@ -871,7 +871,7 @@ nfsd4_putrootfh(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	if (status)
 		return status;
 	/* RESTOREFH and COPY assume current_fh's credentials are installed. */
-	return nfserrno(nfsd_setuser(&rqstp->rq_cred,
+	return nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 				     cstate->current_fh.fh_export));
 }
 
@@ -891,7 +891,7 @@ nfsd4_restorefh(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		SET_CSTATE_FLAG(cstate, CURRENT_STATE_ID_FLAG);
 	}
 	/* RFC 8881 Section 18.27.3 does not permit NFS4ERR_DELAY here. */
-	if (crossed && nfsd_setuser(&rqstp->rq_cred, cstate->current_fh.fh_export))
+	if (crossed && nfsd_setuser(rqstp, &rqstp->rq_cred, cstate->current_fh.fh_export))
 		return nfserr_serverfault;
 	return nfs_ok;
 }
@@ -1600,7 +1600,7 @@ nfsd4_verify_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		return status == nfserr_wrongsec ? nfserr_acces : status;
 	crossed = cstate->save_fh.fh_export != cstate->current_fh.fh_export;
 	if (crossed) {
-		status = nfserrno(nfsd_setuser(&rqstp->rq_cred,
+		status = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 					       cstate->save_fh.fh_export));
 		if (status)
 			return status;
@@ -1613,7 +1613,7 @@ nfsd4_verify_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 
 	/* The destination export was checked when current_fh was set. */
 	if (crossed) {
-		status = nfserrno(nfsd_setuser(&rqstp->rq_cred,
+		status = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 					       cstate->current_fh.fh_export));
 		if (status)
 			goto out_put_src;
