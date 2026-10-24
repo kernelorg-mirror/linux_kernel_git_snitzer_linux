@@ -1,3 +1,19 @@
+* Sat Oct 24 2026 Mike Snitzer <snitzer@kernel.org> [7.3-10.canary]
+- Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
+  built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
+  middle of a split WRITE as an async kiocb, LOCALIO lets a direct
+  segment that is not last release the IOLOCK while in flight, and the
+  new IOCB_NOSERIAL lets XFS take the IOLOCK shared for a buffered write
+  within one folio, with nfs_common marking a split write's misaligned
+  ends IOCB_NOSERIAL; a direct segment that ends beyond EOF stays
+  synchronous in NFSD and LOCALIO, since its completion moves i_size
+  (from Jonathan Flynn)
+- Add to it a per-inode mutex in XFS that serialises IOCB_NOSERIAL
+  buffered writes with each other and with synchronous direct writes, as
+  the exclusive IOLOCK did: a synchronous direct write waits out a
+  buffered write in progress, and a buffered write that finds one in
+  flight takes the IOLOCK exclusive
+
 * Sat Oct 24 2026 Mike Snitzer <snitzer@kernel.org> [7.3-10]
 - Update nfsd-testing-canary-dontcache to a revised v9 of the series:
   where the file system tracks uptodate per block, as iomap does for
