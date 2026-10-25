@@ -92,27 +92,35 @@ void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
 		      loff_t pos, size_t len, struct nfs_dio_seg_hold *hold)
 {
 	struct address_space *mapping = file->f_mapping;
+	size_t unit, last_len;
+	loff_t mask, last_unit;
+	bool one_unit, head, tail;
 
 	hold->first = pos;
 	hold->last = pos + len - 1;
 	hold->complete_first = false;
 	hold->complete_last = false;
-	if (seg->claim && len) {
-		size_t unit = mapping_min_folio_nrpages(mapping) << PAGE_SHIFT;
-		loff_t mask = ~(loff_t)(unit - 1);
-		bool one_unit = (hold->first & mask) == (hold->last & mask);
-		bool head = hold->first & (unit - 1);
-		bool tail = (hold->last + 1) & (unit - 1);
+	if (!seg->claim || !len)
+		return;
 
-		hold->first_len = min_t(size_t, len,
-					unit - (hold->first & (unit - 1)));
-		if (head || (one_unit && tail))
-			hold->complete_first =
-				filemap_dontcache_edge_completes(mapping, hold->first);
-		if (!one_unit && tail)
-			hold->complete_last =
-				filemap_dontcache_edge_completes(mapping, hold->last);
-	}
+	unit = mapping_min_folio_nrpages(mapping) << PAGE_SHIFT;
+	mask = ~(loff_t)(unit - 1);
+	one_unit = (hold->first & mask) == (hold->last & mask);
+	head = hold->first & (unit - 1);
+	tail = (hold->last + 1) & (unit - 1);
+	last_unit = hold->last & mask;
+	last_len = (hold->last & (unit - 1)) + 1;
+
+	hold->first_len = min_t(size_t, len,
+				unit - (hold->first & (unit - 1)));
+	if (head || (one_unit && tail))
+		hold->complete_first =
+			filemap_dontcache_edge_completes(mapping, hold->first,
+							 hold->first_len);
+	if (!one_unit && tail)
+		hold->complete_last =
+			filemap_dontcache_edge_completes(mapping, last_unit,
+							 last_len);
 }
 EXPORT_SYMBOL_GPL(nfs_dio_seg_hold);
 
@@ -161,10 +169,11 @@ EXPORT_SYMBOL_GPL(nfs_dio_seg_release);
  * are dropped once written back, and is an ordinary cached I/O otherwise.
  *
  * The direct middle of a write invalidates the page cache over its range,
- * so it must not share a page with a buffered segment.  An end that is
- * already an @offset_align multiple needs no buffered segment; a misaligned
- * end is cut at a multiple of the larger of @offset_align and the page
- * size.  The prefix and suffix of a write hold the pages they share.
+ * so it must not share a folio with a buffered segment.  An end that is
+ * already an @offset_align multiple needs no buffered segment.  A misaligned
+ * end is cut at a multiple of the larger of @offset_align and the smallest
+ * folio the mapping allows.  The prefix and suffix of a write hold the pages
+ * they share.
  *
  * A direct read invalidates nothing, so a read is cut at @offset_align
  * multiples, no segment is DONTCACHE and none holds a page.
@@ -183,7 +192,7 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	u32 mem_offset = nvecs ? bvec->bv_offset : 0;
 	enum nfs_dio_disposition disposition;
 	unsigned int nsegs = 0;
-	u32 cut;
+	unsigned long cut;
 
 	if (direction == ITER_SOURCE &&
 	    file->f_op->fop_flags & FOP_DONTCACHE)
@@ -219,18 +228,18 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	/*
 	 * The direct middle invalidates the page cache over its range, so it
 	 * must not share a folio with a buffered end.  An aligned end needs no
-	 * buffered segment; a misaligned one is cut on a boundary of the
-	 * smallest folio the mapping allows, a page or, where the block is
-	 * larger, a block, even where the offset alignment is finer.  A
-	 * direct read invalidates nothing and is cut at the offset alignment.
-	 * A write may end at OFFSET_MAX, so the prefix is sized as a distance
-	 * rather than by rounding @pos up, which could wrap.
+	 * buffered segment.  A misaligned one is cut on a boundary of the
+	 * smallest folio the mapping allows, even where the offset alignment
+	 * is finer.  A direct read invalidates nothing and is cut at the
+	 * offset alignment.  A write may end at OFFSET_MAX, so the prefix is
+	 * sized as a distance rather than by rounding @pos up, which could
+	 * wrap.
 	 */
 	cut = offset_align;
 	if (direction == ITER_SOURCE)
-		cut = max3(offset_align, PAGE_SIZE,
-			   (mapping_min_folio_nrpages(file->f_mapping) <<
-			    PAGE_SHIFT));
+		cut = max_t(unsigned long, offset_align,
+			    mapping_min_folio_nrpages(file->f_mapping) <<
+			    PAGE_SHIFT);
 	prefix_end = pos;
 	if (!IS_ALIGNED(pos, offset_align))
 		prefix_end += min_t(loff_t, cut - (pos & (cut - 1)), total);

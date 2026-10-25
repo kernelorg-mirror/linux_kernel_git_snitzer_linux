@@ -1264,7 +1264,9 @@ void end_page_writeback(struct page *page);
 void folio_end_writeback(struct folio *folio);
 void folio_end_dropbehind(struct folio *folio);
 void folio_mark_dropbehind(struct folio *folio);
-bool filemap_dontcache_edge_completes(struct address_space *mapping, loff_t pos);
+bool folio_dontcache_edge_written(struct folio *folio, loff_t pos, size_t len);
+bool filemap_dontcache_edge_completes(struct address_space *mapping,
+				      loff_t pos, size_t len);
 void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos);
 void wait_for_stable_page(struct page *page);
 void folio_wait_stable(struct folio *folio);
