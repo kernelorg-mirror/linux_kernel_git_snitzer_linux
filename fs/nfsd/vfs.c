@@ -1551,7 +1551,7 @@ static ssize_t nfsd_dio_write_async(struct file *file, struct kiocb *kiocb,
 static noinline_for_stack int
 nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		  struct nfsd_file *nf, unsigned int nvecs,
-		  unsigned long *cnt, struct kiocb *kiocb)
+		  unsigned long *cnt, struct kiocb *kiocb, errseq_t since)
 {
 	struct nfs_dio_split split;
 	struct file *file = nf->nf_file;
@@ -1576,6 +1576,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
 		struct nfs_dio_seg *seg = &split.segs[i];
+		struct iov_iter saved_iter = seg->iter;
+		loff_t saved_pos = kiocb->ki_pos;
 
 		kiocb->ki_flags = seg->flags & ~sync_flags;
 		if (kiocb->ki_flags & IOCB_DONTCACHE) {
@@ -1587,6 +1589,10 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			if (sync_flags)
 				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
 		}
+		if ((kiocb->ki_flags & IOCB_DIRECT) && is_sync_kiocb(kiocb) &&
+		    !(kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) &&
+		    !(file->f_flags & O_APPEND))
+			kiocb->ki_flags |= IOCB_DIO_GEOMETRY;
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
@@ -1609,6 +1615,44 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			host_err = nfsd_dio_write_async(file, kiocb, &seg->iter);
 		else
 			host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
+		if (unlikely(host_err == -EDIOALIGN &&
+			     (kiocb->ki_flags & IOCB_DIO_GEOMETRY))) {
+			/*
+			 * The lower device rejected this segment's bvec
+			 * geometry: write it buffered instead.  Its only
+			 * edges inside a page are the ends of the WRITE,
+			 * which the page cache briefly keeps for subsequent
+			 * WRITEs as it does a buffered end's.  The drained
+			 * attempt may have written earlier split bios.
+			 */
+			if (WARN_ON_ONCE(kiocb->ki_pos != saved_pos) ||
+			    !is_sync_kiocb(kiocb) ||
+			    !(kiocb->ki_flags & IOCB_DIRECT) ||
+			    (kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) ||
+			    (file->f_flags & O_APPEND))
+				return -EINVAL;
+			host_err = filemap_check_wb_err(file->f_mapping, since);
+			if (host_err)
+				return host_err;
+			seg->iter = saved_iter;
+			kiocb->ki_flags &= ~(IOCB_DIRECT | IOCB_DONTCACHE |
+					     IOCB_DONTCACHE_DELAYED |
+					     IOCB_DONTCACHE_NOKICK |
+					     IOCB_DIO_GEOMETRY);
+			if (split.dontcache) {
+				kiocb->ki_flags |= IOCB_DONTCACHE |
+						   IOCB_DONTCACHE_DELAYED;
+				if (sync_flags)
+					kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+			}
+			trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
+						   expected, kiocb->ki_flags);
+			trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
+						expected, kiocb->ki_flags);
+			host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
+		}
+		if (host_err == -EDIOALIGN)
+			host_err = -EINVAL;
 		if (host_err < 0)
 			return host_err;
 		*cnt += host_err;
@@ -1707,7 +1751,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	switch (nfsd_write_io_mode(exp)) {
 	case NFSD_IO_DIRECT:
 		host_err = nfsd_direct_write(rqstp, fhp, nf, nvecs,
-					     cnt, &kiocb);
+					     cnt, &kiocb, since);
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
