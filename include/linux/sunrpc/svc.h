@@ -517,6 +517,15 @@ void		   svc_rqst_arg_flush(struct svc_rqst *rqstp, size_t len);
 bool		   svc_rqst_set_arg_len(struct svc_rqst *rqstp,
 					unsigned int len);
 void		   svc_rqst_release_payload(struct svc_rqst *rqstp);
+int		   svc_rqst_bounce_payload(struct svc_rqst *rqstp,
+					   const struct xdr_buf *payload,
+					   unsigned int align,
+					   unsigned int mem_align,
+					   struct bio_vec *bvec,
+					   unsigned int bvec_size);
+void		   svc_rqst_bounce_done(struct svc_rqst *rqstp,
+					struct bio_vec *bvec,
+					unsigned int nvecs);
 int		   svc_new_thread(struct svc_serv *serv, struct svc_pool *pool);
 void		   svc_exit_thread(struct svc_rqst *);
 struct svc_serv *  svc_create_pooled(struct svc_program *prog,
