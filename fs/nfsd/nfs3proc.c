@@ -1005,7 +1005,10 @@ nfsd3_create_file(struct svc_rqst *rqstp, struct svc_fh *dirfhp,
 			if (!d_is_reg(child))
 				break;
 			iattrs->ia_valid &= ATTR_SIZE;
-			goto set_attr;
+			/* resfhp pins the file; truncate and commit unlocked */
+			end_creating(child);
+			status = nfsd_create_setattr(rqstp, dirfhp, resfhp, &nattrs);
+			goto commit;
 		case GUARDED:
 			status = nfserr_exist;
 			break;
@@ -1045,9 +1048,9 @@ nfsd3_create_file(struct svc_rqst *rqstp, struct svc_fh *dirfhp,
 		iattrs->ia_atime.tv_nsec = 0;
 	}
 
-set_attr:
 	status = nfsd_create_setattr(rqstp, dirfhp, resfhp, &nattrs);
 	end_creating(child);
+commit:
 	if (status == nfs_ok)
 		status = nfsd_create_commit(dirfhp, resfhp);
 	goto out_write;
