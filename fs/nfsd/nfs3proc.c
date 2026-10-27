@@ -1827,6 +1827,18 @@ out:
  * NFSv3 Server procedures.
  * Only the results of non-idempotent operations are cached.
  */
+/*
+ * Payload pages a decoded READ returns, for region confinement: one more
+ * than the count, for the direct-I/O alignment pad.
+ */
+static unsigned int nfsd3_read_pages(struct svc_rqst *rqstp)
+{
+	struct READ3args_wrapper *argp = rqstp->rq_argp;
+	u32 count = min_t(u32, argp->xdrgen.count, svc_max_payload(rqstp));
+
+	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
+}
+
 static const struct svc_procedure nfsd_procedures3[22] = {
 	[NFSPROC3_NULL] = {
 		.pc_func	= nfsd3_proc_null,
@@ -1897,6 +1909,7 @@ static const struct svc_procedure nfsd_procedures3[22] = {
 		.pc_name	= "READLINK",
 	},
 	[NFSPROC3_READ] = {
+		.pc_read_pages	= nfsd3_read_pages,
 		.pc_func	= nfsd3_proc_read,
 		.pc_decode	= nfs_svc_decode_READ3args,
 		.pc_encode	= nfs_svc_encode_READ3res,
