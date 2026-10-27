@@ -1047,6 +1047,10 @@ nfsd3_create_file(struct svc_rqst *rqstp, struct svc_fh *dirfhp,
 
 set_attr:
 	status = nfsd_create_setattr(rqstp, dirfhp, resfhp, &nattrs);
+	end_creating(child);
+	if (status == nfs_ok)
+		status = nfsd_create_commit(dirfhp, resfhp);
+	goto out_write;
 
 out:
 	end_creating(child);
