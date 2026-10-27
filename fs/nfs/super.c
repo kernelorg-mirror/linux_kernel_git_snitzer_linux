@@ -178,12 +178,44 @@ bool nfs_sb_active(struct super_block *sb)
 }
 EXPORT_SYMBOL_GPL(nfs_sb_active);
 
+void nfs_sb_deactive_workfn(struct work_struct *work)
+{
+	struct nfs_server *server = container_of(work, struct nfs_server,
+						 deactivate_work);
+
+	/* May free @server; do not touch it after this call. */
+	deactivate_super(server->super);
+}
+
+/*
+ * Drop the superblock reference held on behalf of server->active.
+ *
+ * The final s_active reference must not be dropped by a task that holds
+ * sb->s_umount: writeback holds it shared in __writeback_inodes_wb(), so the
+ * down_write() in deactivate_super() would self-deadlock.  Releases that are
+ * already handed to nfsiod (put_nfs_open_context_async(), the async RPC
+ * release) run without it and drop the final reference inline.  A final
+ * reference dropped while s_umount is held by anyone, which includes every
+ * case where the current task holds it, is handed to nfsiod instead.  A
+ * task that sees s_umount unlocked cannot hold it, so dropping inline then
+ * at worst waits for another holder.
+ *
+ * The queued work owns an s_active reference until it runs, so no other
+ * caller can see s_active == 1 and try to queue it again while pending.
+ */
 void nfs_sb_deactive(struct super_block *sb)
 {
 	struct nfs_server *server = NFS_SB(sb);
 
-	if (atomic_dec_and_test(&server->active))
+	if (!atomic_dec_and_test(&server->active))
+		return;
+	if (atomic_add_unless(&sb->s_active, -1, 1))
+		return;
+	if (!rwsem_is_locked(&sb->s_umount)) {
 		deactivate_super(sb);
+		return;
+	}
+	queue_work(nfsiod_workqueue, &server->deactivate_work);
 }
 EXPORT_SYMBOL_GPL(nfs_sb_deactive);
 
