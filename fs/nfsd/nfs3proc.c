@@ -86,20 +86,6 @@ struct READLINK3args_wrapper {
 
 static_assert(offsetof(struct READLINK3args_wrapper, xdrgen) == 0);
 
-struct READ3args_wrapper {
-	struct READ3args	xdrgen;
-	struct svc_fh		fh;
-};
-
-static_assert(offsetof(struct READ3args_wrapper, xdrgen) == 0);
-
-struct WRITE3args_wrapper {
-	struct WRITE3args	xdrgen;
-	struct svc_fh		fh;
-};
-
-static_assert(offsetof(struct WRITE3args_wrapper, xdrgen) == 0);
-
 struct CREATE3args_wrapper {
 	struct CREATE3args	xdrgen;
 	struct svc_fh		fh;
@@ -789,8 +775,9 @@ static __be32 nfsd3_proc_readlink(struct svc_rqst *rqstp)
  * nfsd3_proc_read(), or for a run-to-completion READ, once its I/O has
  * completed (nfsd3_rtc_complete()).
  */
-static void nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
-			     unsigned long count, u32 eof)
+VISIBLE_IF_KUNIT void
+nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		 unsigned long count, u32 eof)
 {
 	struct READ3res *resp = rqstp->rq_resp;
 
