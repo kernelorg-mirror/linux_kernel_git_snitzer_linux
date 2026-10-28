@@ -11,6 +11,8 @@
 #include <linux/namei.h>
 #include <linux/sunrpc/svc.h>
 #include <kunit/visibility.h>
+#include <linux/cred.h>
+#include <linux/sunrpc/svc_xprt.h>
 
 #include "auth.h"
 #include "nfsd.h"
@@ -19,6 +21,7 @@
 #include "vfs.h"
 #include "nfserr.h"
 #include "filecache.h"
+#include "netns.h"
 #include "trace.h"
 
 #include "nfs3xdr_gen.h"
@@ -781,6 +784,33 @@ static __be32 nfsd3_proc_readlink(struct svc_rqst *rqstp)
 	return rpc_success;
 }
 
+/*
+ * Fill READ's reply and release its file handle: at the end of
+ * nfsd3_proc_read(), or for a run-to-completion READ, once its I/O has
+ * completed (nfsd3_rtc_complete()).
+ */
+static void nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			     unsigned long count, u32 eof)
+{
+	struct READ3res *resp = rqstp->rq_resp;
+
+	if (resp->status == nfs_ok) {
+		struct READ3resok *resok = &resp->u.resok;
+
+		resok->count = count;
+		resok->eof = !!eof;
+		resok->data.len = count;
+		nfsd3_fill_post_op_attr(rqstp, &resok->file_attributes, fhp);
+	} else {
+		struct READ3resfail *resfail = &resp->u.resfail;
+
+		resp->status = nfsd3_map_status(resp->status);
+		nfsd3_fill_post_op_attr(rqstp, &resfail->file_attributes, fhp);
+	}
+
+	fh_put(fhp);
+}
+
 /**
  * nfsd3_proc_read - READ: Read from file
  * @rqstp: RPC transaction context
@@ -815,23 +845,21 @@ static __be32 nfsd3_proc_read(struct svc_rqst *rqstp)
 	 */
 	svc_reserve_auth(rqstp, ((1 + NFS3_post_op_attr_sz + 3) << 2) +
 			 count + 4);
-	resp->status = nfsd_read(rqstp, fhp, offset, &count, &eof);
-
-	if (resp->status == nfs_ok) {
-		struct READ3resok *resok = &resp->u.resok;
-
-		resok->count = count;
-		resok->eof = !!eof;
-		resok->data.len = count;
-		nfsd3_fill_post_op_attr(rqstp, &resok->file_attributes, fhp);
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+		/* nfsd3_rtc_complete() reads the requested count from here */
+		resp->u.resok.count = count;
+		resp->status = nfsd_rtc_read(rqstp, fhp, offset, &count, &eof);
+		/* Finished by nfsd3_rtc_complete(), or rerun on a thread */
+		if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags))
+			return rpc_success;
+		if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+			fh_put(fhp);
+			return rpc_success;
+		}
 	} else {
-		struct READ3resfail *resfail = &resp->u.resfail;
-
-		resp->status = nfsd3_map_status(resp->status);
-		nfsd3_fill_post_op_attr(rqstp, &resfail->file_attributes, fhp);
+		resp->status = nfsd_read(rqstp, fhp, offset, &count, &eof);
 	}
-
-	fh_put(fhp);
+	nfsd3_read_reply(rqstp, fhp, count, eof);
 	return rpc_success;
 }
 
@@ -2155,4 +2183,91 @@ const struct svc_version nfsd_version3 = {
 	.vs_proc	= nfsd_procedures3,
 	.vs_dispatch	= nfsd_dispatch,
 	.vs_xdrsize	= sizeof(union nfsd3_xdrstore),
+};
+
+/*
+ * Run-to-completion NFSv3 READ (svc_rtc_register()).  Registered only when
+ * reads are direct (nfsd_create_serv()); want() keeps buffered configs on
+ * the thread path if io_cache_read changes while the service runs.
+ */
+static bool nfsd3_rtc_want(struct svc_xprt *xprt)
+{
+	return READ_ONCE(nfsd_io_cache_read) == NFSD_IO_DIRECT;
+}
+
+static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
+				u32 proc)
+{
+	return prog == NFS_PROGRAM && vers == 3 && proc == NFSPROC3_READ;
+}
+
+/* A pool rqst gets the per-thread state nfsd() keeps on its stack. */
+static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
+{
+	struct nfsd_rtc_ctx *c = kzalloc(sizeof(*c), GFP_KERNEL);
+
+	rqstp->rq_private = kzalloc(sizeof(struct nfsd_thread_local_info),
+				    GFP_KERNEL);
+	if (!c || !rqstp->rq_private) {
+		kfree(rqstp->rq_private);
+		rqstp->rq_private = NULL;
+		kfree(c);
+		return -ENOMEM;
+	}
+	c->rqstp = rqstp;
+	rqstp->rq_rtc_priv = c;
+	return 0;
+}
+
+static void nfsd3_rtc_rqst_free(struct svc_rqst *rqstp)
+{
+	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
+
+	kfree(rqstp->rq_rtc_priv);
+	rqstp->rq_rtc_priv = NULL;
+	if (!ntli)
+		return;
+	put_cred(ntli->ntli_user_cred);
+	put_cred(ntli->ntli_fh_base);
+	put_cred(ntli->ntli_fh_cred);
+	kfree(ntli);
+	rqstp->rq_private = NULL;
+}
+
+static void nfsd3_rtc_rqst_done(struct svc_rqst *rqstp)
+{
+	/* A shared kworker must not keep the client's credentials. */
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	/* Disposal of unhashed files (fput, may sleep) stays on threads. */
+}
+
+/* The READ's I/O completed: encode its reply on the work item. */
+static int nfsd3_rtc_complete(struct svc_rqst *rqstp)
+{
+	struct READ3args_wrapper *argp = rqstp->rq_argp;
+	struct READ3res *resp = rqstp->rq_resp;
+	unsigned long count = resp->u.resok.count;
+	struct svc_fh *fhp = &argp->fh;
+	u32 eof = 0;
+	__be32 status;
+
+	if (nfsd_rtc_read_finish(rqstp, fhp, &count, &eof,
+				 &status) == -EAGAIN) {
+		fh_put(fhp);
+		nfsd_rtc_dispatch_finish(rqstp, true);
+		return -EAGAIN;
+	}
+	resp->status = status;
+	nfsd3_read_reply(rqstp, fhp, count, eof);
+	return nfsd_rtc_dispatch_finish(rqstp, false);
+}
+
+const struct svc_rtc_ops nfsd3_rtc_ops = {
+	.flavor		= RPC_AUTH_UNIX,
+	.complete	= nfsd3_rtc_complete,
+	.want		= nfsd3_rtc_want,
+	.want_call	= nfsd3_rtc_want_call,
+	.rqst_init	= nfsd3_rtc_rqst_init,
+	.rqst_free	= nfsd3_rtc_rqst_free,
+	.rqst_done	= nfsd3_rtc_rqst_done,
 };
