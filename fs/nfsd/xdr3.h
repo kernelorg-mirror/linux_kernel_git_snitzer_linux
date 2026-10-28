@@ -151,4 +151,28 @@ void nfs3svc_encode_cookie3(struct xdr_stream *xdr, unsigned int pos,
 void nfsd3_fill_post_op_fh3(struct post_op_fh3 *post_op_fh,
 			    const struct svc_fh *fhp, u8 *data);
 
+/*
+ * The arguments of READ and WRITE: nfsd3_proc_read() and nfsd3_proc_write()
+ * verify the file handle into @fh.  Here for the run-to-completion KUnit
+ * suite, which fills them.
+ */
+struct READ3args_wrapper {
+	struct READ3args	xdrgen;
+	struct svc_fh		fh;
+};
+
+static_assert(offsetof(struct READ3args_wrapper, xdrgen) == 0);
+
+struct WRITE3args_wrapper {
+	struct WRITE3args	xdrgen;
+	struct svc_fh		fh;
+};
+
+static_assert(offsetof(struct WRITE3args_wrapper, xdrgen) == 0);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+void nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		      unsigned long count, u32 eof);
+#endif
+
 #endif /* _LINUX_NFSD_XDR3_H */
