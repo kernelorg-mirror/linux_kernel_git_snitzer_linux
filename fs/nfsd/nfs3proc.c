@@ -850,6 +850,34 @@ static __be32 nfsd3_proc_read(struct svc_rqst *rqstp)
 	return rpc_success;
 }
 
+/*
+ * Fill WRITE's reply and release its file handle: at the end of
+ * nfsd3_proc_write(), or for a run-to-completion WRITE, once its I/O has
+ * completed (nfsd3_rtc_complete()).
+ */
+VISIBLE_IF_KUNIT void
+nfsd3_write_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		  unsigned long count)
+{
+	struct WRITE3args_wrapper *argp = rqstp->rq_argp;
+	struct nfsd3_writeres *resp = rqstp->rq_resp;
+
+	if (resp->xdrgen.status == nfs_ok) {
+		struct WRITE3resok *resok = &resp->xdrgen.u.resok;
+
+		resok->count = count;
+		resok->committed = argp->xdrgen.stable;
+		nfsd3_fill_wcc_data(rqstp, &resok->file_wcc, fhp);
+	} else {
+		struct WRITE3resfail *resfail = &resp->xdrgen.u.resfail;
+
+		resp->xdrgen.status = nfsd3_map_status(resp->xdrgen.status);
+		nfsd3_fill_wcc_data(rqstp, &resfail->file_wcc, fhp);
+	}
+
+	fh_put(fhp);
+}
+
 /**
  * nfsd3_proc_write - WRITE: Write to file
  * @rqstp: RPC transaction context
@@ -879,26 +907,29 @@ static __be32 nfsd3_proc_write(struct svc_rqst *rqstp)
 		goto out;
 	}
 
-	resp->xdrgen.status = nfsd_write(rqstp, fhp, argp->xdrgen.offset,
-					 &argp->xdrgen.data, &count,
-					 nfsd3_iocb_flags(argp->xdrgen.stable),
-					 (__be32 *)resp->xdrgen.u.resok.verf);
-
-out:
-	if (resp->xdrgen.status == nfs_ok) {
-		struct WRITE3resok *resok = &resp->xdrgen.u.resok;
-
-		resok->count = count;
-		resok->committed = argp->xdrgen.stable;
-		nfsd3_fill_wcc_data(rqstp, &resok->file_wcc, fhp);
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+		resp->xdrgen.status =
+			nfsd_rtc_write(rqstp, fhp, argp->xdrgen.offset,
+				       &argp->xdrgen.data, &count,
+				       nfsd3_iocb_flags(argp->xdrgen.stable),
+				       (__be32 *)resp->xdrgen.u.resok.verf);
+		/* Finished by nfsd3_rtc_complete(), or rerun on a thread */
+		if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags))
+			return rpc_success;
+		if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+			fh_put(fhp);
+			return rpc_success;
+		}
 	} else {
-		struct WRITE3resfail *resfail = &resp->xdrgen.u.resfail;
-
-		resp->xdrgen.status = nfsd3_map_status(resp->xdrgen.status);
-		nfsd3_fill_wcc_data(rqstp, &resfail->file_wcc, fhp);
+		resp->xdrgen.status =
+			nfsd_write(rqstp, fhp, argp->xdrgen.offset,
+				   &argp->xdrgen.data, &count,
+				   nfsd3_iocb_flags(argp->xdrgen.stable),
+				   (__be32 *)resp->xdrgen.u.resok.verf);
 	}
 
-	fh_put(fhp);
+out:
+	nfsd3_write_reply(rqstp, fhp, count);
 	return rpc_success;
 }
 
@@ -2185,7 +2216,8 @@ static bool nfsd3_rtc_want(struct svc_xprt *xprt)
 static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
 				u32 proc)
 {
-	return prog == NFS_PROGRAM && vers == 3 && proc == NFSPROC3_READ;
+	return prog == NFS_PROGRAM && vers == 3 &&
+	       (proc == NFSPROC3_READ || proc == NFSPROC3_WRITE);
 }
 
 /* A pool rqst gets the per-thread state nfsd() keeps on its stack. */
@@ -2223,21 +2255,52 @@ static void nfsd3_rtc_rqst_free(struct svc_rqst *rqstp)
 
 static void nfsd3_rtc_rqst_done(struct svc_rqst *rqstp)
 {
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+
+	/*
+	 * A WRITE attempt's DRC entry is kept only for its rerun (MISS set).
+	 * A rerun that stopped before nfsd_dispatch(), or a hand-off no
+	 * thread ran, drops it as nfsd_dispatch() drops an unanswered call.
+	 */
+	if (c && c->drc_rp && !test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+		nfsd_cache_update(rqstp, c->drc_rp, RC_NOCACHE, NULL);
+		c->drc_rp = NULL;
+	}
 	/* A shared kworker must not keep the client's credentials. */
 	put_cred(revert_creds(get_cred(current_real_cred())));
 	/* Disposal of unhashed files (fput, may sleep) stays on threads. */
 }
 
-/* The READ's I/O completed: encode its reply on the work item. */
+/* The READ's or WRITE's I/O completed: encode its reply on the work item. */
 static int nfsd3_rtc_complete(struct svc_rqst *rqstp)
 {
-	struct READ3args_wrapper *argp = rqstp->rq_argp;
-	struct READ3res *resp = rqstp->rq_resp;
-	unsigned long count = resp->u.resok.count;
-	struct svc_fh *fhp = &argp->fh;
+	struct READ3args_wrapper *argp;
+	struct READ3res *resp;
+	unsigned long count;
+	struct svc_fh *fhp;
 	u32 eof = 0;
 	__be32 status;
 
+	if (rqstp->rq_proc == NFSPROC3_WRITE) {
+		struct WRITE3args_wrapper *wargp = rqstp->rq_argp;
+		struct nfsd3_writeres *wresp = rqstp->rq_resp;
+		unsigned long cnt = 0;
+
+		if (nfsd_rtc_write_finish(rqstp, &wargp->fh, &cnt,
+					  &status) == -EAGAIN) {
+			fh_put(&wargp->fh);
+			nfsd_rtc_dispatch_finish(rqstp, true);
+			return -EAGAIN;
+		}
+		wresp->xdrgen.status = status;
+		nfsd3_write_reply(rqstp, &wargp->fh, cnt);
+		return nfsd_rtc_dispatch_finish(rqstp, false);
+	}
+
+	argp = rqstp->rq_argp;
+	resp = rqstp->rq_resp;
+	count = resp->u.resok.count;
+	fhp = &argp->fh;
 	if (nfsd_rtc_read_finish(rqstp, fhp, &count, &eof,
 				 &status) == -EAGAIN) {
 		fh_put(fhp);
