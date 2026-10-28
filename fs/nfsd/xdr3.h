@@ -173,6 +173,8 @@ static_assert(offsetof(struct WRITE3args_wrapper, xdrgen) == 0);
 #if IS_ENABLED(CONFIG_KUNIT)
 void nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		      unsigned long count, u32 eof);
+void nfsd3_write_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		       unsigned long count);
 #endif
 
 #endif /* _LINUX_NFSD_XDR3_H */
