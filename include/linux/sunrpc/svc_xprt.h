@@ -181,6 +181,7 @@ enum svc_rtc_reason {
 	SVC_RTC_FB_SERV_FULL,		/* svc_rtc_parked_max() calls parked */
 	SVC_RTC_FB_DIR_OFF,		/* its direction switched off after peek */
 	SVC_RTC_FB_PARTIAL,		/* header not all in: wait for the rest */
+	SVC_RTC_FB_READ_MODE,		/* READ with io_cache_read not direct */
 	SVC_RTC_NR_REASONS
 };
 

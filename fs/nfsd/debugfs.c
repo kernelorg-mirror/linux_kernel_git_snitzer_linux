@@ -22,7 +22,7 @@ static struct dentry *nfsd_top_dir __read_mostly;
  *
  * Splice is used only on exports whose effective read I/O mode is
  * buffered, so this setting is independent of io_cache_read and
- * read_io=.
+ * read_io=; with the %2 io_cache_read default no READ splices.
  */
 
 static int nfsd_dsr_get(void *data, u64 *val)
@@ -47,8 +47,8 @@ DEFINE_DEBUGFS_ATTRIBUTE(nfsd_dsr_fops, nfsd_dsr_get, nfsd_dsr_set, "%llu\n");
  *   %1: NFS READ will use dontcache (buffered IO w/ dropbehind)
  *   %2: NFS READ will use direct IO
  *
- * The NFSv3 READ run-to-completion fast path serves only direct;
- * changing this turns it on or off for the next receive.
+ * The default is %2.  The NFSv3 READ run-to-completion fast path serves only
+ * direct; any other mode's READ runs on a thread, from the next op.
  * This setting takes immediate effect for all NFS versions,
  * all exports without an explicit read_io= setting, and in all
  * NFSD net namespaces.

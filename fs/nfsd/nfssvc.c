@@ -708,12 +708,11 @@ int nfsd_create_serv(struct net *net, bool no_rpcbind)
 	/* svc_bind() reads this, so set it first. */
 	serv->sv_no_rpcbind = no_rpcbind;
 	/*
-	 * Register whatever io_cache_read is now: nfsd3_rtc_want() reads it
-	 * on each receive, so switching to direct reads after start enables
-	 * the NFSv3 READ fast path and switching away sends reads back to
-	 * threads.  While reads are buffered, receives go to threads with
-	 * no work-item hop and the rtc rqst pool stays empty.  Failing to
-	 * register is not an error: threads serve all.
+	 * Register whatever io_cache_read and io_cache_write are now:
+	 * nfsd3_rtc_want() reads them on each receive, so a switch takes effect
+	 * at the next receive.  With neither mode direct, receives go to
+	 * threads with no work-item hop and the rtc rqst pool stays empty.
+	 * Failing to register is not an error: threads serve all.
 	 */
 	svc_rtc_register(serv, &nfsd3_rtc_ops);
 

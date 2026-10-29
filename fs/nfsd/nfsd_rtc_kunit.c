@@ -22,8 +22,17 @@
  * failing on the work item).  The DRC case uses real nfsd_cache_lookup()
  * entries in init_net's reply cache, set up and torn down by the test.
  *
- * The suite is named under "sunrpc" so that the one sunrpc* KUnit boot
- * that covers the transport half of the fast path runs it too.
+ * The second suite, sunrpc-nfsd-rtc-lru, covers how the thread path keeps
+ * READ and WRITE off the page cache LRU: direct I/O by default
+ * (nfsd_iter_read(), nfsd_vfs_write()), the buffered fallback with
+ * IOCB_DONTCACHE where the file system supports it, the alignment
+ * thresholds, that bytes written either way read back intact, and
+ * io_cache_read and io_cache_write set to buffered.  The file's f_op is
+ * switched between variants with and without FOP_DONTCACHE; each I/O's
+ * flags, position and length are logged.
+ *
+ * The suites are named under "sunrpc" so that the one sunrpc* KUnit boot
+ * that covers the transport half of the fast path runs them too.
  */
 #include <kunit/test.h>
 
@@ -57,6 +66,7 @@ enum { RTCN_SYNC, RTCN_ASYNC, RTCN_EAGAIN };
 #define RTCN_SIZE	(3 * PAGE_SIZE + 100)
 #define RTCN_ALIGN	512
 #define RTCN_PAGES	8
+#define RTCN_LOG	4
 /* status, post_op_attr (absent), count, eof, opaque length */
 #define RTCN_HDR	(5 * XDR_UNIT)
 
@@ -108,14 +118,34 @@ struct rtcn {
 	struct svc_export	*exp;
 	int			nowait_err;	/* IOCB_NOWAIT I/O fails so */
 	size_t			nowait_short;	/* IOCB_NOWAIT write stops here */
+	bool			rd_wdata;	/* reads return what writes stored */
+	/* ki_flags, position and length of the first RTCN_LOG I/Os */
+	int			log_flags[RTCN_LOG];
+	loff_t			log_pos[RTCN_LOG];
+	size_t			log_len[RTCN_LOG];
+	unsigned int		released;	/* xpo_release_payload calls */
+	unsigned int		released_at_fsync;
+	unsigned int		fsyncs;
 };
+
+static void rtcn_log(struct rtcn *t, const struct kiocb *iocb,
+		     const struct iov_iter *iter)
+{
+	if (t->calls < RTCN_LOG) {
+		t->log_flags[t->calls] = iocb->ki_flags;
+		t->log_pos[t->calls] = iocb->ki_pos;
+		t->log_len[t->calls] = iov_iter_count(iter);
+	}
+}
 
 static ssize_t rtcn_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct rtcn *t = iocb->ki_filp->private_data;
+	const u8 *src = t->rd_wdata ? t->wdata : t->data;
 	loff_t pos = iocb->ki_pos;
 	size_t n = 0;
 
+	rtcn_log(t, iocb, to);
 	t->calls++;
 	t->flags = iocb->ki_flags;
 	if (t->mode == RTCN_EAGAIN && (iocb->ki_flags & IOCB_NOWAIT))
@@ -123,7 +153,7 @@ static ssize_t rtcn_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (t->nowait_err && (iocb->ki_flags & IOCB_NOWAIT))
 		return t->nowait_err;
 	if (pos < RTCN_SIZE)
-		n = copy_to_iter(t->data + pos,
+		n = copy_to_iter(src + pos,
 				 min_t(size_t, iov_iter_count(to),
 				       RTCN_SIZE - pos), to);
 	iocb->ki_pos += n;
@@ -141,6 +171,7 @@ static ssize_t rtcn_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	loff_t pos = iocb->ki_pos;
 	size_t n;
 
+	rtcn_log(t, iocb, from);
 	t->calls++;
 	t->flags = iocb->ki_flags;
 	if (t->mode == RTCN_EAGAIN && (iocb->ki_flags & IOCB_NOWAIT))
@@ -167,6 +198,29 @@ static const struct file_operations rtcn_fops = {
 	.write_iter	= rtcn_write_iter,
 };
 
+/* The same file on a file system that supports IOCB_DONTCACHE ... */
+static const struct file_operations rtcn_dc_fops = {
+	.read_iter	= rtcn_read_iter,
+	.write_iter	= rtcn_write_iter,
+	.fop_flags	= FOP_DONTCACHE,
+};
+
+/* ... and one with fsync, for a stable buffered WRITE. */
+static int rtcn_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	struct rtcn *t = file->private_data;
+
+	t->fsyncs++;
+	t->released_at_fsync = t->released;
+	return 0;
+}
+
+static const struct file_operations rtcn_fsync_fops = {
+	.read_iter	= rtcn_read_iter,
+	.write_iter	= rtcn_write_iter,
+	.fsync		= rtcn_fsync,
+};
+
 static int rtcn_init_fs_context(struct fs_context *fc)
 {
 	return init_pseudo(fc, ANON_INODE_FS_MAGIC) ? 0 : -ENOMEM;
@@ -185,8 +239,16 @@ static int rtcn_result_payload(struct svc_rqst *rqstp, unsigned int offset,
 	return 0;
 }
 
+static void rtcn_release_payload(struct svc_rqst *rqstp)
+{
+	struct rtcn *t = container_of(rqstp->rq_xprt, struct rtcn, xprt);
+
+	t->released++;
+}
+
 static const struct svc_xprt_ops rtcn_xprt_ops = {
 	.xpo_result_payload	= rtcn_result_payload,
+	.xpo_release_payload	= rtcn_release_payload,
 };
 
 static const struct svc_version *rtcn_versions[4] = {
@@ -318,6 +380,9 @@ static int rtcn_init(struct kunit *test)
 	 * the same bytes without fh_getattr() (this fs has no export ops).
 	 */
 	t->exp->ex_path = t->file->f_path;
+	/* As a cache-built export without read_io=/write_io=: the knobs rule. */
+	t->exp->ex_read_io = NFSD_IO_DEFAULT;
+	t->exp->ex_write_io = NFSD_IO_DEFAULT;
 	KUNIT_ASSERT_EQ(test, vfs_getattr(&t->file->f_path,
 					  &t->fh.fh_post_attr,
 					  STATX_BASIC_STATS,
@@ -458,6 +523,7 @@ static struct rtcn_res *rtcn_prep(struct rtcn *t, unsigned int i,
 	t->calls = 0;
 	t->flags = 0;
 	t->pending = NULL;
+	memset(t->log_flags, 0, sizeof(t->log_flags));
 	return resp;
 }
 
@@ -1656,17 +1722,26 @@ static void rtcn_serv_destroy(void *unused)
 	mutex_unlock(&nn->nfsd_mutex);
 }
 
+static void rtcn_modes_restore(void *data)
+{
+	u64 *saved = data;
+
+	nfsd_io_cache_read = saved[0];
+	nfsd_io_cache_write = saved[1];
+}
+
 /*
- * nfsd_create_serv() registers the hook whatever io_cache_read is, with
- * an empty pool.  Each receive asks want(): a buffered config is not
- * diverted and a direct one is, going on to peek (this transport has no
- * xpo_peek_call, so the peek stops it there).  A receive diverted just
- * before a switch to buffered is declined on the work item.
+ * nfsd_create_serv() registers the hook whatever the modes are, with an
+ * empty pool.  Each receive asks want(): with neither mode direct it is not
+ * diverted, and with either it is, going on to peek (this transport has no
+ * xpo_peek_call, so the peek stops it there).  A receive diverted just before
+ * a switch to buffered is declined on the work item.
  */
 static void rtcn_flip(struct kunit *test, u64 from, u64 to)
 {
 	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
 	struct svc_xprt *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	u64 *saved = kunit_kcalloc(test, 2, sizeof(*saved), GFP_KERNEL);
 	enum svc_rtc_reason reason;
 	u64 io[2] = { from, to };
 	struct svc_serv *serv;
@@ -1675,7 +1750,13 @@ static void rtcn_flip(struct kunit *test, u64 from, u64 to)
 	int err;
 
 	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved[0] = nfsd_io_cache_read;
+	saved[1] = nfsd_io_cache_write;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcn_modes_restore,
+							saved), 0);
 	nfsd_io_cache_read = from;
+	nfsd_io_cache_write = from;
 	mutex_lock(&nn->nfsd_mutex);
 	running = nn->nfsd_serv != NULL;
 	err = running ? 0 : nfsd_create_serv(&init_net, true);
@@ -1715,7 +1796,14 @@ static void rtcn_flip(struct kunit *test, u64 from, u64 to)
 		KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &x->xpt_flags));
 	}
 
+	/* Either mode direct diverts; the other mode's op misses per op. */
+	nfsd_io_cache_read = NFSD_IO_BUFFERED;
+	nfsd_io_cache_write = NFSD_IO_DIRECT;
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
 	nfsd_io_cache_read = NFSD_IO_DIRECT;
+	nfsd_io_cache_write = NFSD_IO_BUFFERED;
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
+
 	nfsd_io_cache_write = NFSD_IO_DIRECT;
 	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
 	nfsd_io_cache_read = NFSD_IO_BUFFERED;
@@ -1862,6 +1950,397 @@ static struct kunit_suite nfsd_rtc_suite = {
 	.test_cases	= nfsd_rtc_cases,
 };
 
-kunit_test_suite(nfsd_rtc_suite);
+/*
+ * Page cache LRU: READ and WRITE on the thread path.
+ */
+
+/* Switch the open file to another file system's f_op (same I/O methods). */
+static void rtcn_set_fops(struct rtcn *t, const struct file_operations *fops)
+{
+	t->file->f_op = fops;
+}
+
+/* I/O @i was at @pos for @len, direct, else buffered and DONTCACHE iff @dc. */
+static void rtcn_expect_io(struct rtcn *t, unsigned int i, loff_t pos,
+			   size_t len, bool direct, bool dc)
+{
+	struct kunit *test = t->test;
+
+	KUNIT_ASSERT_LT(test, i, RTCN_LOG);
+	KUNIT_EXPECT_EQ(test, t->log_pos[i], pos);
+	KUNIT_EXPECT_EQ(test, t->log_len[i], len);
+	KUNIT_EXPECT_EQ(test, !!(t->log_flags[i] & IOCB_DIRECT), direct);
+	if (!direct)
+		KUNIT_EXPECT_EQ(test, !!(t->log_flags[i] & IOCB_DONTCACHE), dc);
+}
+
+/*
+ * nfsd_iter_read() of @count bytes at @offset on the thread path, encoded
+ * as READ3res into reply[1]; the READ returns all @count bytes.
+ */
+static void rtcn_lru_read(struct rtcn *t, loff_t offset, u32 count)
+{
+	struct rtcn_res *resp = rtcn_prep(t, 1, false, count);
+	struct svc_rqst *r = t->rq[1];
+
+	resp->status = nfsd_iter_read(r, resp->fh, &t->nf, offset,
+				      &resp->count, &resp->eof, true);
+	KUNIT_ASSERT_EQ(t->test, resp->status, nfs_ok);
+	KUNIT_ASSERT_EQ(t->test, resp->count, count);
+	KUNIT_ASSERT_TRUE(t->test, rtcn_encode_read(r, resp));
+	rtcn_capture(t, 1);
+	KUNIT_ASSERT_GE(t->test, t->reply_len[1], RTCN_HDR + count);
+	KUNIT_EXPECT_EQ(t->test, be32_to_cpu(((__be32 *)t->reply[1])[4]),
+			count);
+}
+
+/* The READ's reply carries exactly @want. */
+static void rtcn_expect_read_bytes(struct rtcn *t, const u8 *want, u32 count)
+{
+	KUNIT_EXPECT_EQ(t->test, memcmp(t->reply[1] + RTCN_HDR, want, count), 0);
+}
+
+/* The @count payload bytes from @page_base on, as one buffer. */
+static u8 *rtcn_payload_bytes(struct rtcn *t, unsigned int page_base,
+			      u32 count)
+{
+	u8 *buf = kunit_kmalloc(t->test, count, GFP_KERNEL);
+	u32 k;
+
+	KUNIT_ASSERT_NOT_NULL(t->test, buf);
+	KUNIT_ASSERT_LE(t->test, page_base + count, RTCN_PAGES * PAGE_SIZE);
+	for (k = 0; k < count; k++) {
+		unsigned int b = page_base + k;
+
+		buf[k] = ((u8 *)page_address(t->wpages[b / PAGE_SIZE]))
+				[b % PAGE_SIZE];
+	}
+	return buf;
+}
+
+/*
+ * nfsd_vfs_write() of @count payload bytes, starting @page_base into the
+ * payload pages, at @offset, UNSTABLE.  The file then holds exactly those
+ * bytes there and nothing else.  Returns the bytes written.
+ */
+static u8 *rtcn_lru_write(struct rtcn *t, loff_t offset, u32 count,
+			  unsigned int page_base)
+{
+	struct kunit *test = t->test;
+	struct rtcn_res *resp;
+	int iocb_flags = 0;
+	unsigned long cnt = count;
+	u8 *want;
+
+	KUNIT_ASSERT_LE(test, offset + count, RTCN_SIZE);
+	want = rtcn_payload_bytes(t, page_base, count);
+	resp = rtcn_wprep(t, 0, false, count, UNSTABLE);
+	t->payload.page_base = page_base;
+	resp->status = nfsd_vfs_write(t->rq[0], resp->fh, &t->nf, offset,
+				      &t->payload, &cnt, iocb_flags,
+				      resp->verf);
+	t->payload.page_base = 0;
+	KUNIT_ASSERT_EQ(test, resp->status, nfs_ok);
+	KUNIT_ASSERT_EQ(test, cnt, (unsigned long)count);
+	KUNIT_EXPECT_EQ(test, memcmp(t->wdata + offset, want, count), 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, offset));
+	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata + offset + count, 0,
+					   RTCN_SIZE - offset - count));
+	return want;
+}
+
+/*
+ * Default selection, READ: an aligned READ is read direct, with or without
+ * DONTCACHE support, as one I/O over exactly its range.
+ */
+static void nfsd_rtc_lru_read_default(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		rtcn_set_fops(t, i ? &rtcn_dc_fops : &rtcn_fops);
+		rtcn_lru_read(t, PAGE_SIZE, 2 * PAGE_SIZE);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, PAGE_SIZE, 2 * PAGE_SIZE, true, false);
+		KUNIT_EXPECT_FALSE(test, t->log_flags[0] & IOCB_DONTCACHE);
+		rtcn_expect_read_bytes(t, t->data + PAGE_SIZE, 2 * PAGE_SIZE);
+	}
+}
+
+/*
+ * Fallback, READ: a file without direct I/O, or a READ after page data
+ * already in the reply, is read buffered, IOCB_DONTCACHE iff the file
+ * system supports it.
+ */
+static void nfsd_rtc_lru_read_fallback(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	loff_t offset = PAGE_SIZE + 100;
+	u32 count = 2 * PAGE_SIZE;
+	unsigned int i;
+
+	t->nf.nf_dio_read_offset_align = 0;
+	for (i = 0; i < 2; i++) {
+		rtcn_set_fops(t, i ? &rtcn_dc_fops : &rtcn_fops);
+		rtcn_lru_read(t, offset, count);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, offset, count, false, i);
+		rtcn_expect_read_bytes(t, t->data + offset, count);
+	}
+	t->nf.nf_dio_read_offset_align = RTCN_ALIGN;
+
+	/* Earlier page data in the reply (rq_res.page_len): buffered. */
+	for (i = 0; i < 2; i++) {
+		struct rtcn_res *resp;
+		struct svc_rqst *r = t->rq[1];
+
+		rtcn_set_fops(t, i ? &rtcn_dc_fops : &rtcn_fops);
+		resp = rtcn_prep(t, 1, false, count);
+		r->rq_res.page_len = 8;
+		resp->status = nfsd_iter_read(r, resp->fh, &t->nf, 0,
+					      &resp->count, &resp->eof, true);
+		KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, 0, count, false, i);
+	}
+}
+
+/*
+ * Threshold, READ: one byte below the alignment unit is buffered; exactly
+ * one unit is direct, also from an offset one byte past an alignment
+ * multiple (the window is rounded out to [0, 2 * align)).
+ */
+static void nfsd_rtc_lru_read_threshold(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+
+	rtcn_set_fops(t, &rtcn_dc_fops);
+
+	rtcn_lru_read(t, 0, RTCN_ALIGN - 1);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 0, RTCN_ALIGN - 1, false, true);
+	rtcn_expect_read_bytes(t, t->data, RTCN_ALIGN - 1);
+
+	rtcn_lru_read(t, 0, RTCN_ALIGN);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 0, RTCN_ALIGN, true, false);
+	rtcn_expect_read_bytes(t, t->data, RTCN_ALIGN);
+
+	rtcn_lru_read(t, 1, RTCN_ALIGN - 1);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 1, RTCN_ALIGN - 1, false, true);
+	rtcn_expect_read_bytes(t, t->data + 1, RTCN_ALIGN - 1);
+
+	rtcn_lru_read(t, 1, RTCN_ALIGN);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 0, 2 * RTCN_ALIGN, true, false);
+	rtcn_expect_read_bytes(t, t->data + 1, RTCN_ALIGN);
+}
+
+/*
+ * Default selection, WRITE: an aligned WRITE is one direct write over
+ * exactly its range, with or without DONTCACHE support.
+ */
+static void nfsd_rtc_lru_write_default(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		rtcn_set_fops(t, i ? &rtcn_dc_fops : &rtcn_fops);
+		rtcn_lru_write(t, PAGE_SIZE, 2 * PAGE_SIZE, 0);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, PAGE_SIZE, 2 * PAGE_SIZE, true, false);
+	}
+}
+
+/*
+ * Fallback, WRITE: a file without direct I/O, or a WRITE too small to go
+ * direct, is one buffered write, IOCB_DONTCACHE iff the file system
+ * supports it.
+ */
+static void nfsd_rtc_lru_write_fallback(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		rtcn_set_fops(t, i ? &rtcn_dc_fops : &rtcn_fops);
+
+		t->nf.nf_dio_offset_align = 0;
+		rtcn_lru_write(t, PAGE_SIZE, 2 * PAGE_SIZE, 0);
+		t->nf.nf_dio_offset_align = RTCN_ALIGN;
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, PAGE_SIZE, 2 * PAGE_SIZE, false, i);
+
+		rtcn_lru_write(t, 100, 300, 100);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		rtcn_expect_io(t, 0, 100, 300, false, i);
+	}
+}
+
+/*
+ * Threshold, WRITE: one byte below the alignment unit is buffered, exactly
+ * one unit is direct, and one unit one byte past an alignment multiple has
+ * no aligned middle (buffered).  A misaligned WRITE is split only when its
+ * aligned middle reaches nfsd_direct_misaligned_min_bytes: one alignment
+ * unit short of it, it is one buffered write; at it, a buffered DONTCACHE
+ * head and a direct middle.
+ */
+static void nfsd_rtc_lru_write_threshold(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	u32 min = nfsd_direct_misaligned_min_bytes;
+	u32 head = PAGE_SIZE - 100;
+
+	rtcn_set_fops(t, &rtcn_dc_fops);
+
+	rtcn_lru_write(t, 0, RTCN_ALIGN - 1, 0);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 0, RTCN_ALIGN - 1, false, true);
+
+	rtcn_lru_write(t, 0, RTCN_ALIGN, 0);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 0, RTCN_ALIGN, true, false);
+
+	rtcn_lru_write(t, 1, RTCN_ALIGN, 1);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 1, RTCN_ALIGN, false, true);
+
+	/* The payload starts as far into its page as the WRITE does. */
+	KUNIT_ASSERT_TRUE(test, IS_ALIGNED(min, RTCN_ALIGN));
+	KUNIT_ASSERT_GT(test, min, RTCN_ALIGN);
+	KUNIT_ASSERT_LE(test, 100 + head + min, RTCN_SIZE);
+
+	rtcn_lru_write(t, 100, head + min - RTCN_ALIGN, 100);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, 100, head + min - RTCN_ALIGN, false, true);
+
+	rtcn_lru_write(t, 100, head + min, 100);
+	KUNIT_EXPECT_EQ(test, t->calls, 2);
+	rtcn_expect_io(t, 0, 100, head, false, true);
+	rtcn_expect_io(t, 1, PAGE_SIZE, min, true, false);
+}
+
+/*
+ * READ after WRITE: what a direct, a split and a buffered WRITE stored
+ * reads back byte for byte, through the direct and the buffered READ.
+ */
+static void nfsd_rtc_lru_read_after_write(struct kunit *test)
+{
+	static const struct {
+		loff_t		offset;
+		u32		count;
+		bool		wdirect, rdirect;
+		unsigned int	wcalls;
+	} c[] = {
+		{ PAGE_SIZE, 2 * PAGE_SIZE, true, true, 1 },	/* direct */
+		{ 100, 3 * PAGE_SIZE - 100, true, true, 2 },	/* split */
+		{ 7, 300, false, false, 1 },			/* buffered */
+	};
+	struct rtcn *t = test->priv;
+	unsigned int i;
+
+	rtcn_set_fops(t, &rtcn_dc_fops);
+	t->rd_wdata = true;
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		u32 page_base = offset_in_page(c[i].offset);
+		u8 *want;
+
+		want = rtcn_lru_write(t, c[i].offset, c[i].count, page_base);
+		KUNIT_EXPECT_EQ(test, t->calls, c[i].wcalls);
+		KUNIT_EXPECT_EQ(test,
+				!!(t->log_flags[c[i].wcalls - 1] & IOCB_DIRECT),
+				c[i].wdirect);
+		rtcn_lru_read(t, c[i].offset, c[i].count);
+		KUNIT_EXPECT_EQ(test, t->calls, 1);
+		KUNIT_EXPECT_EQ(test, !!(t->log_flags[0] & IOCB_DIRECT),
+				c[i].rdirect);
+		rtcn_expect_read_bytes(t, want, c[i].count);
+	}
+	t->rd_wdata = false;
+}
+
+/* read buffered with write direct: the READ still misses to a thread. */
+static void nfsd_rtc_lru_mixed_modes(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct rtcn_res *resp;
+
+	nfsd_io_cache_read = NFSD_IO_BUFFERED;
+	nfsd_io_cache_write = NFSD_IO_DIRECT;
+	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
+	resp->status = nfsd_rtc_read(r, resp->fh, 0, &resp->count, &resp->eof);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_READ_MODE);
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+}
+
+/*
+ * io_cache_read and io_cache_write NFSD_IO_BUFFERED, selectable at run time:
+ * READ and WRITE miss back to a thread before touching the file, and the
+ * thread path's stable WRITE returns its receive loan before its fsync.
+ */
+static void nfsd_rtc_lru_buffered(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct rtcn_res *wresp;
+	struct rtcn_res *resp;
+	unsigned long cnt = 2 * PAGE_SIZE;
+	int iocb_flags = rtcn_iocb_flags(FILE_SYNC);
+
+	nfsd_io_cache_read = NFSD_IO_BUFFERED;
+	nfsd_io_cache_write = NFSD_IO_BUFFERED;
+
+	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
+	resp->status = nfsd_rtc_read(r, resp->fh, 0, &resp->count, &resp->eof);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_READ_MODE);
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+
+	rtcn_wprep(t, 1, true, cnt, UNSTABLE);
+	nfsd_rtc_write(r, &t->fh, 0, &t->payload, &cnt, 0, NULL);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_WRITE_MODE);
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+
+	rtcn_set_fops(t, &rtcn_fsync_fops);
+	wresp = rtcn_wprep(t, 0, false, cnt, FILE_SYNC);
+	t->released = 0;
+	t->fsyncs = 0;
+	wresp->status = nfsd_vfs_write(t->rq[0], wresp->fh, &t->nf, PAGE_SIZE,
+				       &t->payload, &cnt, iocb_flags,
+				       wresp->verf);
+	KUNIT_EXPECT_EQ(test, wresp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	rtcn_expect_io(t, 0, PAGE_SIZE, 2 * PAGE_SIZE, false, false);
+	KUNIT_EXPECT_EQ(test, t->fsyncs, 1);
+	KUNIT_EXPECT_EQ(test, t->released_at_fsync, 1);
+}
+
+static struct kunit_case nfsd_rtc_lru_cases[] = {
+	KUNIT_CASE(nfsd_rtc_lru_read_default),
+	KUNIT_CASE(nfsd_rtc_lru_read_fallback),
+	KUNIT_CASE(nfsd_rtc_lru_read_threshold),
+	KUNIT_CASE(nfsd_rtc_lru_write_default),
+	KUNIT_CASE(nfsd_rtc_lru_write_fallback),
+	KUNIT_CASE(nfsd_rtc_lru_write_threshold),
+	KUNIT_CASE(nfsd_rtc_lru_read_after_write),
+	KUNIT_CASE(nfsd_rtc_lru_buffered),
+	KUNIT_CASE(nfsd_rtc_lru_mixed_modes),
+	{}
+};
+
+static struct kunit_suite nfsd_rtc_lru_suite = {
+	.name		= "sunrpc-nfsd-rtc-lru",
+	.init		= rtcn_init,
+	.exit		= rtcn_exit,
+	.test_cases	= nfsd_rtc_lru_cases,
+};
+
+kunit_test_suites(&nfsd_rtc_suite, &nfsd_rtc_lru_suite);
 
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

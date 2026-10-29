@@ -60,8 +60,9 @@
 #define NFSDDBG_FACILITY		NFSDDBG_FILEOP
 
 bool nfsd_disable_splice_read __read_mostly;
-u64 nfsd_io_cache_read __read_mostly = NFSD_IO_BUFFERED;
-u64 nfsd_io_cache_write __read_mostly = NFSD_IO_BUFFERED;
+/* Off the page cache LRU by default; NFSD_IO_BUFFERED stays selectable. */
+u64 nfsd_io_cache_read __read_mostly = NFSD_IO_DIRECT;
+u64 nfsd_io_cache_write __read_mostly = NFSD_IO_DIRECT;
 u32 nfsd_direct_misaligned_min_bytes __read_mostly = 8192;
 bool nfsd_direct_misaligned_dontcache __read_mostly = true;
 /*
@@ -3648,6 +3649,12 @@ __be32 nfsd_rtc_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		svc_rtc_miss(rqstp, SVC_RTC_FB_DIR_OFF);
 		return nfs_ok;
 	}
+	/* A buffered READ can block in the page cache: never on the work item. */
+	if (READ_ONCE(nfsd_io_cache_read) != NFSD_IO_DIRECT) {
+		svc_rtc_miss(rqstp, SVC_RTC_FB_READ_MODE);
+		return nfs_ok;
+	}
+
 	err = nfsd_file_lookup_cached(rqstp, fhp, NFSD_MAY_READ, &nf);
 	if (err != nfs_ok || !nf) {
 		/* Errors, and their logging, stay on the thread path. */
