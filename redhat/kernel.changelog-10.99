@@ -26,6 +26,15 @@
   NOWAIT admission (nfs.nowait_writable, default N), NFS waits for direct
   I/O before fsync, and NFSv3 caches only a nonzero READ reply header
   size (from David Flynn)
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary, built on
+  nfs-localio-performance-canary: hs-gitlab's
+  kernel-7.3/main.NFSD_TCP_WRITE_ZEROCOPY (e999ccf776a9, on 7.3-11) as
+  of the base the hammerspace-7.3-performance series was made on (its
+  code commits authored after 2026-10-25 come in
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part2), the NFSD TCP receive page loans
+  and the rest of the zero-copy WRITE line, plus LOCALIO caching the
+  device's segment boundary for NOWAIT direct I/O, as blocking direct
+  I/O uses it (from David Flynn)
 
 * Thu Nov 05 2026 Mike Snitzer <snitzer@kernel.org> [7.3-11]
 - nfs-testing-canary carries v2 of the flexfiles layoutstats scaling
