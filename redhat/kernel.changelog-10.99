@@ -35,6 +35,35 @@
   and the rest of the zero-copy WRITE line, plus LOCALIO caching the
   device's segment boundary for NOWAIT direct I/O, as blocking direct
   I/O uses it (from David Flynn)
+- Add nfs-and-nfsd-performance-canary, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary: the rest of the
+  hammerspace-7.3-performance series.  SUNRPC gets one svc pool per CPU
+  with sibling wake and steal and an adaptive idle spin
+  (sunrpc.pool_mode, default auto), a per-CPU rpciod and one transport
+  per CPU under nconnect (now up to 128).  NFSD runs NFSv3 READ, and on
+  request WRITE, to completion on a per-connection work item (debugfs
+  rtc_read, default Y; rtc_write, default N).  The receive region gets
+  a read partition (page_pool.rx_region_read_pages), per-CPU caches and
+  shards, and moves with the page loans into net/core/rx_loan.c, sized
+  from its users with per-namespace budgets; nvmet-tcp receives WRITE
+  data into region loans.  NFSD writes a direct segment the device
+  refuses on geometry buffered, and reads buffered a direct READ window
+  that would pass OFFSET_MAX.  Also NOWAIT direct writes over RPC, a
+  local hand-off for unbound workqueues' nr_active, flat-combined TCP
+  reply sends, KCSAN annotations, and Hammerspace's private O_NOMODE,
+  mkdirat2 and NFS extensions carried forward (from David Flynn)
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part2, built on
+  nfs-and-nfsd-performance-canary: the code of
+  kernel-7.3/main.NFSD_TCP_WRITE_ZEROCOPY authored after that base,
+  ported onto the series.  A receive region page stays mapped for its
+  device, with a slot for each device, so that two NICs share the region
+  and each keeps its mappings.  A loaned record's release drops a page's
+  neighbouring buffers at once and prefetches its pages ahead, takes
+  over the skb's page-pool references, trades only the pages it holds
+  when parked, and has its bvec table checked once.  The share of the
+  window a parked record waits for is the new sunrpc parameter
+  svc_tcp_rx_want_eighths (default 4), and an idle thread its pool
+  cannot lose sleeps without a timer
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3-12]
 - nfs-testing-canary: the flexfiles layoutstats series keeps
