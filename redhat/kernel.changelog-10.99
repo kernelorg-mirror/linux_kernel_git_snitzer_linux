@@ -64,6 +64,18 @@
   window a parked record waits for is the new sunrpc parameter
   svc_tcp_rx_want_eighths (default 4), and an idle thread its pool
   cannot lose sleeps without a timer
+- Add jflynn-io500-canary, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part2: the commits of the
+  v7.3.0-10.io500.nfs3.el10 tag after v7.3-10.canary.  NeilBrown's VFS
+  lookup series and the NFS client's preparation for it let NFSv4 take
+  the parent directory lock shared for O_CREAT and for unlink, so that
+  creates and removals in one directory run concurrently
+  (nfsv4.parallel_create and nfsv4.parallel_unlink, lab only, default
+  Y).  NFSv4.1 honours nconnect on session-trunked server addresses,
+  nfs_layout_flexfiles.dataserver_nconnect sets the transports per data
+  server instead of capping them, a server's capabilities are updated in
+  one step, and silly-delete is guarded against blocked and removal-target
+  dentries (from Jonathan Flynn)
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3-12]
 - nfs-testing-canary: the flexfiles layoutstats series keeps
