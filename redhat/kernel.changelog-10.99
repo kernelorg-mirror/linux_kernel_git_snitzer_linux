@@ -13,6 +13,19 @@
   the exclusive IOLOCK did: a synchronous direct write waits out a
   buffered write in progress, and a buffered write that finds one in
   flight takes the IOLOCK exclusive
+- Add nfs-localio-performance-canary, built on that topic as merged
+  into 7.3-11: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  series.  LOCALIO admits each I/O through a per-CPU reference instead of
+  shared locks, completes I/O on the waiting task or a NUMA-local CPU
+  without the nfsiod hop (nfs.localio_optimized_completion, default Y),
+  re-issues a short read or write from the workqueue, holds freeze
+  protection until an async write completes, and gets a direct-write
+  durability policy (nfs.localio_direct_write_policy, default 1, dsync)
+  and default-off O_DIRECT request batching
+  (nfs.localio_direct_request_batching).  NFSv3 O_DIRECT takes io_uring
+  NOWAIT admission (nfs.nowait_writable, default N), NFS waits for direct
+  I/O before fsync, and NFSv3 caches only a nonzero READ reply header
+  size (from David Flynn)
 
 * Thu Nov 05 2026 Mike Snitzer <snitzer@kernel.org> [7.3-11]
 - nfs-testing-canary carries v2 of the flexfiles layoutstats scaling
