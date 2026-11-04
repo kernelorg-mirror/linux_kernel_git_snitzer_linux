@@ -364,6 +364,12 @@ struct readahead_control;
  * writes, so that a subsequent write need not read it back.
  */
 #define IOCB_DONTCACHE_DELAYED	(1 << 25)
+/*
+ * The caller does not need this write serialised against other writes and
+ * reads of the file beyond what the folio lock gives: the file system may
+ * take its inode lock shared where it can.
+ */
+#define IOCB_NOSERIAL		(1 << 26)
 
 /* for use in trace events */
 #define TRACE_IOCB_STRINGS \
@@ -383,7 +389,8 @@ struct readahead_control;
 	{ IOCB_AIO_RW,		"AIO_RW" }, \
 	{ IOCB_HAS_METADATA,	"AIO_HAS_METADATA" }, \
 	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }, \
-	{ IOCB_DONTCACHE_DELAYED, "DONTCACHE_DELAYED" }
+	{ IOCB_DONTCACHE_DELAYED, "DONTCACHE_DELAYED" }, \
+	{ IOCB_NOSERIAL,	"NOSERIAL" }
 
 struct kiocb {
 	struct file		*ki_filp;
