@@ -1017,9 +1017,18 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 			expected_dontcache = test_case->expected_dontcache_mask &
 					     BIT(segment_index);
 			KUNIT_EXPECT_EQ(test, dontcache, expected_dontcache);
+			/*
+			 * The buffered ends of a split write need no
+			 * serialisation beyond the folio lock
+			 * (IOCB_NOSERIAL); the direct middle does not have
+			 * it, nor does a write issued as one buffered segment.
+			 */
 			base_flags = segments[segment_index].flags &
 				     ~(IOCB_DIRECT | IOCB_DONTCACHE);
-			KUNIT_EXPECT_EQ(test, base_flags, IOCB_DSYNC);
+			KUNIT_EXPECT_EQ(test, base_flags,
+					IOCB_DSYNC |
+					(!direct && nsegs > 1 ?
+					 IOCB_NOSERIAL : 0));
 			copied = copy_from_iter(actual, expected, &iter);
 			KUNIT_ASSERT_EQ(test, copied, expected);
 			KUNIT_EXPECT_MEMEQ(test, actual, source + consumed, expected);
