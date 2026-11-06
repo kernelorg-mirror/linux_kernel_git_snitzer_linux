@@ -2821,8 +2821,9 @@ static int _nfs4_open_expired(struct nfs_open_context *ctx, struct nfs4_state *s
 	 */
 	opendata->o_arg.open_flags = O_DIRECT;
 	ret = nfs4_open_recover(opendata, state);
+	/* Unhash, unless a removal under a shared parent anchors here */
 	if (ret == -ESTALE)
-		d_drop(ctx->dentry);
+		nfs_d_drop_unless_anchored(ctx->dentry);
 	nfs4_opendata_put(opendata);
 	return ret;
 }
@@ -3143,7 +3144,6 @@ static int _nfs4_open_and_get_state(struct nfs4_opendata *opendata,
 	nfs_set_verifier(dentry, dir_verifier);
 	if (d_really_is_negative(dentry)) {
 		struct dentry *alias;
-		d_drop(dentry);
 		alias = d_splice_alias(igrab(state->inode), dentry);
 		/* d_splice_alias() can't fail here - it's a non-directory */
 		if (alias) {
@@ -3936,6 +3936,7 @@ static bool nfs4_server_delegtime_capable(struct nfs4_server_caps_res *res)
 
 static int _nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *fhandle)
 {
+	unsigned int caps;
 	u32 minorversion = server->nfs_client->cl_minorversion;
 	u32 bitmask[3] = {
 		[0] = FATTR4_WORD0_SUPPORTED_ATTRS,
@@ -3993,7 +3994,13 @@ static int _nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *f
 				     res.attr_bitmask[2];
 		}
 		memcpy(server->attr_bitmask, res.attr_bitmask, sizeof(server->attr_bitmask));
-		server->caps &=
+		/*
+		 * Build the new set in a local and store it once: a reader of
+		 * server->caps during the probe, such as a remount or migration
+		 * of a mounted filesystem, must not see these capabilities
+		 * cleared and then set again one by one.
+		 */
+		caps = server->caps &
 			~(NFS_CAP_ACLS | NFS_CAP_HARDLINKS | NFS_CAP_SYMLINKS |
 			  NFS_CAP_SECURITY_LABEL | NFS_CAP_FS_LOCATIONS |
 			  NFS_CAP_OPEN_XOR | NFS_CAP_DELEGTIME |
@@ -4001,22 +4008,22 @@ static int _nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *f
 		server->fattr_valid = NFS_ATTR_FATTR_V4;
 		if (res.attr_bitmask[0] & FATTR4_WORD0_ACL &&
 				res.acl_bitmask & ACL4_SUPPORT_ALLOW_ACL)
-			server->caps |= NFS_CAP_ACLS;
+			caps |= NFS_CAP_ACLS;
 		if (res.has_links != 0)
-			server->caps |= NFS_CAP_HARDLINKS;
+			caps |= NFS_CAP_HARDLINKS;
 		if (res.has_symlinks != 0)
-			server->caps |= NFS_CAP_SYMLINKS;
+			caps |= NFS_CAP_SYMLINKS;
 		if (res.case_insensitive)
-			server->caps |= NFS_CAP_CASE_INSENSITIVE;
+			caps |= NFS_CAP_CASE_INSENSITIVE;
 		if ((res.attr_bitmask[0] & FATTR4_WORD0_CASE_PRESERVING) &&
 		    !res.case_preserving)
-			server->caps |= NFS_CAP_CASE_NONPRESERVING;
+			caps |= NFS_CAP_CASE_NONPRESERVING;
 #ifdef CONFIG_NFS_V4_SECURITY_LABEL
 		if (res.attr_bitmask[2] & FATTR4_WORD2_SECURITY_LABEL)
-			server->caps |= NFS_CAP_SECURITY_LABEL;
+			caps |= NFS_CAP_SECURITY_LABEL;
 #endif
 		if (res.attr_bitmask[0] & FATTR4_WORD0_FS_LOCATIONS)
-			server->caps |= NFS_CAP_FS_LOCATIONS;
+			caps |= NFS_CAP_FS_LOCATIONS;
 		if (!(res.attr_bitmask[0] & FATTR4_WORD0_ARCHIVE))
 			server->fattr_valid &= ~NFS_ATTR_FATTR_ARCHIVE;
 		if (!(res.attr_bitmask[0] & FATTR4_WORD0_FILEID))
@@ -4061,9 +4068,11 @@ static int _nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *f
 
 		if (res.open_caps.oa_share_access_want[0] &
 		    NFS4_SHARE_WANT_OPEN_XOR_DELEGATION)
-			server->caps |= NFS_CAP_OPEN_XOR;
+			caps |= NFS_CAP_OPEN_XOR;
 		if (nfs4_server_delegtime_capable(&res))
-			server->caps |= NFS_CAP_DELEGTIME;
+			caps |= NFS_CAP_DELEGTIME;
+		WRITE_ONCE(server->caps, caps);
+		nfs_server_publish_name_caps(server);
 
 		memcpy(server->cache_consistency_bitmask, res.attr_bitmask, sizeof(server->cache_consistency_bitmask));
 		server->cache_consistency_bitmask[0] &= FATTR4_WORD0_CHANGE|FATTR4_WORD0_SIZE;
@@ -11110,12 +11119,14 @@ static void nfs4_disable_swap(struct inode *inode)
 	wake_up_var(&clp->cl_state);
 }
 
-static const struct inode_operations nfs4_dir_inode_operations = {
+static struct inode_operations nfs4_dir_inode_operations = {
 	.create		= nfs_create,
 	.lookup		= nfs_lookup,
 	.atomic_open	= nfs_atomic_open,
 	.link		= nfs_link,
 	.unlink		= nfs_unlink,
+	.unlink_shared	= nfs_unlink_shared,
+	.unlink_shared_done = nfs_unlink_shared_done,
 	.symlink	= nfs_symlink,
 	.mkdir		= nfs_mkdir,
 	.rmdir		= nfs_rmdir,
@@ -11127,7 +11138,218 @@ static const struct inode_operations nfs4_dir_inode_operations = {
 	.listxattr	= nfs4_listxattr,
 	.fileattr_get	= nfs_fileattr_get,
 	.mkdir2		= nfs_mkdir2,
+	.iop_flags	= IOPF_ATOMIC_OPEN_CREATE_SHARED,
 };
+
+/*
+ * =====================================================================
+ * LAB-ONLY A/B INSTRUMENT.  NOT FOR SUBMISSION.  DELETE BEFORE POSTING.
+ * =====================================================================
+ *
+ * Everything from this banner down to the END banner below, together
+ * with the removal of "const" from nfs4_dir_inode_operations above,
+ * exists only so that one build can be measured with the shared parent
+ * lock for O_CREAT both on and off.  It is not upstream material.  To
+ * recover the submitted patch: delete everything from this banner
+ * through the END banner inclusive and put "const" back.  The
+ * .iop_flags line above stays -- that line, and only that line, is the
+ * patch.
+ *
+ * The flag is written at runtime, which is why const had to go: a const
+ * ops table lands in the module's read-only data, and with
+ * CONFIG_STRICT_MODULE_RWX=y writing to it would oops.
+ *
+ * SCOPE.  nfs4_dir_inode_operations is one table that every NFSv4
+ * directory inode on every NFSv4 mount in the kernel points at (the
+ * S_ISDIR arm of nfs_fhget() in fs/nfs/inode.c), so a write here takes
+ * effect at once for every NFSv4 directory, already-cached ones
+ * included -- and NOT per mount.  Two arms cannot be run side by side
+ * on two mounts of one kernel.
+ *
+ * THE KNOB IS SAFE TO FLIP UNDER LOAD, and on this base the argument is
+ * shorter than it was.  lookup_open() takes the parent's i_rwsem
+ * itself, and reads this field once after its retry: label, into
+ * create_shared, beside the lock mode it selects and the dentry
+ * handling it governs.  One frame, one read, one acquisition; nothing
+ * is passed down and no second frame re-derives it.  So a single open
+ * cannot take i_rwsem shared on one read of the flag and then skip the
+ * in-lookup conversion on another read of it.  An open that reads the
+ * flag set takes i_rwsem shared and is guaranteed an in-lookup dentry;
+ * an open that reads it clear takes i_rwsem exclusive and behaves
+ * exactly as an unpatched kernel does.  The two cannot overlap in one
+ * directory, because a shared holder and an exclusive holder of the
+ * same i_rwsem exclude each other, and the in-lookup lifetime ends
+ * inside the lock -- atomic_open() calls d_lookup_done() immediately
+ * after ->atomic_open() returns, well before the parent is unlocked.  A
+ * flip therefore changes arms one open at a time, each open internally
+ * consistent, so no quiesce is needed.  (An open that goes round
+ * lookup_open()'s delegation retry re-reads the field for the lock it
+ * is about to take, which is again one read per acquisition.)
+ *
+ * It is still a measurement boundary rather than an instant one: an
+ * open already past the read in lookup_open() completes in the previous
+ * arm, so start timing after the flip rather than across it.  A
+ * non-O_CREAT open is unaffected in either arm; create_shared
+ * short-circuits on O_CREAT and this field is never read.
+ *
+ * The VFS reads the field with a plain load, which is correct for a
+ * const ops table.  Under this knob that is a data race and KCSAN will
+ * say so.  Do not answer it by adding READ_ONCE() to fs/namei.c: the
+ * field is immutable in the submitted form.
+ *
+ * The read-modify-write below needs no lock of its own, and this is
+ * worth stating because it looks like it does.  param_attr_store() in
+ * kernel/params.c wraps ->set() in kernel_param_lock(mk->mod), which is
+ * mutex_lock(&mod->param_lock), so every sysfs write to a parameter of
+ * one module is serialized against every other.  A second lab knob on
+ * this same table -- there is one, for the parallel-unlink series --
+ * therefore cannot interleave with this setter and lose its bit, and
+ * neither can a concurrent write to this knob itself.  Module load sets
+ * parameters one at a time, so it is covered too.  Do not add a mutex
+ * here; it would be dead weight in a commit that must not be posted.
+ */
+
+static bool nfs4_parallel_create = true;
+
+static int nfs4_param_set_parallel_create(const char *val,
+					  const struct kernel_param *kp)
+{
+	iop_flags_t flags;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	flags = nfs4_dir_inode_operations.iop_flags;
+	if (nfs4_parallel_create)
+		flags |= IOPF_ATOMIC_OPEN_CREATE_SHARED;
+	else
+		flags &= ~IOPF_ATOMIC_OPEN_CREATE_SHARED;
+	WRITE_ONCE(nfs4_dir_inode_operations.iop_flags, flags);
+
+	pr_notice("NFS: shared parent lock for O_CREAT %s\n",
+		  nfs4_parallel_create ? "enabled" : "disabled");
+	return 0;
+}
+
+static const struct kernel_param_ops nfs4_parallel_create_param_ops = {
+	.flags	= KERNEL_PARAM_OPS_FL_NOARG,
+	.set	= nfs4_param_set_parallel_create,
+	.get	= param_get_bool,
+};
+
+module_param_cb(parallel_create, &nfs4_parallel_create_param_ops,
+		&nfs4_parallel_create, 0644);
+MODULE_PARM_DESC(parallel_create,
+		 "LAB ONLY: shared parent lock for O_CREAT (default Y)");
+
+/*
+ * SECOND KNOB, same banner, same rules: the shared parent lock for
+ * unlink.  It is not part of the O_CREAT instrument above, but it
+ * depends on it: that instrument is what drops "const" from the table,
+ * and with "const" restored this knob's write would fault, since module
+ * read-only data is enforced (STRICT_MODULE_RWX).  So the two lab
+ * commits are one unit: they sit together after every posting patch and
+ * are dropped together, never one without the other.  The .unlink_shared
+ * line in the table above is the patch; this knob only clears and
+ * restores that pointer at runtime, and its default matches that line.
+ *
+ * N IS THE EXCLUSIVE PATH, NOT "SHARED FIRST, THEN RETRY".  The pointer
+ * is the whole opt-in.  filename_unlinkat() reads it once for each
+ * acquisition of the parent's i_rwsem; NULL means the exclusive lock,
+ * vfs_unlink() and nfs_unlink(), and nfs_unlink() is not modified by
+ * this work.  Nothing stores NFS_FSDATA_BLOCKED_SHARED under N, so each
+ * guard that tests for it goes on to the unhash it always made.  N is
+ * not base text: the series' NULL tests, compares, lock round trips,
+ * assertions and warnings still run there, none of them able to change
+ * behavior, and the silly-delete hardening applies on every arm.
+ *
+ * THE A/B CHECK: under N, nfs:nfs_unlink_shared_enter counts zero.  It
+ * fires on every call of nfs_unlink_shared(), before any test it makes,
+ * so under Y it counts the shared passes, except on a mount whose
+ * superblock has SB_I_NAMES_COLLIDE (case-insensitive or not
+ * case-preserving: caps bits 6 and 7 in /proc/self/mountstats), where
+ * the VFS never calls it and Y also counts zero.  Record the caps with
+ * the knob.  A zero count of
+ * nfs:nfs_unlink_need_excl is not the check: that event fires only
+ * when a shared pass hands a removal back, and on a workload whose
+ * removals are all the clean case Y hands none back either.
+ * nfs:nfs_unlink_enter and nfs:nfs_unlink_exit fire for removals made
+ * either way, so they cannot tell the arms apart, and the REMOVEs that
+ * either path sends are counted by nfs:nfs_remove_enter.
+ *
+ * Calls, hand-backs and unlink(2)s are not one to one.  An -ESTALE
+ * restart goes back to the shared pass, so one unlink(2) can call the
+ * method, and be handed back, twice.  A delegation break repeats a pass
+ * before NFS is called.  A directory found by the shared lookup goes to
+ * the exclusive pass without reaching NFS, and nothing counts it.  A
+ * pass that is handed back has sent no REMOVE, but its lookup and its
+ * permission check can have sent LOOKUP, GETATTR and ACCESS.  On a
+ * server that ignores or does not preserve case no removal takes the
+ * shared pass at all: the VFS takes the parent exclusive from the start.
+ *
+ * FLIPPING IT UNDER LOAD IS ARGUED SAFE AND HAS NOT BEEN DRIVEN.  The
+ * VFS hands the pointer it read down to the call, so no removal takes
+ * the lock in one mode and then calls or unlocks in the other, and a
+ * pointer cleared in between is not read a second time.  The guards
+ * and the listing check key on the sentinel and the
+ * counts that a shared removal has already set, not on this pointer,
+ * so a Y->N flip withdraws nothing from a removal in flight; N->Y meets
+ * only blocks set under the exclusive lock, which are handled as they
+ * always were.  An earlier form of this knob was argued safe as well
+ * and was not.  Until a test has flipped it under load, flip it between
+ * runs, with no removal in flight on any NFSv4 mount of the kernel.  It
+ * is a measurement boundary in any case: start timing after the flip.
+ *
+ * The VFS reads the pointer with a plain load, which is correct for a
+ * const ops table.  Under this knob that is a data race and KCSAN will
+ * say so, as for parallel_create.  Do not answer it by adding
+ * READ_ONCE() to fs/namei.c: the field is immutable in the submitted
+ * form.
+ *
+ * Its setter writes only this pointer, and sysfs runs the setters of
+ * one module's parameters one at a time (param_attr_store() holds the
+ * module's param_lock), so it cannot race parallel_create's setter.
+ *
+ * SCOPE is the same as parallel_create's: one table, every NFSv4
+ * directory in the kernel, not per mount.  NFSv2 and NFSv3 are
+ * unaffected either way: their tables provide no ->unlink_shared.
+ */
+
+static bool nfs4_parallel_unlink = true;
+
+static int nfs4_param_set_parallel_unlink(const char *val,
+					  const struct kernel_param *kp)
+{
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(nfs4_dir_inode_operations.unlink_shared,
+		   nfs4_parallel_unlink ? nfs_unlink_shared : NULL);
+
+	pr_notice("NFS: shared parent lock for unlink %s\n",
+		  nfs4_parallel_unlink ? "enabled" : "disabled");
+	return 0;
+}
+
+static const struct kernel_param_ops nfs4_parallel_unlink_param_ops = {
+	.flags	= KERNEL_PARAM_OPS_FL_NOARG,
+	.set	= nfs4_param_set_parallel_unlink,
+	.get	= param_get_bool,
+};
+
+module_param_cb(parallel_unlink, &nfs4_parallel_unlink_param_ops,
+		&nfs4_parallel_unlink, 0644);
+MODULE_PARM_DESC(parallel_unlink,
+		 "LAB ONLY: shared parent lock for unlink (default Y)");
+
+/*
+ * ======================= END LAB-ONLY INSTRUMENT =====================
+ */
 
 static const struct inode_operations nfs4_file_inode_operations = {
 	.permission	= nfs_permission,
