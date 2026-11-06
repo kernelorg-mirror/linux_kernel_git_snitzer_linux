@@ -76,6 +76,13 @@
   server instead of capping them, a server's capabilities are updated in
   one step, and silly-delete is guarded against blocked and removal-target
   dentries (from Jonathan Flynn)
+- Port the canary topics onto nfsd-next: nfs-localio-performance-canary
+  keeps its per-CPU io_ref admission, which already keeps uuid->dom
+  alive, rather than the auth-domain reference "nfs/localio: hold auth
+  domain while opening a local filehandle" takes per I/O;
+  nfs-and-nfsd-performance-canary's run-to-completion READ uses the READ
+  page cursor of "nfsd: locate the READ sink page from the reply buffer";
+  the KUnit suites take nn->nfsd_mutex
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3-12]
 - nfs-testing-canary: the flexfiles layoutstats series keeps
