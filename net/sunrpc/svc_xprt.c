@@ -1421,53 +1421,63 @@ void svc_rtc_stats_show(struct seq_file *m)
 EXPORT_SYMBOL_GPL(svc_rtc_stats_show);
 
 /*
- * Runs and pool rqsts in use are counted per CPU instead of in
- * serv->sv_rtc_active, so no op writes a serv-wide line.  A get and its
- * put may run on different CPUs; only the sum is meaningful.  The sum is
- * global, not per serv: svc_rtc_unregister() polls it, so with more than
- * one service it waits for every service's in-flight work, not only its own.
+ * Runs and pool rqsts in use, per service, in the percpu_ref
+ * serv->sv_rtc_ref: a get or put writes only this CPU's counter, and no
+ * op writes a serv-wide line until svc_rtc_unregister() kills the ref.
+ * A get and its put may run on different CPUs.  The kill folds every
+ * CPU's count into one atomic after an RCU grace period, so the wait it
+ * starts is exact and covers this service's work only.  Builds with
+ * CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST also count in serv->sv_rtc_active,
+ * so the tests can read an exact per-service count
+ * (svc_rtc_active_read()); other builds never write it.
  */
-static DEFINE_PER_CPU(long, svc_rtc_active_pc);
-
-static inline void svc_rtc_active_get(void)
-{
-	this_cpu_inc(svc_rtc_active_pc);
-}
-
-static inline void svc_rtc_active_put(void)
-{
-	this_cpu_dec(svc_rtc_active_pc);
-}
-
-static long svc_rtc_active_sum(void)
-{
-	long sum = 0;
-	int cpu;
-
-	for_each_possible_cpu(cpu)
-		sum += per_cpu(svc_rtc_active_pc, cpu);
-	return sum;
-}
-
 #if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
-/* KUnit: the runs and pool rqsts in use, summed over every service. */
-long svc_rtc_kunit_active(void)
-{
-	return svc_rtc_active_sum();
-}
-EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_active);
+#define SVC_RTC_KUNIT_MIRROR	true
+#else
+#define SVC_RTC_KUNIT_MIRROR	false
 #endif
+
+/*
+ * Last put after svc_rtc_unregister()'s percpu_ref_kill().  The put called
+ * us after its only load of ref->data, so once the flag is set this putter
+ * no longer touches the ref's data; wake_up_var() uses only the address.
+ */
+static void svc_rtc_ref_release(struct percpu_ref *ref)
+{
+	struct svc_serv *serv = container_of(ref, struct svc_serv, sv_rtc_ref);
+
+	smp_store_mb(serv->sv_rtc_ref_released, true);
+	wake_up_var(ref);
+}
+
+/*
+ * Valid on a killed ref too, until svc_rtc_serv_destroy() exits it: work
+ * items of live connections still run after svc_rtc_unregister().
+ */
+static inline void svc_rtc_active_get(struct svc_serv *serv)
+{
+	percpu_ref_get(&serv->sv_rtc_ref);
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_inc(&serv->sv_rtc_active);
+}
+
+static inline void svc_rtc_active_put(struct svc_serv *serv)
+{
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_dec(&serv->sv_rtc_active);
+	percpu_ref_put(&serv->sv_rtc_ref);
+}
 
 static void svc_rtc_run_done(struct svc_xprt *xprt)
 {
-	svc_rtc_active_put();
+	svc_rtc_active_put(xprt->xpt_server);
 	svc_xprt_put(xprt);
 }
 
 /* Queue @conn's work item on its CPU.  Each queued run holds an xprt ref. */
 /*
- * Pin @conn for one work pass: an xprt reference and sv_rtc_active, which
- * svc_rtc_unregister() and svc_rtc_xprt_stop() wait on.  Callers that
+ * Pin @conn for one work pass: an xprt reference and the in-use count,
+ * which svc_rtc_unregister() waits on.  Callers that
  * publish to conn->done or conn->sendq pin first, so a pass that consumes
  * the entry and frees the rqst cannot let teardown free the conn under a
  * completer that has not yet queued the work.
@@ -1492,7 +1502,7 @@ static struct svc_xprt *svc_rtc_pin(struct svc_rtc_conn *conn)
 	struct svc_xprt *xprt = conn->xprt;
 
 	svc_xprt_get(xprt);
-	svc_rtc_active_get();
+	svc_rtc_active_get(xprt->xpt_server);
 	return xprt;
 }
 
@@ -2055,7 +2065,7 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 	 * consuming it: a call the hook does not serve goes to a thread
 	 * with nothing received, so the thread's receive is the only one.
 	 * @ops stays valid after rcu_read_unlock(): this run holds
-	 * sv_rtc_active, which svc_rtc_unregister() waits for.
+	 * sv_rtc_ref, which svc_rtc_unregister() waits for.
 	 */
 	if (!xprt->xpt_ops || !xprt->xpt_ops->xpo_peek_call) {
 		*reason = SVC_RTC_FB_NO_PEEK;
@@ -2481,7 +2491,15 @@ EXPORT_SYMBOL_GPL(svc_rtc_queue_send);
  * sending NFS replies can be what frees memory.  It and the rx mask that
  * svc_rtc_place() reads outlive svc_rtc_unregister() (work items of live
  * connections may still send) and are freed with the service, after
- * every transport is gone.
+ * every transport is gone.  So does the in-use count sv_rtc_ref, which
+ * every work pass of a connection takes: svc_rtc_unregister() kills it
+ * and a later svc_rtc_register() revives it.
+ *
+ * PERCPU_REF_ALLOW_REINIT: without it the kill's RCU callback frees the
+ * per-CPU counters (__percpu_ref_exit()), and percpu_ref_resurrect() in a
+ * later svc_rtc_register() would hit BUG_ON(!percpu_count) in
+ * __percpu_ref_switch_to_percpu().  With it the counters live until
+ * percpu_ref_exit() in svc_rtc_serv_destroy().
  */
 VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 {
@@ -2489,13 +2507,21 @@ VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 		return 0;
 	if (!zalloc_cpumask_var(&serv->sv_rtc_rxcpus, GFP_KERNEL))
 		return -ENOMEM;
+	if (percpu_ref_init(&serv->sv_rtc_ref, svc_rtc_ref_release,
+			    PERCPU_REF_ALLOW_REINIT, GFP_KERNEL))
+		goto out_mask;
+	serv->sv_rtc_ref_released = false;
 	serv->sv_rtc_wq = alloc_workqueue("svc_rtc", WQ_MEM_RECLAIM | WQ_PERCPU,
 					  0);
-	if (!serv->sv_rtc_wq) {
-		free_cpumask_var(serv->sv_rtc_rxcpus);
-		return -ENOMEM;
-	}
+	if (!serv->sv_rtc_wq)
+		goto out_ref;
 	return 0;
+
+out_ref:
+	percpu_ref_exit(&serv->sv_rtc_ref);
+out_mask:
+	free_cpumask_var(serv->sv_rtc_rxcpus);
+	return -ENOMEM;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_serv_prepare);
 
@@ -2512,6 +2538,16 @@ void svc_rtc_serv_destroy(struct svc_serv *serv)
 		destroy_workqueue(serv->sv_rtc_wq);
 		serv->sv_rtc_wq = NULL;
 		free_cpumask_var(serv->sv_rtc_rxcpus);
+		/*
+		 * No transport is left, so no run or rqst holds a count, and
+		 * no putter may still be inside percpu_ref_put().  The kill's
+		 * own put ran before the release that svc_rtc_unregister()
+		 * waited for.  A later put, from a run of a connection that
+		 * outlived the kill, came from a work item (flushed by
+		 * destroy_workqueue() above) or an nfsd thread (stopped
+		 * before svc_destroy()).
+		 */
+		percpu_ref_exit(&serv->sv_rtc_ref);
 	}
 }
 EXPORT_SYMBOL_GPL(svc_rtc_serv_destroy);
@@ -2522,7 +2558,8 @@ EXPORT_SYMBOL_GPL(svc_rtc_serv_destroy);
  * @ops: hook; must stay valid until svc_rtc_unregister() returns
  *
  * Transports accepted from now on get a work item.  Register before
- * listeners are opened so every connection has one.
+ * listeners are opened so every connection has one.  A registration
+ * after svc_rtc_unregister() revives the in-use count that it killed.
  *
  * Return: 0, or -EBUSY if a hook is already registered.
  */
@@ -2561,6 +2598,14 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	ret = svc_rtc_serv_prepare(serv);
 	if (!ret && (rcu_access_pointer(serv->sv_rtc) || serv->sv_rtc_pool))
 		ret = -EBUSY;
+	/*
+	 * The previous svc_rtc_unregister() returned after the release: the
+	 * killed ref is in atomic mode, as percpu_ref_resurrect() needs.
+	 */
+	if (!ret && percpu_ref_is_dying(&serv->sv_rtc_ref)) {
+		WRITE_ONCE(serv->sv_rtc_ref_released, false);
+		percpu_ref_resurrect(&serv->sv_rtc_ref);
+	}
 	if (!ret) {
 		serv->sv_rtc_pool = pool;
 		rcu_assign_pointer(serv->sv_rtc, ops);
@@ -2585,37 +2630,61 @@ EXPORT_SYMBOL_GPL(svc_rtc_register);
  * svc_rtc_unregister - Remove the offer hook and wait for its users
  * @serv: service
  *
- * On return no work item runs the hook or holds a run for @serv; later
- * svc_xprt_enqueue() calls go straight to threads.
+ * On return no work item runs the hook or holds a run or pool rqst of
+ * @serv; later svc_xprt_enqueue() calls go straight to threads.  A run
+ * pinned on the dead ref after that is joined by svc_rtc_serv_destroy().
+ * It may be called again after it returned: the ref is already killed
+ * and released, so the second call returns at once.
  */
 void svc_rtc_unregister(struct svc_serv *serv)
 {
 	unsigned long start = jiffies, next = start + SVC_RTC_WAIT_REPORT;
 	struct svc_rtc_pool *pool;
-	long active;
 
 	mutex_lock(&svc_rtc_mutex);
 	RCU_INIT_POINTER(serv->sv_rtc, NULL);
 	mutex_unlock(&svc_rtc_mutex);
 	synchronize_rcu();
 	/*
-	 * Every pool rqst in use holds sv_rtc_active.  One handed to a
+	 * Every run and pool rqst in use holds sv_rtc_ref.  One handed to a
 	 * thread may find no thread left to run it: release it here (the
-	 * client retransmits, as for any call dropped at shutdown).  A
-	 * wait that does not end is reported, so that a shutdown that
-	 * hangs here says so.
+	 * client retransmits, as for any call dropped at shutdown).  The
+	 * timeout only reruns that release.  A wait that does not end is
+	 * reported, so that a shutdown that hangs here says so.
+	 *
+	 * Exact, unlike a sum over per-CPU counters read one CPU at a time:
+	 * percpu_ref_kill() drops the base reference and switches the ref
+	 * to atomic mode only after an RCU grace period, folding every
+	 * CPU's count into one atomic.  A get on one CPU and its put on
+	 * another (a pass pinned on one CPU, its rqst released on another)
+	 * therefore cannot hide a held count.  The put that takes that
+	 * atomic to zero calls svc_rtc_ref_release(), which sets the flag
+	 * we wait on and wakes us.  Waiting on the flag and not on
+	 * percpu_ref_is_zero(): the count reads zero before that put has
+	 * finished with the ref's data, and the caller may go on to
+	 * percpu_ref_exit().  New pool rqsts fail percpu_ref_tryget_live()
+	 * from the kill.  Clear the flag before the kill: a run pinned and
+	 * done on the dead ref after the previous unregister calls the
+	 * release again and may have set it after the clear in
+	 * svc_rtc_register().
 	 */
-	for (;;) {
-		svc_rtc_handoff_drain(serv);
-		active = svc_rtc_active_sum();
-		if (!active)
-			break;
-		if (time_after(jiffies, next)) {
-			pr_warn("svc_rtc: %s: %ld work passes and calls still in flight after %lus\n",
-				serv->sv_name, active, (jiffies - start) / HZ);
-			next = jiffies + SVC_RTC_WAIT_REPORT;
+	if (serv->sv_rtc_wq) {
+		if (!percpu_ref_is_dying(&serv->sv_rtc_ref)) {
+			WRITE_ONCE(serv->sv_rtc_ref_released, false);
+			percpu_ref_kill(&serv->sv_rtc_ref);
 		}
-		schedule_timeout_uninterruptible(HZ / 100);
+		for (;;) {
+			svc_rtc_handoff_drain(serv);
+			if (wait_var_event_timeout(&serv->sv_rtc_ref,
+					READ_ONCE(serv->sv_rtc_ref_released),
+					HZ / 10))
+				break;
+			if (time_after(jiffies, next)) {
+				pr_warn("svc_rtc: %s: work passes and calls still in flight after %lus\n",
+					serv->sv_name, (jiffies - start) / HZ);
+				next = jiffies + SVC_RTC_WAIT_REPORT;
+			}
+		}
 	}
 	mutex_lock(&svc_rtc_mutex);
 	pool = serv->sv_rtc_pool;
@@ -4296,6 +4365,33 @@ static bool svc_rtc_pool_empty(struct svc_rtc_pool *pool)
 	return true;
 }
 
+/*
+ * svc_rtc_fast()'s get: a free rqst and its count.  A new pool rqst fails
+ * once svc_rtc_unregister() has killed the count: it goes back on this
+ * CPU's list and *@stopping is set (the STOPPING fallback).  Runs
+ * (svc_rtc_pin()) always get: live connections still send after
+ * unregister, and percpu_ref_get() is valid on a killed ref until
+ * svc_rtc_serv_destroy() exits it.
+ */
+static struct svc_rtc_rqst *svc_rtc_pool_get_live(struct svc_serv *serv,
+						  struct svc_rtc_pool *pool,
+						  bool *stopping)
+{
+	struct svc_rtc_rqst *r = svc_rtc_pool_get(pool);
+
+	*stopping = false;
+	if (!r)
+		return NULL;
+	if (!percpu_ref_tryget_live(&serv->sv_rtc_ref)) {
+		svc_rtc_pool_free_local(pool, r);
+		*stopping = true;
+		return NULL;
+	}
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_inc(&serv->sv_rtc_active);
+	return r;
+}
+
 static void svc_rtc_pool_put(struct svc_rtc_rqst *r)
 {
 	struct svc_serv *serv = r->rqstp->rq_server;
@@ -4303,7 +4399,7 @@ static void svc_rtc_pool_put(struct svc_rtc_rqst *r)
 	svc_rtc_unpark(r);
 	r->conn = NULL;
 	svc_rtc_pool_free_local(serv->sv_rtc_pool, r);
-	svc_rtc_active_put();
+	svc_rtc_active_put(serv);
 }
 
 static void svc_rtc_rqst_release(struct svc_rtc_rqst *r)
@@ -4460,7 +4556,7 @@ static void svc_rtc_run_completions(struct svc_rtc_conn *conn)
 	list = llist_reverse_order(llist_del_all(&conn->done));
 	llist_for_each_entry_safe(r, t, list, node) {
 		struct svc_rqst *rqstp = r->rqstp;
-		/* An rqst in use holds sv_rtc_active: the pool stays. */
+		/* An rqst in use holds sv_rtc_ref: the pool stays. */
 		const struct svc_rtc_ops *ops = serv->sv_rtc_pool->ops;
 		int rc = ops->complete ? ops->complete(rqstp) : -EAGAIN;
 
@@ -4524,6 +4620,7 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	enum svc_rtc_reason reason;
 	struct svc_rtc_rqst *r = NULL;
 	struct svc_rqst *rqstp;
+	bool stopping = false;
 
 	/* Only this work item parks calls: the count is exact here. */
 	if (atomic_read(&conn->parked) >= SVC_RTC_CONN_PARKED) {
@@ -4542,15 +4639,20 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 		goto thread;
 	}
 	if (pool)
-		r = svc_rtc_pool_get(pool);
+		r = svc_rtc_pool_get_live(serv, pool, &stopping);
 	/*
 	 * A pass that took calls before this one holds their rqsts until it
 	 * sends their replies: send them, as the pass between would have,
 	 * before finding the pool empty.
 	 */
-	if (!r && pool && (conn->pending || !llist_empty(&conn->sendq))) {
+	if (!r && !stopping && pool &&
+	    (conn->pending || !llist_empty(&conn->sendq))) {
 		svc_rtc_drain_sends(conn, svc_rtc_conn_dead(conn));
-		r = svc_rtc_pool_get(pool);
+		r = svc_rtc_pool_get_live(serv, pool, &stopping);
+	}
+	if (stopping) {
+		reason = SVC_RTC_FB_STOPPING;
+		goto thread;
 	}
 	if (!r) {
 		if (pool)
@@ -4558,7 +4660,6 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 		reason = SVC_RTC_FB_POOL_EMPTY;
 		goto thread;
 	}
-	svc_rtc_active_get();
 	r->conn = conn;
 	r->queued = false;
 	rqstp = r->rqstp;
@@ -4713,6 +4814,56 @@ VISIBLE_IF_KUNIT int svc_rtc_pool_set(struct svc_serv *serv, unsigned int nr)
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_set);
+
+/*
+ * KUnit: take a free rqst on this CPU through svc_rtc_fast()'s get.  After
+ * the kill it fails, re-enqueues the rqst and sets *@stopping, as
+ * svc_rtc_fast() falls back with SVC_RTC_FB_STOPPING.
+ */
+VISIBLE_IF_KUNIT struct svc_rtc_rqst *svc_rtc_pool_take(struct svc_serv *serv,
+							bool *stopping)
+{
+	struct svc_rtc_pool *pool = serv->sv_rtc_pool;
+
+	*stopping = false;
+	if (!pool)
+		return NULL;
+	return svc_rtc_pool_get_live(serv, pool, stopping);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_take);
+
+/* KUnit: return @r on this CPU as a released call does. */
+VISIBLE_IF_KUNIT void svc_rtc_pool_give(struct svc_rtc_rqst *r)
+{
+	svc_rtc_pool_put(r);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_give);
+
+/* KUnit: pin @xprt's connection as a run pass does (svc_rtc_pin()). */
+VISIBLE_IF_KUNIT void svc_rtc_kunit_pin(struct svc_xprt *xprt)
+{
+	svc_rtc_pin(xprt->xpt_rtc);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_pin);
+
+/* KUnit: drop that pin as the pass's end does (svc_rtc_run_done()). */
+VISIBLE_IF_KUNIT void svc_rtc_kunit_unpin(struct svc_xprt *xprt)
+{
+	svc_rtc_run_done(xprt);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_unpin);
+#endif
+
+#if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
+/*
+ * KUnit: runs and rqsts of @serv in use, exact.  Same gate as
+ * SVC_RTC_KUNIT_MIRROR: other builds do not keep the count.
+ */
+long svc_rtc_active_read(struct svc_serv *serv)
+{
+	return atomic_read(&serv->sv_rtc_active);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_active_read);
 #endif
 
 /* The target for @parked calls in flight: half again, at least a step. */
@@ -5056,7 +5207,7 @@ static bool svc_rtc_thread_run_from(struct svc_rqst *thr,
 	clear_bit(RQ_RTC_TRY, &rqstp->rq_flags);
 	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
 	svc_process(rqstp);
-	/* An rqst in use holds sv_rtc_active: the pool stays. */
+	/* An rqst in use holds sv_rtc_ref: the pool stays. */
 	ops = rqstp->rq_server->sv_rtc_pool->ops;
 	if (ops->rqst_done)
 		ops->rqst_done(rqstp);

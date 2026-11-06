@@ -4,11 +4,14 @@
  * hook, the hand-back decision, the serialized send queue and teardown.
  */
 #include <kunit/test.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/kthread.h>
 #include <linux/in.h>
 #include <linux/net.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/sunrpc/svc.h>
@@ -22,22 +25,10 @@ struct rtc_fixture {
 	struct svc_xprt xprt;
 };
 
-/*
- * Runs and pool rqsts in use are counted per CPU over every service
- * (svc_rtc_kunit_active()); each test reads them against the count at its
- * start.
- */
-static long rtc_active_base;
-
-static long rtc_active(void)
+/* Runs and pool rqsts of @serv in use, exact (svc_rtc_active_read()). */
+static long rtc_active(struct svc_serv *serv)
 {
-	return svc_rtc_kunit_active() - rtc_active_base;
-}
-
-static int rtc_test_init(struct kunit *test)
-{
-	rtc_active_base = svc_rtc_kunit_active();
-	return 0;
+	return svc_rtc_active_read(serv);
 }
 
 static unsigned int rtc_want_calls;
@@ -75,7 +66,7 @@ static void rtc_xprt_teardown(struct kunit *test, struct svc_serv *serv,
 	if (rcu_access_pointer(serv->sv_rtc))
 		svc_rtc_unregister(serv);
 	svc_rtc_xprt_stop(xprt);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 0);
+	KUNIT_EXPECT_EQ(test, rtc_active(serv), 0);
 	KUNIT_EXPECT_EQ(test, kref_read(&xprt->xpt_ref), 1);
 	svc_rtc_xprt_detach(xprt);
 	KUNIT_EXPECT_NULL(test, xprt->xpt_rtc);
@@ -1281,7 +1272,7 @@ static void rtc_e2e_done(struct kunit *test, struct rtc_e2e *e)
 	svc_rtc_xprt_stop(&e->xprt);
 	drain_workqueue(e->serv->sv_rtc_wq);
 	/* Every pool rqst is back: none pins the idle connection. */
-	KUNIT_EXPECT_EQ(test, rtc_active(), 0);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 0);
 	svc_rtc_unregister(e->serv);
 	KUNIT_EXPECT_EQ(test, kref_read(&e->xprt.xpt_ref), 1);
 	svc_xprt_put(&e->xprt);
@@ -1595,7 +1586,7 @@ static void rtc_e2e_done2(struct kunit *test, struct rtc_e2e *e,
 	svc_rtc_xprt_stop(&e2->xprt);
 	svc_rtc_xprt_stop(&e->xprt);
 	drain_workqueue(e->serv->sv_rtc_wq);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 0);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 0);
 	svc_rtc_unregister(e->serv);
 	KUNIT_EXPECT_EQ(test, kref_read(&e2->xprt.xpt_ref), 1);
 	svc_xprt_put(&e2->xprt);
@@ -1891,15 +1882,15 @@ static void rtc_e2e_pool_grow_teardown(struct kunit *test)
 	rtc_e2e_kick(e, &a, &b);
 	e->mode = RTC_M_SYNC;
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 11);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 11);
 	set_bit(XPT_DEAD, &e->xprt.xpt_flags);
 	svc_rtc_xprt_stop(&e->xprt);
 	rtc_e2e_unpark(e, p, 10);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 1);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
 	e->serv->sv_nrthreads = 0;
 	rtc_e2e_rqst_frees = 0;
 	svc_rtc_unregister(e->serv);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 0);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 0);
 	KUNIT_EXPECT_EQ(test, rtc_e2e_rqst_frees, nr);
 	KUNIT_EXPECT_EQ(test, kref_read(&e->xprt.xpt_ref), 1);
 	svc_xprt_put(&e->xprt);
@@ -2065,7 +2056,7 @@ static void rtc_e2e_async_complete(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.async_submitted - a.async_submitted, 1);
 	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
 	KUNIT_ASSERT_NOT_NULL(test, e->pending);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 1);
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
 
 	svc_rtc_complete(e->pending);
 	drain_workqueue(e->serv->sv_rtc_wq);
@@ -2568,7 +2559,7 @@ static struct {
 
 static void rtc_pub_hook(struct svc_xprt *xprt)
 {
-	rtc_pub.active = rtc_active();
+	rtc_pub.active = rtc_active(xprt->xpt_server);
 	rtc_pub.ref = kref_read(&xprt->xpt_ref);
 	rtc_pub.n++;
 }
@@ -2607,7 +2598,7 @@ static void rtc_e2e_publish_pinned(struct kunit *test)
 							NULL), 0);
 	WRITE_ONCE(svc_rtc_kunit_published, rtc_pub_hook);
 
-	active = rtc_active();
+	active = rtc_active(e->serv);
 	ref = kref_read(&e->xprt.xpt_ref);
 	svc_rtc_complete(e->pending);
 	KUNIT_EXPECT_EQ(test, rtc_pub.n, 1);
@@ -2615,7 +2606,7 @@ static void rtc_e2e_publish_pinned(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rtc_pub.ref, ref + 1);
 	drain_workqueue(e->serv->sv_rtc_wq);
 
-	active = rtc_active();
+	active = rtc_active(e->serv);
 	ref = kref_read(&e->xprt.xpt_ref);
 	svc_rtc_queue_send(&e->xprt, &send);
 	KUNIT_EXPECT_EQ(test, rtc_pub.n, 2);
@@ -2680,6 +2671,413 @@ static void rtc_e2e_complete_race(struct kunit *test)
 	}
 }
 
+/*
+ * The in-use count per service (serv->sv_rtc_ref) and svc_rtc_unregister()'s
+ * exact wait on it.  Rqsts are taken and put through svc_rtc_fast()'s own
+ * get and put, on the CPU a case chooses.
+ */
+struct rtc_pc_op {
+	struct svc_serv *serv;
+	struct svc_rtc_rqst *r;
+	struct svc_xprt *xprt;
+	bool stopping;
+};
+
+/* Take as svc_rtc_fast() does, on the calling CPU. */
+static struct svc_rtc_rqst *rtc_pc_take(struct svc_serv *serv)
+{
+	bool stopping;
+
+	return svc_rtc_pool_take(serv, &stopping);
+}
+
+static long rtc_pc_pin_fn(void *arg)
+{
+	svc_rtc_kunit_pin(((struct rtc_pc_op *)arg)->xprt);
+	return 0;
+}
+
+static long rtc_pc_unpin_fn(void *arg)
+{
+	svc_rtc_kunit_unpin(((struct rtc_pc_op *)arg)->xprt);
+	return 0;
+}
+
+/* Pin @xprt on @cpu as a run pass does: percpu_ref_get, even when dying. */
+static void rtc_pc_pin_on(struct svc_xprt *xprt, int cpu)
+{
+	struct rtc_pc_op op = { .xprt = xprt };
+
+	work_on_cpu(cpu, rtc_pc_pin_fn, &op);
+}
+
+/* Drop that pin on @cpu as the pass's end does. */
+static void rtc_pc_unpin_on(struct svc_xprt *xprt, int cpu)
+{
+	struct rtc_pc_op op = { .xprt = xprt };
+
+	work_on_cpu(cpu, rtc_pc_unpin_fn, &op);
+}
+
+/* Any rqst idle on a free list of @pool, read without moving any. */
+static bool rtc_pc_pool_has_idle(struct svc_rtc_pool *pool)
+{
+	unsigned int i;
+
+	if (!lwq_empty(&pool->free))
+		return true;
+	for (i = 0; i < pool->nshard; i++)
+		if (!lwq_empty(&pool->shard[i].free))
+			return true;
+	return false;
+}
+
+static long rtc_pc_take_fn(void *arg)
+{
+	struct rtc_pc_op *op = arg;
+
+	op->r = svc_rtc_pool_take(op->serv, &op->stopping);
+	return 0;
+}
+
+static long rtc_pc_give_fn(void *arg)
+{
+	struct rtc_pc_op *op = arg;
+
+	svc_rtc_pool_give(op->r);
+	return 0;
+}
+
+/* Take a free rqst of @serv on @cpu, as that CPU's work item would. */
+static struct svc_rtc_rqst *rtc_pc_take_on(struct svc_serv *serv, int cpu)
+{
+	struct rtc_pc_op op = { .serv = serv };
+
+	work_on_cpu(cpu, rtc_pc_take_fn, &op);
+	return op.r;
+}
+
+/* Release @r on @cpu, as a call finishing there would. */
+static void rtc_pc_give_on(struct svc_rtc_rqst *r, int cpu)
+{
+	struct rtc_pc_op op = { .r = r };
+
+	work_on_cpu(cpu, rtc_pc_give_fn, &op);
+}
+
+/*
+ * svc_rtc_unregister() in a kthread bound to @cpu, so the test can watch
+ * it.  The thread completes @done once, then exits; a deferred action
+ * joins it (kthread_stop() on a held task reference) before KUnit frees
+ * @u, on every exit path of the case.
+ */
+struct rtc_pc_unreg {
+	struct svc_serv *serv;
+	struct completion done;
+	struct task_struct *task;
+};
+
+static void rtc_pc_unreg_join(void *arg)
+{
+	struct rtc_pc_unreg *u = arg;
+
+	kthread_stop(u->task);
+	put_task_struct(u->task);
+}
+
+static int rtc_pc_unreg_fn(void *arg)
+{
+	struct rtc_pc_unreg *u = arg;
+
+	svc_rtc_unregister(u->serv);
+	complete(&u->done);
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
+	return 0;
+}
+
+/*
+ * Rqsts and a pin a case holds while unregister waits.  rtc_pc_hold_arm()
+ * registers their release after the kthread join, so KUnit (which runs
+ * cleanup in reverse order of registration) releases them first if the
+ * case aborts: unregister then returns and the join completes.  A case
+ * clears each slot when it puts that count itself.
+ */
+struct rtc_pc_hold {
+	struct svc_rtc_rqst *r[2];
+	struct svc_xprt *pin;
+};
+
+static void rtc_pc_hold_release(void *arg)
+{
+	struct rtc_pc_hold *h = arg;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(h->r); i++)
+		if (h->r[i])
+			svc_rtc_pool_give(h->r[i]);
+	if (h->pin)
+		svc_rtc_kunit_unpin(h->pin);
+}
+
+/* Call right after rtc_pc_unreg_start(). */
+static void rtc_pc_hold_arm(struct kunit *test, struct rtc_pc_hold *h)
+{
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				rtc_pc_hold_release, h), 0);
+}
+
+/* Unregister returned early and freed the pool: leak, do not put. */
+static void rtc_pc_hold_drop(struct rtc_pc_hold *h)
+{
+	memset(h, 0, sizeof(*h));
+}
+
+static struct rtc_pc_unreg *rtc_pc_unreg_start(struct kunit *test,
+					       struct svc_serv *serv, int cpu)
+{
+	struct rtc_pc_unreg *u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
+	struct task_struct *t;
+
+	KUNIT_ASSERT_NOT_NULL(test, u);
+	u->serv = serv;
+	init_completion(&u->done);
+	t = kthread_create(rtc_pc_unreg_fn, u, "rtc-unreg");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	get_task_struct(t);
+	u->task = t;
+	kthread_bind(t, cpu);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtc_pc_unreg_join,
+							u), 0);
+	wake_up_process(t);
+	return u;
+}
+
+/*
+ * svc_rtc_unregister() waits for an rqst held on another CPU and returns
+ * once it is put there.  Without the drain wait it returns at once (and
+ * frees the pool under the held rqst, which this case then leaks).
+ */
+static void rtc_pc_unregister_waits_remote(struct kunit *test)
+{
+	struct rtc_pc_hold *h;
+	struct rtc_pc_unreg *u;
+	struct rtc_e2e *e;
+	int a, b;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two online CPUs");
+	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	a = cpumask_first(cpu_online_mask);
+	b = cpumask_next(a, cpu_online_mask);
+	h->r[0] = rtc_pc_take_on(e->serv, b);
+	KUNIT_ASSERT_NOT_NULL(test, h->r[0]);
+	u = rtc_pc_unreg_start(test, e->serv, a);
+	rtc_pc_hold_arm(test, h);
+	if (wait_for_completion_timeout(&u->done, HZ)) {
+		rtc_pc_hold_drop(h);
+		KUNIT_FAIL(test, "unregister returned with an rqst in use");
+		return;
+	}
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
+	rtc_pc_give_on(h->r[0], b);
+	h->r[0] = NULL;
+	if (!wait_for_completion_timeout(&u->done, 5 * HZ)) {
+		/* The join blocks on the leaked count: reported first. */
+		KUNIT_FAIL(test, "unregister did not return after the last put");
+		return;
+	}
+	KUNIT_EXPECT_NULL(test, e->serv->sv_rtc_pool);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * A release left over from a run pinned and done on the dead ref after
+ * the previous unregister does not end the next wait: unregister clears
+ * the flag before its kill.  Without that it returns at once with an
+ * rqst in use (and frees the pool under it, which this case then leaks).
+ */
+static void rtc_pc_unregister_stale_release(struct kunit *test)
+{
+	struct rtc_pc_hold *h;
+	struct rtc_pc_unreg *u;
+	struct rtc_e2e *e;
+	int cpu;
+
+	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	cpu = cpumask_first(cpu_online_mask);
+	h->r[0] = rtc_pc_take_on(e->serv, cpu);
+	KUNIT_ASSERT_NOT_NULL(test, h->r[0]);
+	/* What such a late release leaves on the revived ref. */
+	WRITE_ONCE(e->serv->sv_rtc_ref_released, true);
+	u = rtc_pc_unreg_start(test, e->serv, cpu);
+	rtc_pc_hold_arm(test, h);
+	if (wait_for_completion_timeout(&u->done, HZ)) {
+		rtc_pc_hold_drop(h);
+		KUNIT_FAIL(test, "unregister returned on a stale release");
+		return;
+	}
+	rtc_pc_give_on(h->r[0], cpu);
+	h->r[0] = NULL;
+	if (!wait_for_completion_timeout(&u->done, 5 * HZ)) {
+		KUNIT_FAIL(test, "unregister did not return after the last put");
+		return;
+	}
+	KUNIT_EXPECT_TRUE(test, e->serv->sv_rtc_ref_released);
+	KUNIT_EXPECT_NULL(test, e->serv->sv_rtc_pool);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * Two services count separately: one holding an rqst does not show in
+ * the other's count or hold up the other's unregister (nfsd in two
+ * network namespaces, one stopping while the other is busy).
+ */
+static void rtc_pc_serv_counts_independent(struct kunit *test)
+{
+	struct rtc_pc_hold *h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	struct rtc_pc_unreg *u;
+	struct rtc_e2e *e1, *e2;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	e1 = rtc_e2e_new(test, RTC_PROC_FAST);
+	e2 = rtc_e2e_new(test, RTC_PROC_FAST);
+	h->r[0] = rtc_pc_take(e1->serv);
+	KUNIT_ASSERT_NOT_NULL(test, h->r[0]);
+	KUNIT_EXPECT_EQ(test, rtc_active(e1->serv), 1);
+	KUNIT_EXPECT_EQ(test, rtc_active(e2->serv), 0);
+	u = rtc_pc_unreg_start(test, e2->serv, raw_smp_processor_id());
+	rtc_pc_hold_arm(test, h);
+	/* One complete(), one wait: e2's unregister must not wait on e1. */
+	if (!wait_for_completion_timeout(&u->done, 5 * HZ)) {
+		/* Cleanup puts e1's rqst, then joins. */
+		KUNIT_FAIL(test, "one service's unregister waited on another");
+		return;
+	}
+	svc_rtc_pool_give(h->r[0]);
+	h->r[0] = NULL;
+	KUNIT_EXPECT_EQ(test, rtc_active(e1->serv), 0);
+	rtc_e2e_done(test, e2);
+	rtc_e2e_done(test, e1);
+}
+
+/*
+ * Unregister keeps waiting while counts migrate between CPUs during the
+ * wait.  r1 is held on CPU a when unregister starts; then a run pass pins
+ * the connection on CPU b (svc_rtc_pin(): percpu_ref_get() on the dying,
+ * nonzero ref, as a completion does after the hook is cleared) and r1 is
+ * put on CPU b, so a's count is released on b while b's is still held.
+ * Unregister must still be waiting, and return once the pin is dropped.
+ * A deterministic case cannot force the window in which a sum over
+ * per-CPU counters reads CPU a, then sees a get on a and a put of a
+ * different, older count on b, then reads b; exactness rests on
+ * percpu_ref_kill() folding the counts into one atomic after an RCU grace
+ * period, not on this case.
+ */
+static void rtc_pc_unregister_transfer(struct kunit *test)
+{
+	struct rtc_pc_hold *h;
+	struct rtc_pc_unreg *u;
+	struct rtc_e2e *e;
+	int a, b;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two online CPUs");
+	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	a = cpumask_first(cpu_online_mask);
+	b = cpumask_next(a, cpu_online_mask);
+	h->r[0] = rtc_pc_take_on(e->serv, a);
+	KUNIT_ASSERT_NOT_NULL(test, h->r[0]);
+	u = rtc_pc_unreg_start(test, e->serv, a);
+	rtc_pc_hold_arm(test, h);
+	if (wait_for_completion_timeout(&u->done, HZ)) {
+		rtc_pc_hold_drop(h);
+		KUNIT_FAIL(test, "unregister returned with an rqst in use");
+		return;
+	}
+	h->pin = &e->xprt;
+	rtc_pc_pin_on(&e->xprt, b);
+	rtc_pc_give_on(h->r[0], b);
+	h->r[0] = NULL;
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
+	KUNIT_EXPECT_EQ(test, wait_for_completion_timeout(&u->done, HZ / 5), 0);
+	rtc_pc_unpin_on(&e->xprt, a);
+	h->pin = NULL;
+	if (!wait_for_completion_timeout(&u->done, 5 * HZ)) {
+		/* The join blocks on the leaked count: reported first. */
+		KUNIT_FAIL(test, "unregister did not return after the last put");
+		return;
+	}
+	KUNIT_EXPECT_NULL(test, e->serv->sv_rtc_pool);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * Once unregister has killed the count, svc_rtc_fast()'s pool get
+ * (svc_rtc_pool_take() runs the same helper) fails with the STOPPING
+ * fallback: the rqst goes back on a free list, nr is unchanged, the
+ * in-use count does not grow, and unregister still returns once the held
+ * rqst is put.  A real receive cannot reach the fast path here: after
+ * unregister's synchronize_rcu() the receive sees no hook.
+ */
+static void rtc_pc_fast_after_kill_falls_back(struct kunit *test)
+{
+	struct svc_rtc_pool *pool;
+	struct rtc_pc_hold *h;
+	struct rtc_pc_unreg *u;
+	struct rtc_e2e *e;
+	bool stopping;
+
+	h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	pool = e->serv->sv_rtc_pool;
+	h->r[0] = rtc_pc_take(e->serv);
+	KUNIT_ASSERT_NOT_NULL(test, h->r[0]);
+	u = rtc_pc_unreg_start(test, e->serv, raw_smp_processor_id());
+	rtc_pc_hold_arm(test, h);
+	if (wait_for_completion_timeout(&u->done, HZ)) {
+		rtc_pc_hold_drop(h);
+		KUNIT_FAIL(test, "unregister returned with an rqst in use");
+		return;
+	}
+	KUNIT_ASSERT_TRUE(test, percpu_ref_is_dying(&e->serv->sv_rtc_ref));
+	KUNIT_EXPECT_NULL(test, svc_rtc_pool_take(e->serv, &stopping));
+	KUNIT_EXPECT_TRUE(test, stopping);
+	/*
+	 * Before reading the pool: a failed get that released a count (a
+	 * stray put) lets unregister free the pool under this case.
+	 */
+	if (wait_for_completion_timeout(&u->done, HZ / 5)) {
+		rtc_pc_hold_drop(h);
+		KUNIT_FAIL(test, "a failed pool get released a count");
+		return;
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_TRUE(test, rtc_pc_pool_has_idle(pool));
+	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
+	svc_rtc_pool_give(h->r[0]);
+	h->r[0] = NULL;
+	if (!wait_for_completion_timeout(&u->done, 5 * HZ)) {
+		/* The join blocks on the leaked count: reported first. */
+		KUNIT_FAIL(test, "unregister did not return after the last put");
+		return;
+	}
+	rtc_e2e_done(test, e);
+}
+
 static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_no_work_item_no_divert),
 	KUNIT_CASE(rtc_no_hook),
@@ -2728,6 +3126,11 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_no_slot),
 	KUNIT_CASE(rtc_e2e_publish_pinned),
 	KUNIT_CASE_SLOW(rtc_e2e_complete_race),
+	KUNIT_CASE(rtc_pc_unregister_waits_remote),
+	KUNIT_CASE(rtc_pc_unregister_stale_release),
+	KUNIT_CASE(rtc_pc_serv_counts_independent),
+	KUNIT_CASE(rtc_pc_unregister_transfer),
+	KUNIT_CASE(rtc_pc_fast_after_kill_falls_back),
 	{}
 };
 
@@ -2755,7 +3158,6 @@ static struct kunit_suite svc_rtc_test_suite = {
 	.name = "sunrpc_svc_rtc",
 	.suite_init = rtc_suite_init,
 	.suite_exit = rtc_suite_exit,
-	.init = rtc_test_init,
 	.test_cases = svc_rtc_test_cases,
 };
 

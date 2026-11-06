@@ -429,7 +429,7 @@ extern bool svc_rtc_kunit_no_mem;	/* KUnit: fail the receive pages */
 extern bool svc_rtc_kunit_no_slot;	/* KUnit: fail the request slot */
 extern bool svc_rtc_kunit_no_grow;	/* KUnit: fail pool growth */
 extern unsigned int svc_rtc_kunit_no_grow_hits;	/* growths it failed */
-long svc_rtc_kunit_active(void);	/* KUnit: runs and pool rqsts in use */
+long	svc_rtc_active_read(struct svc_serv *serv);	/* KUnit: in use, exact */
 unsigned int svc_rtc_kunit_send_max(unsigned int bytes);
 u64 svc_rtc_kunit_send_full(void);	/* KUnit: receives held back */
 #endif
@@ -454,6 +454,10 @@ int	svc_rtc_pick_cpu(const void *key, int rx_cpu,
 int	svc_rtc_place(struct svc_serv *serv, struct svc_rtc_conn *conn,
 		      int rx_cpu, bool softirq);
 int	svc_rtc_pool_set(struct svc_serv *serv, unsigned int nr);
+struct svc_rtc_rqst *svc_rtc_pool_take(struct svc_serv *serv, bool *stopping);
+void	svc_rtc_pool_give(struct svc_rtc_rqst *r);
+void	svc_rtc_kunit_pin(struct svc_xprt *xprt);
+void	svc_rtc_kunit_unpin(struct svc_xprt *xprt);
 bool	svc_rtc_thread_run(struct svc_rqst *thr);
 bool	svc_rtc_thread_steal(struct svc_rqst *thr);
 #endif

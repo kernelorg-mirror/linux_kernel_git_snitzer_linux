@@ -13,6 +13,7 @@
 
 #include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/percpu-refcount.h>
 #include <linux/sunrpc/types.h>
 #include <linux/sunrpc/xdr.h>
 #include <linux/sunrpc/auth.h>
@@ -207,7 +208,13 @@ struct svc_serv {
 	bool			sv_is_pooled;	/* is this a pooled service? */
 	/* Run-to-completion offer hook (svc_rtc_register()), RCU. */
 	const struct svc_rtc_ops __rcu *sv_rtc;
-	atomic_t		sv_rtc_active;	/* rtc runs and pool rqsts in use */
+	/*
+	 * rtc runs and pool rqsts in use: per-CPU until svc_rtc_unregister()
+	 * kills it, then exact.  Initialised with sv_rtc_wq, exited with it.
+	 */
+	struct percpu_ref	sv_rtc_ref;
+	bool			sv_rtc_ref_released;	/* its release ran */
+	atomic_t		sv_rtc_active;	/* KUnit builds: sv_rtc_ref's count */
 	struct workqueue_struct	*sv_rtc_wq;	/* rtc work items; WQ_MEM_RECLAIM */
 	cpumask_var_t		sv_rtc_rxcpus;	/* CPUs that took an rtc receive */
 	struct svc_rtc_pool	*sv_rtc_pool;	/* preallocated rtc rqsts */
