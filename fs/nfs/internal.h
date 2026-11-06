@@ -11,6 +11,7 @@
 #include <linux/sunrpc/addr.h>
 #include <linux/nfs_page.h>
 #include <linux/nfslocalio.h>
+#include <linux/nfs_dio.h>
 #include <linux/wait_bit.h>
 
 #define NFS_SB_MASK (SB_RDONLY|SB_NOSUID|SB_NODEV|SB_NOEXEC|SB_SYNCHRONOUS)
@@ -44,6 +45,180 @@ static inline bool nfs_lookup_is_soft_revalidate(const struct dentry *dentry)
 	return true;
 }
 
+/*
+ * ->d_fsdata holds NFS_FSDATA_BLOCKED or NFS_FSDATA_BLOCKED_SHARED while a
+ * removal of the dentry's name is in flight: the first when the remover
+ * holds the parent's i_rwsem exclusive, the second when it holds it shared,
+ * and the second until the VFS ends the removal, after any delete event for
+ * it (see nfs_unlink_shared_done()).
+ * ->d_revalidate() waits for either to clear.  The two differ in what the
+ * dentry is to the removal.
+ *
+ * Under an exclusive parent no resolver of the name can make a new dentry
+ * for it, so a victim that gets unhashed is harmless.  (That holds while
+ * the VFS calls d_alloc_parallel() under the parent's i_rwsem, as it does
+ * today; a VFS that allocates in-lookup dentries before taking i_rwsem
+ * would end it.  nfs_call_unlink() calls it without i_rwsem, for a
+ * silly-renamed name, but the dentry it makes there is never hashed, and
+ * goes once its REMOVE is done.)  Under a shared parent the hashed dentry
+ * is what every resolver of the name is handed - d_alloc_parallel() looks
+ * in the hash before it creates in-lookup state - and so it is what routes
+ * a lookup or open of the name through ->d_revalidate(), where a resolver
+ * that consults it after the sentinel is stored waits.  Unhash it, and a
+ * lookup or open of the name allocates a fresh dentry, finds no removal in
+ * flight and can reach the server ahead of the REMOVE: an open then gets
+ * the file being removed, which the REMOVE goes on to delete while this
+ * client holds it open, without the silly-rename that would otherwise have
+ * kept it.  Such a dentry is the removal's anchor.  A path in the client
+ * that unhashes a dentry it does not own, or that reaches one without
+ * ->d_revalidate(), has to leave an anchor hashed or wait for its sentinel
+ * to clear.
+ *
+ * The shared sentinel is stored in nfs_unlink_shared() and cleared in
+ * nfs_unlink_shared_done(), which the VFS calls while it still holds the
+ * parent shared, so it is stored and cleared within one shared hold of the
+ * parent and is never present while the parent is held exclusive.  That
+ * is why the WARN_ON()s in nfs_unlink() and nfs_rename(), made with the
+ * parent exclusive, still compare against NFS_FSDATA_BLOCKED alone, and
+ * why block_revalidate(), which both call, warns if it finds
+ * NFS_FSDATA_BLOCKED_SHARED.  Those WARN_ON()s are the only bare compares
+ * against a sentinel; every other test uses the helpers below.
+ */
+static inline bool nfs_fsdata_blocked(const void *fsdata)
+{
+	return fsdata == NFS_FSDATA_BLOCKED ||
+	       fsdata == NFS_FSDATA_BLOCKED_SHARED;
+}
+
+static inline bool nfs_fsdata_blocked_shared(const void *fsdata)
+{
+	return fsdata == NFS_FSDATA_BLOCKED_SHARED;
+}
+
+/*
+ * Is a removal of this name in flight?  The caller holds ->d_lock, which
+ * the sentinels are stored under but not cleared under:
+ * unblock_revalidate() clears them without it, hence READ_ONCE().
+ */
+static inline bool nfs_dentry_is_blocked(struct dentry *dentry)
+{
+	lockdep_assert_held(&dentry->d_lock);
+	return nfs_fsdata_blocked(READ_ONCE(dentry->d_fsdata));
+}
+
+/*
+ * Does a removal made under a shared parent anchor on this dentry?  The
+ * caller holds ->d_lock; READ_ONCE() as in nfs_dentry_is_blocked().
+ */
+static inline bool nfs_dentry_is_shared_anchor(struct dentry *dentry)
+{
+	lockdep_assert_held(&dentry->d_lock);
+	return nfs_fsdata_blocked_shared(READ_ONCE(dentry->d_fsdata));
+}
+
+/**
+ * nfs_d_drop_unless_anchored - unhash a dentry unless a removal anchors on it
+ * @dentry: dentry to unhash
+ *
+ * As d_drop(), except that a dentry carrying NFS_FSDATA_BLOCKED_SHARED is
+ * left hashed: a removal of its name is in flight under a shared parent,
+ * and unhashing the dentry would let a lookup or open of the same name
+ * overtake the REMOVE.  The test and the unhash are one ->d_lock section,
+ * and ->d_lock is the lock the sentinel is stored under.  The sentinel is
+ * all that is consulted - not the parent's lock and not its operations
+ * table - and a further condition, if one is ever added here, has to come
+ * after that test, not in front of it.
+ *
+ * The callers hold a reference to the dentry and no lock on the parent.
+ * The remover anchors only on a dentry that nobody else holds, so they can
+ * meet an anchor only if that reference was taken after the sentinel was
+ * stored, by a path that did not then consult ->d_revalidate(), which would
+ * have waited.  An RCU-walk that consulted ->d_revalidate() before the
+ * sentinel was stored is not such a path: the store is followed, in the
+ * same ->d_lock section, by write_seqcount_invalidate(), so the walk's
+ * ->d_seq recheck in legitimize_path() fails and it retries in ref-walk,
+ * where ->d_revalidate() waits.  An open by file handle is such a path:
+ * its reference comes from d_obtain_alias().
+ *
+ * The sentinel is cleared without ->d_lock, so the test can still see it
+ * for an instant after the REMOVE has completed and leave hashed a dentry
+ * that would otherwise have been dropped.  That direction is safe: the
+ * remover's own d_delete() normally unhashes the dentry, and an open by
+ * path that returns -EOPENSTALE is retried by the VFS, first in ref-walk
+ * if it was begun in RCU-walk and, if it fails again, with LOOKUP_REVAL,
+ * whose ->d_revalidate() asks the server.
+ */
+static inline void nfs_d_drop_unless_anchored(struct dentry *dentry)
+{
+	spin_lock(&dentry->d_lock);
+	if (!nfs_dentry_is_shared_anchor(dentry))
+		__d_drop(dentry);
+	spin_unlock(&dentry->d_lock);
+}
+
+/*
+ * readdir holds the directory shared, so a listing can run beside a removal
+ * made under a shared parent, and the server can build the listing before
+ * the REMOVE while the client decodes it after.  Once the removal is done
+ * its anchor no longer stands in the way - the remover's d_delete() leaves
+ * the dentry unhashed or negative - and priming the dcache from such a
+ * listing would put the removed name back, as a positive dentry with a
+ * valid verifier.
+ *
+ * So a remover counts itself in ->shared_removals from before it sends its
+ * REMOVE until the reply is in, and then advances ->shared_removal_seq,
+ * before anything it does can unhash the anchor.  readdir samples the
+ * sequence before it sends the READDIR, and makes no new dentry from the
+ * listing while a removal is counted or once the sequence has moved.  A
+ * listing whose sample is the advanced value was sent after the server had
+ * answered the REMOVE.  The count makes priming stand aside even if the
+ * anchor were to be lost while the REMOVE is in flight.  A dentry that
+ * priming finds hashed is left to the test in nfs_prime_dcache(), which
+ * leaves it alone while it is anchored and once it has been unhashed;
+ * one that the removal left negative is dropped there, and its name
+ * then gets no new dentry from such a listing either.
+ *
+ * Both fields change under the directory's ->i_lock, and the test reads
+ * them under it.  The sample is taken without the lock.
+ */
+static inline unsigned long nfs_dir_shared_removal_seq(struct inode *dir)
+{
+	return READ_ONCE(NFS_I(dir)->shared_removal_seq);
+}
+
+/*
+ * Has a removal under a shared parent been in flight in @dir since @seq was
+ * sampled, or is one in flight now?
+ */
+static inline bool nfs_dir_shared_removal_since(struct inode *dir,
+						unsigned long seq)
+{
+	struct nfs_inode *nfsi = NFS_I(dir);
+	bool since;
+
+	spin_lock(&dir->i_lock);
+	since = nfsi->shared_removals || nfsi->shared_removal_seq != seq;
+	spin_unlock(&dir->i_lock);
+	return since;
+}
+
+static inline void nfs_dir_start_shared_removal(struct inode *dir)
+{
+	spin_lock(&dir->i_lock);
+	NFS_I(dir)->shared_removals++;
+	spin_unlock(&dir->i_lock);
+}
+
+static inline void nfs_dir_end_shared_removal(struct inode *dir)
+{
+	struct nfs_inode *nfsi = NFS_I(dir);
+
+	spin_lock(&dir->i_lock);
+	nfsi->shared_removals--;
+	WRITE_ONCE(nfsi->shared_removal_seq, nfsi->shared_removal_seq + 1);
+	spin_unlock(&dir->i_lock);
+}
+
 static inline fmode_t flags_to_mode(int flags)
 {
 	fmode_t res = (__force fmode_t)flags & FMODE_EXEC;
@@ -67,6 +242,27 @@ static inline fmode_t flags_to_mode(int flags)
 
 #define NFS_UNSPEC_RETRANS	(UINT_MAX)
 #define NFS_UNSPEC_TIMEO	(UINT_MAX)
+
+#define NFS_MAX_CONNECTIONS 128
+
+/*
+ * Number of transports to open to a pNFS data server.
+ *
+ * The dataserver_nconnect module parameter overrides the value inherited
+ * from the MDS mount when it is set; otherwise the MDS value is inherited.
+ * Both inputs are already bounded by NFS_MAX_CONNECTIONS - the mount option
+ * by fs_context.c, the module parameter by its own setter - so there is
+ * nothing left to clamp here.
+ */
+static inline unsigned int nfs_ds_nconnect(const struct nfs_client *mds_clp,
+					   unsigned int ds_nconnect)
+{
+	if (ds_nconnect)
+		return ds_nconnect;
+	if (mds_clp->cl_nconnect > 1)
+		return mds_clp->cl_nconnect;
+	return 0;
+}
 
 struct nfs_client_initdata {
 	unsigned long init_flags;
@@ -223,6 +419,41 @@ int nfs_init_server_rpcclient(struct nfs_server *, const struct rpc_timeout *t,
 struct nfs_server *nfs_alloc_server(void);
 void nfs_server_copy_userdata(struct nfs_server *, struct nfs_server *);
 
+/*
+ * Tell the VFS whether this server can make one directory entry of two names
+ * that differ as byte strings.  NFS installs no ->d_hash or ->d_compare, so
+ * the dcache compares names byte for byte, while a server that is
+ * case-insensitive, or does not preserve case, makes "foo" and "FOO" one
+ * entry.  On such a server SB_I_NAMES_COLLIDE keeps the parent of an O_CREAT
+ * open locked exclusive; see atomic_open_create_shared() in fs/namei.c.
+ *
+ * server->caps is derived again on every probe of the server: at mount, at
+ * remount, on migration, and when a later mount reuses this superblock
+ * (nfs4_proc_get_root()).  So this is called wherever the case bits of
+ * server->caps are written, once they have their final value, and when the
+ * superblock is set up, because the first probe runs before it exists.  The
+ * value is what the probed file handle reported, normally the mount root's;
+ * the homogeneous attribute is not fetched, so a server whose answer differs
+ * below the root is described by the root.  Migration runs the probe from
+ * the state manager without ->s_umount, so the update is atomic, and it is
+ * made only when the value changes.  Two probes of one server at once can
+ * leave the bit as the earlier of them derived it; that needs the server's
+ * answer to change between them, and server->caps has the same race.
+ */
+static inline void nfs_server_publish_name_caps(struct nfs_server *server)
+{
+	struct super_block *sb = server->super;
+	unsigned long bits = 0;
+
+	if (!sb)
+		return;
+	if (READ_ONCE(server->caps) & (NFS_CAP_CASE_INSENSITIVE |
+				       NFS_CAP_CASE_NONPRESERVING))
+		bits = SB_I_NAMES_COLLIDE;
+	if ((READ_ONCE(sb->s_iflags) & SB_I_NAMES_COLLIDE) != bits)
+		set_mask_bits(&sb->s_iflags, SB_I_NAMES_COLLIDE, bits);
+}
+
 extern void nfs_put_client(struct nfs_client *);
 extern void nfs_free_client(struct nfs_client *);
 void nfs_cb_idr_remove(struct nfs_client *clp);
@@ -308,7 +539,7 @@ void nfs_set_pgio_error(struct nfs_pgio_header *hdr, int error, loff_t pos);
 int nfs_iocounter_wait(struct nfs_lock_context *l_ctx);
 
 extern const struct nfs_pageio_ops nfs_pgio_rw_ops;
-struct nfs_pgio_header *nfs_pgio_header_alloc(const struct nfs_rw_ops *);
+struct nfs_pgio_header *nfs_pgio_header_alloc(struct nfs_pageio_descriptor *);
 void nfs_pgio_header_free(struct nfs_pgio_header *);
 int nfs_generic_pgio(struct nfs_pageio_descriptor *, struct nfs_pgio_header *);
 int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
@@ -389,6 +620,12 @@ extern struct nfs_client *nfs_init_client(struct nfs_client *clp,
 			   const struct nfs_client_initdata *);
 
 /* dir.c */
+int nfs_opendir(struct inode *inode, struct file *filp);
+int nfs_closedir(struct inode *inode, struct file *filp);
+int nfs_readdir(struct file *file, struct dir_context *ctx);
+int nfs_fsync_dir(struct file *file, loff_t start, loff_t end, int datasync);
+loff_t nfs_llseek_dir(struct file *filp, loff_t offset, int whence);
+
 extern void nfs_readdir_record_entry_cache_hit(struct inode *dir);
 extern void nfs_readdir_record_entry_cache_miss(struct inode *dir);
 extern unsigned long nfs_access_cache_count(struct shrinker *shrink,
@@ -402,8 +639,12 @@ int nfs_create(struct mnt_idmap *, struct inode *, struct dentry *,
 	       umode_t);
 struct dentry *nfs_mkdir(struct mnt_idmap *, struct inode *, struct dentry *,
 			 umode_t);
+struct dentry *nfs_mkdir2(struct mnt_idmap *, struct inode *, struct dentry *,
+			  umode_t, unsigned int);
 int nfs_rmdir(struct inode *, struct dentry *);
 int nfs_unlink(struct inode *, struct dentry *);
+int nfs_unlink_shared(struct inode *dir, struct dentry *dentry);
+void nfs_unlink_shared_done(struct inode *dir, struct dentry *dentry);
 int nfs_symlink(struct mnt_idmap *, struct inode *, struct dentry *,
 		const char *);
 int nfs_link(struct dentry *, struct inode *, struct dentry *);
@@ -411,6 +652,8 @@ int nfs_mknod(struct mnt_idmap *, struct inode *, struct dentry *, umode_t,
 	      dev_t);
 int nfs_rename(struct mnt_idmap *, struct inode *, struct dentry *,
 	       struct inode *, struct dentry *, unsigned int);
+int nfs_get_access(struct inode *inode, const struct cred *cred,
+		   struct nfs_access_entry *cache, bool may_block);
 
 #ifdef CONFIG_NFS_V4_2
 static inline __u32 nfs_access_xattr_mask(const struct nfs_server *server)
@@ -443,6 +686,7 @@ void nfs_truncate_last_folio(struct address_space *mapping, loff_t from,
 
 /* inode.c */
 extern struct workqueue_struct *nfsiod_workqueue;
+extern struct workqueue_struct *nfsiod_nowait_workqueue;
 extern struct workqueue_struct *nfslocaliod_workqueue;
 extern struct inode *nfs_alloc_inode(struct super_block *sb);
 extern void nfs_free_inode(struct inode *);
@@ -454,9 +698,112 @@ extern void nfs_zap_acl_cache(struct inode *inode);
 extern void nfs_set_cache_invalid(struct inode *inode, unsigned long flags);
 extern bool nfs_check_cache_invalid(struct inode *, unsigned long);
 extern int nfs_wait_bit_killable(struct wait_bit_key *key, int mode);
+extern int nfs_getattr_revalidate(const struct path *path, unsigned long flags,
+				  unsigned int query_flags);
 
 struct file_kattr;
 int nfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
+
+struct file_kattr;
+int nfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
+
+/* pagelist.c: requests of a direct write, see nfs_page_frag_joinable() */
+static inline bool nfs_page_is_contiguous(const struct nfs_page *prev,
+					  const struct nfs_page *req)
+{
+	size_t prev_end = prev->wb_pgbase + prev->wb_bytes;
+
+	if (req_offset(req) != req_offset(prev) + prev->wb_bytes)
+		return false;
+	if (req->wb_pgbase == 0)
+		return prev_end == nfs_page_max_length(prev);
+	if (req->wb_pgbase == prev_end) {
+		struct folio *folio = nfs_page_to_folio(req);
+
+		if (folio)
+			return folio == nfs_page_to_folio(prev);
+		return req->wb_page == prev->wb_page;
+	}
+	return false;
+}
+
+/* Page-based requests adjacent in the file, wherever their memory lies. */
+static inline bool nfs_page_frag_adjacent(const struct nfs_page *prev,
+					  const struct nfs_page *req)
+{
+	return !nfs_page_to_folio(prev) && !nfs_page_to_folio(req) &&
+	       req_offset(req) == req_offset(prev) + prev->wb_bytes;
+}
+
+/*
+ * A fragmented header's page array, and the bvec LOCALIO builds for it, have
+ * one entry per request.  Bound them as nfs_generic_pg_test() bounds an
+ * ordinary header's page array: to a page of pointers.
+ */
+#define NFS_PGIO_FRAG_MAX_REQS	(PAGE_SIZE / sizeof(struct page *))
+
+/**
+ * nfs_pgio_frag_may_add - may one more request join a header?
+ * @fragmented: the header is, or would become, fragmented
+ * @nreqs: requests already in the header
+ */
+static inline bool nfs_pgio_frag_may_add(bool fragmented, unsigned int nreqs)
+{
+	return !fragmented || nreqs < NFS_PGIO_FRAG_MAX_REQS;
+}
+
+/**
+ * nfs_pgio_frag_admit - may @req join the header ending in @prev?
+ * @prev: the header's last request
+ * @req: the request to add
+ * @may_join: the descriptor lets file-adjacent fragments join
+ * @fragmented: the header is fragmented already
+ * @nreqs: requests in the header
+ * @fragment: set if @req would join as a fragment
+ *
+ * Decides for the whole of @req ahead of pg_test, so that a partial pg_test
+ * result never makes a subrequest that the request cap then refuses.
+ */
+static inline bool nfs_pgio_frag_admit(const struct nfs_page *prev,
+				       const struct nfs_page *req,
+				       bool may_join, bool fragmented,
+				       unsigned int nreqs, bool *fragment)
+{
+	if (!nfs_page_is_contiguous(prev, req)) {
+		if (!may_join || !nfs_page_frag_adjacent(prev, req))
+			return false;
+		*fragment = true;
+	}
+	return nfs_pgio_frag_may_add(*fragment || fragmented, nreqs);
+}
+
+/**
+ * nfs_pgio_cut_run - split off a list's leading page-contiguous run
+ * @list: requests in file order; keeps its leading run
+ * @rest: empty; receives the requests after the run, in order
+ *
+ * Return: the bytes of the run left on @list.
+ */
+static inline size_t nfs_pgio_cut_run(struct list_head *list,
+				      struct list_head *rest)
+{
+	struct nfs_page *req, *prev = NULL;
+	size_t bytes = 0;
+
+	list_for_each_entry(req, list, wb_list) {
+		if (prev && !nfs_page_is_contiguous(prev, req)) {
+			LIST_HEAD(run);
+
+			list_cut_position(&run, list, &prev->wb_list);
+			list_splice_init(list, rest);
+			list_splice(&run, list);
+			break;
+		}
+		bytes += req->wb_bytes;
+		prev = req;
+	}
+	return bytes;
+}
 
 #if IS_ENABLED(CONFIG_NFS_LOCALIO)
 /* localio.c */
@@ -472,6 +819,7 @@ struct nfs_local_dio {
 
 extern void nfs_local_probe_async(struct nfs_client *);
 extern void nfs_local_probe_async_work(struct work_struct *);
+void nfs_local_open_prepare(struct file *file);
 extern struct nfsd_file *nfs_local_open_fh(struct nfs_client *,
 					   const struct cred *,
 					   struct nfs_fh *,
@@ -485,10 +833,138 @@ extern int nfs_local_commit(struct nfsd_file *,
 			    struct nfs_commit_data *,
 			    const struct rpc_call_ops *);
 extern bool nfs_server_is_local(const struct nfs_client *clp);
+int nfs_local_direct_write_flush(struct kiocb *iocb);
+bool nfs_local_dsync_enabled(void);
+void __init nfs_local_copies_init(void);
+void nfs_local_copies_exit(void);
+
+/*
+ * Why a segment of a LOCALIO O_DIRECT I/O copied data, as reported by
+ * /sys/kernel/debug/nfs_localio_copies.
+ */
+enum nfs_local_copy_cause {
+	NFS_LOCAL_COPY_NONE,		/* a direct segment: nothing copied */
+	NFS_LOCAL_COPY_MERGE_TAIL,	/* buffered prefix/suffix of a direct split */
+	NFS_LOCAL_COPY_SMALL,		/* NFS_DIO_TOO_SMALL */
+	NFS_LOCAL_COPY_PRP_GAP,		/* NFS_DIO_GAP_MISALIGNED */
+	NFS_LOCAL_COPY_MEM_MISALIGNED,	/* NFS_DIO_MEM_MISALIGNED */
+	NFS_LOCAL_COPY_NO_MIDDLE,	/* NFS_DIO_NO_MIDDLE */
+	NFS_LOCAL_COPY_NO_ALIGNMENT,	/* NFS_DIO_NO_ALIGNMENT */
+	NFS_LOCAL_COPY_STABLE_WRITES,	/* direct, but the backing fs bounces it */
+	NFS_LOCAL_COPY_NR,
+};
+
+/**
+ * nfs_local_seg_copy_cause - why a segment of a split I/O copies its bytes
+ * @split: how nfs_dio_split() split the I/O
+ * @seg: one of @split's segments
+ * @stable_writes: the backing mapping has mapping_stable_writes(), so the
+ *	file system bounces direct I/O through a copy
+ *
+ * A direct segment copies only if @stable_writes.  That matches XFS, the
+ * product's backing file system; btrfs bounces checksummed direct writes
+ * regardless of the mapping (reported as direct), and ext4 does not bounce
+ * on a stable-writes device (reported as copied).  A buffered segment of a
+ * direct split is its prefix or suffix; any other split is one buffered
+ * segment, copied for the reason the split gives.
+ *
+ * Return: the cause of the segment's copy, or %NFS_LOCAL_COPY_NONE if it
+ * copies nothing.
+ */
+static inline enum nfs_local_copy_cause
+nfs_local_seg_copy_cause(const struct nfs_dio_split *split,
+			 const struct nfs_dio_seg *seg, bool stable_writes)
+{
+	if (seg->flags & IOCB_DIRECT)
+		return stable_writes ? NFS_LOCAL_COPY_STABLE_WRITES :
+				       NFS_LOCAL_COPY_NONE;
+	switch (split->disposition) {
+	case NFS_DIO_DIRECT:
+		return NFS_LOCAL_COPY_MERGE_TAIL;
+	case NFS_DIO_TOO_SMALL:
+		return NFS_LOCAL_COPY_SMALL;
+	case NFS_DIO_GAP_MISALIGNED:
+		return NFS_LOCAL_COPY_PRP_GAP;
+	case NFS_DIO_MEM_MISALIGNED:
+		return NFS_LOCAL_COPY_MEM_MISALIGNED;
+	case NFS_DIO_NO_MIDDLE:
+		return NFS_LOCAL_COPY_NO_MIDDLE;
+	case NFS_DIO_NO_ALIGNMENT:
+		return NFS_LOCAL_COPY_NO_ALIGNMENT;
+	}
+	WARN_ON_ONCE(1);
+	return NFS_LOCAL_COPY_NO_ALIGNMENT;
+}
+
+/**
+ * nfs_local_bvec_from_reqs - describe a fragmented header's payload as a bvec
+ * @bvec: filled in, one entry per discontiguous memory fragment
+ * @maxvecs: entries in @bvec
+ * @reqs: the header's requests, in file order, each within one page
+ * @skip: bytes of the payload already transferred, for a restarted I/O
+ * @count: in, the bytes to describe; out, the bytes described
+ *
+ * The requests of an NFS_IOHDR_FRAGMENTED header do not tile their pages
+ * contiguously: a fragment may end mid-page, or its successor start at a
+ * non-zero offset, as kernel bvecs from loaned receive pages do.  Its page
+ * array and base offset cannot describe that, so each request's own page,
+ * offset and length become a bvec, merged into the previous one where the
+ * two are adjacent in the same page.  nfs_dio_split() then sees the real
+ * fragments and judges each, and each joint, by the backing file's policy.
+ *
+ * Return: the number of entries used.
+ */
+static inline unsigned int
+nfs_local_bvec_from_reqs(struct bio_vec *bvec, unsigned int maxvecs,
+			 const struct list_head *reqs, size_t skip,
+			 size_t *count)
+{
+	const struct nfs_page *req;
+	size_t left = *count;
+	unsigned int v = 0;
+
+	list_for_each_entry(req, reqs, wb_list) {
+		unsigned int off = req->wb_pgbase;
+		size_t len = req->wb_bytes;
+
+		if (!left)
+			break;
+		if (skip >= len) {
+			skip -= len;
+			continue;
+		}
+		off += skip;
+		len = min(len - skip, left);
+		skip = 0;
+		if (v && bvec[v - 1].bv_page == req->wb_page &&
+		    bvec[v - 1].bv_offset + bvec[v - 1].bv_len == off) {
+			bvec[v - 1].bv_len += len;
+		} else {
+			if (WARN_ON_ONCE(v == maxvecs))
+				break;
+			bvec_set_page(&bvec[v++], req->wb_page, len, off);
+		}
+		left -= len;
+	}
+	*count -= left;
+	return v;
+}
+
+/*
+ * The bytes of a fragmented header already transferred: a restarted write
+ * advances args.offset past its first request.
+ */
+static inline size_t nfs_local_frag_skip(const struct nfs_pgio_header *hdr)
+{
+	return hdr->args.offset - req_offset(hdr->req);
+}
 
 #else /* CONFIG_NFS_LOCALIO */
+static inline void nfs_local_copies_init(void) {}
+static inline void nfs_local_copies_exit(void) {}
 static inline void nfs_local_probe(struct nfs_client *clp) {}
 static inline void nfs_local_probe_async(struct nfs_client *clp) {}
+static inline void nfs_local_open_prepare(struct file *file) {}
 static inline struct nfsd_file *
 nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
 		  struct nfs_fh *fh, struct nfs_file_localio *nfl,
@@ -513,6 +989,16 @@ static inline bool nfs_server_is_local(const struct nfs_client *clp)
 {
 	return false;
 }
+
+static inline int nfs_local_direct_write_flush(struct kiocb *iocb)
+{
+	return FLUSH_COND_STABLE;
+}
+
+static inline bool nfs_local_dsync_enabled(void)
+{
+	return false;
+}
 #endif /* CONFIG_NFS_LOCALIO */
 
 /* super.c */
@@ -526,7 +1012,7 @@ extern int __init register_nfs_fs(void);
 extern void __exit unregister_nfs_fs(void);
 extern bool nfs_sb_active(struct super_block *sb);
 extern void nfs_sb_deactive(struct super_block *sb);
-extern void put_nfs_open_context_async(struct nfs_open_context *ctx);
+void put_nfs_open_context_async(struct nfs_open_context *ctx);
 extern int nfs_client_for_each_server(struct nfs_client *clp,
 				      int (*fn)(struct nfs_server *, void *),
 				      void *data);
@@ -679,6 +1165,7 @@ int  nfs_show_stats(struct seq_file *, struct dentry *);
 int  nfs_reconfigure(struct fs_context *);
 
 /* write.c */
+int nfs_commit_file(struct file *file);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,
 			const struct nfs_pgio_completion_ops *compl_ops);
@@ -724,6 +1211,7 @@ void nfs_init_cinfo(struct nfs_commit_info *cinfo,
 		    struct inode *inode,
 		    struct nfs_direct_req *dreq);
 int nfs_key_timeout_notify(struct file *filp, struct inode *inode);
+int nfs_key_timeout_notify_nowait(struct file *filp);
 bool nfs_ctx_key_to_expire(struct nfs_open_context *ctx, struct inode *inode);
 void nfs_pageio_stop_mirroring(struct nfs_pageio_descriptor *pgio);
 
@@ -823,9 +1311,26 @@ nfs_async_rename(struct inode *old_dir, struct inode *new_dir,
 extern int nfs_sillyrename(struct inode *dir, struct dentry *dentry);
 
 /* direct.c */
+#ifdef CONFIG_NFS_LOCALIO
+extern bool nfs_localio_optimized_completion;
+
+static inline bool nfs_localio_optimized_completion_enabled(void)
+{
+	return nfs_localio_optimized_completion;
+}
+#else
+static inline bool nfs_localio_optimized_completion_enabled(void)
+{
+	return false;
+}
+#endif
+
+bool nfs_direct_queue_task_work(struct nfs_direct_req *dreq,
+				struct callback_head *work);
 void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 			      struct nfs_direct_req *dreq);
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
+void nfs_direct_set_error(struct nfs_direct_req *dreq, int error, loff_t pos);
 
 /* nfs4proc.c */
 extern struct nfs_client *nfs4_init_client(struct nfs_client *clp,
@@ -1084,14 +1589,24 @@ struct nfs_direct_req {
 	loff_t			io_start;	/* Start offset for I/O */
 	ssize_t			count,		/* bytes actually processed */
 				max_count,	/* max expected count */
+				max_good_end,	/* NOWAIT write success before prefix clamp */
 				error;		/* any reported error */
 	struct completion	completion;	/* wait for i/o completion */
+	/* Protected by completion.wait.lock; non-NULL only inside the wait. */
+	struct task_struct	*completion_task;
 
 	/* commit state */
 	struct nfs_mds_commit_info mds_cinfo;	/* Storage for cinfo */
 	struct pnfs_ds_commit_info ds_cinfo;	/* Storage for cinfo */
 	struct work_struct	work;
 	int			flags;
+	/*
+	 * NOWAIT write the submitter routed to RPC: the requests it built,
+	 * which nfsiod_nowait_workqueue issues.
+	 */
+	bool			nowait_rpc;
+	struct list_head	nowait_reqs;
+	struct work_struct	nowait_work;
 	/* for write */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
 #define NFS_ODIRECT_RESCHED_WRITES	(2)	/* write verification failed */

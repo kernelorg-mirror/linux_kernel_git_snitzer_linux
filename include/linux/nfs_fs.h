@@ -81,6 +81,11 @@ struct nfs_lock_context {
 struct nfs_file_localio {
 	struct nfsd_file __rcu *ro_file;
 	struct nfsd_file __rcu *rw_file;
+	struct file *nowait_file;
+	u32 nowait_mem_align;
+	u32 nowait_offset_align;
+	u32 nowait_read_offset_align;
+	u32 nowait_seg_boundary;
 	struct list_head list;
 	void __rcu *nfs_uuid; /* opaque pointer to 'nfs_uuid_t' */
 };
@@ -90,6 +95,11 @@ static inline void nfs_localio_file_init(struct nfs_file_localio *nfl)
 #if IS_ENABLED(CONFIG_NFS_LOCALIO)
 	nfl->ro_file = NULL;
 	nfl->rw_file = NULL;
+	nfl->nowait_file = NULL;
+	nfl->nowait_mem_align = 0;
+	nfl->nowait_offset_align = 0;
+	nfl->nowait_read_offset_align = 0;
+	nfl->nowait_seg_boundary = 0;
 	INIT_LIST_HEAD(&nfl->list);
 	nfl->nfs_uuid = NULL;
 #endif
@@ -164,9 +174,14 @@ struct nfs_inode {
 	 */
 
 	struct timespec64	btime;
+	struct timespec64	timebackup;
 
 	bool			uncacheable_file_data : 1;
 	bool			uncacheable_dirent_metadata : 1;
+	bool			archive : 1;
+	bool			hidden : 1;
+	bool			system : 1;
+	bool			offline : 1;
 
 	/*
 	 * read_cache_jiffies is when we started read-caching this inode.
@@ -208,6 +223,14 @@ struct nfs_inode {
 			/* Readers: in-flight sillydelete RPC calls */
 			/* Writers: rmdir */
 			struct rw_semaphore	rmdir_sem;
+			/*
+			 * Removals made with i_rwsem held shared: how many
+			 * have finished, and how many are waiting for the
+			 * reply to their REMOVE.  Both change under
+			 * ->i_lock; see fs/nfs/internal.h.
+			 */
+			unsigned long	shared_removal_seq;
+			unsigned int	shared_removals;
 		};
 		/* Regular file */
 		struct {
@@ -326,6 +349,7 @@ struct nfs4_copy_state {
 #define NFS_INO_INVALID_MODE	BIT(17)		/* cached mode is invalid */
 #define NFS_INO_INVALID_BTIME	BIT(18)		/* cached btime is invalid */
 #define NFS_INO_INVALID_UNCACHEABLE_FILE_DATA	BIT(19)		/* cached uncacheable_file_data is invalid */
+#define NFS_INO_INVALID_WINATTR	BIT(20)		/* cached windows attr is invalid */
 
 #define NFS_INO_INVALID_ATTR	(NFS_INO_INVALID_CHANGE \
 		| NFS_INO_INVALID_CTIME \
@@ -464,6 +488,8 @@ extern void nfs_inode_attach_open_context(struct nfs_open_context *ctx);
 extern void nfs_file_set_open_context(struct file *filp, struct nfs_open_context *ctx);
 extern void nfs_file_clear_open_context(struct file *flip);
 extern struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx);
+extern struct nfs_lock_context *nfs_get_lock_context_gfp(
+		struct nfs_open_context *ctx, gfp_t gfp);
 extern void nfs_put_lock_context(struct nfs_lock_context *l_ctx);
 extern void nfs_fattr_init(struct nfs_fattr *fattr);
 extern void nfs_fattr_set_barrier(struct nfs_fattr *fattr);
@@ -532,6 +558,7 @@ extern __be32 root_nfs_parse_addr(char *name); /*__init*/
 extern const struct file_operations nfs_file_operations;
 #if IS_ENABLED(CONFIG_NFS_V4)
 extern const struct file_operations nfs4_file_operations;
+extern const struct file_operations nfs4_dir_operations;
 #endif /* CONFIG_NFS_V4 */
 extern const struct address_space_operations nfs_file_aops;
 extern const struct address_space_operations nfs_dir_aops;
@@ -681,8 +708,28 @@ static inline bool nfs_ooo_test(struct nfs_inode *nfsi)
  * but deleted on the server resulting in ESTALE.
  * So use ->d_fsdata to record when the unlink is happening
  * and block dentry revalidation while it is set.
+ *
+ * ->d_fsdata of an NFS dentry holds one of:
+ *  - NULL;
+ *  - a mount's device name, a string kept on the mount's root dentry.
+ *    Whatever stores over it frees it, and ->d_release() frees it
+ *    otherwise;
+ *  - a pending silly-delete, a struct nfs_unlinkdata, exactly while
+ *    DCACHE_NFSFS_RENAMED is set, which is what tells it apart;
+ *  - NFS_FSDATA_BLOCKED, while a REMOVE of the name, or a RENAME onto it,
+ *    is in flight with the parent's i_rwsem held exclusive.  It outlives
+ *    that hold only when a rename is killed, until its RENAME completes;
+ *  - NFS_FSDATA_BLOCKED_SHARED, from the store in nfs_unlink_shared(),
+ *    with the parent's i_rwsem held shared, until nfs_unlink_shared_done(),
+ *    which the VFS calls after any delete event for the removal, whether
+ *    or not it succeeded, and before it drops that hold.  The dentry may
+ *    be negative, or positive and unhashed, by then.
+ * Both sentinels are stored under ->d_lock and cleared by
+ * unblock_revalidate(), and ->d_revalidate() waits while either is set.
+ * fs/nfs/internal.h says what else has to respect them.
  */
 #define NFS_FSDATA_BLOCKED ((void*)1)
+#define NFS_FSDATA_BLOCKED_SHARED ((void *)2)
 
 # undef ifdebug
 # ifdef NFS_DEBUG

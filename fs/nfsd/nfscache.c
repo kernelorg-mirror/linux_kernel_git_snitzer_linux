@@ -16,6 +16,7 @@
 #include <linux/highmem.h>
 #include <linux/log2.h>
 #include <linux/hash.h>
+#include <kunit/visibility.h>
 #include <net/checksum.h>
 
 #include "nfsd.h"
@@ -47,8 +48,8 @@ static unsigned long nfsd_reply_cache_scan(struct shrinker *shrink,
 					   struct shrink_control *sc);
 
 /*
- * Put a cap on the size of the DRC based on the amount of available
- * low memory in the machine.
+ * Unless drc_max_entries says otherwise, put a cap on the size of the
+ * DRC based on the amount of available low memory in the machine.
  *
  *  64MB:    8192
  * 128MB:   11585
@@ -67,12 +68,19 @@ static unsigned long nfsd_reply_cache_scan(struct shrinker *shrink,
  * XXX: these limits are per-container, so memory used will increase
  * linearly with number of containers.  Maybe that's OK.
  */
+static unsigned int nfsd_drc_max_entries;
+module_param_named(drc_max_entries, nfsd_drc_max_entries, uint, 0644);
+MODULE_PARM_DESC(drc_max_entries,
+		 "Most entries the duplicate reply cache of each net namespace holds (0: from memory size); read when the server starts");
+
 static unsigned int
 nfsd_cache_size_limit(void)
 {
-	unsigned int limit;
+	unsigned int limit = READ_ONCE(nfsd_drc_max_entries);
 	unsigned long low_pages = totalram_pages() - totalhigh_pages();
 
+	if (limit)
+		return clamp(limit, TARGET_BUCKET_SIZE, 256 * 1024);
 	limit = (16 * int_sqrt(low_pages)) << (PAGE_SHIFT-10);
 	return min_t(unsigned int, limit, 256*1024);
 }
@@ -87,16 +95,49 @@ nfsd_hashsize(unsigned int limit)
 	return roundup_pow_of_two(limit / TARGET_BUCKET_SIZE);
 }
 
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/* KUnit: fail the work item's GFP_NOWAIT DRC allocations (NFSD_CACHE_KUNIT_*). */
+unsigned int nfsd_cache_kunit_no_mem;
+EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_kunit_no_mem);
+
+struct nfsd_net *nfsd_cache_kunit_nn(struct net *net)
+{
+	return net_generic(net, nfsd_net_id);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_kunit_nn);
+#define nfsd_cache_inject_no_mem(gfp, what) \
+	(!gfpflags_allow_blocking(gfp) && \
+	 (READ_ONCE(nfsd_cache_kunit_no_mem) & (what)))
+#else
+#define nfsd_cache_inject_no_mem(gfp, what)	false
+#endif
+
+/* The largest reply nfsd_cache_update() caches, in bytes. */
+#define NFSD_CACHE_REPLBUFF_MAX	256
+
+/*
+ * An rtc attempt (RQ_RTC_TRY) runs on its connection's work item, which
+ * must not enter direct reclaim: its DRC allocations do not block.
+ */
+static gfp_t nfsd_cache_gfp(const struct svc_rqst *rqstp)
+{
+	return test_bit(RQ_RTC_TRY, &rqstp->rq_flags) ?
+	       GFP_NOWAIT | __GFP_NOWARN : GFP_KERNEL;
+}
+
 static struct nfsd_cacherep *
 nfsd_cacherep_alloc(struct svc_rqst *rqstp, __wsum csum,
 		    struct nfsd_net *nn)
 {
+	gfp_t gfp = nfsd_cache_gfp(rqstp);
 	struct nfsd_cacherep *rp;
 
-	rp = kmem_cache_alloc(drc_slab, GFP_KERNEL);
+	rp = nfsd_cache_inject_no_mem(gfp, NFSD_CACHE_KUNIT_NO_ENTRY) ? NULL :
+	     kmem_cache_alloc(drc_slab, gfp);
 	if (rp) {
 		rp->c_state = RC_UNUSED;
 		rp->c_type = RC_NOCACHE;
+		rp->c_prebuf = NULL;
 		RB_CLEAR_NODE(&rp->c_node);
 		INIT_LIST_HEAD(&rp->c_lru);
 
@@ -117,6 +158,7 @@ static void nfsd_cacherep_free(struct nfsd_cacherep *rp)
 {
 	if (rp->c_type == RC_REPLBUFF)
 		kfree(rp->c_replvec.iov_base);
+	kfree(rp->c_prebuf);
 	kmem_cache_free(drc_slab, rp);
 }
 
@@ -217,6 +259,7 @@ out_shrinker:
 	printk(KERN_ERR "nfsd: failed to allocate reply cache\n");
 	return -ENOMEM;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd_reply_cache_init);
 
 void nfsd_reply_cache_shutdown(struct nfsd_net *nn)
 {
@@ -239,6 +282,7 @@ void nfsd_reply_cache_shutdown(struct nfsd_net *nn)
 	nn->drc_hashsize = 0;
 
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd_reply_cache_shutdown);
 
 static void
 lru_put_end(struct nfsd_drc_bucket *b, struct nfsd_cacherep *rp)
@@ -271,6 +315,13 @@ nfsd_prune_bucket_locked(struct nfsd_net *nn, struct nfsd_drc_bucket *b,
 
 	/* The bucket LRU is ordered oldest-first. */
 	list_for_each_entry_safe(rp, tmp, &b->lru_head, c_lru) {
+		/*
+		 * Don't free entries attached to calls that are still
+		 * in-progress (a thread's, or an rtc WRITE's kept for its
+		 * rerun across the hand-off), but do keep scanning the list.
+		 */
+		if (rp->c_state == RC_INPROG)
+			continue;
 		if (atomic_read(&nn->num_drc_entries) <= nn->max_drc_entries &&
 		    time_before(expiry, rp->c_timestamp))
 			break;
@@ -342,6 +393,7 @@ nfsd_reply_cache_scan(struct shrinker *shrink, struct shrink_control *sc)
  * @buf: buffer containing a whole RPC Call message
  * @start: starting byte of the NFS Call header
  * @remaining: size of the NFS Call header, in bytes
+ * @scratch: buffer of at least RC_CSUMLEN bytes
  *
  * Compute a weak checksum of the leading bytes of an NFS procedure
  * call header to help verify that a retransmitted Call matches an
@@ -354,40 +406,18 @@ nfsd_reply_cache_scan(struct shrinker *shrink, struct shrink_control *sc)
  *
  * Returns a 32-bit checksum value, as defined in RFC 793.
  */
-static __wsum nfsd_cache_csum(struct xdr_buf *buf, unsigned int start,
-			      unsigned int remaining)
+VISIBLE_IF_KUNIT __wsum nfsd_cache_csum(struct xdr_buf *buf,
+					unsigned int start,
+					unsigned int remaining,
+					__be32 *scratch)
 {
-	unsigned int base, len;
-	struct xdr_buf subbuf;
-	__wsum csum = 0;
-	void *p;
-	int idx;
-
 	if (remaining > RC_CSUMLEN)
 		remaining = RC_CSUMLEN;
-	if (xdr_buf_subsegment(buf, &subbuf, start, remaining))
-		return csum;
-
-	/* rq_arg.head first */
-	if (subbuf.head[0].iov_len) {
-		len = min_t(unsigned int, subbuf.head[0].iov_len, remaining);
-		csum = csum_partial(subbuf.head[0].iov_base, len, csum);
-		remaining -= len;
-	}
-
-	/* Continue into page array */
-	idx = subbuf.page_base / PAGE_SIZE;
-	base = subbuf.page_base & ~PAGE_MASK;
-	while (remaining) {
-		p = page_address(subbuf.pages[idx]) + base;
-		len = min_t(unsigned int, PAGE_SIZE - base, remaining);
-		csum = csum_partial(p, len, csum);
-		remaining -= len;
-		base = 0;
-		++idx;
-	}
-	return csum;
+	if (read_bytes_from_xdr_buf(buf, start, scratch, remaining))
+		return 0;
+	return csum_partial(scratch, remaining, 0);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_csum);
 
 static int
 nfsd_cache_key_cmp(const struct nfsd_cacherep *key,
@@ -472,6 +502,7 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 	struct nfsd_net		*nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
 	struct nfsd_cacherep	*rp, *found;
+	__be32			csum_scratch[RC_CSUMLEN / sizeof(__be32)];
 	__wsum			csum;
 	struct nfsd_drc_bucket	*b;
 	int type = ntli->ntli_cachetype;
@@ -483,15 +514,43 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 		goto out;
 	}
 
-	csum = nfsd_cache_csum(&rqstp->rq_arg, start, len);
+	csum = nfsd_cache_csum(&rqstp->rq_arg, start, len, csum_scratch);
 
 	/*
 	 * Since the common case is a cache miss followed by an insert,
 	 * preallocate an entry.
 	 */
 	rp = nfsd_cacherep_alloc(rqstp, csum, nn);
-	if (!rp)
+	if (!rp) {
+		/*
+		 * An rtc attempt reruns on a thread, whose GFP_KERNEL
+		 * allocation may wait, rather than run uncached.
+		 */
+		if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+			svc_rtc_miss(rqstp, SVC_RTC_FB_NO_MEM);
+			rtn = RC_DROPIT;
+		}
 		goto out;
+	}
+	/*
+	 * An rtc attempt allocates its reply buffer now, while a miss is
+	 * still free: nfsd_cache_update() runs after the call has executed,
+	 * when a failed allocation could only leave the reply uncached.
+	 * A cached reply is at most NFSD_CACHE_REPLBUFF_MAX bytes.
+	 */
+	if (type == RC_REPLBUFF && test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+		gfp_t gfp = nfsd_cache_gfp(rqstp);
+
+		rp->c_prebuf = nfsd_cache_inject_no_mem(gfp,
+					NFSD_CACHE_KUNIT_NO_REPLY) ? NULL :
+			       kmalloc(NFSD_CACHE_REPLBUFF_MAX, gfp);
+		if (!rp->c_prebuf) {
+			nfsd_cacherep_free(rp);
+			svc_rtc_miss(rqstp, SVC_RTC_FB_NO_MEM);
+			rtn = RC_DROPIT;
+			goto out;
+		}
+	}
 
 	b = nfsd_cache_bucket_find(rqstp->rq_xid, nn);
 	spin_lock(&b->cache_lock);
@@ -551,6 +610,7 @@ out_unlock:
 out:
 	return rtn;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_lookup);
 
 /**
  * nfsd_cache_update - Update an entry in the duplicate reply cache.
@@ -591,7 +651,8 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 	len >>= 2;
 
 	/* Don't cache excessive amounts of data and XDR failures */
-	if (!statp || len > (256 >> 2)) {
+	BUILD_BUG_ON(NFSD_CACHE_REPLBUFF_MAX % sizeof(__be32));
+	if (!statp || len > (NFSD_CACHE_REPLBUFF_MAX >> 2)) {
 		nfsd_reply_cache_free(b, rp, nn);
 		return;
 	}
@@ -605,7 +666,18 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 	case RC_REPLBUFF:
 		cachv = &rp->c_replvec;
 		bufsize = len << 2;
-		cachv->iov_base = kmalloc(bufsize, GFP_KERNEL);
+		/*
+		 * An entry from an rtc attempt carries the buffer it allocated
+		 * at lookup (bufsize <= NFSD_CACHE_REPLBUFF_MAX here), also
+		 * for its thread rerun; any other allocates as on a thread.
+		 */
+		if (rp->c_prebuf) {
+			cachv->iov_base = rp->c_prebuf;
+			rp->c_prebuf = NULL;
+		} else {
+			cachv->iov_base = kmalloc(bufsize,
+						  nfsd_cache_gfp(rqstp));
+		}
 		if (!cachv->iov_base) {
 			nfsd_reply_cache_free(b, rp, nn);
 			return;
@@ -626,6 +698,7 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 	spin_unlock(&b->cache_lock);
 	return;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_update);
 
 static int
 nfsd_cache_append(struct svc_rqst *rqstp, struct kvec *data)

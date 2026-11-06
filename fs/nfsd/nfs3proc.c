@@ -10,12 +10,17 @@
 #include <linux/magic.h>
 #include <linux/namei.h>
 #include <linux/nfs3.h>
+#include <kunit/visibility.h>
+#include <linux/cred.h>
+#include <linux/sunrpc/svc_xprt.h>
 
 #include "cache.h"
 #include "xdr3.h"
 #include "vfs.h"
 #include "nfserr.h"
 #include "filecache.h"
+#include "nfsd.h"
+#include "netns.h"
 #include "trace.h"
 
 #define NFSDDBG_FACILITY		NFSDDBG_PROC
@@ -284,8 +289,17 @@ nfsd3_proc_read(struct svc_rqst *rqstp)
 			 resp->count + 4);
 
 	fh_copy(&resp->fh, &argp->fh);
-	resp->status = nfsd_read(rqstp, &resp->fh, argp->offset,
-				 &resp->count, &resp->eof);
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+		resp->status = nfsd_rtc_read(rqstp, &resp->fh, argp->offset,
+					     &resp->count, &resp->eof);
+		/* Finished by nfsd3_rtc_complete(), or rerun on a thread */
+		if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+		    test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+			return rpc_success;
+	} else {
+		resp->status = nfsd_read(rqstp, &resp->fh, argp->offset,
+					 &resp->count, &resp->eof);
+	}
 	resp->status = nfsd3_map_status(resp->status);
 	return rpc_success;
 }
@@ -313,10 +327,21 @@ nfsd3_proc_write(struct svc_rqst *rqstp)
 
 	fh_copy(&resp->fh, &argp->fh);
 	resp->committed = argp->stable;
-	resp->status = nfsd_write(rqstp, &resp->fh, argp->offset,
-				  &argp->payload, &cnt,
-				  nfsd3_iocb_flags(resp->committed),
-				  resp->verf);
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+		resp->status = nfsd_rtc_write(rqstp, &resp->fh, argp->offset,
+					      &argp->payload, &cnt,
+					      nfsd3_iocb_flags(resp->committed),
+					      resp->verf);
+		/* Finished by nfsd3_rtc_complete(), or rerun on a thread */
+		if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+		    test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+			return rpc_success;
+	} else {
+		resp->status = nfsd_write(rqstp, &resp->fh, argp->offset,
+					  &argp->payload, &cnt,
+					  nfsd3_iocb_flags(resp->committed),
+					  resp->verf);
+	}
 	resp->count = cnt;
 	resp->status = nfsd3_map_status(resp->status);
 	return rpc_success;
@@ -419,7 +444,10 @@ nfsd3_create_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			if (!d_is_reg(child))
 				break;
 			iap->ia_valid &= ATTR_SIZE;
-			goto set_attr;
+			/* resfhp pins the file; truncate and commit unlocked */
+			end_creating(child);
+			status = nfsd_create_setattr(rqstp, fhp, resfhp, &attrs);
+			goto commit;
 		case NFS3_CREATE_GUARDED:
 			status = nfserr_exist;
 			break;
@@ -459,8 +487,12 @@ nfsd3_create_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		iap->ia_atime.tv_nsec = 0;
 	}
 
-set_attr:
 	status = nfsd_create_setattr(rqstp, fhp, resfhp, &attrs);
+	end_creating(child);
+commit:
+	if (status == nfs_ok)
+		status = nfsd_create_commit(fhp, resfhp);
+	goto out_write;
 
 out:
 	end_creating(child);
@@ -920,6 +952,18 @@ out:
 #define pAT (1+AT)	/* post attributes - conditional */
 #define WC (7+pAT)	/* WCC attributes */
 
+/*
+ * Payload pages a decoded READ returns, for region confinement: one more
+ * than the count, for the direct-I/O alignment pad.
+ */
+static unsigned int nfsd3_read_pages(struct svc_rqst *rqstp)
+{
+	struct nfsd3_readargs *argp = rqstp->rq_argp;
+	u32 count = min_t(u32, argp->count, svc_max_payload(rqstp));
+
+	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
+}
+
 static const struct svc_procedure nfsd_procedures3[22] = {
 	[NFS3PROC_NULL] = {
 		.pc_func = nfsd3_proc_null,
@@ -993,6 +1037,7 @@ static const struct svc_procedure nfsd_procedures3[22] = {
 		.pc_name = "READLINK",
 	},
 	[NFS3PROC_READ] = {
+		.pc_read_pages = nfsd3_read_pages,
 		.pc_func = nfsd3_proc_read,
 		.pc_decode = nfs3svc_decode_readargs,
 		.pc_encode = nfs3svc_encode_readres,
@@ -1014,6 +1059,7 @@ static const struct svc_procedure nfsd_procedures3[22] = {
 		.pc_ressize = sizeof(struct nfsd3_writeres),
 		.pc_cachetype = RC_REPLBUFF,
 		.pc_xdrressize = ST+WC+4,
+		.pc_xdr_bvec = true,
 		.pc_name = "WRITE",
 	},
 	[NFS3PROC_CREATE] = {
@@ -1181,10 +1227,141 @@ static const struct svc_procedure nfsd_procedures3[22] = {
 	},
 };
 
+#if IS_ENABLED(CONFIG_KUNIT)
+const struct svc_procedure *
+nfsd3_procedure(unsigned int procedure)
+{
+	if (procedure >= ARRAY_SIZE(nfsd_procedures3))
+		return NULL;
+	return &nfsd_procedures3[procedure];
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd3_procedure);
+#endif
+
 const struct svc_version nfsd_version3 = {
 	.vs_vers	= 3,
 	.vs_nproc	= ARRAY_SIZE(nfsd_procedures3),
 	.vs_proc	= nfsd_procedures3,
 	.vs_dispatch	= nfsd_dispatch,
 	.vs_xdrsize	= NFS3_SVC_XDRSIZE,
+};
+
+/*
+ * Run-to-completion NFSv3 READ and WRITE (svc_rtc_register()).  Registered
+ * at every nfsd_create_serv().  A receive is diverted while either
+ * direction is switched on (debugfs rtc_read, rtc_write) and its mode is
+ * direct, so a config with neither pays no work-item hop and a switch
+ * takes effect at the next receive.  The peek admits only a switched-on
+ * direction's call; the other goes to a thread unreceived.  Each op also
+ * reads its own switch and mode (nfsd_rtc_read(), nfsd_rtc_write()): one
+ * that is off or not direct misses back to a thread and never runs on the
+ * work item.  The switches leave the IO mode alone.
+ */
+static bool nfsd3_rtc_want(struct svc_xprt *xprt)
+{
+	return (READ_ONCE(nfsd_rtc_read_on) &&
+		READ_ONCE(nfsd_io_cache_read) == NFSD_IO_DIRECT) ||
+	       (READ_ONCE(nfsd_rtc_write_on) &&
+		READ_ONCE(nfsd_io_cache_write) == NFSD_IO_DIRECT);
+}
+
+static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
+				u32 proc)
+{
+	if (prog != NFS_PROGRAM || vers != 3)
+		return false;
+	if (proc == NFS3PROC_READ)
+		return READ_ONCE(nfsd_rtc_read_on);
+	if (proc == NFS3PROC_WRITE)
+		return READ_ONCE(nfsd_rtc_write_on);
+	return false;
+}
+
+/* A pool rqst gets the per-thread state nfsd() keeps on its stack. */
+static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
+{
+	struct nfsd_rtc_ctx *c = kzalloc(sizeof(*c), GFP_KERNEL);
+
+	rqstp->rq_private = kzalloc(sizeof(struct nfsd_thread_local_info),
+				    GFP_KERNEL);
+	if (!c || !rqstp->rq_private) {
+		kfree(rqstp->rq_private);
+		rqstp->rq_private = NULL;
+		kfree(c);
+		return -ENOMEM;
+	}
+	c->rqstp = rqstp;
+	rqstp->rq_rtc_priv = c;
+	return 0;
+}
+
+static void nfsd3_rtc_rqst_free(struct svc_rqst *rqstp)
+{
+	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
+
+	kfree(rqstp->rq_rtc_priv);
+	rqstp->rq_rtc_priv = NULL;
+	if (!ntli)
+		return;
+	put_cred(ntli->ntli_user_cred);
+	put_cred(ntli->ntli_fh_base);
+	put_cred(ntli->ntli_fh_cred);
+	kfree(ntli);
+	rqstp->rq_private = NULL;
+}
+
+static void nfsd3_rtc_rqst_done(struct svc_rqst *rqstp)
+{
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+
+	/*
+	 * A WRITE attempt's DRC entry is kept only for its rerun (MISS set).
+	 * A rerun that stopped before nfsd_dispatch(), or a hand-off no
+	 * thread ran, drops it as nfsd_dispatch() drops an unanswered call.
+	 */
+	if (c && c->drc_rp && !test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+		nfsd_cache_update(rqstp, c->drc_rp, RC_NOCACHE, NULL);
+		c->drc_rp = NULL;
+	}
+	/* A shared kworker must not keep the client's credentials. */
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	/* Disposal of unhashed files (fput, may sleep) stays on threads. */
+}
+
+/* The READ's or WRITE's I/O completed: encode its reply on the work item. */
+static int nfsd3_rtc_complete(struct svc_rqst *rqstp)
+{
+	struct nfsd3_readres *resp = rqstp->rq_resp;
+	__be32 status;
+
+	if (rqstp->rq_proc == NFS3PROC_WRITE) {
+		struct nfsd3_writeres *wresp = rqstp->rq_resp;
+		unsigned long cnt = 0;
+
+		if (nfsd_rtc_write_finish(rqstp, &wresp->fh, &cnt,
+					  &status) == -EAGAIN) {
+			nfsd_rtc_dispatch_finish(rqstp, true);
+			return -EAGAIN;
+		}
+		wresp->count = cnt;
+		wresp->status = nfsd3_map_status(status);
+		return nfsd_rtc_dispatch_finish(rqstp, false);
+	}
+	if (nfsd_rtc_read_finish(rqstp, &resp->fh, &resp->count, &resp->eof,
+				 &status) == -EAGAIN) {
+		nfsd_rtc_dispatch_finish(rqstp, true);
+		return -EAGAIN;
+	}
+	resp->status = nfsd3_map_status(status);
+	return nfsd_rtc_dispatch_finish(rqstp, false);
+}
+
+const struct svc_rtc_ops nfsd3_rtc_ops = {
+	.flavor		= RPC_AUTH_UNIX,
+	.complete	= nfsd3_rtc_complete,
+	.want		= nfsd3_rtc_want,
+	.want_call	= nfsd3_rtc_want_call,
+	.rqst_init	= nfsd3_rtc_rqst_init,
+	.rqst_free	= nfsd3_rtc_rqst_free,
+	.rqst_done	= nfsd3_rtc_rqst_done,
 };

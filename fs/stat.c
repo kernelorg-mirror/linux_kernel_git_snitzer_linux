@@ -87,7 +87,7 @@ void generic_fillattr(struct mnt_idmap *idmap, u32 request_mask,
 
 	stat->dev = inode->i_sb->s_dev;
 	stat->ino = inode->i_ino;
-	stat->mode = inode->i_mode;
+	stat->mode = READ_ONCE(inode->i_mode);
 	stat->nlink = inode->i_nlink;
 	stat->uid = vfsuid_into_kuid(vfsuid);
 	stat->gid = vfsgid_into_kgid(vfsgid);
@@ -732,6 +732,7 @@ cp_statx(const struct kstat *stat, struct statx __user *buffer)
 	tmp.stx_dio_mem_align = stat->dio_mem_align;
 	tmp.stx_dio_offset_align = stat->dio_offset_align;
 	tmp.stx_dio_read_offset_align = stat->dio_read_offset_align;
+	tmp.stx_dio_seg_boundary = stat->dio_seg_boundary;
 	tmp.stx_subvol = stat->subvol;
 	tmp.stx_atomic_write_unit_min = stat->atomic_write_unit_min;
 	tmp.stx_atomic_write_unit_max = stat->atomic_write_unit_max;

@@ -39,6 +39,7 @@
 #include <linux/kthread.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
+#include <kunit/visibility.h>
 
 #include <linux/sunrpc/addr.h>
 #include <linux/nfsd_ssc.h>
@@ -496,6 +497,9 @@ nfsd4_create_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (!want_write_err) {
 		status = nfsd_create_setattr(rqstp, fhp,
 					     resfhp, &attrs);
+		/* the parent was unlocked by do_lookup_open() */
+		if (status == nfs_ok)
+			status = nfsd_create_commit(fhp, resfhp);
 		fh_drop_write(fhp);
 	} else if (nfsd_attrs_valid(&attrs)) {
 		/* Needed write access */
@@ -1138,9 +1142,10 @@ nfsd4_read(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	 * To ensure proper ordering, we therefore turn off zero copy if
 	 * the client wants us to do more in this compound:
 	 */
-	if (!nfsd4_last_compound_op(rqstp)) {
+	if (!nfsd4_last_compound_op(rqstp) || svc_rqst_rx_region_held(rqstp)) {
 		struct nfsd4_compoundargs *argp = rqstp->rq_argp;
 
+		/* Region pages are read into, not spliced from the cache. */
 		argp->splice_ok = false;
 	}
 
@@ -1450,6 +1455,36 @@ static void nfsd4_file_mark_deleg_written(struct nfs4_file *fi)
 	spin_unlock(&fi->fi_lock);
 }
 
+/*
+ * May an operation after the current one still read the request's receive
+ * buffer?  The whole COMPOUND is decoded before any operation runs, and
+ * svcxdr_savemem() leaves file handles, names and opaques pointing into
+ * rq_arg, which for a TCP receive loan is the loaned pages.  Only
+ * operations whose decoded arguments are plain values are known not to;
+ * any other later operation keeps the payload.
+ */
+VISIBLE_IF_KUNIT bool nfsd4_payload_shared(struct svc_rqst *rqstp)
+{
+	struct nfsd4_compoundargs *args = rqstp->rq_argp;
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	u32 i;
+
+	/* the reply's tag is copied from rq_arg once every operation has run */
+	if (args->taglen)
+		return true;
+	for (i = resp->opcnt; i < args->opcnt; i++) {
+		switch (args->ops[i].opnum) {
+		case OP_GETATTR:	/* a copied bitmap */
+		case OP_COMMIT:		/* an offset and a count */
+			continue;
+		default:
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_payload_shared);
+
 static __be32
 nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	    union nfsd4_op_u *u)
@@ -1479,10 +1514,13 @@ nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	}
 
 	write->wr_how_written = write->wr_stable_how;
+	if (nfsd4_payload_shared(rqstp))
+		set_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags);
 	status = nfsd_vfs_write(rqstp, &cstate->current_fh, nf,
 				write->wr_offset, &write->wr_payload,
 				&cnt, nfsd4_iocb_flags(write->wr_how_written),
 				(__be32 *)write->wr_verifier.data);
+	clear_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags);
 	nfsd_file_put(nf);
 
 	write->wr_bytes_written = cnt;
@@ -4347,6 +4385,36 @@ static const char *nfsd4_op_name(unsigned opnum)
 	return "unknown_operation";
 }
 
+/*
+ * Payload pages a decoded COMPOUND's READ returns, for region confinement:
+ * the READ or READ_PLUS count plus one page for the direct-I/O alignment
+ * pad.  Only a READ that is the COMPOUND's last op may be read direct (see
+ * nfsd_direct_read_ok()), and only the first READ could use the pages, so
+ * a COMPOUND is confined only when its last op is its one READ or
+ * READ_PLUS: SEQUENCE, PUTFH, READ is; PUTFH, READ, GETATTR is not.
+ * nfsd4_last_compound_op() is valid only while ops run, hence the index
+ * test.  (Linux NFSv4.2 clients read with READ_PLUS.)
+ */
+static unsigned int nfsd4_read_pages(struct svc_rqst *rqstp)
+{
+	struct nfsd4_compoundargs *argp = rqstp->rq_argp;
+	struct nfsd4_op *last;
+	unsigned int i;
+	u32 count;
+
+	if (!argp->opcnt)
+		return 0;
+	last = &argp->ops[argp->opcnt - 1];
+	if (last->opnum != OP_READ && last->opnum != OP_READ_PLUS)
+		return 0;
+	for (i = 0; i < argp->opcnt - 1; i++)
+		if (argp->ops[i].opnum == OP_READ ||
+		    argp->ops[i].opnum == OP_READ_PLUS)
+			return 0;
+	count = min_t(u32, last->u.read.rd_length, svc_max_payload(rqstp));
+	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
+}
+
 static const struct svc_procedure nfsd_procedures4[2] = {
 	[NFSPROC4_NULL] = {
 		.pc_func = nfsd4_proc_null,
@@ -4360,6 +4428,7 @@ static const struct svc_procedure nfsd_procedures4[2] = {
 		.pc_name = "NULL",
 	},
 	[NFSPROC4_COMPOUND] = {
+		.pc_read_pages = nfsd4_read_pages,
 		.pc_func = nfsd4_proc_compound,
 		.pc_decode = nfs4svc_decode_compoundargs,
 		.pc_encode = nfs4svc_encode_compoundres,
@@ -4368,10 +4437,22 @@ static const struct svc_procedure nfsd_procedures4[2] = {
 		.pc_ressize = sizeof(struct nfsd4_compoundres),
 		.pc_release = nfsd4_release_compoundargs,
 		.pc_cachetype = RC_NOCACHE,
+		.pc_xdr_bvec = true,
 		.pc_xdrressize = 3+NFSSVC_MAXBLKSIZE/4,
 		.pc_name = "COMPOUND",
 	},
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+const struct svc_procedure *
+nfsd4_procedure(unsigned int procedure)
+{
+	if (procedure >= ARRAY_SIZE(nfsd_procedures4))
+		return NULL;
+	return &nfsd_procedures4[procedure];
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_procedure);
+#endif
 
 const struct svc_version nfsd_version4 = {
 	.vs_vers		= 4,

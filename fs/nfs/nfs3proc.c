@@ -908,8 +908,10 @@ static int nfs3_read_done(struct rpc_task *task, struct nfs_pgio_header *hdr)
 		return -EAGAIN;
 
 	if (task->tk_status >= 0) {
-		if (!server->read_hdrsize)
-			cmpxchg(&server->read_hdrsize, 0, hdr->res.replen);
+		unsigned int replen = hdr->res.replen;
+
+		if (replen && !READ_ONCE(server->read_hdrsize))
+			cmpxchg(&server->read_hdrsize, 0, replen);
 		nfs3_localio_probe(server);
 	}
 
@@ -922,7 +924,7 @@ static void nfs3_proc_read_setup(struct nfs_pgio_header *hdr,
 				 struct rpc_message *msg)
 {
 	msg->rpc_proc = &nfs3_procedures[NFS3PROC_READ];
-	hdr->args.replen = NFS_SERVER(hdr->inode)->read_hdrsize;
+	hdr->args.replen = READ_ONCE(NFS_SERVER(hdr->inode)->read_hdrsize);
 }
 
 static int nfs3_proc_pgio_rpc_prepare(struct rpc_task *task,
@@ -1087,6 +1089,7 @@ const struct nfs_rpc_ops nfs_v3_clientops = {
 	.dir_inode_ops	= &nfs3_dir_inode_operations,
 	.file_inode_ops	= &nfs3_file_inode_operations,
 	.file_ops	= &nfs_file_operations,
+	.dir_ops	= &nfs_dir_operations,
 	.nlmclnt_ops	= &nlmclnt_fl_close_lock_ops,
 	.getroot	= nfs3_proc_get_root,
 	.submount	= nfs_submount,

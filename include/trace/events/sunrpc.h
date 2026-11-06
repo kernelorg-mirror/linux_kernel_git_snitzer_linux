@@ -8,6 +8,7 @@
 #include <linux/sunrpc/sched.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/svc.h>
+#include <linux/sunrpc/svcsock.h>
 #include <linux/sunrpc/xprtsock.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <net/tcp_states.h>
@@ -339,6 +340,7 @@ TRACE_EVENT(rpc_request,
 		{ RPC_TASK_ASYNC, "ASYNC" },				\
 		{ RPC_TASK_SWAPPER, "SWAPPER" },			\
 		{ RPC_TASK_MOVEABLE, "MOVEABLE" },			\
+		{ RPC_TASK_INLINE_OK, "INLINE_OK" },			\
 		{ RPC_TASK_NULLCREDS, "NULLCREDS" },			\
 		{ RPC_CALL_MAJORSEEN, "MAJORSEEN" },			\
 		{ RPC_TASK_NETUNREACH_FATAL, "NETUNREACH_FATAL"},	\
@@ -2315,6 +2317,259 @@ DEFINE_SVCSOCK_EVENT(tcp_recv_eagain);
 DEFINE_SVCSOCK_EVENT(tcp_recv_err);
 DEFINE_SVCSOCK_EVENT(data_ready);
 DEFINE_SVCSOCK_EVENT(write_space);
+
+TRACE_DEFINE_ENUM(SVC_TCP_RX_EMPTY);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_PREFIX);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_MIXED);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_COPY);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_PUBLISHED);
+
+#define show_svc_tcp_rx_mode(mode) \
+	__print_symbolic(mode, \
+		{ SVC_TCP_RX_EMPTY, "empty" }, \
+		{ SVC_TCP_RX_PREFIX, "prefix" }, \
+		{ SVC_TCP_RX_MIXED, "mixed" }, \
+		{ SVC_TCP_RX_COPY, "copy" }, \
+		{ SVC_TCP_RX_PUBLISHED, "published" })
+
+TRACE_DEFINE_ENUM(SVC_TCP_RX_CLASSIFY);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_MATERIALIZE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_PUBLISH);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_ERROR);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_RELEASE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_ABORT);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_PAYLOAD_RELEASE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_BOUNCE);
+
+#define show_svc_tcp_rx_action(action) \
+	__print_symbolic(action, \
+		{ SVC_TCP_RX_CLASSIFY, "classify" }, \
+		{ SVC_TCP_RX_MATERIALIZE, "materialize" }, \
+		{ SVC_TCP_RX_PUBLISH, "publish" }, \
+		{ SVC_TCP_RX_ERROR, "error" }, \
+		{ SVC_TCP_RX_RELEASE, "release" }, \
+		{ SVC_TCP_RX_ABORT, "abort" }, \
+		{ SVC_TCP_RX_PAYLOAD_RELEASE, "payload-release" }, \
+		{ SVC_TCP_RX_BOUNCE, "bounce" })
+
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_NONE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_SHORT_PREFIX);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_TLS);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_DIRECTION);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_RPC_VERSION);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_PROGRAM);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_VERSION);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_PROCEDURE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_AUTH);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_LOCKED_HEAD);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_MANAGED_FRAGS);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_CAPACITY);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_UNREADABLE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_NET_IOV);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_NULL_PAGE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_COPY_FAULT);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_INVARIANT);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_SMALL);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_NO_BUDGET);
+
+#define show_svc_tcp_rx_reason(reason) \
+	__print_symbolic(reason, \
+		{ SVC_TCP_RX_REASON_NONE, "none" }, \
+		{ SVC_TCP_RX_REASON_SHORT_PREFIX, "short-prefix" }, \
+		{ SVC_TCP_RX_REASON_TLS, "tls" }, \
+		{ SVC_TCP_RX_REASON_DIRECTION, "direction" }, \
+		{ SVC_TCP_RX_REASON_RPC_VERSION, "rpc-version" }, \
+		{ SVC_TCP_RX_REASON_PROGRAM, "program" }, \
+		{ SVC_TCP_RX_REASON_VERSION, "version" }, \
+		{ SVC_TCP_RX_REASON_PROCEDURE, "procedure" }, \
+		{ SVC_TCP_RX_REASON_AUTH, "auth" }, \
+		{ SVC_TCP_RX_REASON_LOCKED_HEAD, "locked-head" }, \
+		{ SVC_TCP_RX_REASON_MANAGED_FRAGS, "managed-frags" }, \
+		{ SVC_TCP_RX_REASON_CAPACITY, "capacity" }, \
+		{ SVC_TCP_RX_REASON_UNREADABLE, "unreadable" }, \
+		{ SVC_TCP_RX_REASON_NET_IOV, "net-iov" }, \
+		{ SVC_TCP_RX_REASON_NULL_PAGE, "null-page" }, \
+		{ SVC_TCP_RX_REASON_COPY_FAULT, "copy-fault" }, \
+		{ SVC_TCP_RX_REASON_INVARIANT, "invariant" }, \
+		{ SVC_TCP_RX_REASON_SMALL, "small" },				\
+		{ SVC_TCP_RX_REASON_NO_BUDGET, "no_budget" })
+
+DECLARE_EVENT_CLASS(svcsock_tcp_rx_lifetime_class,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		const struct svc_rqst *rqstp,
+		const struct svc_tcp_rx_state *state,
+		enum svc_tcp_rx_action action
+	),
+
+	TP_ARGS(xprt, rqstp, state, action),
+
+	TP_STRUCT__entry(
+		__field(const void *, xprt)
+		__field(const void *, rqstp)
+		__field(u64, sequence)
+		__field(u32, xid)
+		__field(u32, body_bytes)
+		__field(u32, fixed_bytes)
+		__field(u32, borrowed_bytes)
+		__field(u32, copied_bytes)
+		__field(u32, materialized_bytes)
+		__field(u32, page_pool_bytes)
+		__field(u32, bvec_count)
+		__field(u32, refs_acquired)
+		__field(u32, refs_released)
+		__field(u32, credit)
+		__field(u8, action)
+		__field(u8, mode)
+		__field(u8, reason)
+		__string(addr, xprt->xpt_remotebuf)
+	),
+
+	TP_fast_assign(
+		__entry->xprt = xprt;
+		__entry->rqstp = rqstp;
+		__entry->sequence = state->record_seq;
+		__entry->xid = state->xid;
+		__entry->body_bytes = state->lt.body_bytes;
+		__entry->fixed_bytes = state->fixed_bytes;
+		__entry->borrowed_bytes = state->lt.borrowed_bytes;
+		__entry->copied_bytes = state->lt.copied_bytes;
+		__entry->materialized_bytes = state->materialized_bytes;
+		__entry->page_pool_bytes = state->lt.page_pool_bytes;
+		__entry->bvec_count = state->lt.count;
+		__entry->refs_acquired = state->lt.refs_acquired;
+		__entry->refs_released = state->lt.refs_released;
+		__entry->credit = state->cr.credit;
+		__entry->action = action;
+		__entry->mode = state->mode;
+		__entry->reason = state->reason;
+		__assign_str(addr);
+	),
+
+	TP_printk("addr=%s xprt=%p rqstp=%p sequence=%llu xid=0x%08x action=%s mode=%s reason=%s body=%u fixed=%u borrowed=%u copied=%u materialized=%u page_pool=%u bvecs=%u refs=%u/%u credit=%u",
+		__get_str(addr), __entry->xprt, __entry->rqstp,
+		__entry->sequence, __entry->xid,
+		show_svc_tcp_rx_action(__entry->action),
+		show_svc_tcp_rx_mode(__entry->mode),
+		show_svc_tcp_rx_reason(__entry->reason),
+		__entry->body_bytes, __entry->fixed_bytes,
+		__entry->borrowed_bytes, __entry->copied_bytes,
+		__entry->materialized_bytes, __entry->page_pool_bytes,
+		__entry->bvec_count, __entry->refs_acquired,
+		__entry->refs_released, __entry->credit)
+);
+
+DEFINE_EVENT(svcsock_tcp_rx_lifetime_class, svcsock_tcp_rx_lifetime,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		const struct svc_rqst *rqstp,
+		const struct svc_tcp_rx_state *state,
+		enum svc_tcp_rx_action action
+	),
+	TP_ARGS(xprt, rqstp, state, action)
+);
+
+/*
+ * A transport's receive buffer was held: to how many bytes, counted at
+ * @factor bytes of buffer for each 100 of payload, and the most its window
+ * is opened to.
+ */
+TRACE_EVENT(svcsock_tcp_rx_hold,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		unsigned int factor,
+		int rcvbuf,
+		int clamp
+	),
+
+	TP_ARGS(xprt, factor, rcvbuf, clamp),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, factor)
+		__field(int, rcvbuf)
+		__field(int, clamp)
+		__string(addr, xprt->xpt_remotebuf)
+	),
+
+	TP_fast_assign(
+		__entry->factor = factor;
+		__entry->rcvbuf = rcvbuf;
+		__entry->clamp = clamp;
+		__assign_str(addr);
+	),
+
+	TP_printk("addr=%s factor=%u rcvbuf=%d window_clamp=%d",
+		__get_str(addr), __entry->factor, __entry->rcvbuf,
+		__entry->clamp
+	)
+);
+
+TRACE_EVENT(svcsock_tcp_rx_bounce_refused,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		const struct svc_tcp_rx_state *state,
+		const char *why
+	),
+
+	TP_ARGS(xprt, state, why),
+
+	TP_STRUCT__entry(
+		__field(u32, xid)
+		__field(u32, credit)
+		__string(addr, xprt->xpt_remotebuf)
+		__string(why, why)
+	),
+
+	TP_fast_assign(
+		__entry->xid = state->xid;
+		__entry->credit = state->cr.credit;
+		__assign_str(addr);
+		__assign_str(why);
+	),
+
+	TP_printk("addr=%s xid=0x%08x credit=%u why=%s",
+		__get_str(addr), __entry->xid, __entry->credit,
+		__get_str(why)
+	)
+);
+
+/*
+ * NFSD READ confinement: admit, park, conn-park, grant, complete,
+ * share-stall, unconfined
+ * why: the reason an unconfined READ could not be confined, else "-"
+ */
+TRACE_EVENT(svcsock_tcp_rx_region_read,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		__be32 xid,
+		unsigned int pages,
+		const char *action,
+		const char *why
+	),
+
+	TP_ARGS(xprt, xid, pages, action, why),
+
+	TP_STRUCT__entry(
+		__field(u32, xid)
+		__field(unsigned int, pages)
+		__string(addr, xprt->xpt_remotebuf)
+		__string(action, action)
+		__string(why, why)
+	),
+
+	TP_fast_assign(
+		__entry->xid = be32_to_cpu(xid);
+		__entry->pages = pages;
+		__assign_str(addr);
+		__assign_str(action);
+		__assign_str(why);
+	),
+
+	TP_printk("addr=%s xid=0x%08x pages=%u action=%s why=%s",
+		__get_str(addr), __entry->xid, __entry->pages,
+		__get_str(action), __get_str(why)
+	)
+);
 
 TRACE_EVENT(svcsock_tcp_recv_short,
 	TP_PROTO(

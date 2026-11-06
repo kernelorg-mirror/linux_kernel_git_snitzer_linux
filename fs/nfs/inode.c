@@ -16,6 +16,7 @@
 
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/time.h>
 #include <linux/kernel.h>
@@ -191,6 +192,7 @@ void nfs_set_cache_invalid(struct inode *inode, unsigned long flags)
 			flags &= ~(NFS_INO_INVALID_MODE |
 				   NFS_INO_INVALID_OTHER |
 				   NFS_INO_INVALID_BTIME |
+				   NFS_INO_INVALID_WINATTR |
 				   NFS_INO_INVALID_XATTR);
 		flags &= ~(NFS_INO_INVALID_CHANGE | NFS_INO_INVALID_SIZE);
 	}
@@ -472,6 +474,8 @@ static void nfs_inode_init_dir(struct nfs_inode *nfsi)
 	nfsi->cache_change_attribute = 0;
 	memset(nfsi->cookieverf, 0, sizeof(nfsi->cookieverf));
 	init_rwsem(&nfsi->rmdir_sem);
+	nfsi->shared_removal_seq = 0;
+	nfsi->shared_removals = 0;
 }
 
 /*
@@ -528,7 +532,7 @@ nfs_fhget(struct super_block *sb, struct nfs_fh *fh, struct nfs_fattr *fattr)
 			mapping_set_large_folios(inode->i_mapping);
 		} else if (S_ISDIR(inode->i_mode)) {
 			inode->i_op = NFS_SB(sb)->nfs_client->rpc_ops->dir_inode_ops;
-			inode->i_fop = &nfs_dir_operations;
+			inode->i_fop = NFS_SB(sb)->nfs_client->rpc_ops->dir_ops;
 			inode->i_data.a_ops = &nfs_dir_aops;
 			nfs_inode_init_dir(nfsi);
 			/* Deal with crossing mountpoints */
@@ -551,6 +555,7 @@ nfs_fhget(struct super_block *sb, struct nfs_fh *fh, struct nfs_fattr *fattr)
 		inode_set_mtime(inode, 0, 0);
 		inode_set_ctime(inode, 0, 0);
 		memset(&nfsi->btime, 0, sizeof(nfsi->btime));
+		memset(&nfsi->timebackup, 0, sizeof(nfsi->timebackup));
 		inode_set_iversion_raw(inode, 0);
 		inode->i_size = 0;
 		clear_nlink(inode);
@@ -561,6 +566,10 @@ nfs_fhget(struct super_block *sb, struct nfs_fh *fh, struct nfs_fattr *fattr)
 		nfsi->read_io = 0;
 		nfsi->uncacheable_file_data = false;
 		nfsi->uncacheable_dirent_metadata = false;
+		nfsi->archive = false;
+		nfsi->hidden = false;
+		nfsi->system = false;
+		nfsi->offline = false;
 
 		nfsi->read_cache_jiffies = fattr->time_start;
 		nfsi->attr_gencount = fattr->gencount;
@@ -580,6 +589,22 @@ nfs_fhget(struct super_block *sb, struct nfs_fh *fh, struct nfs_fattr *fattr)
 			nfsi->btime = fattr->btime;
 		else if (fattr_supported & NFS_ATTR_FATTR_BTIME)
 			nfs_set_cache_invalid(inode, NFS_INO_INVALID_BTIME);
+		if (fattr->valid & NFS_ATTR_FATTR_TIME_BACKUP)
+			nfsi->timebackup = fattr->time_backup;
+		else if (fattr_supported & NFS_ATTR_FATTR_TIME_BACKUP)
+			nfs_set_cache_invalid(inode, NFS_INO_INVALID_WINATTR);
+		if (fattr->valid & NFS_ATTR_FATTR_ARCHIVE)
+			nfsi->archive = fattr->aux_flags & NFS_AUX_ARCHIVE;
+		else if (fattr_supported & NFS_ATTR_FATTR_ARCHIVE)
+			nfs_set_cache_invalid(inode, NFS_INO_INVALID_WINATTR);
+		if (fattr->valid & NFS_ATTR_FATTR_HIDDEN)
+			nfsi->hidden = fattr->aux_flags & NFS_AUX_HIDDEN;
+		else if (fattr_supported & NFS_ATTR_FATTR_HIDDEN)
+			nfs_set_cache_invalid(inode, NFS_INO_INVALID_WINATTR);
+		if (fattr->valid & NFS_ATTR_FATTR_SYSTEM)
+			nfsi->system = fattr->aux_flags & NFS_AUX_SYSTEM;
+		else if (fattr_supported & NFS_ATTR_FATTR_SYSTEM)
+			nfs_set_cache_invalid(inode, NFS_INO_INVALID_WINATTR);
 		if (fattr->valid & NFS_ATTR_FATTR_CHANGE)
 			inode_set_iversion_raw(inode, fattr->change_attr);
 		else
@@ -631,6 +656,10 @@ nfs_fhget(struct super_block *sb, struct nfs_fh *fh, struct nfs_fattr *fattr)
 		if (fattr->valid & NFS_ATTR_FATTR_UNCACHEABLE_DIRENT_METADATA)
 			nfsi->uncacheable_dirent_metadata =
 				fattr->aux_flags & NFS_AUX_UNCACHEABLE_DIRENT_METADATA;
+		if (fattr->valid & NFS_ATTR_FATTR_OFFLINE)
+			nfsi->offline = fattr->aux_flags & NFS_AUX_OFFLINE;
+		else if (fattr_supported & NFS_ATTR_FATTR_OFFLINE)
+			nfs_set_cache_invalid(inode, NFS_INO_INVALID_WINATTR);
 
 		nfs_setsecurity(inode, fattr);
 
@@ -1076,6 +1105,44 @@ static u32 nfs_get_valid_attrmask(struct inode *inode)
 	return reply_mask;
 }
 
+static int nfs_getattr_revalidate_force(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct nfs_server *server = NFS_SERVER(inode);
+
+	if (!(server->flags & NFS_MOUNT_NOAC))
+		nfs_readdirplus_parent_cache_miss(dentry);
+	else
+		nfs_readdirplus_parent_cache_hit(dentry);
+	return __nfs_revalidate_inode(server, inode);
+}
+
+static int nfs_getattr_revalidate_none(struct dentry *dentry)
+{
+	nfs_readdirplus_parent_cache_hit(dentry);
+	return NFS_STALE(d_inode(dentry)) ? -ESTALE : 0;
+}
+
+static int nfs_getattr_revalidate_maybe(struct dentry *dentry,
+					unsigned long flags)
+{
+	if (nfs_check_cache_invalid(d_inode(dentry), flags))
+		return nfs_getattr_revalidate_force(dentry);
+	return nfs_getattr_revalidate_none(dentry);
+}
+
+int nfs_getattr_revalidate(const struct path *path,
+			   unsigned long flags,
+			   unsigned int query_flags)
+{
+	if (query_flags & AT_STATX_FORCE_SYNC)
+		return nfs_getattr_revalidate_force(path->dentry);
+	if (!(query_flags & AT_STATX_DONT_SYNC))
+		return nfs_getattr_revalidate_maybe(path->dentry, flags);
+	return nfs_getattr_revalidate_none(path->dentry);
+}
+EXPORT_SYMBOL_GPL(nfs_getattr_revalidate);
+
 int nfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		struct kstat *stat, u32 request_mask, unsigned int query_flags)
 {
@@ -1232,7 +1299,8 @@ static struct nfs_lock_context *__nfs_find_lock_context(struct nfs_open_context 
 	return NULL;
 }
 
-struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx)
+struct nfs_lock_context *nfs_get_lock_context_gfp(struct nfs_open_context *ctx,
+					      gfp_t gfp)
 {
 	struct nfs_lock_context *res, *new = NULL;
 	struct inode *inode;
@@ -1263,7 +1331,7 @@ struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx)
 	res = __nfs_find_lock_context(ctx);
 	rcu_read_unlock();
 	if (res == NULL) {
-		new = kmalloc_obj(*new, GFP_KERNEL_ACCOUNT);
+		new = kmalloc_obj(*new, gfp);
 		if (new == NULL)
 			return ERR_PTR(-ENOMEM);
 		nfs_init_lock_context(new);
@@ -1284,6 +1352,11 @@ struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx)
 		kfree(new);
 	}
 	return res;
+}
+
+struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx)
+{
+	return nfs_get_lock_context_gfp(ctx, GFP_KERNEL_ACCOUNT);
 }
 EXPORT_SYMBOL_GPL(nfs_get_lock_context);
 
@@ -1398,11 +1471,12 @@ static void nfs_free_open_context(struct nfs_open_context *ctx, int is_sync)
 		NFS_PROTO(inode)->close_context(ctx, is_sync);
 	put_cred(ctx->cred);
 	dput(ctx->dentry);
-	nfs_sb_deactive(sb);
 	put_rpccred(rcu_dereference_protected(ctx->ll_cred, 1));
 	kfree(ctx->mdsthreshold);
 	nfs_close_local_fh(&ctx->nfl);
 	kfree_rcu(ctx, rcu_head);
+	/* Keep client ownership through all potentially sleeping cleanup. */
+	nfs_sb_deactive(sb);
 }
 
 static void __put_nfs_open_context(struct nfs_open_context *ctx, int is_sync)
@@ -2165,7 +2239,8 @@ static int nfs_inode_finish_partial_attr_update(const struct nfs_fattr *fattr,
 		NFS_INO_INVALID_MTIME | NFS_INO_INVALID_SIZE |
 		NFS_INO_INVALID_BLOCKS | NFS_INO_INVALID_OTHER |
 		NFS_INO_INVALID_NLINK | NFS_INO_INVALID_BTIME |
-		NFS_INO_INVALID_UNCACHEABLE_FILE_DATA;
+		NFS_INO_INVALID_UNCACHEABLE_FILE_DATA |
+		NFS_INO_INVALID_WINATTR;
 	unsigned long cache_validity = NFS_I(inode)->cache_validity;
 	enum nfs4_change_attr_type ctype = NFS_SERVER(inode)->change_attr_type;
 
@@ -2488,7 +2563,8 @@ static int nfs_update_inode(struct inode *inode, struct nfs_fattr *fattr)
 			| NFS_INO_INVALID_ATIME
 			| NFS_INO_REVAL_FORCED
 			| NFS_INO_INVALID_BLOCKS
-			| NFS_INO_INVALID_UNCACHEABLE_FILE_DATA);
+			| NFS_INO_INVALID_UNCACHEABLE_FILE_DATA
+			| NFS_INO_INVALID_WINATTR);
 
 	/* Do atomic weak cache consistency updates */
 	nfs_wcc_update_inode(inode, fattr);
@@ -2529,7 +2605,8 @@ static int nfs_update_inode(struct inode *inode, struct nfs_fattr *fattr)
 					| NFS_INO_INVALID_MODE
 					| NFS_INO_INVALID_OTHER
 					| NFS_INO_INVALID_BTIME
-					| NFS_INO_INVALID_UNCACHEABLE_FILE_DATA;
+					| NFS_INO_INVALID_UNCACHEABLE_FILE_DATA
+					| NFS_INO_INVALID_WINATTR;
 				if (S_ISDIR(inode->i_mode))
 					nfs_force_lookup_revalidate(inode);
 				attr_changed = true;
@@ -2568,6 +2645,30 @@ static int nfs_update_inode(struct inode *inode, struct nfs_fattr *fattr)
 	else if (fattr_supported & NFS_ATTR_FATTR_BTIME)
 		nfsi->cache_validity |=
 			save_cache_validity & NFS_INO_INVALID_BTIME;
+
+	if (fattr->valid & NFS_ATTR_FATTR_TIME_BACKUP)
+		nfsi->timebackup = fattr->time_backup;
+	else if (fattr_supported & NFS_ATTR_FATTR_TIME_BACKUP)
+		nfsi->cache_validity |=
+			save_cache_validity & NFS_INO_INVALID_WINATTR;
+
+	if (fattr->valid & NFS_ATTR_FATTR_ARCHIVE)
+		nfsi->archive = fattr->aux_flags & NFS_AUX_ARCHIVE;
+	else if (fattr_supported & NFS_ATTR_FATTR_ARCHIVE)
+		nfsi->cache_validity |=
+			save_cache_validity & NFS_INO_INVALID_WINATTR;
+
+	if (fattr->valid & NFS_ATTR_FATTR_HIDDEN)
+		nfsi->hidden = fattr->aux_flags & NFS_AUX_HIDDEN;
+	else if (fattr_supported & NFS_ATTR_FATTR_HIDDEN)
+		nfsi->cache_validity |=
+			save_cache_validity & NFS_INO_INVALID_WINATTR;
+
+	if (fattr->valid & NFS_ATTR_FATTR_SYSTEM)
+		nfsi->system = fattr->aux_flags & NFS_AUX_SYSTEM;
+	else if (fattr_supported & NFS_ATTR_FATTR_SYSTEM)
+		nfsi->cache_validity |=
+			save_cache_validity & NFS_INO_INVALID_WINATTR;
 
 	/* Check if our cached file size is stale */
 	if (fattr->valid & NFS_ATTR_FATTR_SIZE) {
@@ -2664,6 +2765,12 @@ static int nfs_update_inode(struct inode *inode, struct nfs_fattr *fattr)
 	if (fattr->valid & NFS_ATTR_FATTR_UNCACHEABLE_DIRENT_METADATA)
 		nfsi->uncacheable_dirent_metadata =
 				fattr->aux_flags & NFS_AUX_UNCACHEABLE_DIRENT_METADATA;
+
+	if (fattr->valid & NFS_ATTR_FATTR_OFFLINE)
+		nfsi->offline = fattr->aux_flags & NFS_AUX_OFFLINE;
+	else if (fattr_supported & NFS_ATTR_FATTR_OFFLINE)
+		nfsi->cache_validity |=
+			save_cache_validity & NFS_INO_INVALID_WINATTR;
 
 	/* Update attrtimeo value if we're out of the unstable period */
 	if (attr_changed) {
@@ -2779,6 +2886,7 @@ static void nfs_destroy_inodecache(void)
 struct workqueue_struct *nfslocaliod_workqueue;
 struct workqueue_struct *nfsiod_workqueue;
 EXPORT_SYMBOL_GPL(nfsiod_workqueue);
+struct workqueue_struct *nfsiod_nowait_workqueue;
 
 /*
  * Destroy the nfsiod workqueues
@@ -2787,6 +2895,12 @@ static void nfsiod_stop(void)
 {
 	struct workqueue_struct *wq;
 
+	/* Its work items queue RPCs whose release runs on nfsiod: first */
+	wq = nfsiod_nowait_workqueue;
+	if (wq) {
+		nfsiod_nowait_workqueue = NULL;
+		destroy_workqueue(wq);
+	}
 	wq = nfsiod_workqueue;
 	if (wq != NULL) {
 		nfsiod_workqueue = NULL;
@@ -2810,6 +2924,19 @@ static int nfsiod_start(void)
 	nfsiod_workqueue = alloc_workqueue("nfsiod", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (nfsiod_workqueue == NULL)
 		return -ENOMEM;
+	/*
+	 * The issue of a NOWAIT direct write over RPC (see
+	 * nfs_direct_write_nowait_issue()) may wait for a page cache folio
+	 * that only an nfsiod work item (an RPC's release) unlocks, so it
+	 * needs a workqueue, and a rescuer, of its own.
+	 */
+	nfsiod_nowait_workqueue = alloc_workqueue("nfsiod_nowait",
+						  WQ_MEM_RECLAIM | WQ_UNBOUND,
+						  0);
+	if (!nfsiod_nowait_workqueue) {
+		nfsiod_stop();
+		return -ENOMEM;
+	}
 #if IS_ENABLED(CONFIG_NFS_LOCALIO)
 	/*
 	 * localio writes need to use a normal (non-memreclaim) workqueue.
@@ -3069,6 +3196,9 @@ err_sysfs:
 
 static void __exit exit_nfs_fs(void)
 {
+	/* LOCALIO callbacks may still be returning after their last client put. */
+	if (IS_ENABLED(CONFIG_NFS_LOCALIO))
+		synchronize_rcu_tasks();
 	nfs_destroy_directcache();
 	nfs_destroy_writepagecache();
 	nfs_destroy_readpagecache();

@@ -106,6 +106,10 @@ void nfs_pgheader_init(struct nfs_pageio_descriptor *desc,
 	hdr->good_bytes = mirror->pg_count;
 	hdr->io_completion = desc->pg_io_completion;
 	hdr->dreq = desc->pg_dreq;
+	if (desc->pg_nowait)
+		set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
+	if (desc->pg_nowait_rpc)
+		set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
 	nfs_netfs_set_pgio_header(hdr, desc);
 	hdr->release = release;
 	hdr->completion_ops = desc->pg_completion_ops;
@@ -129,10 +133,10 @@ void nfs_set_pgio_error(struct nfs_pgio_header *hdr, int error, loff_t pos)
 	}
 }
 
-static inline struct nfs_page *nfs_page_alloc(void)
+static inline struct nfs_page *nfs_page_alloc(gfp_t gfp)
 {
 	struct nfs_page *p =
-		kmem_cache_zalloc(nfs_page_cachep, nfs_io_gfp_mask());
+		kmem_cache_zalloc(nfs_page_cachep, gfp);
 	if (p)
 		INIT_LIST_HEAD(&p->wb_list);
 	return p;
@@ -376,7 +380,8 @@ out:
 
 static struct nfs_page *nfs_page_create(struct nfs_lock_context *l_ctx,
 					unsigned int pgbase, pgoff_t index,
-					unsigned int offset, unsigned int count)
+					unsigned int offset, unsigned int count,
+					gfp_t gfp)
 {
 	struct nfs_page		*req;
 	struct nfs_open_context *ctx = l_ctx->open_context;
@@ -384,7 +389,7 @@ static struct nfs_page *nfs_page_create(struct nfs_lock_context *l_ctx,
 	if (test_bit(NFS_CONTEXT_BAD, &ctx->flags))
 		return ERR_PTR(-EBADF);
 	/* try to allocate the request struct */
-	req = nfs_page_alloc();
+	req = nfs_page_alloc(gfp);
 	if (req == NULL)
 		return ERR_PTR(-ENOMEM);
 
@@ -431,37 +436,33 @@ static void nfs_page_assign_page(struct nfs_page *req, struct page *page,
 
 /**
  * nfs_page_create_from_page - Create an NFS read/write request.
- * @ctx: open context to use
+ * @l_ctx: held lock context to use
  * @page: page to write
  * @pinned: true if page is pinned
  * @pgbase: starting offset within the page for the write
  * @offset: file offset for the write
  * @count: number of bytes to read/write
+ * @gfp: allocation flags for the request
  *
- * The page must be locked by the caller. This makes sure we never
- * create two different requests for the same page.
- * User should ensure it is safe to sleep in this function.
+ * The caller owns a page reference and the lock context. The new request
+ * takes its own references and starts with a private page group.
  */
-struct nfs_page *nfs_page_create_from_page(struct nfs_open_context *ctx,
+struct nfs_page *nfs_page_create_from_page(struct nfs_lock_context *l_ctx,
 					   struct page *page,
 					   bool pinned,
 					   unsigned int pgbase, loff_t offset,
-					   unsigned int count)
+					   unsigned int count, gfp_t gfp)
 {
-	struct nfs_lock_context *l_ctx = nfs_get_lock_context(ctx);
 	struct nfs_page *ret;
 
-	if (IS_ERR(l_ctx))
-		return ERR_CAST(l_ctx);
 	ret = nfs_page_create(l_ctx, pgbase, offset >> PAGE_SHIFT,
-			      offset_in_page(offset), count);
+			      offset_in_page(offset), count, gfp);
 	if (!IS_ERR(ret)) {
 		nfs_page_assign_page(ret, page, pinned);
 		if (pinned)
 			ret->wb_nr_pinned = 1;
 		nfs_page_group_init(ret, NULL);
 	}
-	nfs_put_lock_context(l_ctx);
 	return ret;
 }
 
@@ -488,7 +489,8 @@ struct nfs_page *nfs_page_create_from_folio(struct nfs_open_context *ctx,
 
 	if (IS_ERR(l_ctx))
 		return ERR_CAST(l_ctx);
-	ret = nfs_page_create(l_ctx, offset, folio->index, offset, count);
+	ret = nfs_page_create(l_ctx, offset, folio->index, offset, count,
+			      nfs_io_gfp_mask());
 	if (!IS_ERR(ret)) {
 		nfs_page_assign_folio(ret, folio, pinned);
 		if (pinned)
@@ -512,7 +514,7 @@ nfs_create_subreq(struct nfs_page *req,
 	struct page *page = nfs_page_to_page(req, pgbase);
 
 	ret = nfs_page_create(req->wb_lock_context, pgbase, req->wb_index,
-			      offset, count);
+			      offset, count, nfs_io_gfp_mask());
 	if (!IS_ERR(ret)) {
 		if (folio)
 			nfs_page_assign_folio(ret, folio,
@@ -678,9 +680,20 @@ size_t nfs_generic_pg_test(struct nfs_pageio_descriptor *desc,
 }
 EXPORT_SYMBOL_GPL(nfs_generic_pg_test);
 
-struct nfs_pgio_header *nfs_pgio_header_alloc(const struct nfs_rw_ops *ops)
+/*
+ * A NOWAIT I/O allocates without sleeping, unless it is issued from task
+ * context after its submitter has accepted it (pg_nowait_rpc).
+ */
+static bool nfs_pgio_alloc_nowait(const struct nfs_pageio_descriptor *desc)
 {
-	struct nfs_pgio_header *hdr = ops->rw_alloc_header();
+	return desc->pg_nowait && !desc->pg_nowait_rpc;
+}
+
+struct nfs_pgio_header *nfs_pgio_header_alloc(struct nfs_pageio_descriptor *desc)
+{
+	const struct nfs_rw_ops *ops = desc->pg_rw_ops;
+	gfp_t gfp = nfs_pgio_alloc_nowait(desc) ? GFP_NOWAIT : GFP_KERNEL;
+	struct nfs_pgio_header *hdr = ops->rw_alloc_header(gfp);
 
 	if (hdr) {
 		INIT_LIST_HEAD(&hdr->pages);
@@ -703,7 +716,7 @@ static void nfs_pgio_data_destroy(struct nfs_pgio_header *hdr)
 	if (hdr->args.context)
 		put_nfs_open_context(hdr->args.context);
 	if (hdr->page_array.pagevec != hdr->page_array.page_array)
-		kfree(hdr->page_array.pagevec);
+		kvfree(hdr->page_array.pagevec);
 }
 
 /*
@@ -762,6 +775,38 @@ static void nfs_pgio_rpcsetup(struct nfs_pgio_header *hdr, unsigned int pgbase,
 	nfs_fattr_init(&hdr->fattr);
 }
 
+#if IS_ENABLED(CONFIG_NFS_LOCALIO)
+/* Transfer the pinned payload and one context request to a LOCALIO header. */
+struct nfs_pgio_header *
+nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
+			   struct nfs_page *req, struct page **pages,
+			   unsigned int npages, unsigned int count)
+{
+	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
+	struct nfs_pgio_header *hdr;
+
+	/* The direct scheduler can switch from LOCALIO to RPC only once. */
+	if (WARN_ON_ONCE(!list_empty(&mirror->pg_list) || desc->pg_lseg ||
+			 desc->pg_mirror_count != 1))
+		return ERR_PTR(-EINVAL);
+	hdr = nfs_pgio_header_alloc(desc);
+	if (!hdr)
+		return ERR_PTR(-ENOMEM);
+
+	nfs_list_add_request(req, &mirror->pg_list);
+	mirror->pg_count = count;
+	nfs_pgheader_init(desc, hdr, nfs_pgio_header_free);
+	nfs_list_move_request(req, &hdr->pages);
+	mirror->pg_count = 0;
+	hdr->page_array.pagevec = pages;
+	hdr->page_array.npages = npages;
+	set_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags);
+	nfs_pgio_rpcsetup(hdr, req->wb_pgbase, count, FLUSH_STABLE, NULL);
+	desc->pg_rpc_callops = &nfs_pgio_common_ops;
+	return hdr;
+}
+#endif
+
 /**
  * nfs_pgio_prepare - Prepare pageio hdr to go over the wire
  * @task: The current task
@@ -774,6 +819,21 @@ static void nfs_pgio_prepare(struct rpc_task *task, void *calldata)
 	err = NFS_PROTO(hdr->inode)->pgio_rpc_prepare(task, hdr);
 	if (err)
 		rpc_exit(task, err);
+}
+
+/*
+ * Whether a header goes to LOCALIO rather than an RPC: when the local file
+ * was opened, or for a NOWAIT I/O, which may not open it, when the server
+ * is or was local.  @nowait is false for a NOWAIT I/O whose submitter
+ * already routed it to RPC (NFS_IOHDR_NOWAIT_RPC): that is not re-decided.
+ */
+static bool nfs_pgio_goes_local(const struct nfs_client *clp,
+				struct nfs_open_context *ctx, bool nowait,
+				const struct nfsd_file *localio)
+{
+	return localio || (nowait && (nfs_server_is_local(clp) ||
+				      (IS_ENABLED(CONFIG_NFS_LOCALIO) &&
+				       rcu_access_pointer(ctx->nfl.nfs_uuid))));
 }
 
 int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
@@ -809,13 +869,45 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 		hdr->args.count,
 		(unsigned long long)hdr->args.offset);
 
-	if (localio)
+	if (nfs_pgio_goes_local(NFS_SERVER(hdr->inode)->nfs_client,
+				hdr->args.context,
+				test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) &&
+				!test_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags),
+				localio))
 		return nfs_local_doio(NFS_SERVER(hdr->inode)->nfs_client,
 				      localio, hdr, call_ops);
 
+	/*
+	 * A fragmented header's page array cannot describe its payload to an
+	 * RPC.  nfs_generic_pg_pgios() unjoins one that will not go local, and
+	 * a NOWAIT write is never fragmented (nfs_direct_nowait_multi_request()),
+	 * but a local test made twice could still disagree: fail the I/O rather
+	 * than send the wrong bytes.
+	 */
+	if (WARN_ON_ONCE(test_bit(NFS_IOHDR_FRAGMENTED, &hdr->flags))) {
+		bool nowait = test_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
+
+		nfs_set_pgio_error(hdr, nowait ? -EAGAIN : -EIO, hdr->io_start);
+		hdr->completion_ops->completion(hdr);
+		return nowait ? -EAGAIN : 0;
+	}
+
+	/*
+	 * Let the first RPC leg of an O_DIRECT pgio run here: its callbacks
+	 * take no lock the submitter holds, and the submitter holds no mmap,
+	 * VMA or invalidate_lock.  Page-cache I/O can come from a fault or
+	 * from readahead under those, and a NOWAIT submitter must not block.
+	 */
+	if (hdr->dreq && !test_bit(NFS_IOHDR_NOWAIT, &hdr->flags))
+		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 	task = rpc_run_task(&task_setup_data);
-	if (IS_ERR(task))
+	if (IS_ERR(task)) {
+		if (test_bit(NFS_IOHDR_NOWAIT, &hdr->flags)) {
+			nfs_set_pgio_error(hdr, PTR_ERR(task), hdr->io_start);
+			hdr->completion_ops->completion(hdr);
+		}
 		return PTR_ERR(task);
+	}
 	/* The caller may be writeback: don't run rpc_release() here */
 	rpc_put_task_async(task);
 	return 0;
@@ -851,6 +943,8 @@ static void nfs_pageio_mirror_init(struct nfs_pgio_mirror *mirror,
 	mirror->pg_bsize = bsize;
 	mirror->pg_base = 0;
 	mirror->pg_recoalesce = 0;
+	mirror->pg_fragmented = 0;
+	mirror->pg_nreqs = 0;
 }
 
 /**
@@ -872,6 +966,9 @@ void nfs_pageio_init(struct nfs_pageio_descriptor *desc,
 		     int io_flags)
 {
 	desc->pg_moreio = 0;
+	desc->pg_nowait = false;
+	desc->pg_nowait_rpc = false;
+	desc->pg_bvec_frags = false;
 	desc->pg_inode = inode;
 	desc->pg_ops = pg_ops;
 	desc->pg_completion_ops = compl_ops;
@@ -932,9 +1029,15 @@ int nfs_generic_pgio(struct nfs_pageio_descriptor *desc,
 	struct nfs_page_array *pg_array = &hdr->page_array;
 	unsigned int pagecount, pageused;
 	unsigned int pg_base = offset_in_page(mirror->pg_base);
-	gfp_t gfp_flags = nfs_io_gfp_mask();
+	gfp_t gfp_flags = nfs_pgio_alloc_nowait(desc) ? GFP_NOWAIT :
+						      nfs_io_gfp_mask();
 
-	pagecount = nfs_page_array_len(pg_base, mirror->pg_count);
+	if (mirror->pg_fragmented) {
+		/* One page per request: each lies within its own page */
+		pagecount = list_count_nodes(head);
+		set_bit(NFS_IOHDR_FRAGMENTED, &hdr->flags);
+	} else
+		pagecount = nfs_page_array_len(pg_base, mirror->pg_count);
 	pg_array->npages = pagecount;
 
 	if (pagecount <= ARRAY_SIZE(pg_array->page_array))
@@ -945,7 +1048,7 @@ int nfs_generic_pgio(struct nfs_pageio_descriptor *desc,
 		if (!pg_array->pagevec) {
 			pg_array->npages = 0;
 			nfs_pgio_error(hdr);
-			desc->pg_error = -ENOMEM;
+			desc->pg_error = desc->pg_nowait ? -EAGAIN : -ENOMEM;
 			return desc->pg_error;
 		}
 	}
@@ -961,6 +1064,12 @@ int nfs_generic_pgio(struct nfs_pageio_descriptor *desc,
 		req = nfs_list_entry(head->next);
 		nfs_list_move_request(req, &hdr->pages);
 
+		if (mirror->pg_fragmented) {
+			if (++pageused > pagecount)
+				goto full;
+			*pages++ = req->wb_page;
+			continue;
+		}
 		if (req->wb_pgbase == 0)
 			last_page = NULL;
 
@@ -993,28 +1102,35 @@ full:
 }
 EXPORT_SYMBOL_GPL(nfs_generic_pgio);
 
-static int nfs_generic_pg_pgios(struct nfs_pageio_descriptor *desc)
+static void nfs_pgio_release_localio(struct nfs_client *clp,
+				     struct nfsd_file *localio)
 {
+#if IS_ENABLED(CONFIG_NFS_LOCALIO)
+	if (localio)
+		nfs_release_local_fh(&clp->cl_uuid);
+#endif
+}
+
+static int nfs_generic_pg_pgios_one(struct nfs_pageio_descriptor *desc,
+				    struct nfsd_file *localio)
+{
+	struct nfs_client *clp = NFS_SERVER(desc->pg_inode)->nfs_client;
 	struct nfs_pgio_header *hdr;
 	int ret;
 	unsigned short task_flags = 0;
 
-	hdr = nfs_pgio_header_alloc(desc->pg_rw_ops);
+	hdr = nfs_pgio_header_alloc(desc);
 	if (!hdr) {
-		desc->pg_error = -ENOMEM;
+		nfs_pgio_release_localio(clp, localio);
+		desc->pg_error = desc->pg_nowait ? -EAGAIN : -ENOMEM;
 		return desc->pg_error;
 	}
 	nfs_pgheader_init(desc, hdr, nfs_pgio_header_free);
 	ret = nfs_generic_pgio(desc, hdr);
+	if (ret)
+		nfs_pgio_release_localio(clp, localio);
 	if (ret == 0) {
-		struct nfs_client *clp = NFS_SERVER(hdr->inode)->nfs_client;
-
-		struct nfsd_file *localio =
-			nfs_local_open_fh(clp, hdr->cred, hdr->args.fh,
-					  &hdr->args.context->nfl,
-					  hdr->args.context->mode);
-
-		if (NFS_SERVER(hdr->inode)->nfs_client->cl_minorversion)
+		if (clp->cl_minorversion)
 			task_flags = RPC_TASK_MOVEABLE;
 		ret = nfs_initiate_pgio(NFS_CLIENT(hdr->inode),
 					hdr,
@@ -1024,8 +1140,62 @@ static int nfs_generic_pg_pgios(struct nfs_pageio_descriptor *desc)
 					desc->pg_ioflags,
 					RPC_TASK_CRED_NOREF | task_flags,
 					localio);
+
 	}
 	return ret;
+}
+
+/*
+ * The fragments were joined for LOCALIO (see nfs_page_frag_joinable()), but
+ * the header goes to an RPC after all: the server stopped being local in
+ * between.  An RPC carries a page array and one base offset, which cannot
+ * describe the fragments, so issue each page-contiguous run of requests as
+ * its own header, as if they had never been joined.
+ */
+static int nfs_generic_pg_pgios_runs(struct nfs_pageio_descriptor *desc)
+{
+	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
+	size_t total = mirror->pg_count;
+	LIST_HEAD(rest);
+	int ret = 0;
+
+	while (!ret && !list_empty(&mirror->pg_list)) {
+		/* pg_list keeps the leading run; the requests after it wait */
+		mirror->pg_count = nfs_pgio_cut_run(&mirror->pg_list, &rest);
+		mirror->pg_base = nfs_list_entry(mirror->pg_list.next)->wb_pgbase;
+		mirror->pg_fragmented = 0;
+		ret = nfs_generic_pg_pgios_one(desc, NULL);
+		/*
+		 * On error, the caller's cleanup finds them back on pg_list,
+		 * which is then still fragmented.
+		 */
+		if (ret && !list_empty(&rest))
+			mirror->pg_fragmented = 1;
+		list_splice_tail_init(&rest, &mirror->pg_list);
+	}
+	mirror->pg_count = total;
+	return ret;
+}
+
+static int nfs_generic_pg_pgios(struct nfs_pageio_descriptor *desc)
+{
+	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
+	struct nfs_client *clp = NFS_SERVER(desc->pg_inode)->nfs_client;
+	struct nfs_open_context *ctx;
+	struct nfsd_file *localio = NULL;
+
+	/* The header's credential and open context are its first request's. */
+	ctx = nfs_req_openctx(nfs_list_entry(mirror->pg_list.next));
+	if (!desc->pg_nowait)
+		localio = nfs_local_open_fh(clp, ctx->cred,
+					    NFS_FH(desc->pg_inode),
+					    &ctx->nfl, ctx->mode);
+	if (mirror->pg_fragmented &&
+	    !nfs_pgio_goes_local(clp, ctx,
+				 desc->pg_nowait && !desc->pg_nowait_rpc,
+				 localio))
+		return nfs_generic_pg_pgios_runs(desc);
+	return nfs_generic_pg_pgios_one(desc, localio);
 }
 
 static struct nfs_pgio_mirror *
@@ -1091,22 +1261,21 @@ static bool nfs_match_lock_context(const struct nfs_lock_context *l1,
 	return l1->lockowner == l2->lockowner;
 }
 
-static bool nfs_page_is_contiguous(const struct nfs_page *prev,
-				   const struct nfs_page *req)
+/*
+ * A direct write of kernel bvecs, such as loaned receive pages, is a run of
+ * fragments that may end mid-page or start at a non-zero offset.  Kept to
+ * nfs_page_is_contiguous(), each such fragment becomes its own header, too
+ * small for LOCALIO to write direct.  When the header will go to LOCALIO,
+ * requests adjacent in the file may share it though not adjacent in memory:
+ * LOCALIO hands their geometry to nfs_dio_split(), which takes them direct
+ * when every fragment and joint meets the backing file's policy and counts
+ * the copy otherwise.  Only page-based requests on the MDS path qualify
+ * (see nfs_pgio_frag_admit()); nfs_generic_pg_pgios() unjoins them if the
+ * header goes to an RPC after all.
+ */
+static bool nfs_page_frag_joinable(const struct nfs_pageio_descriptor *desc)
 {
-	size_t prev_end = prev->wb_pgbase + prev->wb_bytes;
-
-	if (req_offset(req) != req_offset(prev) + prev->wb_bytes)
-		return false;
-	if (req->wb_pgbase == 0)
-		return prev_end == nfs_page_max_length(prev);
-	if (req->wb_pgbase == prev_end) {
-		struct folio *folio = nfs_page_to_folio(req);
-		if (folio)
-			return folio == nfs_page_to_folio(prev);
-		return req->wb_page == prev->wb_page;
-	}
-	return false;
+	return desc->pg_bvec_frags && desc->pg_ops == &nfs_pgio_rw_ops;
 }
 
 /**
@@ -1114,17 +1283,21 @@ static bool nfs_page_is_contiguous(const struct nfs_page *prev,
  * @prev: pointer to nfs_page
  * @req: pointer to nfs_page
  * @pgio: pointer to nfs_pagio_descriptor
+ * @fragment: set if 'req' joins 'prev' as a fragment
  *
  * The nfs_page structures 'prev' and 'req' are compared to ensure that the
- * page data area they describe is contiguous, and that their RPC
- * credentials, NFSv4 open state, and lockowners are the same.
+ * page data area they describe is contiguous, or that 'req' may join as a
+ * fragment, and that their RPC credentials, NFSv4 open state, and
+ * lockowners are the same.
  *
  * Returns size of the request that can be coalesced
  */
 static unsigned int nfs_coalesce_size(struct nfs_page *prev,
 				      struct nfs_page *req,
-				      struct nfs_pageio_descriptor *pgio)
+				      struct nfs_pageio_descriptor *pgio,
+				      bool *fragment)
 {
+	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(pgio);
 	struct file_lock_context *flctx;
 
 	if (prev) {
@@ -1137,7 +1310,10 @@ static unsigned int nfs_coalesce_size(struct nfs_page *prev,
 		    !nfs_match_lock_context(req->wb_lock_context,
 					    prev->wb_lock_context))
 			return 0;
-		if (!nfs_page_is_contiguous(prev, req))
+		/* Before pg_test: a full header refuses the whole request */
+		if (!nfs_pgio_frag_admit(prev, req, nfs_page_frag_joinable(pgio),
+					 mirror->pg_fragmented, mirror->pg_nreqs,
+					 fragment))
 			return 0;
 	}
 	return pgio->pg_ops->pg_test(pgio, prev, req);
@@ -1157,6 +1333,7 @@ nfs_pageio_do_add_request(struct nfs_pageio_descriptor *desc,
 {
 	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
 	struct nfs_page *prev = NULL;
+	bool fragment = false;
 	unsigned int size;
 
 	if (list_empty(&mirror->pg_list)) {
@@ -1167,6 +1344,8 @@ nfs_pageio_do_add_request(struct nfs_pageio_descriptor *desc,
 		mirror->pg_base = req->wb_pgbase;
 		mirror->pg_count = 0;
 		mirror->pg_recoalesce = 0;
+		mirror->pg_fragmented = 0;
+		mirror->pg_nreqs = 0;
 	} else
 		prev = nfs_list_entry(mirror->pg_list.prev);
 
@@ -1178,11 +1357,14 @@ nfs_pageio_do_add_request(struct nfs_pageio_descriptor *desc,
 		return 0;
 	}
 
-	size = nfs_coalesce_size(prev, req, desc);
+	size = nfs_coalesce_size(prev, req, desc, &fragment);
 	if (size < req->wb_bytes)
 		return size;
+	if (fragment)
+		mirror->pg_fragmented = 1;
 	nfs_list_move_request(req, &mirror->pg_list);
 	mirror->pg_count += req->wb_bytes;
+	mirror->pg_nreqs++;
 	return req->wb_bytes;
 }
 
@@ -1257,6 +1439,15 @@ static int __nfs_pageio_add_request(struct nfs_pageio_descriptor *desc,
 			subreq = req;
 			subreq_size = req->wb_bytes;
 			nfs_page_group_lock(req);
+		}
+		if (desc->pg_nowait) {
+			if (WARN_ON_ONCE(list_empty(&mirror->pg_list) &&
+					 !desc->pg_error)) {
+				desc->pg_error = -EIO;
+				nfs_page_group_unlock(req);
+				return 0;
+			}
+			size = 0;
 		}
 		if (!size) {
 			/* Can't coalesce any more, so do I/O */
@@ -1337,9 +1528,40 @@ static void nfs_pageio_error_cleanup(struct nfs_pageio_descriptor *desc)
 
 	for (midx = 0; midx < desc->pg_mirror_count; midx++) {
 		mirror = nfs_pgio_get_mirror(desc, midx);
+		if (desc->pg_nowait && !list_empty(&mirror->pg_list)) {
+			struct nfs_page *req = nfs_list_entry(mirror->pg_list.next);
+
+			nfs_direct_set_error(desc->pg_dreq, desc->pg_error,
+					     req_offset(req));
+		}
 		desc->pg_completion_ops->error_cleanup(&mirror->pg_list,
 				desc->pg_error);
 	}
+}
+
+/**
+ * nfs_pageio_discard - release queued requests if none has been issued
+ * @desc: pointer to io descriptor
+ * @error: error to record
+ *
+ * Lets a NOWAIT direct write fail as a whole while nothing of it has gone
+ * out: what it has queued is then released, not issued, by the following
+ * nfs_pageio_complete().  Once a request has been issued (its bytes are in
+ * pg_bytes_written) nothing is discarded, and the caller completes the
+ * write short as usual.
+ *
+ * Return: true if the queued requests were released.
+ */
+bool nfs_pageio_discard(struct nfs_pageio_descriptor *desc, int error)
+{
+	u32 midx;
+
+	for (midx = 0; midx < desc->pg_mirror_count; midx++)
+		if (nfs_pgio_get_mirror(desc, midx)->pg_bytes_written)
+			return false;
+	desc->pg_error = error;
+	nfs_pageio_error_cleanup(desc);
+	return true;
 }
 
 int nfs_pageio_add_request(struct nfs_pageio_descriptor *desc,
@@ -1353,6 +1575,12 @@ int nfs_pageio_add_request(struct nfs_pageio_descriptor *desc,
 	offset = req->wb_offset;
 	bytes = req->wb_bytes;
 
+	if (desc->pg_nowait &&
+	    WARN_ON_ONCE(desc->pg_mirror_count != 1 || req->wb_head != req ||
+			 req->wb_this_page != req || bytes > desc->pg_bsize)) {
+		desc->pg_error = -EIO;
+		goto out_failed;
+	}
 	nfs_pageio_setup_mirroring(desc, req);
 	if (desc->pg_error < 0)
 		goto out_failed;

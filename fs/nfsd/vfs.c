@@ -30,6 +30,8 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/exportfs.h>
+#include <linux/sunrpc/svc_xprt.h>
+#include <kunit/visibility.h>
 #include <linux/writeback.h>
 #include <linux/security.h>
 #include <linux/sunrpc/xdr.h>
@@ -48,6 +50,10 @@
 #include "stats.h"
 #include "vfs.h"
 #include "filecache.h"
+#include <kunit/visibility.h>
+#if IS_ENABLED(CONFIG_KUNIT)
+#include <linux/export.h>
+#endif
 #include "trace.h"
 
 #define NFSDDBG_FACILITY		NFSDDBG_FILEOP
@@ -57,6 +63,13 @@ u64 nfsd_io_cache_read __read_mostly = NFSD_IO_BUFFERED;
 u64 nfsd_io_cache_write __read_mostly = NFSD_IO_BUFFERED;
 u32 nfsd_direct_misaligned_min_bytes __read_mostly = 8192;
 bool nfsd_direct_misaligned_dontcache __read_mostly = true;
+/*
+ * NFSv3 READ / WRITE run-to-completion, per direction (debugfs rtc_read,
+ * rtc_write).  READ defaults on; WRITE defaults off and runs on nfsd
+ * threads, where it measured faster.
+ */
+bool nfsd_rtc_read_on __read_mostly = true;
+bool nfsd_rtc_write_on __read_mostly;
 
 /**
  * nfserrno - Map Linux errnos to NFS errnos
@@ -668,7 +681,7 @@ out_unlock:
 	if (size_change)
 		put_write_access(inode);
 out:
-	if (!host_err)
+	if (!host_err && !attr->na_nocommit)
 		host_err = commit_metadata(fhp);
 	return err != 0 ? err : nfserrno(host_err);
 }
@@ -1054,6 +1067,15 @@ static __be32 nfsd_finish_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		trace_nfsd_read_io_done(rqstp, fhp, offset, *count);
 		return 0;
 	} else {
+		switch (host_err) {
+		case -EIO:
+		case -EBADF:
+		case -EOPENSTALE:
+			pr_err_ratelimited("nfsd: underlying filesystem "
+					"returned read error %zd "
+					"for file %pD2\n",
+					host_err, file);
+		}
 		trace_nfsd_read_err(rqstp, fhp, offset, host_err);
 		return nfserrno(host_err);
 	}
@@ -1091,6 +1113,36 @@ __be32 nfsd_splice_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err);
 }
 
+/**
+ * nfsd_direct_read_window_fits - Whether a READ's direct-I/O window is legal
+ * @offset: starting byte offset of the READ
+ * @count: number of bytes requested
+ * @align: direct-I/O offset alignment, a power of two
+ *
+ * nfsd_direct_read() reads [round_down(@offset, @align),
+ * round_up(@offset + @count, @align)).  NFSD has already clamped
+ * @offset + @count to OFFSET_MAX, but rounding the end up can still pass
+ * it: a READ ending in the last alignment unit below 2^63 yields an end of
+ * exactly 2^63, which rw_verify_area() rejects with -EINVAL.  That window
+ * cannot be shortened either, because a clamped end is unaligned.
+ *
+ * Return: true when the aligned window ends at or below OFFSET_MAX.
+ */
+VISIBLE_IF_KUNIT bool nfsd_direct_read_window_fits(loff_t offset,
+						   unsigned long count,
+						   u32 align)
+{
+	u64 end;
+
+	if (offset < 0 || !align || !is_power_of_2(align))
+		return false;
+	if (check_add_overflow((u64)offset, (u64)count, &end))
+		return false;
+	/* round_up(end, align) <= OFFSET_MAX, computed without overflow */
+	return end <= round_down((u64)OFFSET_MAX, align);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd_direct_read_window_fits);
+
 /*
  * The byte range of the client's READ request is expanded on both ends
  * until it meets the underlying file system's direct I/O alignment
@@ -1104,26 +1156,36 @@ __be32 nfsd_splice_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
  * read buffer. When .page_len and @base are zero, the .pages array is
  * guaranteed to be page-aligned.
  */
-static noinline_for_stack __be32
-nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
-		 struct nfsd_file *nf, loff_t offset, unsigned long *count,
-		 u32 *eof)
+static u64 nfsd_direct_read_prep(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				 struct nfsd_file *nf, loff_t offset,
+				 unsigned long count, struct kiocb *kiocb,
+				 struct iov_iter *iter)
 {
 	u64 dio_start, dio_end;
 	unsigned long v, total;
-	struct iov_iter iter;
-	struct kiocb kiocb;
-	ssize_t host_err;
 	size_t len;
 
-	init_sync_kiocb(&kiocb, nf->nf_file);
-	kiocb.ki_flags |= IOCB_DIRECT;
+	init_sync_kiocb(kiocb, nf->nf_file);
+	kiocb->ki_flags |= IOCB_DIRECT;
 
 	/* Read a properly-aligned region of bytes into rq_bvec */
 	dio_start = round_down(offset, nf->nf_dio_read_offset_align);
-	dio_end = round_up((u64)offset + *count, nf->nf_dio_read_offset_align);
+	dio_end = round_up((u64)offset + count, nf->nf_dio_read_offset_align);
 
-	kiocb.ki_pos = dio_start;
+	kiocb->ki_pos = dio_start;
+
+	/*
+	 * A confined READ reads into region pages, in its own reply slots.
+	 * If they cannot hold the aligned span (an alignment larger than a
+	 * page), it reads into ordinary pages, unconfined and counted.
+	 */
+	if (svc_rqst_rx_region_held(rqstp) &&
+	    !svc_rqst_rx_region_fill(rqstp,
+				     min_t(unsigned long,
+					   DIV_ROUND_UP(dio_end - dio_start, PAGE_SIZE),
+					   rqstp->rq_page_end - rqstp->rq_next_page)) &&
+	    !svc_rqst_rx_region_used(rqstp))
+		svc_rqst_rx_region_unconfine(rqstp, true);
 
 	v = 0;
 	total = dio_end - dio_start;
@@ -1138,11 +1200,17 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		++v;
 	}
 
-	trace_nfsd_read_direct(rqstp, fhp, offset, *count - total);
-	iov_iter_bvec(&iter, ITER_DEST, rqstp->rq_bvec, v,
+	trace_nfsd_read_direct(rqstp, fhp, offset, count - total);
+	iov_iter_bvec(iter, ITER_DEST, rqstp->rq_bvec, v,
 		      dio_end - dio_start - total);
+	return dio_start;
+}
 
-	host_err = vfs_iocb_iter_read(nf->nf_file, &kiocb, &iter);
+static __be32 nfsd_direct_read_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				   struct nfsd_file *nf, loff_t offset,
+				   u64 dio_start, unsigned long *count,
+				   u32 *eof, ssize_t host_err)
+{
 	if (host_err >= 0) {
 		unsigned int pad = offset - dio_start;
 
@@ -1168,6 +1236,39 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				eof, host_err);
 }
 
+/*
+ * The rtc fast paths submit async IOCB_NOWAIT direct I/O, which fails
+ * -EAGAIN while the superblock has no DIO completion workqueue and never
+ * creates one; the sync thread path does not need one either.  So the
+ * thread path creates it, where it may sleep, and the fast paths miss
+ * until it exists.  An allocation failure leaves it to the next call.
+ */
+static void nfsd_dio_done_wq_init(struct file *file)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+
+	if (unlikely(!READ_ONCE(sb->s_dio_done_wq)))
+		sb_init_dio_done_wq(sb);
+}
+
+static noinline_for_stack __be32
+nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		 struct nfsd_file *nf, loff_t offset, unsigned long *count,
+		 u32 *eof)
+{
+	struct iov_iter iter;
+	struct kiocb kiocb;
+	ssize_t host_err;
+	u64 dio_start;
+
+	nfsd_dio_done_wq_init(nf->nf_file);
+	dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count,
+					  &kiocb, &iter);
+	host_err = vfs_iocb_iter_read(nf->nf_file, &kiocb, &iter);
+	return nfsd_direct_read_end(rqstp, fhp, nf, offset, dio_start, count,
+				    eof, host_err);
+}
+
 static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				struct nfsd_file *nf, loff_t offset,
 				unsigned long count)
@@ -1184,6 +1285,12 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (count < offset_align) {
 		trace_nfsd_read_dio_too_small(rqstp, fhp, offset, count,
 					      offset_align);
+		return false;
+	}
+	/* The rounded-out window would end past OFFSET_MAX: read buffered */
+	if (!nfsd_direct_read_window_fits(offset, count, offset_align)) {
+		trace_nfsd_read_dio_past_max(rqstp, fhp, offset, count,
+					     offset_align);
 		return false;
 	}
 	if (rqstp->rq_res.page_len) {
@@ -1203,6 +1310,31 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	}
 #endif
 	return true;
+}
+
+/* Filesystems without direct I/O, already warned about, by device. */
+static DEFINE_XARRAY(nfsd_rx_region_warned);
+
+/*
+ * A confined READ that cannot be read direct into its region pages (a file
+ * without direct I/O, a READ smaller than the direct-I/O alignment, Q-F) is
+ * served from ordinary pages, as an unconfined READ is; its region pages
+ * go back if no READ used them yet.  A file without direct I/O is warned
+ * about once per filesystem.
+ */
+static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
+					   struct svc_fh *fhp,
+					   struct nfsd_file *nf)
+{
+	unsigned long key = fhp->fh_dentry->d_sb->s_dev;
+
+	if (!svc_rqst_rx_region_used(rqstp))
+		svc_rqst_rx_region_unconfine(rqstp, true);
+	if (!nf->nf_dio_read_offset_align &&
+	    !xa_load(&nfsd_rx_region_warned, key) &&
+	    !xa_insert(&nfsd_rx_region_warned, key, xa_mk_value(1), GFP_KERNEL))
+		pr_warn("nfsd: %s: no direct I/O, READs are served unconfined\n",
+			fhp->fh_dentry->d_sb->s_id);
 }
 
 /**
@@ -1233,6 +1365,19 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	size_t len;
 
 	init_sync_kiocb(&kiocb, file);
+
+	/*
+	 * A READ confined to region pages is served by direct I/O whatever
+	 * nfsd_io_cache_read says (D6), wherever nfsd_direct_read_ok() allows
+	 * it: not below the alignment (Q-F), not after earlier page data, and
+	 * for NFSv4 only as the COMPOUND's last op.
+	 */
+	if (svc_rqst_rx_region_held(rqstp)) {
+		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
+			return nfsd_direct_read(rqstp, fhp, nf, offset,
+						count, eof);
+		nfsd_rx_region_read_unconfined(rqstp, fhp, nf);
+	}
 
 	switch (nfsd_io_cache_read) {
 	case NFSD_IO_BUFFERED:
@@ -1349,6 +1494,13 @@ static void nfsd_trace_write_dio(struct svc_rqst *rqstp, struct svc_fh *fhp,
 						    split->middle,
 						    split->suffix);
 		break;
+	case NFS_DIO_GAP_MISALIGNED:
+		trace_nfsd_write_dio_gap_misaligned(rqstp, fhp, offset, total,
+						    oa, ma, split->mem_offset,
+						    split->prefix,
+						    split->middle,
+						    split->suffix);
+		break;
 	}
 }
 
@@ -1361,6 +1513,7 @@ nfsd_write_dio_iters_init(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	struct nfs_dio_policy policy = {
 		.mem_align = nf->nf_dio_mem_align,
 		.offset_align = nf->nf_dio_offset_align,
+		.seg_boundary = nf->nf_dio_seg_boundary,
 		.min_middle_bytes = nfsd_direct_misaligned_min_bytes,
 		.dontcache = nfsd_direct_misaligned_dontcache,
 	};
@@ -1418,8 +1571,13 @@ static ssize_t nfsd_dio_write_async(struct file *file, struct kiocb *kiocb,
 
 static noinline_for_stack int
 nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
-		  struct nfsd_file *nf, unsigned int nvecs,
-		  unsigned long *cnt, struct kiocb *kiocb)
+		  struct nfsd_file *nf, const struct xdr_buf *payload,
+		  unsigned int nvecs, unsigned long *cnt, struct kiocb *kiocb,
+#if IS_ENABLED(CONFIG_KUNIT)
+		  errseq_t since, const struct nfsd_dio_kunit_hooks *hooks)
+#else
+		  errseq_t since)
+#endif
 {
 	struct nfs_dio_seg_hold holds[NFS_DIO_MAX_SEGS];
 	size_t written[NFS_DIO_MAX_SEGS];
@@ -1430,22 +1588,57 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	int sync_flags;
 	ssize_t host_err = 0;
 	size_t expected;
+	int bounced = 0;
 
+	nfsd_dio_done_wq_init(file);
 	nsegs = nfsd_write_dio_iters_init(rqstp, fhp, nf, rqstp->rq_bvec,
 					  nvecs, kiocb, *cnt, &split);
+	/*
+	 * Loaned payload fragments the device cannot take are laid out
+	 * page-tiled once (in the fixed receive region when the record holds
+	 * its credit) and written direct, rather than the whole WRITE going
+	 * buffered.  The layout is held to the alignment its joints need
+	 * (nfsd_write_dio_bounce_align()).  The bounce never waits; a
+	 * refusal leaves the payload as it was and the original split.
+	 */
+	if (payload &&
+	    nfsd_write_dio_bounce_helps(split.disposition,
+					nf->nf_dio_mem_align,
+					nf->nf_dio_offset_align,
+					nf->nf_dio_seg_boundary)) {
+		bounced = svc_rqst_bounce_payload(rqstp, payload,
+				offset_in_page(kiocb->ki_pos),
+				nfsd_write_dio_bounce_align(nf->nf_dio_mem_align,
+							    nf->nf_dio_offset_align,
+							    nf->nf_dio_seg_boundary),
+				rqstp->rq_bvec, rqstp->rq_maxbvecs);
+		if (bounced > 0)
+			nsegs = nfsd_write_dio_iters_init(rqstp, fhp, nf,
+							  rqstp->rq_bvec,
+							  bounced, kiocb,
+							  *cnt, &split);
+		else
+			bounced = 0;
+	}
 
 	/*
-	 * Persist a split synchronous WRITE once, after all of its
-	 * segments. An unsplit WRITE keeps IOCB_DSYNC: its one segment,
-	 * direct or buffered, is already persisted exactly once.
+	 * Sync a split WRITE once, after its last segment, instead of after
+	 * each segment that carries IOCB_DSYNC. A single segment keeps the
+	 * flag so a direct overwrite can complete with FUA instead of a cache
+	 * flush.
 	 */
 	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
 		struct nfs_dio_seg *seg = &split.segs[i];
+		struct iov_iter saved_iter = seg->iter;
 
 		kiocb->ki_flags = seg->flags & ~sync_flags;
+		if ((kiocb->ki_flags & IOCB_DIRECT) && is_sync_kiocb(kiocb) &&
+		    !(kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) &&
+		    !(file->f_flags & O_APPEND))
+			kiocb->ki_flags |= IOCB_DIO_GEOMETRY;
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
@@ -1470,6 +1663,48 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			host_err = nfsd_dio_write_async(file, kiocb, &seg->iter);
 		else
 			host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
+		if (unlikely(host_err == -EDIOALIGN &&
+			     (kiocb->ki_flags & IOCB_DIO_GEOMETRY))) {
+			/*
+			 * The lower device rejected this segment's bvec
+			 * geometry: write it buffered instead.  A direct
+			 * segment claimed nothing, and its only edges inside
+			 * a page are the ends of the WRITE, so claiming them
+			 * now pairs it with the neighbouring WRITEs.  The
+			 * drained attempt may have written earlier split bios.
+			 */
+			if (WARN_ON_ONCE(kiocb->ki_pos != holds[nheld].first) ||
+			    !is_sync_kiocb(kiocb) ||
+			    !(kiocb->ki_flags & IOCB_DIRECT) ||
+			    (kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) ||
+			    (file->f_flags & O_APPEND)) {
+				host_err = -EINVAL;
+				break;
+			}
+			host_err = filemap_check_wb_err(file->f_mapping, since);
+			if (host_err)
+				break;
+#if IS_ENABLED(CONFIG_KUNIT)
+			if (hooks && hooks->before_reissue)
+				hooks->before_reissue(kiocb, &saved_iter, hooks->data);
+#endif
+			seg->iter = saved_iter;
+			seg->claim = split.dontcache;
+			kiocb->ki_flags &= ~(IOCB_DIRECT | IOCB_DONTCACHE |
+					     IOCB_DONTCACHE_DEFER | IOCB_DIO_GEOMETRY);
+			if (split.dontcache)
+				kiocb->ki_flags |= IOCB_DONTCACHE |
+						   IOCB_DONTCACHE_DEFER;
+			trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
+						   expected, kiocb->ki_flags);
+			trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
+						expected, kiocb->ki_flags);
+			nfs_dio_seg_hold(file, seg, kiocb->ki_pos, expected,
+					 &holds[nheld]);
+			host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
+		}
+		if (host_err == -EDIOALIGN)
+			host_err = -EINVAL;
 		if (host_err < 0)
 			break;
 		written[nheld++] = host_err;
@@ -1478,22 +1713,36 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			break;	/* partial write */
 	}
 
+	/*
+	 * Every segment was written synchronously, so the device (or the page
+	 * cache) has the data: return the bounce before the fsync.
+	 */
+	if (bounced)
+		svc_rqst_bounce_done(rqstp, rqstp->rq_bvec, bounced);
+
 	if (host_err >= 0 && sync_flags && *cnt)
 		host_err = vfs_fsync_range(file, start, start + *cnt - 1,
 					   !(sync_flags & IOCB_SYNC));
 
-	/*
-	 * Mark the pages this WRITE shares with its neighbours for dropping
-	 * only once the WRITE is complete, including its fsync if it has one.
-	 * A page marked while still dirty is counted as DONTCACHE dirty and
-	 * wakes the DONTCACHE writeback kick; a page marked once clean is
-	 * simply dropped.
-	 */
+	/* Complete the shared units once the WRITE and its fsync are done. */
 	for (i = 0; i < nheld; i++)
 		nfs_dio_seg_release(file, &holds[i], written[i]);
 
 	return host_err < 0 ? host_err : 0;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int nfsd_direct_write_kunit(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			    struct nfsd_file *nf, const struct xdr_buf *payload,
+			    unsigned int nvecs,
+			    unsigned long *cnt, struct kiocb *kiocb, errseq_t since,
+			    const struct nfsd_dio_kunit_hooks *hooks)
+{
+	return nfsd_direct_write(rqstp, fhp, nf, payload, nvecs, cnt, kiocb,
+				 since, hooks);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd_direct_write_kunit);
+#endif
 
 /**
  * nfsd_vfs_write - write data to an already-open file
@@ -1530,6 +1779,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	unsigned int		pflags = current->flags;
 	bool			restore_flags = false;
 	int			nvecs;
+	int			sync;
 
 	trace_nfsd_write_opened(rqstp, fhp, offset, *cnt);
 
@@ -1558,7 +1808,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (likely(!fhp->fh_use_wgather))
 		kiocb.ki_flags |= iocb_flags;
 
-	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxpages, payload);
+	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxbvecs, payload);
 	if (nvecs < 0) {
 		host_err = nvecs;
 		goto out_nfserr;
@@ -1570,8 +1820,13 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	switch (nfsd_io_cache_write) {
 	case NFSD_IO_DIRECT:
-		host_err = nfsd_direct_write(rqstp, fhp, nf, nvecs,
-					     cnt, &kiocb);
+		host_err = nfsd_direct_write(rqstp, fhp, nf, payload, nvecs,
+					     cnt, &kiocb,
+#if IS_ENABLED(CONFIG_KUNIT)
+					     since, NULL);
+#else
+					     since);
+#endif
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
@@ -1582,11 +1837,24 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					   kiocb.ki_flags);
 		trace_nfsd_write_vector(rqstp, fhp, offset, *cnt,
 					kiocb.ki_flags);
+		/*
+		 * Copy into the page cache without waiting for storage,
+		 * return the request's receive buffers, then make the
+		 * written range stable if the client asked for that.
+		 */
+		sync = kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
+		kiocb.ki_flags &= ~(IOCB_DSYNC | IOCB_SYNC);
 		iov_iter_bvec(&iter, ITER_SOURCE, rqstp->rq_bvec, nvecs, *cnt);
 		host_err = vfs_iocb_iter_write(file, &kiocb, &iter);
 		if (host_err < 0)
 			break;
 		*cnt = host_err;
+		if (!test_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags))
+			svc_rqst_release_payload(rqstp);
+		if (sync && *cnt)
+			host_err = vfs_fsync_range(file, offset,
+						   offset + *cnt - 1,
+						   !(sync & IOCB_SYNC));
 		break;
 	}
 	if (host_err < 0) {
@@ -1614,6 +1882,15 @@ out_nfserr:
 	} else {
 		trace_nfsd_write_err(rqstp, fhp, offset, host_err);
 		nfserr = nfserrno(host_err);
+		switch (host_err) {
+		case -EIO:
+		case -EBADF:
+		case -EOPENSTALE:
+			pr_err_ratelimited("nfsd: underlying filesystem "
+					"returned write error %d "
+					"for file %pD2\n",
+					host_err, file);
+		}
 	}
 	if (restore_flags)
 		current_restore_flags(pflags, PF_LOCAL_THROTTLE);
@@ -1671,11 +1948,23 @@ __be32 nfsd_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_file_acquire_gc(rqstp, fhp, NFSD_MAY_READ, &nf);
-	if (err)
+	switch (err) {
+	case nfs_ok:
+		break;
+	case nfserr_acces:
+	case nfserr_jukebox:
 		return err;
+	default:
+		pr_err_ratelimited("nfsd: underlying filesystem "
+				"returned file_acquire error %d "
+				"when reading file %pd2\n",
+				-be32_to_cpu(err), fhp->fh_dentry);
+		return err;
+	}
 
 	file = nf->nf_file;
-	if (file->f_op->splice_read && nfsd_read_splice_ok(rqstp))
+	if (file->f_op->splice_read && nfsd_read_splice_ok(rqstp) &&
+	    !svc_rqst_rx_region_held(rqstp))
 		err = nfsd_splice_read(rqstp, fhp, file, offset, count, eof);
 	else
 		err = nfsd_iter_read(rqstp, fhp, nf, offset, count, 0, eof);
@@ -1711,8 +2000,19 @@ nfsd_write(struct svc_rqst *rqstp, struct svc_fh *fhp, loff_t offset,
 	trace_nfsd_write_start(rqstp, fhp, offset, *cnt);
 
 	err = nfsd_file_acquire_gc(rqstp, fhp, NFSD_MAY_WRITE, &nf);
-	if (err)
+	switch (err) {
+	case nfs_ok:
+		break;
+	case nfserr_acces:
+	case nfserr_jukebox:
 		goto out;
+	default:
+		pr_err_ratelimited("nfsd: underlying filesystem "
+				"returned file_acquire error %d "
+				"when writing file %pd2\n",
+				-be32_to_cpu(err), fhp->fh_dentry);
+		goto out;
+	}
 
 	err = nfsd_vfs_write(rqstp, fhp, nf, offset, payload, cnt,
 			     iocb_flags, verf);
@@ -1786,9 +2086,18 @@ nfsd_commit(struct svc_rqst *rqstp, struct svc_fh *fhp, struct nfsd_file *nf,
 		case -EINVAL:
 			err = nfserr_notsupp;
 			break;
+		case -EIO:
+		case -EBADF:
+		case -EOPENSTALE:
+			pr_err_ratelimited("nfsd: underlying filesystem "
+					   "returned write error %d "
+					   "for file %pD2\n",
+					   err2, nf->nf_file);
+			fallthrough;
 		default:
 			nfsd_maybe_reset_write_verifier(nn, rqstp, err2);
 			err = nfserrno(err2);
+			trace_nfsd_commit_err(rqstp, fhp, offset, err2);
 		}
 	} else
 		nfsd_copy_write_verifier(verf, nn);
@@ -1804,6 +2113,10 @@ nfsd_commit(struct svc_rqst *rqstp, struct svc_fh *fhp, struct nfsd_file *nf,
  * @resfhp: NFS filehandle of new object
  * @attrs: requested attributes of new object
  *
+ * Usually called with the parent directory locked. Nothing is committed
+ * to stable storage here; the caller must call nfsd_create_commit() after
+ * dropping the parent directory lock.
+ *
  * Returns nfs_ok on success, or an nfsstat in network byte order.
  */
 __be32
@@ -1811,7 +2124,6 @@ nfsd_create_setattr(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		    struct svc_fh *resfhp, struct nfsd_attrs *attrs)
 {
 	struct iattr *iap = attrs->na_iattr;
-	__be32 status;
 
 	/*
 	 * Mode has already been set by file creation.
@@ -1826,14 +2138,32 @@ nfsd_create_setattr(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (!uid_eq(current_fsuid(), GLOBAL_ROOT_UID))
 		iap->ia_valid &= ~(ATTR_UID|ATTR_GID);
 
+	if (!nfsd_attrs_valid(attrs))
+		return nfs_ok;
+	attrs->na_nocommit = true;
+	return nfsd_setattr(rqstp, resfhp, attrs, NULL);
+}
+
+/**
+ * nfsd_create_commit - Commit a created object and its parent directory
+ * @fhp: NFS filehandle of parent directory
+ * @resfhp: NFS filehandle of new object
+ *
+ * Called after the parent directory lock has been dropped, so that
+ * device I/O does not serialize other operations in that directory.
+ *
+ * Returns nfs_ok on success, or an nfsstat in network byte order.
+ */
+__be32
+nfsd_create_commit(struct svc_fh *fhp, struct svc_fh *resfhp)
+{
+	__be32 status;
+
 	/*
 	 * Callers expect new file metadata to be committed even
 	 * if the attributes have not changed.
 	 */
-	if (nfsd_attrs_valid(attrs))
-		status = nfsd_setattr(rqstp, resfhp, attrs, NULL);
-	else
-		status = nfserrno(commit_metadata(resfhp));
+	status = nfserrno(commit_metadata(resfhp));
 
 	/*
 	 * Transactional filesystems had a chance to commit changes
@@ -1935,6 +2265,8 @@ out:
 	if (!err)
 		fh_fill_post_attrs(fhp);
 	end_creating(dchild);
+	if (!err)
+		err = nfsd_create_commit(fhp, resfhp);
 	return err;
 
 out_nfserr:
@@ -2091,6 +2423,8 @@ nfsd_symlink(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	fh_fill_post_attrs(fhp);
 out_unlock:
 	end_creating(dnew);
+	if (!err && !cerr)
+		nfsd_create_commit(fhp, resfhp);
 	if (!err)
 		err = nfserrno(commit_metadata(fhp));
 	if (!err)
@@ -2304,11 +2638,14 @@ retry:
 			if (!nfsd_wait_for_delegreturn(rqstp, d_inode(rd.old_dentry)))
 				break;
 		}
-		if (!host_err) {
-			host_err = commit_metadata(tfhp);
-			if (!host_err)
-				host_err = commit_metadata(ffhp);
-		}
+	}
+	fh_fill_post_attrs(ffhp);
+	fh_fill_post_attrs(tfhp);
+	end_renaming(&rd);
+	if (!host_err) {
+		host_err = commit_metadata(tfhp);
+		if (!host_err)
+			host_err = commit_metadata(ffhp);
 	}
 	if (host_err == -EBUSY) {
 		/*
@@ -2322,11 +2659,8 @@ retry:
 	} else {
 		err = nfserrno(host_err);
 	}
+	goto out_want_write;
 
-	if (!close_cached) {
-		fh_fill_post_attrs(ffhp);
-		fh_fill_post_attrs(tfhp);
-	}
 out_unlock:
 	end_renaming(&rd);
 out_want_write:
@@ -3101,4 +3435,525 @@ out:
 	default:
 		return err;
 	}
+}
+
+__be32
+nfsd_getattr(struct path *p, struct kstat *stat, u32 request_mask, bool force)
+{
+	const struct export_operations *ops = p->dentry->d_sb->s_export_op;
+	int err;
+
+	if (ops->getattr)
+		err = ops->getattr(p, stat, request_mask, force);
+	else
+		err = vfs_getattr(p, stat, request_mask, AT_STATX_SYNC_AS_STAT);
+	return err ? nfserrno(err) : 0;
+}
+
+/*
+ * Run-to-completion NFSv3 READ.  On an rtc work item (RQ_RTC_TRY) the READ
+ * is the thread path's direct read (nfsd_read() -> nfsd_iter_read() ->
+ * nfsd_direct_read() with io_cache_read direct), split at the I/O: the
+ * file comes from the file cache by lookup only and the read is submitted
+ * IOCB_NOWAIT.  Anything the thread path would do differently, or that
+ * would block, is a miss: the received call reruns on a thread.
+ */
+#if !IS_ENABLED(CONFIG_KUNIT)
+static __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				 struct nfsd_file *nf, loff_t offset,
+				 unsigned long *count, u32 *eof);
+static __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				  struct nfsd_file *nf, loff_t offset,
+				  const struct xdr_buf *payload,
+				  unsigned long *cnt, int iocb_flags,
+				  __be32 *verf);
+#endif
+
+static void nfsd_rtc_read_complete(struct kiocb *kiocb, long ret)
+{
+	struct nfsd_rtc_ctx *c = container_of(kiocb, struct nfsd_rtc_ctx,
+					      kiocb);
+
+	/* Any context (bio completion): record and queue only. */
+	c->res = ret;
+	svc_rtc_complete(c->rqstp);
+}
+
+/**
+ * nfsd_rtc_read - Start an NFS READ on an rtc work item
+ * @rqstp: pool rqst with RQ_RTC_TRY set
+ * @fhp: file handle of file to be read
+ * @offset: starting byte offset
+ * @count: IN: requested number of bytes; OUT: number of bytes read
+ * @eof: OUT: set non-zero if operation reached the end of the file
+ *
+ * Returns the READ status when the read finished at submit.  With
+ * RQ_RTC_ASYNC set the status comes from nfsd_rtc_read_finish(); with
+ * RQ_RTC_MISS set the return value is meaningless and a thread reruns
+ * the call.
+ */
+__be32 nfsd_rtc_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		     loff_t offset, unsigned long *count, u32 *eof)
+{
+	struct nfsd_file *nf;
+	__be32 err;
+
+	/* Switched off after the peek: from this op, READ runs on a thread. */
+	if (!READ_ONCE(nfsd_rtc_read_on)) {
+		svc_rtc_miss(rqstp, SVC_RTC_FB_DIR_OFF);
+		return nfs_ok;
+	}
+	err = nfsd_file_lookup_cached(rqstp, fhp, NFSD_MAY_READ, &nf);
+	if (err != nfs_ok || !nf) {
+		/* Errors, and their logging, stay on the thread path. */
+		svc_rtc_miss(rqstp, SVC_RTC_FB_FILE_MISS);
+		return nfs_ok;
+	}
+	return nfsd_rtc_read_file(rqstp, fhp, nf, offset, count, eof);
+}
+
+/**
+ * nfsd_rtc_read_file - nfsd_rtc_read() once the file-cache lookup hit
+ * @rqstp: pool rqst with RQ_RTC_TRY set
+ * @fhp: verified file handle of file to be read
+ * @nf: referenced file from nfsd_file_lookup_cached(); consumed
+ * @offset: starting byte offset
+ * @count: IN: requested number of bytes; OUT: number of bytes read
+ * @eof: OUT: set non-zero if operation reached the end of the file
+ *
+ * Return values: as nfsd_rtc_read().
+ */
+VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
+					   struct svc_fh *fhp,
+					   struct nfsd_file *nf, loff_t offset,
+					   unsigned long *count, u32 *eof)
+{
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct file *file = nf->nf_file;
+	struct iov_iter iter;
+	ssize_t host_err;
+	__be32 err;
+
+	if ((file->f_op->splice_read && nfsd_read_splice_ok(rqstp) &&
+	     !svc_rqst_rx_region_held(rqstp)) ||
+	    !(file->f_mode & FMODE_NOWAIT) ||
+	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count)) {
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_UNALIGNED);
+		return nfs_ok;
+	}
+
+	if (unlikely(!READ_ONCE(file_inode(file)->i_sb->s_dio_done_wq))) {
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_NO_DIO_WQ);
+		return nfs_ok;
+	}
+
+	c->nf = nf;
+	c->offset = offset;
+	c->dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count,
+					     &c->kiocb, &iter);
+	c->kiocb.ki_flags |= IOCB_NOWAIT;
+	c->kiocb.ki_complete = nfsd_rtc_read_complete;
+	/* Before submit: the completion may run before it returns. */
+	set_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	host_err = vfs_iocb_iter_read(file, &c->kiocb, &iter);
+	if (host_err == -EIOCBQUEUED)
+		return nfs_ok;
+	clear_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	c->nf = NULL;
+	if (host_err < 0) {
+		/*
+		 * Any error of the NOWAIT attempt reruns on a thread, which
+		 * owns the error reply: -EAGAIN, and errors that exist only
+		 * because of IOCB_NOWAIT (-EOPNOTSUPP on a !bdev_nowait()
+		 * stack).  A read has no side effect to undo.
+		 */
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, host_err == -EAGAIN ?
+				    SVC_RTC_FB_EAGAIN_SUBMIT :
+				    SVC_RTC_FB_NOWAIT_ERR);
+		return nfs_ok;
+	}
+	/* Served here: count and trace it once (a miss reruns on a thread). */
+	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
+	trace_nfsd_read_start(rqstp, fhp, offset, *count);
+	err = nfsd_direct_read_end(rqstp, fhp, nf, offset, c->dio_start,
+				   count, eof, host_err);
+	nfsd_file_put(nf);
+	trace_nfsd_read_done(rqstp, fhp, offset, *count);
+	return err;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd_rtc_read_file);
+
+/**
+ * nfsd_rtc_read_finish - Finish an RQ_RTC_ASYNC READ after its completion
+ * @rqstp: pool rqst, on its connection's work item
+ * @fhp: file handle of file read
+ * @count: IN: requested number of bytes; OUT: number of bytes read
+ * @eof: OUT: set non-zero if operation reached the end of the file
+ * @status: OUT: the READ status
+ *
+ * Returns -EAGAIN when the read must rerun on a thread, otherwise 0.
+ */
+int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			 unsigned long *count, u32 *eof, __be32 *status)
+{
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct nfsd_file *nf = c->nf;
+
+	c->nf = NULL;
+	if (c->res < 0) {
+		/* As at submit; svc_rtc_run_completions() counts -EAGAIN. */
+		nfsd_file_put(nf);
+		if (c->res != -EAGAIN)
+			svc_rtc_miss(rqstp, SVC_RTC_FB_NOWAIT_ERR);
+		return -EAGAIN;
+	}
+	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
+	trace_nfsd_read_start(rqstp, fhp, c->offset, *count);
+	*status = nfsd_direct_read_end(rqstp, fhp, nf, c->offset,
+				       c->dio_start, count, eof, c->res);
+	nfsd_file_put(nf);
+	trace_nfsd_read_done(rqstp, fhp, c->offset, *count);
+	return 0;
+}
+
+/*
+ * Run-to-completion NFSv3 WRITE.  The thread path's WRITE with
+ * io_cache_write direct (nfsd_write() -> nfsd_vfs_write() ->
+ * nfsd_direct_write()) when nfs_dio_split() leaves exactly one direct
+ * segment: then nfsd_direct_write() is one vfs_iocb_iter_write() with the
+ * client's stability flags on the kiocb and no fsync of its own.  That one
+ * write is submitted IOCB_NOWAIT with ki_complete set.  Only a whole
+ * write is served on the work item.  Any other outcome of the NOWAIT
+ * attempt, at submit or at completion (-EAGAIN; errors that exist only
+ * because of IOCB_NOWAIT or the async kiocb, such as -EOPNOTSUPP from a
+ * !bdev_nowait() stack, -EINVAL from a geometry the thread path would
+ * rewrite buffered, or -EIO from a split bio; a short write), reruns on
+ * a thread with no verifier reset and no reply: the rerun writes the
+ * same bytes at the same offset and owns the definitive status.  Freeze
+ * protection is a trylock (a frozen superblock is a miss, not a sleep).
+ * Everything nfsd_vfs_write() would do differently is a miss: a WRITE
+ * that would bounce or split, gathered writes, a local (loopback) client,
+ * io_cache_write not direct.
+ */
+
+/*
+ * What nfsd_vfs_write() does after a nfsd_direct_write() that wrote all
+ * of a one-segment WRITE.  Only a whole write is served here: everything
+ * else reruns on a thread, which owns the error and verifier handling.
+ */
+static __be32 nfsd_rtc_write_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				 struct nfsd_file *nf, unsigned long *cnt)
+{
+	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct file *file = nf->nf_file;
+	struct nfs_dio_policy policy = {
+		.mem_align = nf->nf_dio_mem_align,
+		.offset_align = nf->nf_dio_offset_align,
+	};
+	struct nfs_dio_split split = {
+		.disposition = NFS_DIO_DIRECT,
+		.prefix = c->dio_prefix,
+		.middle = c->dio_middle,
+		.suffix = c->dio_suffix,
+		.mem_offset = c->dio_mem_offset,
+	};
+	loff_t offset = c->offset;
+	ssize_t host_err;
+	__be32 nfserr;
+
+	nfs_dio_seg_release(file, &c->hold, c->cnt);
+	/*
+	 * Served here: count it and emit the thread path's traces for it
+	 * once (a miss emits none; its rerun on a thread emits them).
+	 */
+	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_WRITE);
+	trace_nfsd_write_start(rqstp, fhp, offset, c->cnt);
+	trace_nfsd_write_opened(rqstp, fhp, offset, c->cnt);
+	nfsd_trace_write_dio(rqstp, fhp, offset, c->cnt, &policy, &split);
+	trace_nfsd_write_direct(rqstp, fhp, offset, c->cnt, c->kiocb.ki_flags);
+
+	*cnt = c->cnt;
+	nfsd_stats_io_write_add(nn, fhp->fh_export, *cnt);
+	/* nfsd_vfs_write()'s; vfs_iocb_iter_write()'s came with the write. */
+	fsnotify_modify(file);
+	host_err = filemap_check_wb_err(file->f_mapping, c->since);
+	if (host_err >= 0) {
+		trace_nfsd_write_io_done(rqstp, fhp, offset, *cnt);
+		nfserr = nfs_ok;
+	} else {
+		nfsd_maybe_reset_write_verifier(nn, rqstp, host_err);
+		trace_nfsd_write_err(rqstp, fhp, offset, host_err);
+		nfserr = nfserrno(host_err);
+		switch (host_err) {
+		case -EIO:
+		case -EBADF:
+		case -EOPENSTALE:
+			pr_err_ratelimited("nfsd: underlying filesystem "
+					"returned write error %d "
+					"for file %pD2\n",
+					(int)host_err, file);
+		}
+	}
+	trace_nfsd_write_done(rqstp, fhp, offset, *cnt);
+	return nfserr;
+}
+
+/*
+ * vfs_iocb_iter_write() for the work item.  Freeze protection is taken
+ * with sb_start_write_trylock(), as io_uring's IOCB_NOWAIT writes take
+ * it: a frozen (or freezing) superblock is a miss before any side effect
+ * instead of a sleep in sb_start_write() that would stall every reply on
+ * the connection.  @frozen says which.
+ */
+static ssize_t nfsd_rtc_iocb_iter_write(struct file *file, struct kiocb *iocb,
+					struct iov_iter *iter, bool *frozen)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	size_t count = iov_iter_count(iter);
+	ssize_t ret;
+
+	*frozen = false;
+	if (!file->f_op->write_iter)
+		return -EINVAL;
+	if (!(file->f_mode & FMODE_WRITE))
+		return -EBADF;
+	if (!(file->f_mode & FMODE_CAN_WRITE))
+		return -EINVAL;
+	ret = rw_verify_area(WRITE, file, &iocb->ki_pos, iov_iter_count(iter));
+	if (ret < 0)
+		return ret;
+	if (!sb_start_write_trylock(sb)) {
+		*frozen = true;
+		return -EAGAIN;
+	}
+	/* As kiocb_start_write(): an async completion inherits it. */
+	__sb_writers_release(sb, SB_FREEZE_WRITE);
+	ret = file->f_op->write_iter(iocb, iter);
+	if (ret != -EIOCBQUEUED)
+		kiocb_end_write(iocb);
+	/* Only a whole write is served; a miss's thread rerun notifies. */
+	if (ret == count)
+		fsnotify_modify(file);
+	return ret;
+}
+
+/**
+ * nfsd_rtc_write - Start an NFS WRITE on an rtc work item
+ * @rqstp: pool rqst with RQ_RTC_TRY set
+ * @fhp: file handle of file to write into
+ * @offset: byte offset of start
+ * @payload: xdr_buf containing the write payload
+ * @cnt: IN: number of bytes to write, OUT: number of bytes written
+ * @iocb_flags: IOCB_* flags expressing the requested write stability
+ * @verf: NFS WRITE verifier
+ *
+ * Return values: as nfsd_rtc_read().
+ */
+__be32 nfsd_rtc_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
+		      loff_t offset, const struct xdr_buf *payload,
+		      unsigned long *cnt, int iocb_flags, __be32 *verf)
+{
+	struct nfsd_file *nf;
+	__be32 err;
+
+	/* Switched off after the peek: from this op, WRITE runs on a thread. */
+	if (!READ_ONCE(nfsd_rtc_write_on)) {
+		svc_rtc_miss(rqstp, SVC_RTC_FB_DIR_OFF);
+		return nfs_ok;
+	}
+	/* nfsd_vfs_write() would not take nfsd_direct_write(), or throttles. */
+	if (READ_ONCE(nfsd_io_cache_write) != NFSD_IO_DIRECT ||
+	    test_bit(RQ_LOCAL, &rqstp->rq_flags)) {
+		svc_rtc_miss(rqstp, SVC_RTC_FB_WRITE_MODE);
+		return nfs_ok;
+	}
+	err = nfsd_file_lookup_cached(rqstp, fhp, NFSD_MAY_WRITE, &nf);
+	if (err != nfs_ok || !nf) {
+		svc_rtc_miss(rqstp, SVC_RTC_FB_FILE_MISS);
+		return nfs_ok;
+	}
+	return nfsd_rtc_write_file(rqstp, fhp, nf, offset, payload, cnt,
+				   iocb_flags, verf);
+}
+
+/**
+ * nfsd_rtc_write_file - nfsd_rtc_write() once the file-cache lookup hit
+ * @rqstp: pool rqst with RQ_RTC_TRY set
+ * @fhp: verified file handle of file to write into
+ * @nf: referenced file from nfsd_file_lookup_cached(); consumed
+ * @offset: byte offset of start
+ * @payload: xdr_buf containing the write payload
+ * @cnt: IN: number of bytes to write, OUT: number of bytes written
+ * @iocb_flags: IOCB_* flags expressing the requested write stability
+ * @verf: NFS WRITE verifier
+ *
+ * Return values: as nfsd_rtc_read().
+ */
+VISIBLE_IF_KUNIT __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp,
+					    struct svc_fh *fhp,
+					    struct nfsd_file *nf, loff_t offset,
+					    const struct xdr_buf *payload,
+					    unsigned long *cnt, int iocb_flags,
+					    __be32 *verf)
+{
+	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct file *file = nf->nf_file;
+	struct nfs_dio_policy policy = {
+		.mem_align = nf->nf_dio_mem_align,
+		.offset_align = nf->nf_dio_offset_align,
+		.seg_boundary = nf->nf_dio_seg_boundary,
+		.min_middle_bytes = nfsd_direct_misaligned_min_bytes,
+		.dontcache = nfsd_direct_misaligned_dontcache,
+	};
+	struct nfs_dio_split split;
+	struct nfs_dio_seg *seg;
+	ssize_t host_err;
+	__be32 nfserr;
+	bool frozen;
+	int nvecs;
+
+	/* Gathered writes wait for concurrent writers instead of syncing. */
+	if (fhp->fh_use_wgather) {
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_WRITE_MODE);
+		return nfs_ok;
+	}
+	/* nfsd_vfs_write()'s kiocb, as the thread path builds it. */
+	if (!EX_ISSYNC(fhp->fh_export))
+		iocb_flags = 0;
+	init_sync_kiocb(&c->kiocb, file);
+	c->kiocb.ki_pos = offset;
+	c->kiocb.ki_flags |= iocb_flags;
+	/*
+	 * A stable WRITE (DATA_SYNC or FILE_SYNC on a sync export, or a sync
+	 * inode) runs on a thread: only writes with no sync flag are served.
+	 */
+	if (c->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC)) {
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_STABLE);
+		return nfs_ok;
+	}
+
+	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxbvecs, payload);
+	if (nvecs <= 0 || !*cnt || !(file->f_mode & FMODE_NOWAIT) ||
+	    (file->f_flags & O_APPEND))
+		goto out_unaligned;
+	/*
+	 * One direct segment and no stability flags held back for an fsync:
+	 * no edges, no bounce, no buffered part, no vfs_fsync_range().
+	 */
+	/*
+	 * nfsd_write_dio_iters_init()'s split, untraced: its trace event is
+	 * emitted by nfsd_rtc_write_end() on a hit, and by the thread
+	 * rerun's own split on a miss, so that each WRITE traces it once.
+	 */
+	nfs_dio_split(file, &policy, ITER_SOURCE, rqstp->rq_bvec, nvecs,
+		      c->kiocb.ki_pos, *cnt, c->kiocb.ki_flags, &split);
+	seg = &split.segs[0];
+	if (split.disposition != NFS_DIO_DIRECT || split.nsegs != 1 ||
+	    nfsd_write_dio_bounce_helps(split.disposition,
+					nf->nf_dio_mem_align,
+					nf->nf_dio_offset_align,
+					nf->nf_dio_seg_boundary) ||
+	    !(seg->flags & IOCB_DIRECT) ||
+	    nfs_dio_sync_flags(&split, c->kiocb.ki_flags) ||
+	    iov_iter_count(&seg->iter) != *cnt)
+		goto out_unaligned;
+	if (unlikely(!READ_ONCE(file_inode(file)->i_sb->s_dio_done_wq))) {
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_NO_DIO_WQ);
+		return nfs_ok;
+	}
+
+	c->nf = nf;
+	c->offset = offset;
+	c->cnt = *cnt;
+	c->since = READ_ONCE(file->f_wb_err);
+	c->dio_prefix = split.prefix;
+	c->dio_middle = split.middle;
+	c->dio_suffix = split.suffix;
+	c->dio_mem_offset = split.mem_offset;
+	if (verf)
+		nfsd_copy_write_verifier(verf, nn);
+	/* No IOCB_DSYNC/IOCB_SYNC: a stable WRITE missed above. */
+	c->kiocb.ki_flags = seg->flags | IOCB_NOWAIT;
+	c->kiocb.ki_complete = nfsd_rtc_read_complete;
+	nfs_dio_seg_hold(file, seg, offset, *cnt, &c->hold);
+	/* Before submit: the completion may run before it returns. */
+	set_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	host_err = nfsd_rtc_iocb_iter_write(file, &c->kiocb, &seg->iter,
+					    &frozen);
+	if (host_err == -EIOCBQUEUED)
+		return nfs_ok;
+	clear_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	c->nf = NULL;
+	if (host_err != (ssize_t)*cnt) {
+		/*
+		 * Anything but the whole write is a miss: -EAGAIN, and any
+		 * error that exists only because of IOCB_NOWAIT or the async
+		 * kiocb (-EOPNOTSUPP from a !bdev_nowait() stack, -EINVAL
+		 * where the thread path would take IOCB_DIO_GEOMETRY's
+		 * buffered rewrite, -EIO from a split bio), or a short write.
+		 * No verifier reset and no reply here: the thread rerun
+		 * rewrites the same bytes at the same offset and gives the
+		 * definitive status.
+		 */
+		nfs_dio_seg_release(file, &c->hold,
+				    host_err > 0 ? host_err : 0);
+		nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, frozen ? SVC_RTC_FB_SB_FROZEN :
+				    host_err == -EAGAIN ?
+				    SVC_RTC_FB_EAGAIN_SUBMIT :
+				    SVC_RTC_FB_NOWAIT_ERR);
+		return nfs_ok;
+	}
+	nfserr = nfsd_rtc_write_end(rqstp, fhp, nf, cnt);
+	nfsd_file_put(nf);
+	return nfserr;
+
+out_unaligned:
+	nfsd_file_put(nf);
+	svc_rtc_miss(rqstp, SVC_RTC_FB_UNALIGNED);
+	return nfs_ok;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd_rtc_write_file);
+
+/**
+ * nfsd_rtc_write_finish - Finish an RQ_RTC_ASYNC WRITE after its completion
+ * @rqstp: pool rqst, on its connection's work item
+ * @fhp: file handle of file written
+ * @cnt: OUT: number of bytes written
+ * @status: OUT: the WRITE status
+ *
+ * Returns -EAGAIN when the write must rerun on a thread, otherwise 0.
+ */
+int nfsd_rtc_write_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			  unsigned long *cnt, __be32 *status)
+{
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct nfsd_file *nf = c->nf;
+
+	c->nf = NULL;
+	/* nfsd_rtc_iocb_iter_write() left the freeze protection to here. */
+	kiocb_end_write(&c->kiocb);
+	if (c->res != (long)c->cnt) {
+		/* As at submit: any error or a short write reruns. */
+		nfs_dio_seg_release(nf->nf_file, &c->hold,
+				    c->res > 0 ? c->res : 0);
+		nfsd_file_put(nf);
+		/* svc_rtc_run_completions() counts -EAGAIN itself. */
+		if (c->res != -EAGAIN)
+			svc_rtc_miss(rqstp, SVC_RTC_FB_NOWAIT_ERR);
+		return -EAGAIN;
+	}
+	/* vfs_iocb_iter_write()'s fsnotify, for a write that went async. */
+	fsnotify_modify(nf->nf_file);
+	*status = nfsd_rtc_write_end(rqstp, fhp, nf, cnt);
+	nfsd_file_put(nf);
+	return 0;
 }

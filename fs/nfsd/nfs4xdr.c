@@ -44,6 +44,7 @@
 #include <linux/xattr.h>
 #include <linux/vmalloc.h>
 #include <linux/nfsacl.h>
+#include <kunit/visibility.h>
 
 #include <uapi/linux/xattr.h>
 
@@ -160,10 +161,12 @@ svcxdr_savemem(struct nfsd4_compoundargs *argp, __be32 *p, size_t len)
 	__be32 *tmp;
 
 	/*
-	 * The location of the decoded data item is stable,
-	 * so @p is OK to use. This is the common case.
+	 * Scratch is overwritten by the next fragmented inline decode.
+	 * A direct HIGHMEM pointer is valid only while its kmap_local_page()
+	 * mapping remains active. Keep only directly addressable request data.
 	 */
-	if (p != argp->xdr->scratch.iov_base)
+	if (p != argp->xdr->scratch.iov_base &&
+	    (!IS_ENABLED(CONFIG_HIGHMEM) || !argp->xdr->page_kaddr))
 		return p;
 
 	tmp = svcxdr_tmpalloc(argp, len);
@@ -172,6 +175,15 @@ svcxdr_savemem(struct nfsd4_compoundargs *argp, __be32 *p, size_t len)
 	memcpy(tmp, p, len);
 	return tmp;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+void *nfsd4_kunit_savemem(struct nfsd4_compoundargs *argp, __be32 *p,
+			  size_t len)
+{
+	return svcxdr_savemem(argp, p, len);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_savemem);
+#endif
 
 /*
  * NFSv4 basic data type decoders
@@ -861,9 +873,15 @@ nfsd4_decode_layoutreturn4(struct nfsd4_compoundargs *argp,
 		if (xdr_stream_decode_u32(argp->xdr, &lrp->lrf_body_len) < 0)
 			return nfserr_bad_xdr;
 		if (lrp->lrf_body_len > 0) {
-			lrp->lrf_body = xdr_inline_decode(argp->xdr, lrp->lrf_body_len);
-			if (!lrp->lrf_body)
+			__be32 *p = xdr_inline_decode(argp->xdr,
+						      lrp->lrf_body_len);
+
+			if (!p)
 				return nfserr_bad_xdr;
+			lrp->lrf_body = svcxdr_savemem(argp, p,
+						       lrp->lrf_body_len);
+			if (!lrp->lrf_body)
+				return nfserr_jukebox;
 		}
 		break;
 	case RETURN_FSID:
@@ -4206,9 +4224,9 @@ nfsd4_encode_fattr4(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 			goto out;
 	}
 
-	err = vfs_getattr(&path, &args.stat,
-			  STATX_BASIC_STATS | STATX_BTIME | STATX_CHANGE_COOKIE,
-			  AT_STATX_SYNC_AS_STAT);
+	status = nfsd_getattr(&path, &args.stat,
+			      STATX_BASIC_STATS | STATX_BTIME | STATX_CHANGE_COOKIE,
+			      true);
 	if (dp) {
 		struct nfs4_cb_fattr *ncf = &dp->dl_cb_fattr;
 
@@ -4228,8 +4246,8 @@ nfsd4_encode_fattr4(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 		args.change_attr = nfsd4_change_attribute(&args.stat);
 	}
 
-	if (err)
-		goto out_nfserr;
+	if (status)
+		goto out;
 
 	if (!(args.stat.result_mask & STATX_BTIME))
 		/* underlying FS does not offer btime so we can't share it */
@@ -4781,16 +4799,32 @@ nfsd4_encode_entry4_fattr(struct nfsd4_readdir *cd, const char *name,
 			  int namlen)
 {
 	struct svc_export *exp = cd->rd_fhp->fh_export;
-	struct dentry *dentry;
+	struct dentry *dentry, *dparent = cd->rd_fhp->fh_dentry;
+	struct inode *dir = d_inode(dparent);
 	__be32 nfserr;
 	int ignore_crossmnt = 0;
 	bool crossed = false;
 
-	dentry = lookup_one_positive_unlocked(&nop_mnt_idmap,
-					      &QSTR_LEN(name, namlen),
-					      cd->rd_fhp->fh_dentry);
-	if (IS_ERR(dentry))
-		return nfserrno(PTR_ERR(dentry));
+	if (dparent->d_sb->s_export_op->flags & EXPORT_OP_REMOTE_FS &&
+	    dir) {
+		inode_lock(dir);
+		dentry = try_lookup_noperm(&QSTR_LEN(name, namlen), dparent);
+		inode_unlock(dir);
+		if (dentry == NULL)
+			return nfserr_jukebox;
+		if (IS_ERR(dentry))
+			return nfserrno(PTR_ERR(dentry));
+		if (d_flags_negative(smp_load_acquire(&dentry->d_flags))) {
+			dput(dentry);
+			return nfserr_jukebox;
+		}
+	} else {
+		dentry = lookup_one_positive_unlocked(&nop_mnt_idmap,
+						      &QSTR_LEN(name, namlen),
+						      cd->rd_fhp->fh_dentry);
+		if (IS_ERR(dentry))
+			return nfserrno(PTR_ERR(dentry));
+	}
 
 	exp_get(exp);
 	/*
@@ -6979,6 +7013,7 @@ void nfsd4_release_compoundargs(struct svc_rqst *rqstp)
 		kfree(tb);
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_release_compoundargs);
 
 bool
 nfs4svc_decode_compoundargs(struct svc_rqst *rqstp, struct xdr_stream *xdr)
@@ -7010,6 +7045,7 @@ nfs4svc_decode_compoundargs(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 
 	return nfsd4_decode_compound(args);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4svc_decode_compoundargs);
 
 bool
 nfs4svc_encode_compoundres(struct svc_rqst *rqstp, struct xdr_stream *xdr)

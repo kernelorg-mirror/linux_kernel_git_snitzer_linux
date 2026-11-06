@@ -264,6 +264,7 @@ static void pnfs_init_server(struct nfs_server *server)
 void nfs_free_client(struct nfs_client *clp)
 {
 	nfs_localio_disable_client(clp);
+	nfs_localio_destroy_client(clp);
 
 	/* -EIO all pending I/O */
 	if (!IS_ERR(clp->cl_rpcclient))
@@ -975,6 +976,7 @@ static int nfs_probe_fsinfo(struct nfs_server *server, struct nfs_fh *mntfh, str
 			server->caps &= ~(NFS_CAP_CASE_INSENSITIVE |
 					  NFS_CAP_CASE_NONPRESERVING);
 		}
+		nfs_server_publish_name_caps(server);
 	}
 
 	if (clp->rpc_ops->discover_trunking != NULL &&

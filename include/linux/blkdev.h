@@ -1043,6 +1043,7 @@ extern void blk_sync_queue(struct request_queue *q);
 extern const char *blk_op_str(enum req_op op);
 
 int blk_status_to_errno(blk_status_t status);
+int blk_status_to_errno_raw(blk_status_t status);
 blk_status_t errno_to_blk_status(int errno);
 
 /* only poll the hardware once, don't continue until a completion was found */
@@ -1521,6 +1522,23 @@ static inline unsigned int bdev_dma_alignment(struct block_device *bdev)
 	return queue_dma_alignment(bdev_get_queue(bdev));
 }
 
+/*
+ * The direct I/O memory-segment boundary of @bdev as a size: 0 if the queue
+ * has no virtual boundary, else the power of two every gap between memory
+ * segments must fall on.  Returns false if the queue's virtual boundary
+ * cannot be expressed that way in 32 bits; callers then report nothing.
+ */
+static inline bool bdev_dio_seg_boundary(struct block_device *bdev,
+					 u32 *boundary)
+{
+	unsigned long mask = queue_virt_boundary(bdev_get_queue(bdev));
+
+	if (mask > (U32_MAX >> 1) || (mask & (mask + 1)))
+		return false;
+	*boundary = mask ? mask + 1 : 0;
+	return true;
+}
+
 static inline unsigned int
 blk_lim_dma_alignment_and_pad(struct queue_limits *lim)
 {
@@ -1800,7 +1818,9 @@ static inline int bio_split_rw_at(struct bio *bio,
 		const struct queue_limits *lim,
 		unsigned *segs, unsigned max_bytes)
 {
-	return bio_split_io_at(bio, lim, segs, max_bytes, lim->dma_alignment);
+	int ret = bio_split_io_at(bio, lim, segs, max_bytes, lim->dma_alignment);
+
+	return ret == -EDIOALIGN ? -EINVAL : ret;
 }
 
 /*

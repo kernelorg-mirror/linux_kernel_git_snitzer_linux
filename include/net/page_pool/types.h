@@ -166,6 +166,7 @@ struct page_pool_stats {
 #define PAGE_POOL_FRAG_GROUP_ALIGN	(4 * sizeof(long))
 
 struct memory_provider_ops;
+struct page_pool_rx_region;
 
 struct pp_memory_provider_params {
 	void *mp_priv;
@@ -236,6 +237,13 @@ struct page_pool {
 	const struct memory_provider_ops *mp_ops;
 
 	struct xarray dma_mapped;
+	/* Recycled pages of a pool bound to the fixed receive region: a
+	 * stack under ring.producer_lock, used in place of the ring so the
+	 * page freed last is the page allocated next.
+	 */
+	netmem_ref *rx_stack;
+	unsigned int rx_stack_n;
+	unsigned int rx_stack_size;
 
 #ifdef CONFIG_PAGE_POOL_STATS
 	/* recycle stats are per-cpu to avoid locking */
@@ -259,6 +267,14 @@ struct page_pool {
 		ktime_t detach_time;
 		u32 id;
 	} user;
+
+	/* The fixed receive region the pool allocates from, or NULL: read
+	 * for every page a receive takes and recycled, so kept off the
+	 * lines the allocation and recycling write (rx_stack_n above).
+	 */
+	struct page_pool_rx_region *rx_region;
+	/* 1 + the region's slot for the device the pool maps for, or 0 */
+	u8 rx_region_dev;
 };
 
 struct page *page_pool_alloc_pages(struct page_pool *pool, gfp_t gfp);

@@ -78,7 +78,7 @@ struct nfs_pageio_ops {
 };
 
 struct nfs_rw_ops {
-	struct nfs_pgio_header *(*rw_alloc_header)(void);
+	struct nfs_pgio_header *(*rw_alloc_header)(gfp_t);
 	void (*rw_free_header)(struct nfs_pgio_header *);
 	int  (*rw_done)(struct rpc_task *, struct nfs_pgio_header *,
 			struct inode *);
@@ -95,6 +95,8 @@ struct nfs_pgio_mirror {
 	size_t			pg_bsize;
 	unsigned int		pg_base;
 	unsigned char		pg_recoalesce : 1;
+	unsigned char		pg_fragmented : 1;	/* see nfs_page_frag_joinable() */
+	unsigned int		pg_nreqs;	/* requests in pg_list */
 };
 
 struct nfs_pageio_descriptor {
@@ -120,17 +122,20 @@ struct nfs_pageio_descriptor {
 	u32			pg_mirror_idx;	/* current mirror */
 	unsigned short		pg_maxretrans;
 	unsigned char		pg_moreio : 1;
+	bool			pg_nowait;
+	bool			pg_nowait_rpc;	/* NOWAIT routed to RPC, in a kworker */
+	bool			pg_bvec_frags;	/* may join kernel bvec fragments */
 };
 
 /* arbitrarily selected limit to number of mirrors */
 #define NFS_PAGEIO_DESCRIPTOR_MIRROR_MAX 16
 
-extern struct nfs_page *nfs_page_create_from_page(struct nfs_open_context *ctx,
+extern struct nfs_page *nfs_page_create_from_page(struct nfs_lock_context *l_ctx,
 						  struct page *page,
 						  bool pinned,
 						  unsigned int pgbase,
 						  loff_t offset,
-						  unsigned int count);
+						  unsigned int count, gfp_t gfp);
 extern struct nfs_page *nfs_page_create_from_folio(struct nfs_open_context *ctx,
 						   struct folio *folio,
 						   bool pinned,
@@ -151,6 +156,7 @@ extern	int nfs_pageio_add_request(struct nfs_pageio_descriptor *,
 extern  int nfs_pageio_resend(struct nfs_pageio_descriptor *,
 			      struct nfs_pgio_header *);
 extern	void nfs_pageio_complete(struct nfs_pageio_descriptor *desc);
+extern	bool nfs_pageio_discard(struct nfs_pageio_descriptor *desc, int error);
 extern	void nfs_pageio_cond_complete(struct nfs_pageio_descriptor *, pgoff_t);
 extern size_t nfs_generic_pg_test(struct nfs_pageio_descriptor *desc,
 				struct nfs_page *prev,
@@ -167,6 +173,24 @@ extern bool nfs_page_group_sync_on_bit_locked(struct nfs_page *, unsigned int);
 extern	int nfs_page_set_headlock(struct nfs_page *req);
 extern void nfs_page_clear_headlock(struct nfs_page *req);
 extern bool nfs_async_iocounter_wait(struct rpc_task *, struct nfs_lock_context *);
+
+extern bool localio_direct_request_batching;
+
+#if IS_ENABLED(CONFIG_NFS_LOCALIO)
+struct nfs_pgio_header *
+nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
+			   struct nfs_page *req, struct page **pages,
+			   unsigned int npages, unsigned int count);
+ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
+			      struct iov_iter *iter, loff_t pos);
+#else
+static inline ssize_t
+nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
+		      struct iov_iter *iter, loff_t pos)
+{
+	return 0;
+}
+#endif
 
 /**
  * nfs_page_to_folio - Retrieve a struct folio for the request

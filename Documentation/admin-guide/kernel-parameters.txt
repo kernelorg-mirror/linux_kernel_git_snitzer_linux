@@ -4346,6 +4346,18 @@ Kernel parameters
 			[NFS] set the maximum lifetime for idmapper cache
 			entries.
 
+	nfs.localio_direct_request_batching=
+			[NFS] Enable experimental LOCALIO direct read and write
+			request batching. Boolean, defaults to false. Requires
+			CONFIG_NFS_LOCALIO. Preserves negotiated rsize/wsize
+			limits and stable writes. RPC and buffered I/O retain
+			their ordinary scheduling.
+			Set at boot for a built-in client, or load the module
+			with modprobe nfs localio_direct_request_batching=1.
+			Read-only runtime value is available at
+			/sys/module/nfs/parameters/localio_direct_request_batching.
+			Changing the setting requires module reload or reboot.
+
 	nfs.max_session_cb_slots=
 			[NFSv4.1] Sets the maximum number of session
 			slots the client will assign to the callback
@@ -7493,13 +7505,18 @@ Kernel parameters
 
 	sunrpc.pool_mode=
 			[NFS]
-			Deprecated.  The NFS server now always uses one
-			service thread pool per NUMA node (equivalent to a
-			single global pool on non-NUMA machines).  All of
-			the previously accepted values (auto, global,
-			percpu, pernode) are still accepted for backward
-			compatibility but are ignored: the mode is always
-			pernode, and reads always return "pernode".
+			Control how the NFS server code allocates CPUs to
+			service thread pools.  Depending on how many NICs
+			you have and where their interrupts are bound, this
+			option will affect which CPUs will do NFS serving.
+			Note: this parameter cannot be changed while the
+			NFS server is running.
+
+			auto	    the default: one pool for each CPU
+			global	    a single global pool contains all CPUs
+			percpu	    one pool for each CPU
+			pernode	    one pool for each NUMA node (equivalent
+				    to global on non-NUMA machines)
 
 	sunrpc.tcp_slot_table_entries=
 	sunrpc.udp_slot_table_entries=
