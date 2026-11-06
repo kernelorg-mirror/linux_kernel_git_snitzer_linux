@@ -1132,13 +1132,29 @@ static __be32 *rtcn_drc_reply(struct svc_rqst *r)
 	return p;
 }
 
+/*
+ * DRC init and shutdown under nn->nfsd_mutex, as nfsd's own start and stop
+ * run them: reply_cache_stats reads the entry count under that mutex.
+ */
+static int rtcn_drc_init(struct nfsd_net *nn)
+{
+	int ret;
+
+	mutex_lock(&nn->nfsd_mutex);
+	ret = nfsd_reply_cache_init(nn);
+	mutex_unlock(&nn->nfsd_mutex);
+	return ret;
+}
+
 static void rtcn_drc_cleanup(void *ctx)
 {
 	struct nfsd_net *nn = ctx;
 
 	nfsd_cache_kunit_no_mem = 0;
+	mutex_lock(&nn->nfsd_mutex);
 	nfsd_reply_cache_shutdown(nn);
 	nn->drc_hashtbl = NULL;
+	mutex_unlock(&nn->nfsd_mutex);
 }
 
 /* The next xid after @xid whose DRC bucket is @xid's. */
@@ -1205,10 +1221,11 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	r->rq_arg.page_len = 0;
 	r->rq_arg.tail[0].iov_len = 0;
 	r->rq_arg.len = 64;
-	KUNIT_ASSERT_EQ(test, nfsd_reply_cache_init(nn), 0);
+	KUNIT_ASSERT_EQ(test, rtcn_drc_init(nn), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcn_drc_cleanup,
 							nn), 0);
 	nn->max_drc_entries = 0;	/* every entry past its turn prunes */
+	nn->drc_count_batch = 1;	/* ...as the exact count says */
 	ntli->ntli_cachetype = RC_REPLBUFF;
 
 	/* The rtc attempt (RQ_RTC_TRY) inserts A in progress. */
@@ -1217,7 +1234,7 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, a);
 	KUNIT_EXPECT_EQ(test, a->c_state, RC_INPROG);
 	KUNIT_EXPECT_NULL(test, a->c_prebuf);	/* a WRITE's reply fits */
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), 1);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), 1);
 	/* The NOWAIT write misses at completion: A is kept for the rerun. */
 	c->rp = a;
 	KUNIT_EXPECT_EQ(test, nfsd_rtc_dispatch_finish(r, true), 0);
@@ -1241,12 +1258,12 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &b), RC_DOIT);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	nfsd_cache_update(r, b, RC_REPLBUFF, rtcn_drc_reply(r));
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), 2);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), 2);
 	rtcn_drc_call(t, r, xc, false);
 	KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &cc), RC_DOIT);
 	KUNIT_ASSERT_NOT_NULL(test, cc);
 	KUNIT_EXPECT_PTR_EQ(test, cc, b);	/* C took B's entry */
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), 2);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), 2);
 	KUNIT_EXPECT_EQ(test, a->c_state, RC_INPROG);
 	rtcn_drc_call(t, r, xa, false);
 	rp = NULL;
@@ -1265,23 +1282,23 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	rp = NULL;
 	KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &rp), RC_REPLY);
 	nfsd_cache_update(r, cc, RC_NOCACHE, NULL);
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), 1);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), 1);
 
 	/* A hand-off no thread runs: the drain's rqst_done frees D once. */
 	rtcn_drc_call(t, r, xc + 1, true);
 	KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &d), RC_DOIT);
 	KUNIT_ASSERT_NOT_NULL(test, d);
 	/* (D's insert may prune done A if they share a bucket.) */
-	n = atomic_read(&nn->num_drc_entries);
+	n = percpu_counter_sum(&nn->num_drc_entries);
 	c->rp = d;
 	KUNIT_EXPECT_EQ(test, nfsd_rtc_dispatch_finish(r, true), 0);
 	KUNIT_EXPECT_PTR_EQ(test, c->drc_rp, d);
 	clear_bit(RQ_RTC_MISS, &r->rq_flags);	/* svc_rtc_handoff_drain() */
 	nfsd3_rtc_ops.rqst_done(r);
 	KUNIT_EXPECT_NULL(test, c->drc_rp);
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), n - 1);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), n - 1);
 	nfsd3_rtc_ops.rqst_done(r);
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), n - 1);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), n - 1);
 	n--;
 
 	/*
@@ -1297,7 +1314,7 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, rp);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_NO_MEM);
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), n);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), n);
 
 	/*
 	 * A failed reply buffer under GFP_NOWAIT at lookup does not stop an
@@ -1314,7 +1331,7 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, rp);
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_NULL(test, rp->c_prebuf);
-	KUNIT_EXPECT_EQ(test, atomic_read(&nn->num_drc_entries), n + 1);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), n + 1);
 	nfsd_cache_update(r, rp, RC_REPLBUFF, rtcn_drc_reply(r));
 	KUNIT_EXPECT_EQ(test, rp->c_state, RC_DONE);
 	KUNIT_EXPECT_EQ(test, rp->c_type, RC_REPLBUFF);
@@ -1323,6 +1340,78 @@ static void nfsd_rtc_write_drc(struct kunit *test)
 	rp = NULL;
 	KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &rp), RC_REPLY);
 
+
+	ntli->ntli_cachetype = RC_NOCACHE;
+	r->rq_arg.head[0].iov_base = NULL;
+	r->rq_arg.head[0].iov_len = 0;
+	r->rq_arg.len = 0;
+	clear_bit(RQ_RTC_TRY, &r->rq_flags);
+}
+
+/*
+ * The DRC entry count is per CPU, so no insert or unlink writes a line every
+ * CPU shares.  Each CPU folds into the shared count every drc_count_batch
+ * calls; init sizes the batch so the prune's soft-cap read is within
+ * max_drc_entries / 16.  With the batch at 1 the read and the exact sum
+ * both follow every insert and unlink.
+ */
+static void nfsd_rtc_drc_count(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_thread_local_info *ntli = r->rq_private;
+	struct nfsd_net *nn = nfsd_cache_kunit_nn(&init_net);
+	struct nfsd_cacherep **rp;
+	unsigned int i, n;
+	u8 *arg;
+
+	if (nn->drc_hashtbl)
+		kunit_skip(test, "init_net DRC already in use");
+	arg = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, arg);
+	memset(arg, 0x5a, 64);
+	r->rq_arg.head[0].iov_base = arg;
+	r->rq_arg.head[0].iov_len = 64;
+	r->rq_arg.page_len = 0;
+	r->rq_arg.tail[0].iov_len = 0;
+	r->rq_arg.len = 64;
+	KUNIT_ASSERT_EQ(test, rtcn_drc_init(nn), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcn_drc_cleanup,
+							nn), 0);
+
+	KUNIT_EXPECT_GE(test, nn->drc_count_batch, 1);
+	if (nn->max_drc_entries >= 16 * nr_cpu_ids)
+		KUNIT_EXPECT_LE(test, (u64)nn->drc_count_batch * 16 * nr_cpu_ids,
+				(u64)nn->max_drc_entries);
+	/*
+	 * Batch 1: every add folds, so the read is exact on any number of
+	 * CPUs; a count that never folds (percpu_counter_add_local()) reads 0
+	 * and fails the read checks below.
+	 */
+	nn->drc_count_batch = 1;
+	n = min(64U, nn->max_drc_entries / 2);
+	KUNIT_ASSERT_GT(test, n, 1U);
+	rp = kunit_kcalloc(test, n, sizeof(*rp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rp);
+	ntli->ntli_cachetype = RC_REPLBUFF;
+
+	/* n in-progress entries, under the cap: none pruned. */
+	for (i = 0; i < n; i++) {
+		rtcn_drc_call(t, r, 0x7000 + i, false);
+		KUNIT_EXPECT_EQ(test, nfsd_cache_lookup(r, 0, 64, &rp[i]),
+				RC_DOIT);
+		KUNIT_ASSERT_NOT_NULL(test, rp[i]);
+	}
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), n);
+	KUNIT_EXPECT_EQ(test, percpu_counter_read(&nn->num_drc_entries), n);
+
+	/* Uncached replies unlink their entries, each counted once. */
+	for (i = 0; i < n / 2; i++)
+		nfsd_cache_update(r, rp[i], RC_NOCACHE, NULL);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries),
+			n - n / 2);
+	KUNIT_EXPECT_EQ(test, percpu_counter_read(&nn->num_drc_entries),
+			n - n / 2);
 
 	ntli->ntli_cachetype = RC_NOCACHE;
 	r->rq_arg.head[0].iov_base = NULL;
@@ -1942,6 +2031,7 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_write_eagain_submit),
 	KUNIT_CASE(nfsd_rtc_write_eagain_complete),
 	KUNIT_CASE(nfsd_rtc_write_drc),
+	KUNIT_CASE(nfsd_rtc_drc_count),
 	KUNIT_CASE(nfsd_rtc_write_unaligned),
 	KUNIT_CASE(nfsd_rtc_read_nowait_errors),
 	KUNIT_CASE(nfsd_rtc_write_nowait_err_submit),

@@ -204,7 +204,8 @@ nfsd_cacherep_unlink_locked(struct nfsd_net *nn, struct nfsd_drc_bucket *b,
 	if (rp->c_state != RC_UNUSED) {
 		rb_erase(&rp->c_node, &b->rb_head);
 		list_del(&rp->c_lru);
-		atomic_dec(&nn->num_drc_entries);
+		percpu_counter_add_batch(&nn->num_drc_entries, -1,
+					 nn->drc_count_batch);
 	}
 }
 
@@ -243,14 +244,22 @@ int nfsd_reply_cache_init(struct nfsd_net *nn)
 	unsigned int i;
 
 	nn->max_drc_entries = nfsd_cache_size_limit();
-	atomic_set(&nn->num_drc_entries, 0);
+	/*
+	 * Each CPU folds its count into the shared one every drc_count_batch
+	 * calls, so a percpu_counter_read() is within max_drc_entries / 16 of
+	 * the true count: the cap below is that soft.
+	 */
+	nn->drc_count_batch = max_t(s32, 1,
+			nn->max_drc_entries / (16 * nr_cpu_ids));
+	if (percpu_counter_init(&nn->num_drc_entries, 0, GFP_KERNEL))
+		return -ENOMEM;
 	hashsize = nfsd_hashsize(nn->max_drc_entries);
 	nn->maskbits = ilog2(hashsize);
 
 	nn->drc_hashtbl = kvzalloc(array_size(hashsize,
 				sizeof(*nn->drc_hashtbl)), GFP_KERNEL);
 	if (!nn->drc_hashtbl)
-		return -ENOMEM;
+		goto out_counter;
 
 	nn->nfsd_reply_cache_shrinker = shrinker_alloc(0, "nfsd-reply:%s",
 						       nn->nfsd_name);
@@ -273,6 +282,9 @@ int nfsd_reply_cache_init(struct nfsd_net *nn)
 	return 0;
 out_shrinker:
 	kvfree(nn->drc_hashtbl);
+	nn->drc_hashtbl = NULL;
+out_counter:
+	percpu_counter_destroy(&nn->num_drc_entries);
 	printk(KERN_ERR "nfsd: failed to allocate reply cache\n");
 	return -ENOMEM;
 }
@@ -297,6 +309,7 @@ void nfsd_reply_cache_shutdown(struct nfsd_net *nn)
 	kvfree(nn->drc_hashtbl);
 	nn->drc_hashtbl = NULL;
 	nn->drc_hashsize = 0;
+	percpu_counter_destroy(&nn->num_drc_entries);
 
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd_reply_cache_shutdown);
@@ -339,7 +352,8 @@ nfsd_prune_bucket_locked(struct nfsd_net *nn, struct nfsd_drc_bucket *b,
 		 */
 		if (rp->c_state == RC_INPROG)
 			continue;
-		if (atomic_read(&nn->num_drc_entries) <= nn->max_drc_entries &&
+		if (percpu_counter_read(&nn->num_drc_entries) <=
+		    nn->max_drc_entries &&
 		    time_before(expiry, rp->c_timestamp))
 			break;
 
@@ -366,7 +380,7 @@ nfsd_reply_cache_count(struct shrinker *shrink, struct shrink_control *sc)
 {
 	struct nfsd_net *nn = shrink->private_data;
 
-	return atomic_read(&nn->num_drc_entries);
+	return percpu_counter_read_positive(&nn->num_drc_entries);
 }
 
 /**
@@ -488,12 +502,13 @@ static void nfsd_cache_tally_chain(struct nfsd_net *nn, unsigned int entries)
 {
 	if (entries > nn->longest_chain) {
 		nn->longest_chain = entries;
-		nn->longest_chain_cachesize = atomic_read(&nn->num_drc_entries);
+		nn->longest_chain_cachesize =
+			percpu_counter_read_positive(&nn->num_drc_entries);
 	} else if (entries == nn->longest_chain) {
 		/* prefer to keep the smallest cachesize possible here */
 		nn->longest_chain_cachesize = min_t(unsigned int,
 				nn->longest_chain_cachesize,
-				atomic_read(&nn->num_drc_entries));
+				percpu_counter_read_positive(&nn->num_drc_entries));
 	}
 }
 
@@ -633,7 +648,7 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 	nfsd_cacherep_dispose(&dispose);
 
 	nfsd_stats_rc_misses_inc(nn);
-	atomic_inc(&nn->num_drc_entries);
+	percpu_counter_add_batch(&nn->num_drc_entries, 1, nn->drc_count_batch);
 	goto out;
 
 found_entry:
@@ -799,14 +814,25 @@ int nfsd_reply_cache_stats_show(struct seq_file *m, void *v)
 {
 	struct nfsd_net *nn = net_generic(file_inode(m->file)->i_sb->s_fs_info,
 					  nfsd_net_id);
+	s64 entries = 0;
 	s64 mem;
 
+	/*
+	 * num_drc_entries exists only while the reply cache is up (between
+	 * nfsd_reply_cache_init() and _shutdown(), both under nn->nfsd_mutex);
+	 * this file can be read at any time.  The exact sum serves both the
+	 * entry count and the memory figure.
+	 */
+	mutex_lock(&nn->nfsd_mutex);
+	if (nn->drc_hashtbl)
+		entries = percpu_counter_sum_positive(&nn->num_drc_entries);
+	mutex_unlock(&nn->nfsd_mutex);
+
 	seq_printf(m, "max entries:           %u\n", nn->max_drc_entries);
-	seq_printf(m, "num entries:           %u\n",
-		   atomic_read(&nn->num_drc_entries));
+	seq_printf(m, "num entries:           %lld\n", entries);
 	seq_printf(m, "hash buckets:          %u\n", 1 << nn->maskbits);
 	/* The entries themselves, then the reply buffers not kept in them. */
-	mem = (s64)atomic_read(&nn->num_drc_entries) *
+	mem = entries *
 	      (s64)sizeof(struct nfsd_cacherep) +
 	      percpu_counter_sum_positive(&nn->counter[NFSD_STATS_DRC_MEM_USAGE]);
 	seq_printf(m, "mem usage:             %lld\n", mem);
