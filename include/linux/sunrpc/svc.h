@@ -20,6 +20,7 @@
 #include <linux/lwq.h>
 #include <linux/wait.h>
 #include <linux/mm.h>
+#include <linux/sizes.h>
 #include <linux/folio_batch.h>
 #include <linux/kthread.h>
 
@@ -186,6 +187,32 @@ static inline unsigned long svc_serv_maxpages(const struct svc_serv *serv)
 	return DIV_ROUND_UP(serv->sv_max_mesg, PAGE_SIZE) + 2 + 1;
 }
 
+/**
+ * svc_pages_to_bvecs - bvecs needed to describe a received message
+ * @pages: count of pages that can hold the message
+ *
+ * A received message need not be held in whole pages: a TCP receive
+ * whose payload is lent from the network stack takes one bvec per
+ * received fragment, and fragments do not grow with PAGE_SIZE. Size
+ * such arrays for 4 KiB fragments, so their capacity does not shrink
+ * on kernels with larger pages. On 4 KiB pages this is @pages.
+ */
+static inline unsigned long svc_pages_to_bvecs(unsigned long pages)
+{
+	return pages * (PAGE_SIZE / SZ_4K);
+}
+
+/**
+ * svc_serv_maxbvecs - maximum count of bvecs needed for one RPC message
+ * @serv: RPC service context
+ */
+static inline unsigned long svc_serv_maxbvecs(const struct svc_serv *serv)
+{
+	return svc_pages_to_bvecs(svc_serv_maxpages(serv));
+}
+
+struct svc_tcp_rx_state;
+
 /*
  * The context of a single thread, including the request currently being
  * processed.
@@ -227,6 +254,8 @@ struct svc_rqst {
 
 	struct folio_batch	rq_fbatch;
 	struct bio_vec		*rq_bvec;
+	unsigned long		rq_maxbvecs;	/* entries in rq_bvec */
+	struct svc_tcp_rx_state	*rq_tcp_rx;
 
 	__be32			rq_xid;		/* transmission id */
 	u32			rq_prog;	/* program number */
@@ -279,6 +308,8 @@ enum {
 	RQ_DROPME,		/* drop current reply */
 	RQ_VICTIM,		/* Have agreed to shut down */
 	RQ_DATA,		/* request has data */
+	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
+	RQ_WAKING,		/* a wake of this idle thread is in flight */
 };
 
 #define SVC_NET(rqst) (rqst->rq_xprt ? rqst->rq_xprt->xpt_net : rqst->rq_bc_net)
@@ -445,8 +476,16 @@ struct svc_procedure {
 	unsigned int		pc_ressize;	/* result struct size */
 	unsigned int		pc_cachetype;	/* cache info (NFS) */
 	unsigned int		pc_xdrressize;	/* maximum size of XDR reply */
+	bool			pc_xdr_bvec;	/* decodes a call described by bvecs */
 	const char *		pc_name;	/* for display */
 };
+
+static inline bool
+svc_proc_accepts_xdr_bvec(const struct svc_procedure *procp, u32 auth_flavor)
+{
+	return procp && procp->pc_xdr_bvec &&
+		(auth_flavor == RPC_AUTH_NULL || auth_flavor == RPC_AUTH_UNIX);
+}
 
 /*
  * Function prototypes.
@@ -461,6 +500,7 @@ struct svc_serv *svc_create(struct svc_program *, unsigned int,
 bool		   svc_rqst_replace_page(struct svc_rqst *rqstp,
 					 struct page *page);
 void		   svc_rqst_release_pages(struct svc_rqst *rqstp);
+void		   svc_rqst_release_payload(struct svc_rqst *rqstp);
 int		   svc_new_thread(struct svc_serv *serv, struct svc_pool *pool);
 void		   svc_exit_thread(struct svc_rqst *);
 struct svc_serv *  svc_create_pooled(struct svc_program *prog,
@@ -496,6 +536,10 @@ char		  *svc_fill_symlink_pathname(struct svc_rqst *rqstp,
 __be32		   svc_generic_init_request(struct svc_rqst *rqstp,
 					    const struct svc_program *progp,
 					    struct svc_process_info *procinfo);
+__be32		   svc_proc_lookup(const struct svc_program *progp, u32 version,
+				   u32 procedure,
+				   const struct svc_version **verspp,
+				   const struct svc_procedure **procpp);
 int		   svc_generic_rpcbind_set(struct net *net,
 					   const struct svc_program *progp,
 					   u32 version, int family,
