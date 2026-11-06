@@ -60,7 +60,7 @@ ff_layout_alloc_layout_hdr(struct inode *inode, gfp_t gfp_flags)
 		pnfs_init_ds_commit_info(&ffl->commit_info);
 		INIT_LIST_HEAD(&ffl->error_list);
 		INIT_LIST_HEAD(&ffl->mirrors);
-		ffl->last_report_time = ktime_get();
+		atomic64_set(&ffl->last_report_time, ktime_get());
 		ffl->commit_info.ops = &ff_layout_commit_ops;
 		return &ffl->generic_hdr;
 	} else
@@ -803,10 +803,10 @@ static void
 nfs4_ff_layoutstat_set_start_time(struct nfs4_ff_layout_ds_stripe *dss_info,
 				  ktime_t now)
 {
-	ktime_t unset = 0;
+	s64 unset = 0;
 
-	if (!READ_ONCE(dss_info->start_time))
-		try_cmpxchg64(&dss_info->start_time, &unset, now);
+	if (!atomic64_read(&dss_info->start_time))
+		atomic64_try_cmpxchg(&dss_info->start_time, &unset, now);
 }
 
 /* Account for an I/O about to be sent to this stripe. */
@@ -832,18 +832,18 @@ nfs4_ff_layoutstat_report_due(struct nfs4_ff_layout_ds_stripe *dss_info,
 	struct nfs4_ff_layout_mirror *mirror = dss_info->mirror;
 	struct nfs4_flexfile_layout *ffl = FF_LAYOUT_FROM_HDR(mirror->layout);
 	s64 report_interval = FF_LAYOUTSTATS_REPORT_INTERVAL;
-	ktime_t last_report;
+	s64 last_report;
 
 	if (mirror->report_interval != 0)
 		report_interval = (s64)mirror->report_interval * 1000LL;
 	else if (layoutstats_timer != 0)
 		report_interval = (s64)layoutstats_timer * 1000LL;
 
-	last_report = READ_ONCE(ffl->last_report_time);
+	last_report = atomic64_read(&ffl->last_report_time);
 	if (ktime_to_ms(ktime_sub(now, last_report)) < report_interval)
 		return false;
 
-	return try_cmpxchg64(&ffl->last_report_time, &last_report, now);
+	return atomic64_try_cmpxchg(&ffl->last_report_time, &last_report, now);
 }
 
 /* Account for an I/O that has completed on this stripe. */
@@ -3198,7 +3198,7 @@ ff_layout_encode_ff_layoutupdate(struct xdr_stream *xdr,
 	/* nfstime4 */
 	ff_layout_encode_nfstime(xdr,
 				 ktime_sub(ktime_get(),
-					   READ_ONCE(dss_info->start_time)));
+					   atomic64_read(&dss_info->start_time)));
 	/* bool */
 	p = xdr_reserve_space(xdr, 4);
 	*p = cpu_to_be32(false);
