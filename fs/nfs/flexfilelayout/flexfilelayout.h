@@ -63,15 +63,7 @@ struct nfs4_ff_io_stat {
 	ktime_t				aggregate_completion_time;
 };
 
-/*
- * One direction's statistics for one stripe, with the lock that guards them.
- *
- * Exactly one cacheline, and aligned to one, so that an I/O dirties a single
- * line: the lock, the in-flight count and every counter it touches are all in
- * here, and the other direction's copy is in a line of its own.  Adding to
- * this structure, or letting CONFIG_DEBUG_SPINLOCK or CONFIG_PROVE_LOCKING
- * fatten spinlock_t, spills it into a second line.
- */
+/* One direction's statistics for one stripe, with the lock that guards them */
 struct nfs4_ff_layoutstat {
 	/* Protects every other member of this structure */
 	spinlock_t			lock;
@@ -81,17 +73,7 @@ struct nfs4_ff_layoutstat {
 	ktime_t				busy_start_time;
 } ____cacheline_aligned_in_smp;
 
-/*
- * ffil_ops_requested is not stored.  An op is in flight from the moment it is
- * counted as requested until it is counted as completed, so
- *
- *	ops_requested == ops_completed + ops_in_flight
- *
- * holds by construction; see nfs4_ff_layoutstat_start_io() and
- * nfs4_ff_layoutstat_end_io(), which maintain both halves together.
- *
- * Caller must hold the lock guarding this nfs4_ff_layoutstat.
- */
+/* Caller must hold the lock guarding this nfs4_ff_layoutstat. */
 static inline __u64
 nfs4_ff_ops_requested(const struct nfs4_ff_layoutstat *layoutstat)
 {
@@ -113,23 +95,8 @@ struct nfs4_ff_layout_ds_stripe {
 	struct nfs_file_localio		nfl;
 	/* Published once by the first I/O; see nfs4_ff_layoutstat_set_start_time() */
 	ktime_t				start_time;
-	/*
-	 * Completed ops, both directions, as of this stripe's last
-	 * LAYOUTSTATS report.  Touched only by
-	 * ff_layout_mirror_prepare_stats(), so roughly once per report
-	 * interval, and serialised by the inode's i_lock, which both of its
-	 * callers hold.  Deliberately out here rather than in either
-	 * nfs4_ff_layoutstat: it must not cost the I/O paths a cacheline.
-	 */
+	/* Completed ops, both directions, as of this stripe's last report */
 	__u64				last_reported_ops;
-	/*
-	 * A line each, and each carrying its own lock, so that a read and a
-	 * write to this stripe neither serialise against each other nor
-	 * share a line.  Their alignment also rounds this structure's
-	 * sizeof() up to a multiple of the cacheline, which is what keeps
-	 * the mirror->dss[] stride line-aligned and so stops stripe i
-	 * sharing a line with stripe i+1.
-	 */
 	struct nfs4_ff_layoutstat	read_stat;
 	struct nfs4_ff_layoutstat	write_stat;
 };
@@ -141,13 +108,7 @@ struct nfs4_ff_layout_mirror {
 	struct nfs4_ff_layout_ds_stripe *dss;
 	refcount_t			ref;
 	u32				report_interval;
-	/*
-	 * dss[] index to begin the next LAYOUTSTATS scan of this mirror at,
-	 * so that a mirror with more stripes than a report has room for
-	 * rotates through them rather than always reporting the lowest.
-	 * Serialised by the inode's i_lock, like last_reported_ops.
-	 */
-	u32				dss_report_start;
+	u32				dss_report_index;
 };
 
 /*

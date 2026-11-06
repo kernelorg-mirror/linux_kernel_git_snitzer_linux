@@ -1390,9 +1390,10 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					  nvecs, kiocb, *cnt, &split);
 
 	/*
-	 * Persist a split synchronous WRITE once, after all of its
-	 * segments. An unsplit WRITE keeps IOCB_DSYNC: its one segment,
-	 * direct or buffered, is already persisted exactly once.
+	 * Sync a split WRITE once, after its last segment, instead of after
+	 * each segment that carries IOCB_DSYNC. A single segment keeps the
+	 * flag so a direct overwrite can complete with FUA instead of a cache
+	 * flush.
 	 */
 	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
@@ -1424,13 +1425,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		host_err = vfs_fsync_range(file, start, start + *cnt - 1,
 					   !(sync_flags & IOCB_SYNC));
 
-	/*
-	 * Mark the pages this WRITE shares with its neighbours for dropping
-	 * only once the WRITE is complete, including its fsync if it has one.
-	 * A page marked while still dirty is counted as DONTCACHE dirty and
-	 * wakes the DONTCACHE writeback kick; a page marked once clean is
-	 * simply dropped.
-	 */
+	/* Complete the shared units once the WRITE and its fsync are done. */
 	for (i = 0; i < nheld; i++)
 		nfs_dio_seg_release(file, &holds[i], written[i]);
 

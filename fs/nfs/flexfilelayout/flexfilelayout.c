@@ -798,12 +798,7 @@ nfs4_ff_end_busy_timer(struct nfs4_ff_layoutstat *layoutstat, ktime_t now)
 	return ktime_sub(now, start);
 }
 
-/*
- * ffl_duration is measured from this stripe's first I/O, so start_time is
- * written once and read-only for the rest of the stripe's life.  Publish it
- * with a cmpxchg and let the first I/O win, rather than depending on a lock
- * that every reader would then have to take.
- */
+/* ffl_duration runs from the stripe's first I/O: publish start_time once. */
 static void
 nfs4_ff_layoutstat_set_start_time(struct nfs4_ff_layout_ds_stripe *dss_info,
 				  ktime_t now)
@@ -814,14 +809,7 @@ nfs4_ff_layoutstat_set_start_time(struct nfs4_ff_layout_ds_stripe *dss_info,
 		try_cmpxchg64(&dss_info->start_time, &unset, now);
 }
 
-/*
- * Account for an I/O about to be sent to this stripe.
- *
- * The in-flight count and the requested-side counters are bumped here
- * together, so a new requested-side path cannot update one and miss the
- * other.  Everything this touches is in the cacheline the caller's lock
- * guards; anything else belongs outside that lock.
- */
+/* Account for an I/O about to be sent to this stripe. */
 static void
 nfs4_ff_layoutstat_start_io(struct nfs4_ff_layoutstat *layoutstat,
 			    __u64 requested, ktime_t now)
@@ -833,15 +821,9 @@ nfs4_ff_layoutstat_start_io(struct nfs4_ff_layoutstat *layoutstat,
 }
 
 /*
- * Is a LAYOUTSTATS report due?  Deliberately outside the statistics locks:
- * none of this is covered by them, and all of it lives in other objects --
- * mirror->report_interval and ffl->last_report_time, plus a division -- so
- * running it under a lock would only lengthen a critical section that is
- * otherwise two writes to one cacheline.
- *
- * last_report_time is shared by every mirror and stripe of this layout, so it
- * was never serialised by the mirror lock either.  Make that explicit:
- * whoever wins the cmpxchg() reports.
+ * Is a LAYOUTSTATS report due?  Called outside the statistics locks, which
+ * protect none of this.  last_report_time is shared by every mirror and
+ * stripe of the layout: the cmpxchg winner reports.
  */
 static bool
 nfs4_ff_layoutstat_report_due(struct nfs4_ff_layout_ds_stripe *dss_info,
@@ -864,11 +846,7 @@ nfs4_ff_layoutstat_report_due(struct nfs4_ff_layout_ds_stripe *dss_info,
 	return try_cmpxchg64(&ffl->last_report_time, &last_report, now);
 }
 
-/*
- * Account for an I/O that has completed on this stripe.  The in-flight count
- * is dropped here, alongside the completed-side counters, for the same reason
- * it is bumped in nfs4_ff_layoutstat_start_io().
- */
+/* Account for an I/O that has completed on this stripe. */
 static void
 nfs4_ff_layoutstat_end_io(struct nfs4_ff_layoutstat *layoutstat,
 			  __u64 requested,
@@ -895,21 +873,21 @@ nfs4_ff_layoutstat_end_io(struct nfs4_ff_layoutstat *layoutstat,
 }
 
 static void
-nfs4_ff_layout_stat_io_start_read(struct inode *inode,
-		struct nfs4_ff_layout_mirror *mirror,
-		u32 dss_id,
-		__u64 requested, ktime_t now)
+nfs4_ff_layout_stat_io_start(struct inode *inode,
+			     struct nfs4_ff_layout_mirror *mirror,
+			     u32 dss_id, bool write,
+			     __u64 requested, ktime_t now)
 {
 	struct nfs4_ff_layout_ds_stripe *dss_info = &mirror->dss[dss_id];
-	bool report;
+	struct nfs4_ff_layoutstat *layoutstat =
+		write ? &dss_info->write_stat : &dss_info->read_stat;
 
-	spin_lock(&dss_info->read_stat.lock);
-	nfs4_ff_layoutstat_start_io(&dss_info->read_stat, requested, now);
-	spin_unlock(&dss_info->read_stat.lock);
+	spin_lock(&layoutstat->lock);
+	nfs4_ff_layoutstat_start_io(layoutstat, requested, now);
+	spin_unlock(&layoutstat->lock);
 
 	nfs4_ff_layoutstat_set_start_time(dss_info, now);
-	report = nfs4_ff_layoutstat_report_due(dss_info, now);
-	if (report)
+	if (nfs4_ff_layoutstat_report_due(dss_info, now))
 		pnfs_report_layoutstat(inode, nfs_io_gfp_mask());
 }
 
@@ -927,25 +905,6 @@ nfs4_ff_layout_stat_io_end_read(struct rpc_task *task,
 				  requested, completed,
 				  ktime_get(), task->tk_start);
 	spin_unlock(&dss_info->read_stat.lock);
-}
-
-static void
-nfs4_ff_layout_stat_io_start_write(struct inode *inode,
-		struct nfs4_ff_layout_mirror *mirror,
-		u32 dss_id,
-		__u64 requested, ktime_t now)
-{
-	struct nfs4_ff_layout_ds_stripe *dss_info = &mirror->dss[dss_id];
-	bool report;
-
-	spin_lock(&dss_info->write_stat.lock);
-	nfs4_ff_layoutstat_start_io(&dss_info->write_stat, requested, now);
-	spin_unlock(&dss_info->write_stat.lock);
-
-	nfs4_ff_layoutstat_set_start_time(dss_info, now);
-	report = nfs4_ff_layoutstat_report_due(dss_info, now);
-	if (report)
-		pnfs_report_layoutstat(inode, nfs_io_gfp_mask());
 }
 
 static void
@@ -1915,12 +1874,8 @@ static void ff_layout_read_record_layoutstats_start(struct rpc_task *task,
 		mirror->dss_count,
 		hdr->args.offset);
 
-	nfs4_ff_layout_stat_io_start_read(
-		hdr->inode,
-		mirror,
-		dss_id,
-		hdr->args.count,
-		task->tk_start);
+	nfs4_ff_layout_stat_io_start(hdr->inode, mirror, dss_id, false,
+				     hdr->args.count, task->tk_start);
 }
 
 static void ff_layout_read_record_layoutstats_done(struct rpc_task *task,
@@ -2139,12 +2094,8 @@ static void ff_layout_write_record_layoutstats_start(struct rpc_task *task,
 		mirror->dss_count,
 		hdr->args.offset);
 
-	nfs4_ff_layout_stat_io_start_write(
-		hdr->inode,
-		mirror,
-		dss_id,
-		hdr->args.count,
-		task->tk_start);
+	nfs4_ff_layout_stat_io_start(hdr->inode, mirror, dss_id, true,
+				     hdr->args.count, task->tk_start);
 }
 
 static void ff_layout_write_record_layoutstats_done(struct rpc_task *task,
@@ -2258,10 +2209,9 @@ static void ff_layout_commit_record_layoutstats_start(struct rpc_task *task,
 
 	idx = calc_mirror_idx_from_commit(cdata->lseg, cdata->ds_commit_index);
 	dss_id = calc_dss_id_from_commit(cdata->lseg, cdata->ds_commit_index);
-	nfs4_ff_layout_stat_io_start_write(cdata->inode,
-			FF_LAYOUT_COMP(cdata->lseg, idx),
-			dss_id,
-			0, task->tk_start);
+	nfs4_ff_layout_stat_io_start(cdata->inode,
+				     FF_LAYOUT_COMP(cdata->lseg, idx),
+				     dss_id, true, 0, task->tk_start);
 }
 
 static void ff_layout_commit_record_layoutstats_done(struct rpc_task *task,
@@ -3301,17 +3251,10 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 	list_for_each_entry(mirror, &ff_layout->mirrors, mirrors) {
 		if (i >= dev_limit)
 			break;
-		base = mirror->dss_report_start;
+		base = mirror->dss_report_index;
 		for (scanned = 0; scanned < mirror->dss_count; ++scanned) {
 			if (i >= dev_limit)
 				break;
-			/* Resume where the last report of this mirror left
-			 * off; one subtraction suffices to wrap, as both
-			 * terms are below dss_count.  Use the start as it
-			 * was on entry: this loop advances it for the next
-			 * report, and re-reading it would skip stripes and
-			 * wrap back onto one already reported.
-			 */
 			dss_id = base + scanned;
 			if (dss_id >= mirror->dss_count)
 				dss_id -= mirror->dss_count;
@@ -3329,12 +3272,7 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 			write_bytes = dss_info->write_stat.io_stat.bytes_completed;
 			spin_unlock(&dss_info->write_stat.lock);
 
-			/*
-			 * Nothing has completed on this stripe since it last
-			 * reported, so do not spend one of the few devinfo
-			 * slots on repeating those numbers.  A LAYOUTRETURN is
-			 * the last chance to report and says everything.
-			 */
+			/* Skip a stripe with no completions since its last report */
 			ops = read_count + write_count;
 			if (ops == dss_info->last_reported_ops &&
 			    type != NFS4_FF_OP_LAYOUTRETURN)
@@ -3344,7 +3282,7 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 			if (!refcount_inc_not_zero(&mirror->ref))
 				continue;
 			dss_info->last_reported_ops = ops;
-			mirror->dss_report_start =
+			mirror->dss_report_index =
 				dss_id + 1 < mirror->dss_count ? dss_id + 1 : 0;
 			/* The pin holds a reference; it is exchanged out only
 			 * under i_lock.  Put in ff_layout_free_layoutstats().

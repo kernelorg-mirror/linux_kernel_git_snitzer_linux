@@ -357,10 +357,7 @@ struct readahead_control;
 /* kiocb is a read or write operation submitted by fs/aio.c. */
 #define IOCB_AIO_RW		(1 << 22)
 #define IOCB_HAS_METADATA	(1 << 23)
-/*
- * With IOCB_DONTCACHE: the caller completes the pages the write covers only
- * partly itself, see filemap_dontcache_edge_complete().
- */
+/* With IOCB_DONTCACHE: see filemap_dontcache_edge_complete() */
 #define IOCB_DONTCACHE_DEFER	(1 << 24)
 
 /* for use in trace events */
