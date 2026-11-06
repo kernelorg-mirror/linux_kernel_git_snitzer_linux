@@ -1,3 +1,17 @@
+* Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3-12]
+- nfs-testing-canary: the flexfiles layoutstats series keeps
+  ffl->last_report_time and dss_info->start_time as atomic64_t, set with
+  atomic64_try_cmpxchg() and read with atomic64_read(), rather than as
+  ktime_t with try_cmpxchg64() and READ_ONCE()
+- Add nfsd-next: all of cel/nfsd-next after v7.4-rc1, each commit
+  cherry-picked with -xs, on nfsd-7.4.  It carries "nfsd: use direct I/O
+  only for the last operation in a COMPOUND" and "SUNRPC: preserve
+  RQ_SECURE across request deferral", which nfsd-testing carried before
+- nfsd-testing is rebased on nfsd-next: its other seven commits,
+  cherry-picked again from Chuck Lever's rebased cel/nfsd-testing with
+  their new commit IDs, code unchanged; nfsd-testing-canary-dontcache and
+  nfsd-testing-canary-dontcache-LOCALIO are rebased on it
+
 * Thu Nov 05 2026 Mike Snitzer <snitzer@kernel.org> [7.3-11]
 - nfs-testing-canary carries v2 of the flexfiles layoutstats scaling
   series as posted
