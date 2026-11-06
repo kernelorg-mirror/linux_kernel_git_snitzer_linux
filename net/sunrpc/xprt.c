@@ -847,7 +847,9 @@ xprt_schedule_autodisconnect(struct rpc_xprt *xprt)
 	__must_hold(&xprt->transport_lock)
 {
 	xprt->last_used = jiffies;
-	if (RB_EMPTY_ROOT(&xprt->recv_queue) && xprt_has_timer(xprt))
+	/* A racing enqueue cancels the timer after publishing the request. */
+	if (data_race(RB_EMPTY_ROOT(&xprt->recv_queue)) &&
+	    xprt_has_timer(xprt))
 		mod_timer(&xprt->timer, xprt->last_used + xprt->idle_timeout);
 }
 
@@ -1227,7 +1229,7 @@ void xprt_complete_rqst(struct rpc_task *task, int copied)
 	/* Ensure all writes are done before we update */
 	/* req->rq_reply_bytes_recvd */
 	smp_wmb();
-	req->rq_reply_bytes_recvd = copied;
+	WRITE_ONCE(req->rq_reply_bytes_recvd, copied);
 	xprt_request_dequeue_receive_locked(task);
 	rpc_wake_up_queued_task(&xprt->pending, task);
 }
@@ -1528,6 +1530,43 @@ void xprt_end_transmit(struct rpc_task *task)
 	xprt_release_write(xprt, task);
 }
 
+static bool xprt_request_sleep_receive_action(struct rpc_task *task,
+					      void *data)
+{
+	return rpc_task_set_transmit_done(task);
+}
+
+/*
+ * @task, asleep on xprt->sending in call_transmit(), has just been sent
+ * by the transmit lock holder.  Put it to sleep on xprt->pending as
+ * call_transmit_status() and xprt_request_wait_receive() would, instead
+ * of waking it to do so.  The request is pinned by xprt_transmit(), so
+ * @task cannot be released under us.
+ */
+static bool xprt_request_sleep_receive(struct rpc_task *task)
+{
+	struct rpc_rqst *req = task->tk_rqstp;
+	struct rpc_xprt *xprt = req->rq_xprt;
+	bool moved = false;
+
+	if (xprt->ops->wait_for_reply_request !=
+	    xprt_wait_for_reply_request_def)
+		return false;
+	spin_lock(&xprt->queue_lock);
+	if (test_bit(RPC_TASK_NEED_RECV, &task->tk_runstate) &&
+	    !xprt_request_retransmit_after_disconnect(task)) {
+		moved = rpc_sleep_move_timeout(&xprt->sending, &xprt->pending,
+				task, xprt_request_sleep_receive_action, NULL,
+				xprt_timer, xprt_request_timeout(req));
+		/* As in xprt_request_wait_receive() */
+		if (moved && xprt_request_retransmit_after_disconnect(task))
+			rpc_wake_up_queued_task_set_status(&xprt->pending,
+					task, -ENOTCONN);
+	}
+	spin_unlock(&xprt->queue_lock);
+	return moved;
+}
+
 /**
  * xprt_request_transmit - send an RPC request on a transport
  * @req: pointer to request to transmit
@@ -1603,6 +1642,9 @@ xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task)
 out_dequeue:
 	trace_xprt_transmit(req, status);
 	xprt_request_dequeue_transmit(task);
+	if (status == 0 && task != snd_task && !is_retrans &&
+	    xprt_request_sleep_receive(task))
+		return status;
 	rpc_wake_up_queued_task_set_status(&xprt->sending, task, status);
 	return status;
 }
@@ -2039,6 +2081,7 @@ xprt_init_bc_request(struct rpc_rqst *req, struct rpc_task *task,
 static void xprt_init(struct rpc_xprt *xprt, struct net *net)
 {
 	kref_init(&xprt->kref);
+	xprt->xprt_home_cpu = -1;
 
 	spin_lock_init(&xprt->transport_lock);
 	spin_lock_init(&xprt->reserve_lock);
@@ -2201,6 +2244,7 @@ void xprt_set_offline_locked(struct rpc_xprt *xprt, struct rpc_xprt_switch *xps)
 	if (!test_and_set_bit(XPRT_OFFLINE, &xprt->state)) {
 		spin_lock(&xps->xps_lock);
 		xps->xps_nactive--;
+		rpc_xprt_switch_update_cpu_map_locked(xps);
 		spin_unlock(&xps->xps_lock);
 	}
 }
@@ -2210,6 +2254,7 @@ void xprt_set_online_locked(struct rpc_xprt *xprt, struct rpc_xprt_switch *xps)
 	if (test_and_clear_bit(XPRT_OFFLINE, &xprt->state)) {
 		spin_lock(&xps->xps_lock);
 		xps->xps_nactive++;
+		rpc_xprt_switch_update_cpu_map_locked(xps);
 		spin_unlock(&xps->xps_lock);
 	}
 }

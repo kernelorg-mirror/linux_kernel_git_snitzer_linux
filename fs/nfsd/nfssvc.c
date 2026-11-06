@@ -293,8 +293,19 @@ static void nfsd_shutdown_generic(void)
 	nfsd_file_cache_shutdown();
 }
 
+/*
+ * Allow admin to disable lockd. This would typically be used to allow (e.g.)
+ * a userspace NLM server of some sort to be used.
+ */
+static bool nfsd_disable_lockd = false;
+module_param(nfsd_disable_lockd, bool, 0644);
+MODULE_PARM_DESC(nfsd_disable_lockd, "Allow lockd to be manually disabled.");
+
 static bool nfsd_needs_lockd(struct nfsd_net *nn)
 {
+	if (nfsd_disable_lockd)
+		return false;
+
 	return nfsd_vers(nn, 2, NFSD_TEST) || nfsd_vers(nn, 3, NFSD_TEST);
 }
 
@@ -372,6 +383,8 @@ static int nfsd_startup_net(struct net *net, const struct cred *cred)
 		ret = -EIO;
 		goto out_socks;
 	}
+	/* nfsd's server, alone, lends from the namespace's receive region. */
+	svc_tcp_rx_consumer_start(net, nn->nfsd_serv);
 
 	if (nfsd_needs_lockd(nn) && !test_bit(NFSD_NET_LOCKD_UP, &nn->flags)) {
 		ret = lockd_up(net, cred);
@@ -534,6 +547,11 @@ void nfsd_destroy_serv(struct net *net)
 	 * other initialization has been done except the rpcb information.
 	 */
 	svc_xprt_destroy_all(serv, net, true);
+	/* Waits for the work items, which freed their rqst pools. */
+	if (rcu_access_pointer(serv->sv_rtc))
+		svc_rtc_unregister(serv);
+	/* Its transports' credit is back: the consumer stops. */
+	svc_tcp_rx_consumer_stop(net);
 	nfsd_shutdown_net(net);
 	svc_destroy(&serv);
 }
@@ -639,6 +657,15 @@ int nfsd_create_serv(struct net *net, bool no_rpcbind)
 
 	/* svc_bind() reads this, so set it first. */
 	serv->sv_no_rpcbind = no_rpcbind;
+	/*
+	 * Register whatever io_cache_read is now: nfsd3_rtc_want() reads it
+	 * on each receive, so switching to direct reads after start enables
+	 * the NFSv3 READ fast path and switching away sends reads back to
+	 * threads.  While reads are buffered, receives go to threads with
+	 * no work-item hop and the rtc rqst pool stays empty.  Failing to
+	 * register is not an error: threads serve all.
+	 */
+	svc_rtc_register(serv, &nfsd3_rtc_ops);
 
 	error = svc_bind(serv, net);
 	if (error < 0) {
@@ -1030,6 +1057,7 @@ int nfsd_dispatch(struct svc_rqst *rqstp)
 {
 	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
 	const struct svc_procedure *proc = rqstp->rq_procinfo;
+	struct nfsd_rtc_ctx *rtc = rqstp->rq_rtc_priv;
 	__be32 *statp = rqstp->rq_accept_statp;
 	struct nfsd_cacherep *rp;
 	unsigned int start, len;
@@ -1060,18 +1088,55 @@ int nfsd_dispatch(struct svc_rqst *rqstp)
 	 */
 	smp_store_release(&rqstp->rq_status_counter, rqstp->rq_status_counter | 1);
 
-	rp = NULL;
-	switch (nfsd_cache_lookup(rqstp, start, len, &rp)) {
-	case RC_DOIT:
-		break;
-	case RC_REPLY:
-		goto out_cached_reply;
-	case RC_DROPIT:
+	/*
+	 * Confine the READ payload to region pages before the duplicate-reply
+	 * cache and before any operation runs; a READ without pages parks
+	 * off-thread and is replayed holding them.
+	 */
+	if (proc->pc_read_pages &&
+	    svc_rqst_rx_region_read(rqstp, proc->pc_read_pages(rqstp)) == -EAGAIN)
 		goto out_dropit;
+	/* An rtc attempt whose payload region would park: a thread reruns. */
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		goto out_dropit;
+
+	rp = NULL;
+	if (rtc && rtc->drc_rp) {
+		/*
+		 * The thread rerun of an rtc WRITE attempt: that attempt's
+		 * lookup inserted this call's RC_INPROG entry, so a
+		 * retransmission meanwhile was dropped as for a thread.  A
+		 * second lookup would find that entry and drop the call.
+		 */
+		rp = rtc->drc_rp;
+		rtc->drc_rp = NULL;
+	} else {
+		switch (nfsd_cache_lookup(rqstp, start, len, &rp)) {
+		case RC_DOIT:
+			break;
+		case RC_REPLY:
+			goto out_cached_reply;
+		case RC_DROPIT:
+			goto out_dropit;
+		}
 	}
 
 	nfs_reply = xdr_inline_decode(&rqstp->rq_res_stream, 0);
 	*statp = proc->pc_func(rqstp);
+	if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags)) {
+		/* nfsd_rtc_dispatch_finish() completes it. */
+		rtc->rp = rp;
+		rtc->nfs_reply = nfs_reply;
+		return 1;
+	}
+	/*
+	 * An rtc miss reruns on a thread: no reply.  A cached call's
+	 * (WRITE's) in-progress entry stays for the rerun.
+	 */
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+		rtc->drc_rp = rp;
+		goto out_dropit;
+	}
 	if (test_bit(RQ_DROPME, &rqstp->rq_flags))
 		goto out_update_drop;
 
@@ -1098,6 +1163,43 @@ out_encode_err:
 	trace_nfsd_cant_encode_err(rqstp);
 	nfsd_cache_update(rqstp, rp, RC_NOCACHE, NULL);
 	*statp = rpc_system_err;
+	nfsd_status_counter_set_idle(rqstp);
+	return 1;
+}
+
+/**
+ * nfsd_rtc_dispatch_finish - The rest of nfsd_dispatch() for an async call
+ * @rqstp: rtc pool rqst whose pc_func returned with RQ_RTC_ASYNC set
+ * @abandon: the call reruns on a thread
+ *
+ * Return values: as nfsd_dispatch().
+ */
+int nfsd_rtc_dispatch_finish(struct svc_rqst *rqstp, bool abandon)
+{
+	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
+	const struct svc_procedure *proc = rqstp->rq_procinfo;
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+
+	if (abandon) {
+		/* The rerun on a thread keeps the in-progress DRC entry. */
+		c->drc_rp = c->rp;
+		c->rp = NULL;
+		nfsd_status_counter_set_idle(rqstp);
+		return 0;
+	}
+	if (test_bit(RQ_DROPME, &rqstp->rq_flags)) {
+		nfsd_cache_update(rqstp, c->rp, RC_NOCACHE, NULL);
+		nfsd_status_counter_set_idle(rqstp);
+		return 0;
+	}
+	if (!proc->pc_encode(rqstp, &rqstp->rq_res_stream)) {
+		trace_nfsd_cant_encode_err(rqstp);
+		nfsd_cache_update(rqstp, c->rp, RC_NOCACHE, NULL);
+		*rqstp->rq_accept_statp = rpc_system_err;
+		nfsd_status_counter_set_idle(rqstp);
+		return 1;
+	}
+	nfsd_cache_update(rqstp, c->rp, ntli->ntli_cachetype, c->nfs_reply);
 	nfsd_status_counter_set_idle(rqstp);
 	return 1;
 }

@@ -340,6 +340,7 @@ TRACE_EVENT(rpc_request,
 		{ RPC_TASK_ASYNC, "ASYNC" },				\
 		{ RPC_TASK_SWAPPER, "SWAPPER" },			\
 		{ RPC_TASK_MOVEABLE, "MOVEABLE" },			\
+		{ RPC_TASK_INLINE_OK, "INLINE_OK" },			\
 		{ RPC_TASK_NULLCREDS, "NULLCREDS" },			\
 		{ RPC_CALL_MAJORSEEN, "MAJORSEEN" },			\
 		{ RPC_TASK_NETUNREACH_FATAL, "NETUNREACH_FATAL"},	\
@@ -2338,6 +2339,7 @@ TRACE_DEFINE_ENUM(SVC_TCP_RX_ERROR);
 TRACE_DEFINE_ENUM(SVC_TCP_RX_RELEASE);
 TRACE_DEFINE_ENUM(SVC_TCP_RX_ABORT);
 TRACE_DEFINE_ENUM(SVC_TCP_RX_PAYLOAD_RELEASE);
+TRACE_DEFINE_ENUM(SVC_TCP_RX_BOUNCE);
 
 #define show_svc_tcp_rx_action(action) \
 	__print_symbolic(action, \
@@ -2347,7 +2349,8 @@ TRACE_DEFINE_ENUM(SVC_TCP_RX_PAYLOAD_RELEASE);
 		{ SVC_TCP_RX_ERROR, "error" }, \
 		{ SVC_TCP_RX_RELEASE, "release" }, \
 		{ SVC_TCP_RX_ABORT, "abort" }, \
-		{ SVC_TCP_RX_PAYLOAD_RELEASE, "payload-release" })
+		{ SVC_TCP_RX_PAYLOAD_RELEASE, "payload-release" }, \
+		{ SVC_TCP_RX_BOUNCE, "bounce" })
 
 TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_NONE);
 TRACE_DEFINE_ENUM(SVC_TCP_RX_REASON_SHORT_PREFIX);
@@ -2427,16 +2430,16 @@ DECLARE_EVENT_CLASS(svcsock_tcp_rx_lifetime_class,
 		__entry->rqstp = rqstp;
 		__entry->sequence = state->record_seq;
 		__entry->xid = state->xid;
-		__entry->body_bytes = state->body_bytes;
+		__entry->body_bytes = state->lt.body_bytes;
 		__entry->fixed_bytes = state->fixed_bytes;
-		__entry->borrowed_bytes = state->borrowed_bytes;
-		__entry->copied_bytes = state->copied_bytes;
+		__entry->borrowed_bytes = state->lt.borrowed_bytes;
+		__entry->copied_bytes = state->lt.copied_bytes;
 		__entry->materialized_bytes = state->materialized_bytes;
-		__entry->page_pool_bytes = state->page_pool_bytes;
-		__entry->bvec_count = state->count;
-		__entry->refs_acquired = state->refs_acquired;
-		__entry->refs_released = state->refs_released;
-		__entry->credit = state->credit;
+		__entry->page_pool_bytes = state->lt.page_pool_bytes;
+		__entry->bvec_count = state->lt.count;
+		__entry->refs_acquired = state->lt.refs_acquired;
+		__entry->refs_released = state->lt.refs_released;
+		__entry->credit = state->cr.credit;
 		__entry->action = action;
 		__entry->mode = state->mode;
 		__entry->reason = state->reason;
@@ -2498,6 +2501,73 @@ TRACE_EVENT(svcsock_tcp_rx_hold,
 	TP_printk("addr=%s factor=%u rcvbuf=%d window_clamp=%d",
 		__get_str(addr), __entry->factor, __entry->rcvbuf,
 		__entry->clamp
+	)
+);
+
+TRACE_EVENT(svcsock_tcp_rx_bounce_refused,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		const struct svc_tcp_rx_state *state,
+		const char *why
+	),
+
+	TP_ARGS(xprt, state, why),
+
+	TP_STRUCT__entry(
+		__field(u32, xid)
+		__field(u32, credit)
+		__string(addr, xprt->xpt_remotebuf)
+		__string(why, why)
+	),
+
+	TP_fast_assign(
+		__entry->xid = state->xid;
+		__entry->credit = state->cr.credit;
+		__assign_str(addr);
+		__assign_str(why);
+	),
+
+	TP_printk("addr=%s xid=0x%08x credit=%u why=%s",
+		__get_str(addr), __entry->xid, __entry->credit,
+		__get_str(why)
+	)
+);
+
+/*
+ * NFSD READ confinement: admit, park, conn-park, grant, complete,
+ * share-stall, unconfined
+ * why: the reason an unconfined READ could not be confined, else "-"
+ */
+TRACE_EVENT(svcsock_tcp_rx_region_read,
+	TP_PROTO(
+		const struct svc_xprt *xprt,
+		__be32 xid,
+		unsigned int pages,
+		const char *action,
+		const char *why
+	),
+
+	TP_ARGS(xprt, xid, pages, action, why),
+
+	TP_STRUCT__entry(
+		__field(u32, xid)
+		__field(unsigned int, pages)
+		__string(addr, xprt->xpt_remotebuf)
+		__string(action, action)
+		__string(why, why)
+	),
+
+	TP_fast_assign(
+		__entry->xid = be32_to_cpu(xid);
+		__entry->pages = pages;
+		__assign_str(addr);
+		__assign_str(action);
+		__assign_str(why);
+	),
+
+	TP_printk("addr=%s xid=0x%08x pages=%u action=%s why=%s",
+		__get_str(addr), __entry->xid, __entry->pages,
+		__get_str(action), __get_str(why)
 	)
 );
 

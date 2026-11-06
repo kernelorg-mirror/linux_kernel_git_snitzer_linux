@@ -21,8 +21,10 @@
 #include <linux/wait.h>
 #include <linux/mm.h>
 #include <linux/sizes.h>
+#include <linux/math64.h>
 #include <linux/folio_batch.h>
 #include <linux/kthread.h>
+#include <net/rx_loan.h>
 
 /*
  *
@@ -34,12 +36,16 @@
  * have one pool per NUMA node.  This optimisation reduces cross-
  * node traffic on multi-node NUMA NFS servers.
  */
+struct svc_rtc_pool;
+struct svc_rtc_rqst;
+
 struct svc_pool {
 	unsigned int		sp_id;		/* pool id; also node id on NUMA */
 	unsigned int		sp_nrthreads;	/* # of threads currently running in pool */
 	unsigned int		sp_nrthrmin;	/* Min number of threads to run per pool */
 	unsigned int		sp_nrthrmax;	/* Max requested number of threads in pool */
 	struct lwq		sp_xprts;	/* pending transports */
+	struct lwq		sp_rtc_rqsts;	/* rtc rqsts handed to a thread */
 	struct list_head	sp_all_threads;	/* all server threads */
 	struct llist_head	sp_idle_threads; /* idle server threads */
 
@@ -50,6 +56,112 @@ struct svc_pool {
 
 	unsigned long		sp_flags;
 } ____cacheline_aligned_in_smp;
+
+/*
+ * Per-pool state kept beside struct svc_pool rather than in it.  This is
+ * a choice of the 7.3 overlay only: nfsd.ko and other modules built
+ * against this kernel index sv_pools[] by sizeof(struct svc_pool), so the
+ * overlay leaves that struct alone.  Upstream, these fields belong in
+ * struct svc_pool and sv_pool_ext goes away.
+ *
+ * svc_pool_ext_layout() rewrites range, serve, prev, next, gap and far
+ * whenever a pool's thread count changes, and idle and place, which
+ * follow the node runs, when the pools' nodes are set; that happens
+ * before the service has threads.  Readers take no lock: each field is
+ * written whole, every value written is a valid pool id, and every walk
+ * over them is bounded, so a reader that sees a mix of old and new
+ * values can only pick a less suitable sibling.
+ */
+/*
+ * One cache line of a node's idle map (see svc_pool_idle_add()).  A
+ * service has one per pool, which is enough for any node layout, and
+ * each node's map starts on a line of its own.  The lines are allocated
+ * as one power-of-two block, which kmalloc aligns to its size.
+ */
+struct svc_pool_idle_line {
+	unsigned long		map[SMP_CACHE_BYTES / sizeof(unsigned long)];
+} ____cacheline_aligned_in_smp;
+
+#define SVC_POOL_IDLE_LINE_BITS	(SMP_CACHE_BYTES * BITS_PER_BYTE)
+
+struct svc_pool_ext {
+	int			node;		/* NUMA node of the pool's cpus */
+	unsigned int		range;		/* first pool << 16 | pools in run */
+	unsigned int		serve;		/* this pool, or nearest with threads */
+	unsigned int		prev;		/* previous pool with threads */
+	unsigned int		next;		/* next pool with threads */
+	unsigned int		gap;		/* served: before << 16 | after */
+	unsigned int		far;		/* next node's first pool, or this */
+	unsigned long		*idle;		/* idle map of the node's run */
+	unsigned int		place;		/* this pool's bit in it */
+	struct svc_pool_idle_line *lines;	/* the service's idle maps */
+	struct percpu_counter	sibling_wakes;	/* siblings woken for work here */
+	struct percpu_counter	steals;		/* taken from a sibling's queue */
+	struct percpu_counter	spin_hits;	/* idle spins that found work */
+} ____cacheline_aligned_in_smp;
+
+/*
+ * Pool @i's share of @total threads spread over @n pools: the shares sum
+ * to @total, differ by at most one, and the larger ones are spread
+ * evenly, so with fewer threads than pools every threaded pool has the
+ * same number of threadless pools around it.
+ */
+static inline unsigned int svc_pool_share(unsigned int total, unsigned int i,
+					  unsigned int n)
+{
+	return div_u64((u64)total * (i + 1), n) - div_u64((u64)total * i, n);
+}
+
+/* Cursor for svc_pool_split_init() and svc_pool_split_next() */
+struct svc_pool_split {
+	unsigned int		total;		/* threads to split */
+	unsigned int		npools;
+	unsigned int		rem;		/* nodes that get one more */
+	unsigned int		node;		/* nodes started so far */
+	unsigned int		first;		/* current node's first pool */
+	unsigned int		end;		/* and one past its last */
+	unsigned int		threads;	/* current node's threads */
+};
+
+/*
+ * Adaptive idle spin (SVC_IDLE_SPIN_US).  A thread's budget starts at
+ * zero, so a thread that has not yet seen work arrive soon after it went
+ * idle never spins.  A sleep that ends with work sooner than the maximum
+ * spin, or a spin that finds work, grows the budget (zero becomes
+ * SVC_IDLE_SPIN_START_NS, then it doubles, up to the maximum); a spin
+ * that finds nothing halves it, and below SVC_IDLE_SPIN_FLOOR_NS it is
+ * zero again.
+ */
+#define SVC_IDLE_SPIN_START_NS	1000U
+#define SVC_IDLE_SPIN_FLOOR_NS	250U
+#define SVC_IDLE_SPIN_US_MAX	50U
+/*
+ * The longest an idle thread polls for work before it sleeps, in us:
+ * fixed at 0, so the wait path does not spin.  There is no parameter.
+ */
+#define SVC_IDLE_SPIN_US	0U
+
+static inline unsigned int svc_idle_spin_grow(unsigned int cur_ns,
+					      unsigned int max_ns)
+{
+	unsigned int next = cur_ns ? cur_ns * 2 : SVC_IDLE_SPIN_START_NS;
+
+	return min(next, max_ns);
+}
+
+static inline unsigned int svc_idle_spin_shrink(unsigned int cur_ns)
+{
+	cur_ns /= 2;
+	return cur_ns < SVC_IDLE_SPIN_FLOOR_NS ? 0 : cur_ns;
+}
+
+static inline unsigned int svc_idle_spin_budget(unsigned int cur_ns,
+						unsigned int max_us)
+{
+	if (!max_us)
+		return 0;
+	return min(cur_ns, max_us * (unsigned int)NSEC_PER_USEC);
+}
 
 /* bits for sp_flags */
 enum {
@@ -70,6 +182,8 @@ enum {
  *
  * We currently do not support more than one RPC program per daemon.
  */
+struct svc_rtc_ops;
+
 struct svc_serv {
 	struct svc_program *	sv_programs;	/* RPC programs */
 	struct svc_stat *	sv_stats;	/* RPC statistics */
@@ -88,6 +202,13 @@ struct svc_serv {
 	char *			sv_name;	/* service name */
 
 	bool			sv_is_pooled;	/* is this a pooled service? */
+	/* Run-to-completion offer hook (svc_rtc_register()), RCU. */
+	const struct svc_rtc_ops __rcu *sv_rtc;
+	atomic_t		sv_rtc_active;	/* rtc runs and pool rqsts in use */
+	struct workqueue_struct	*sv_rtc_wq;	/* rtc work items; WQ_MEM_RECLAIM */
+	cpumask_var_t		sv_rtc_rxcpus;	/* CPUs that took an rtc receive */
+	struct svc_rtc_pool	*sv_rtc_pool;	/* preallocated rtc rqsts */
+	unsigned int		sv_rtc_nr;	/* rqsts in sv_rtc_pool */
 	/* Caller registers with rpcbind itself. Set before svc_bind(). */
 	bool			sv_no_rpcbind;
 	struct svc_pool *	sv_pools;	/* array of thread pools */
@@ -99,6 +220,7 @@ struct svc_serv {
 						 * connection */
 	bool			sv_bc_enabled;	/* service uses backchannel */
 #endif /* CONFIG_SUNRPC_BACKCHANNEL */
+	struct svc_pool_ext *	sv_pool_ext;	/* per-pool, beside sv_pools */
 };
 
 /* This is used by pool_stats to find and lock an svc */
@@ -202,16 +324,60 @@ static inline unsigned long svc_pages_to_bvecs(unsigned long pages)
 	return pages * (PAGE_SIZE / SZ_4K);
 }
 
+/*
+ * TCP payload of a 9000-byte IPv4 MTU frame (with timestamps): what loan
+ * tables are sized for.
+ */
+#define SVC_LOAN_FRAME		8948
+
 /**
  * svc_serv_maxbvecs - maximum count of bvecs needed for one RPC message
  * @serv: RPC service context
+ *
+ * A TCP receive loan takes one entry per received fragment. Size for a
+ * maximum message in 9000-byte MTU frames: one more frame than the message
+ * fills (a record can start inside one), each split at every page it can
+ * span, plus head and tail, and never fewer than the message's page count.
+ * This assumes a frame's payload arrives in page fragments with only
+ * headers in the skb head; smaller NIC buffers split frames further and
+ * those records fall back to a copy. For a 1 MiB block size (a message of
+ * 1 MiB plus a page) that is 479 entries on 4 KiB pages, 245 on 16 KiB
+ * pages and 255 on 64 KiB pages, so each table is one 8 KiB, 4 KiB or
+ * 4 KiB slab object where svc_pages_to_bvecs() takes 260, 272 and 320
+ * entries and the next larger object on 16 KiB and 64 KiB pages.
+ * rq_bvec, which a loaned payload passes through, and the loan tables use
+ * this size.
  */
 static inline unsigned long svc_serv_maxbvecs(const struct svc_serv *serv)
 {
-	return svc_pages_to_bvecs(svc_serv_maxpages(serv));
+	unsigned long frames = DIV_ROUND_UP(serv->sv_max_mesg, SVC_LOAN_FRAME) + 1;
+	unsigned long entries =
+		frames * (DIV_ROUND_UP(SVC_LOAN_FRAME, PAGE_SIZE) + 1) + 3;
+
+	return max(entries, svc_serv_maxpages(serv));
 }
 
 struct svc_tcp_rx_state;
+struct svc_tcp_rx_budget;
+struct svc_rx_region_tx;
+struct svc_sock;
+
+/*
+ * A READ parked by svc_defer_rx_region() (svcsock.c): for region credit,
+ * oldest ticket first, or for room in its connection's share.
+ */
+struct svc_rx_region_park {
+	struct list_head	node;	/* on its connection's share waiters */
+	/* on the budget's FIFO: its ticket, and once granted, its credit */
+	struct rx_loan_waiter	w;
+	struct svc_sock		*svsk;
+	__be32			xid;
+	unsigned int		count;	/* region pages */
+	unsigned int		share;	/* the connection's, at admission */
+	bool			parked;
+	bool			shared;	/* @count reserved in the share */
+	bool			granted;
+};
 
 /*
  * The context of a single thread, including the request currently being
@@ -256,6 +422,13 @@ struct svc_rqst {
 	struct bio_vec		*rq_bvec;
 	unsigned long		rq_maxbvecs;	/* entries in rq_bvec */
 	struct svc_tcp_rx_state	*rq_tcp_rx;
+	/* READ payload confined to region pages (svc_rqst_rx_region_read) */
+	struct svc_rx_region_tx	*rq_rx_region_tx;
+	struct page		**rq_rx_region_pages; /* region pages held, in order */
+	unsigned int		rq_rx_region_count;
+	unsigned int		rq_rx_region_used;    /* installed so far */
+	unsigned long		*rq_rx_region_map;    /* rq_respages slots holding them */
+	struct page		**rq_rx_region_saved; /* displaced, by slot */
 
 	__be32			rq_xid;		/* transmission id */
 	u32			rq_prog;	/* program number */
@@ -297,7 +470,12 @@ struct svc_rqst {
 	unsigned long		bc_to_initval;
 	unsigned int		bc_to_retries;
 	unsigned int		rq_status_counter; /* RPC processing counter */
+	u8			rq_rtc_reason;	/* rtc: why the work item gave up */
+	unsigned int		rq_rtc_aoffset;	/* rtc: reply offset across async */
+	struct svc_rtc_rqst	*rq_rtc;	/* rtc: pool entry */
+	void			*rq_rtc_priv;	/* rtc: upper layer per-rqst state */
 	void			*rq_private;	/* For use by the service thread */
+	unsigned int		rq_spin_ns;	/* adaptive idle spin budget */
 };
 
 /* bits for rq_flags */
@@ -308,6 +486,11 @@ enum {
 	RQ_DROPME,		/* drop current reply */
 	RQ_VICTIM,		/* Have agreed to shut down */
 	RQ_DATA,		/* request has data */
+	RQ_RTC,			/* run-to-completion rqst: no thread behind it */
+	RQ_RTC_TRY,		/* served on an rtc work item: lookup-only */
+	RQ_RTC_MISS,		/* rtc attempt abandoned: hand to a thread */
+	RQ_RTC_ASYNC,		/* rtc reply completes in svc_rtc_complete() */
+	RQ_RTC_COUNT,		/* rtc attempt owes its vs_count bump */
 	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 	RQ_WAKING,		/* a wake of this idle thread is in flight */
 };
@@ -399,6 +582,7 @@ struct svc_deferred_req {
 	size_t			daddrlen;
 	void			*xprt_ctxt;
 	struct cache_deferred_req handle;
+	struct svc_rx_region_park rx_region;	/* parked for region pages */
 	int			argslen;
 	__be32			args[];
 };
@@ -478,6 +662,8 @@ struct svc_procedure {
 	unsigned int		pc_xdrressize;	/* maximum size of XDR reply */
 	bool			pc_xdr_bvec;	/* decodes a call described by bvecs */
 	const char *		pc_name;	/* for display */
+	/* READ payload pages the decoded call will return, for confinement */
+	unsigned int		(*pc_read_pages)(struct svc_rqst *rqstp);
 };
 
 static inline bool
@@ -501,6 +687,38 @@ bool		   svc_rqst_replace_page(struct svc_rqst *rqstp,
 					 struct page *page);
 void		   svc_rqst_release_pages(struct svc_rqst *rqstp);
 void		   svc_rqst_release_payload(struct svc_rqst *rqstp);
+int		   svc_rqst_bounce_payload(struct svc_rqst *rqstp,
+					   const struct xdr_buf *payload,
+					   unsigned int align,
+					   unsigned int mem_align,
+					   struct bio_vec *bvec,
+					   unsigned int bvec_size);
+void		   svc_rqst_bounce_done(struct svc_rqst *rqstp,
+					struct bio_vec *bvec,
+					unsigned int nvecs);
+int		   svc_rqst_rx_region_read(struct svc_rqst *rqstp,
+					   unsigned int pages);
+void		   svc_rqst_rx_region_unconfine(struct svc_rqst *rqstp,
+						bool served);
+bool		   svc_rqst_rx_region_fill(struct svc_rqst *rqstp,
+					   unsigned int n);
+void		   svc_rqst_rx_region_uninstall(struct svc_rqst *rqstp,
+						bool restore);
+void		   svc_rqst_rx_region_restore(struct svc_rqst *rqstp);
+void		   svc_rtc_count_proc(struct svc_rqst *rqstp);
+int		   svc_pool_node(struct svc_serv *serv, struct svc_pool *pool);
+
+/* Does @rqstp hold region pages for its READ payload? */
+static inline bool svc_rqst_rx_region_held(const struct svc_rqst *rqstp)
+{
+	return rqstp->rq_rx_region_tx;
+}
+
+/* Has any READ of @rqstp been read into its region pages yet? */
+static inline bool svc_rqst_rx_region_used(const struct svc_rqst *rqstp)
+{
+	return rqstp->rq_rx_region_used;
+}
 int		   svc_new_thread(struct svc_serv *serv, struct svc_pool *pool);
 void		   svc_exit_thread(struct svc_rqst *);
 struct svc_serv *  svc_create_pooled(struct svc_program *prog,
@@ -515,6 +733,8 @@ int		   svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 unsigned int	   svc_serv_maxthreads(const struct svc_serv *serv);
 int		   svc_pool_stats_open(struct svc_info *si, struct file *file);
 void		   svc_process(struct svc_rqst *rqstp);
+void		   svc_rtc_process_resume(struct svc_rqst *rqstp, int rc);
+void		   svc_rtc_process_abandon(struct svc_rqst *rqstp);
 void		   svc_process_bc(struct rpc_rqst *req, struct svc_rqst *rqstp);
 int		   svc_register(struct svc_serv *serv, struct net *net,
 				const int family, const unsigned short proto,
@@ -522,8 +742,47 @@ int		   svc_register(struct svc_serv *serv, struct net *net,
 
 void		   svc_wake_up(struct svc_serv *);
 void		   svc_reserve(struct svc_rqst *rqstp, int space);
-void		   svc_pool_wake_idle_thread(struct svc_pool *pool);
+bool		   svc_pool_wake_idle_thread(struct svc_pool *pool);
+#if IS_ENABLED(CONFIG_KUNIT)
+unsigned int svc_pool_map_fill_percpu(unsigned int *to_pool,
+				      unsigned int *pool_to,
+				      const struct cpumask *cpus,
+				      const struct cpumask *possible,
+				      int (*node_of)(unsigned int cpu,
+						     const void *arg),
+				      const void *arg, unsigned int nr_nodes);
+void svc_pool_ext_layout(const struct svc_pool *pools,
+			 struct svc_pool_ext *ext, unsigned int npools);
+void svc_pool_split_init(struct svc_pool_split *s,
+			 const struct svc_pool_ext *ext, unsigned int npools,
+			 unsigned int total);
+unsigned int svc_pool_split_next(struct svc_pool_split *s,
+				 const struct svc_pool_ext *ext,
+				 unsigned int i);
+void svc_pool_far_window(unsigned int j, unsigned int n, unsigned int m,
+			 unsigned int *lo, unsigned int *hi);
+void svc_pool_idle_add(struct svc_pool_ext *ext, struct svc_pool *pool,
+		       struct svc_rqst *rqstp);
+bool svc_pool_idle_del(struct svc_pool_ext *ext, struct svc_pool *pool,
+		       struct svc_rqst *rqstp);
+unsigned int svc_pool_wake_sibling(struct svc_pool *pools,
+				   struct svc_pool_ext *ext,
+				   unsigned int self);
+struct svc_pool *svc_pool_steal_source(struct svc_pool *pools,
+				       const struct svc_pool_ext *ext,
+				       unsigned int self);
+struct svc_xprt *svc_xprt_steal(struct svc_pool *pools,
+				const struct svc_pool_ext *ext,
+				unsigned int self, unsigned int *from);
+bool svc_thread_idle_spin(struct svc_rqst *rqstp, unsigned int max_us);
+void svc_thread_pass_claim(struct svc_rqst *rqstp);
+void svc_pool_enqueue_xprt(struct svc_serv *serv, struct svc_pool *pool,
+			   struct svc_xprt *xprt);
+#endif
 struct svc_pool   *svc_pool_for_cpu(struct svc_serv *serv);
+struct svc_rqst *svc_rqst_alloc(struct svc_serv *serv,
+				struct svc_pool *pool, int node);
+void		   svc_rqst_free(struct svc_rqst *rqstp);
 unsigned int	   svc_serv_nrpools(const struct svc_serv *serv);
 char *		   svc_print_addr(struct svc_rqst *, char *, size_t);
 const char *	   svc_proc_name(const struct svc_rqst *rqstp);

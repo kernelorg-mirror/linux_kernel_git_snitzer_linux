@@ -1,0 +1,2241 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * KUnit tests for the SUNRPC server run-to-completion work item: the offer
+ * hook, the hand-back decision, the serialized send queue and teardown.
+ */
+#include <kunit/test.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <linux/sunrpc/svc.h>
+#include <linux/sunrpc/svc_xprt.h>
+#include <linux/sunrpc/svcsock.h>
+#include <linux/sunrpc/xdr.h>
+#include <net/net_namespace.h>
+
+struct rtc_fixture {
+	struct svc_serv serv;
+	struct svc_xprt xprt;
+};
+
+static unsigned int rtc_want_calls;
+static bool rtc_want_result;
+
+static bool rtc_want(struct svc_xprt *xprt)
+{
+	rtc_want_calls++;
+	return rtc_want_result;
+}
+
+static const struct svc_rtc_ops rtc_ops = {
+	.want = rtc_want,
+};
+
+static void rtc_xprt_setup(struct kunit *test, struct svc_serv *serv,
+			   struct svc_xprt *xprt, bool attach)
+{
+	kref_init(&xprt->xpt_ref);
+	mutex_init(&xprt->xpt_mutex);
+	xprt->xpt_server = serv;
+	set_bit(XPT_TEMP, &xprt->xpt_flags);
+	set_bit(XPT_DATA, &xprt->xpt_flags);
+	set_bit(XPT_BUSY, &xprt->xpt_flags);
+	KUNIT_ASSERT_EQ(test, svc_rtc_serv_prepare(serv), 0);
+	if (attach)
+		KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(xprt, GFP_KERNEL), 0);
+	rtc_want_calls = 0;
+	rtc_want_result = false;
+}
+
+static void rtc_xprt_teardown(struct kunit *test, struct svc_serv *serv,
+			      struct svc_xprt *xprt)
+{
+	if (rcu_access_pointer(serv->sv_rtc))
+		svc_rtc_unregister(serv);
+	svc_rtc_xprt_stop(xprt);
+	KUNIT_EXPECT_EQ(test, atomic_read(&serv->sv_rtc_active), 0);
+	KUNIT_EXPECT_EQ(test, kref_read(&xprt->xpt_ref), 1);
+	svc_rtc_xprt_detach(xprt);
+	KUNIT_EXPECT_NULL(test, xprt->xpt_rtc);
+	svc_rtc_serv_destroy(serv);
+	KUNIT_EXPECT_NULL(test, serv->sv_rtc_wq);
+}
+
+static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
+{
+	struct rtc_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	rtc_xprt_setup(test, &f->serv, &f->xprt, attach);
+	return f;
+}
+
+static void rtc_fixture_done(struct kunit *test, struct rtc_fixture *f)
+{
+	rtc_xprt_teardown(test, &f->serv, &f->xprt);
+}
+
+/* No hook registered at accept: no work item, svc_xprt_enqueue() unchanged. */
+static void rtc_no_work_item_no_divert(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, false);
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
+	rtc_fixture_done(test, f);
+}
+
+/* Work item but hook gone (unregistered): no divert; a queued run hands back. */
+static void rtc_no_hook(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
+
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NO_HOOK);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * A declining hook: asked at enqueue and not diverted.  A run already
+ * queued when it starts declining (want() changed in between) asks
+ * again and hands the transport to a thread.
+ */
+static void rtc_hook_declines(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_EQ(test, rtc_want_calls, 1);
+	rtc_want_result = true;
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(&f->xprt));
+	rtc_want_result = false;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_DECLINED);
+	KUNIT_EXPECT_EQ(test, rtc_want_calls, 3);
+	/* XPT_BUSY is still held: it passes to the thread with the xprt. */
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt.xpt_flags));
+	rtc_fixture_done(test, f);
+}
+
+/* A wanting hook on a transport that cannot peek hands back unread. */
+static void rtc_hook_wants_no_peek_hands_back(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	rtc_want_result = true;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NO_PEEK);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt.xpt_flags));
+	rtc_fixture_done(test, f);
+}
+
+/* Connect, close, handshake and deferred work never reach the hook. */
+static void rtc_xprt_state_goes_to_thread(struct kunit *test)
+{
+	static const int bits[] = { XPT_CONN, XPT_CLOSE, XPT_HANDSHAKE,
+				    XPT_DEFERRED };
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	int i;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	for (i = 0; i < ARRAY_SIZE(bits); i++) {
+		enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
+
+		set_bit(bits[i], &f->xprt.xpt_flags);
+		KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+		KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+				SVC_RTC_THREAD);
+		KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_XPRT_STATE);
+		clear_bit(bits[i], &f->xprt.xpt_flags);
+	}
+	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
+	rtc_fixture_done(test, f);
+}
+
+/* A dead transport is neither diverted nor handed on; XPT_BUSY stays set. */
+static void rtc_dead_xprt_idle(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+			SVC_RTC_IDLE);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_STOPPING);
+	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
+	rtc_fixture_done(test, f);
+}
+
+struct rtc_test_send {
+	struct svc_rtc_send send;
+	int id;
+	int *log;
+	int *nlog;
+	bool *dead_seen;
+	bool *locked_seen;
+};
+
+static void rtc_test_send_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			     bool dead)
+{
+	struct rtc_test_send *t = container_of(send, struct rtc_test_send, send);
+
+	t->log[(*t->nlog)++] = t->id;
+	t->dead_seen[t->id] = dead;
+	t->locked_seen[t->id] = mutex_is_locked(&xprt->xpt_mutex);
+}
+
+/* More than SVC_RTC_SEND_BUDGET, less than two batches. */
+#define RTC_NSENDS (SVC_RTC_SEND_BUDGET + 2)
+
+struct rtc_send_set {
+	struct rtc_test_send sends[RTC_NSENDS];
+	int log[RTC_NSENDS];
+	int nlog;
+	bool dead[RTC_NSENDS];
+	bool locked[RTC_NSENDS];
+};
+
+static void rtc_send_set_init(struct rtc_send_set *set)
+{
+	int i;
+
+	memset(set, 0, sizeof(*set));
+	for (i = 0; i < RTC_NSENDS; i++) {
+		set->sends[i].send.fn = rtc_test_send_fn;
+		set->sends[i].id = i;
+		set->sends[i].log = set->log;
+		set->sends[i].nlog = &set->nlog;
+		set->sends[i].dead_seen = set->dead;
+		set->sends[i].locked_seen = set->locked;
+	}
+}
+
+/* Replies go out in queue order, at most a budget per xpt_mutex hold. */
+static void rtc_send_fifo_budget(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	struct svc_rtc_conn *conn;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	conn = f->xprt.xpt_rtc;
+	rtc_send_set_init(set);
+	for (i = 0; i < RTC_NSENDS - 1; i++)
+		llist_add(&set->sends[i].send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false),
+			SVC_RTC_SEND_BUDGET);
+	KUNIT_EXPECT_NOT_NULL(test, conn->pending);
+	/* A reply queued now goes out after the ones already taken. */
+	llist_add(&set->sends[RTC_NSENDS - 1].send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false),
+			RTC_NSENDS - SVC_RTC_SEND_BUDGET);
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_EQ(test, set->nlog, RTC_NSENDS);
+	for (i = 0; i < RTC_NSENDS; i++) {
+		KUNIT_EXPECT_EQ(test, set->log[i], i);
+		KUNIT_EXPECT_FALSE(test, set->dead[i]);
+		KUNIT_EXPECT_TRUE(test, set->locked[i]);
+	}
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f->xprt.xpt_mutex));
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0);
+	rtc_fixture_done(test, f);
+}
+
+/* svc_rtc_queue_send() runs the work item, which sends and drops its refs. */
+static void rtc_queue_send_runs_work(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	rtc_send_set_init(set);
+	for (i = 0; i < RTC_NSENDS; i++)
+		svc_rtc_queue_send(&f->xprt, &set->sends[i].send);
+	/* Passes over the budget requeue themselves; wait for the last. */
+	for (i = 0; i < 2 * RTC_NSENDS && set->nlog < RTC_NSENDS; i++)
+		flush_work(&f->xprt.xpt_rtc->work);
+	KUNIT_EXPECT_EQ(test, set->nlog, RTC_NSENDS);
+	KUNIT_EXPECT_NULL(test, f->xprt.xpt_rtc->pending);
+	for (i = 0; i < RTC_NSENDS; i++) {
+		KUNIT_EXPECT_EQ(test, set->log[i], i);
+		KUNIT_EXPECT_FALSE(test, set->dead[i]);
+	}
+	/* Only a receive kick records a CPU; a send kick runs where it is. */
+	KUNIT_EXPECT_EQ(test, f->xprt.xpt_rtc->cpu, -1);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * A pass that starts with a full budget on pending and a reply on sendq
+ * sends the budget, leaves pending empty and sendq non-empty, and must
+ * re-kick itself: the reply on sendq has no other kick coming.
+ */
+static void rtc_send_refill_past_budget_rekicks(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	rtc_send_set_init(set);
+	for (i = 0; i < SVC_RTC_SEND_BUDGET; i++)
+		llist_add(&set->sends[i].send.node, &conn->sendq);
+	conn->pending = llist_reverse_order(llist_del_all(&conn->sendq));
+	/* One kick: the work runs one pass with 8 pending + 1 on sendq. */
+	svc_rtc_queue_send(&f->xprt, &set->sends[SVC_RTC_SEND_BUDGET].send);
+	for (i = 0; i < 4 && set->nlog < SVC_RTC_SEND_BUDGET + 1; i++)
+		flush_work(&conn->work);
+	KUNIT_EXPECT_EQ(test, set->nlog, SVC_RTC_SEND_BUDGET + 1);
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+	for (i = 0; i < set->nlog; i++) {
+		KUNIT_EXPECT_EQ(test, set->log[i], i);
+		KUNIT_EXPECT_FALSE(test, set->dead[i]);
+	}
+	rtc_fixture_done(test, f);
+}
+
+/* Work placement: svc_rtc_pick_cpu() and svc_rtc_place(). */
+static int rtc_place_keys[64];
+
+static struct cpumask *rtc_mask(struct kunit *test)
+{
+	struct cpumask *m = kunit_kzalloc(test, cpumask_size(), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, m);
+	return m;
+}
+
+/* The pick is on the given node, online, never an RX CPU, per key stable. */
+static void rtc_place_pick_node_not_rx(struct kunit *test)
+{
+	struct cpumask *node, *rx, *online;
+	unsigned int i;
+	int cpu;
+
+	if (nr_cpu_ids < 4)
+		kunit_skip(test, "needs four CPU ids");
+	node = rtc_mask(test);
+	rx = rtc_mask(test);
+	online = rtc_mask(test);
+	/* Node {1..n-1}: CPU 1 takes receives, CPU 2 is offline. */
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+		if (cpu)
+			cpumask_set_cpu(cpu, node);
+		if (cpu != 2)
+			cpumask_set_cpu(cpu, online);
+	}
+	cpumask_set_cpu(1, rx);
+	for (i = 0; i < ARRAY_SIZE(rtc_place_keys); i++) {
+		cpu = svc_rtc_pick_cpu(&rtc_place_keys[i], 1, node, rx, online);
+		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpu, node));
+		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpu, online));
+		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(cpu, rx));
+		KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[i], 1,
+						       node, rx, online), cpu);
+	}
+}
+
+/* No online non-RX CPU on the node: the receive CPU, as before. */
+static void rtc_place_pick_empty_falls_back(struct kunit *test)
+{
+	struct cpumask *node, *rx, *online;
+	int cpu;
+
+	if (nr_cpu_ids < 4)
+		kunit_skip(test, "needs four CPU ids");
+	node = rtc_mask(test);
+	rx = rtc_mask(test);
+	online = rtc_mask(test);
+	for (cpu = 1; cpu < 4; cpu++)
+		cpumask_set_cpu(cpu, node);
+	cpumask_copy(rx, node);
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+		cpumask_set_cpu(cpu, online);
+	KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[0], 3, node,
+					       rx, online), 3);
+	/* The only non-RX CPUs are offline. */
+	cpumask_clear(rx);
+	cpumask_set_cpu(1, rx);
+	cpumask_clear_cpu(2, online);
+	cpumask_clear_cpu(3, online);
+	KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[0], 1, node,
+					       rx, online), 1);
+}
+
+/* First online CPU and the next two online CPUs on its node, or skip. */
+static int rtc_place_cpus(struct kunit *test, int cpus[3])
+{
+	const struct cpumask *node;
+	int cpu, n = 0;
+
+	cpus[0] = cpumask_first(cpu_online_mask);
+	node = cpumask_of_node(cpu_to_node(cpus[0]));
+	for_each_cpu_and(cpu, node, cpu_online_mask)
+		if (cpu != cpus[0] && n < 2)
+			cpus[++n] = cpu;
+	return n;
+}
+
+/*
+ * On the real topology: placed on the receive node off the RX CPUs,
+ * kept across receives, re-picked once its CPU takes a receive, and the
+ * receive CPU when every CPU of the node takes receives.
+ */
+static void rtc_place_conn_stable(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	struct svc_serv *serv = &f->serv;
+	int cpus[3], target, i;
+
+	if (rtc_place_cpus(test, cpus) < 2) {
+		rtc_fixture_done(test, f);
+		kunit_skip(test, "needs three online CPUs on one node");
+	}
+	target = svc_rtc_place(serv, conn, cpus[0], true);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
+	KUNIT_EXPECT_NE(test, target, cpus[0]);
+	KUNIT_EXPECT_EQ(test, cpu_to_node(target), cpu_to_node(cpus[0]));
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpus[0], serv->sv_rtc_rxcpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(target, serv->sv_rtc_rxcpus));
+	/* A second RX CPU that is not the target leaves the choice alone. */
+	i = cpus[1] == target ? cpus[2] : cpus[1];
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, i, true), target);
+	for (i = 0; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true),
+				target);
+
+	/* The target takes a receive: kept there, re-picked from elsewhere. */
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, target, true), target);
+	i = svc_rtc_place(serv, conn, cpus[0], true);
+	KUNIT_EXPECT_NE(test, i, target);
+	KUNIT_EXPECT_EQ(test, cpu_to_node(i), cpu_to_node(cpus[0]));
+	if (i != cpus[0])
+		KUNIT_EXPECT_FALSE(test,
+				   cpumask_test_cpu(i, serv->sv_rtc_rxcpus));
+
+	/* Every CPU of the node takes receives: the receive CPU. */
+	cpumask_or(serv->sv_rtc_rxcpus, serv->sv_rtc_rxcpus,
+		   cpumask_of_node(cpu_to_node(cpus[0])));
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], true), cpus[1]);
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], true), cpus[1]);
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true), cpus[0]);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * Enqueues from task context (recvfrom, backlog, write space) run on
+ * the work CPUs: they mark no RX CPU and leave the placement alone.
+ */
+static void rtc_place_task_no_mark(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	struct svc_serv *serv = &f->serv;
+	int cpus[3], target, i;
+
+	if (rtc_place_cpus(test, cpus) < 2) {
+		rtc_fixture_done(test, f);
+		kunit_skip(test, "needs three online CPUs on one node");
+	}
+	/* Before the first softirq receive: still unplaced. */
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], false), -1);
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(cpus[1], serv->sv_rtc_rxcpus));
+	target = svc_rtc_place(serv, conn, cpus[0], true);
+	KUNIT_EXPECT_NE(test, target, cpus[0]);
+	/* On the work CPU itself and on another non-RX CPU. */
+	i = cpus[1] == target ? cpus[2] : cpus[1];
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, target, false), target);
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, i, false), target);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(target, serv->sv_rtc_rxcpus));
+	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(i, serv->sv_rtc_rxcpus));
+	/* The next receive from the RX CPU keeps the connection placed. */
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true), target);
+	rtc_fixture_done(test, f);
+}
+
+struct rtc_cpu_send {
+	struct svc_rtc_send send;
+	int id;
+	int cpu;
+	int *log;
+	int *nlog;
+};
+
+static void rtc_cpu_send_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			    bool dead)
+{
+	struct rtc_cpu_send *t = container_of(send, struct rtc_cpu_send, send);
+
+	t->cpu = raw_smp_processor_id();
+	t->log[(*t->nlog)++] = t->id;
+}
+
+/*
+ * Receives alternate between two RX CPUs while replies queue: every reply
+ * goes out in queue order from the one work item on the placed CPU.
+ */
+static void rtc_place_fifo_rx_moves(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	struct rtc_cpu_send *s;
+	int log[RTC_NSENDS], nlog = 0, cpus[3], rx[2], target, i;
+
+	if (rtc_place_cpus(test, cpus) < 2) {
+		rtc_fixture_done(test, f);
+		kunit_skip(test, "needs three online CPUs on one node");
+	}
+	s = kunit_kcalloc(test, RTC_NSENDS, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	for (i = 0; i < RTC_NSENDS; i++) {
+		s[i].send.fn = rtc_cpu_send_fn;
+		s[i].id = i;
+		s[i].cpu = -1;
+		s[i].log = log;
+		s[i].nlog = &nlog;
+	}
+	rx[0] = cpus[0];
+	target = svc_rtc_place(&f->serv, conn, rx[0], true);
+	rx[1] = cpus[1] == target ? cpus[2] : cpus[1];
+	for (i = 0; i < RTC_NSENDS; i++) {
+		KUNIT_EXPECT_EQ(test, svc_rtc_place(&f->serv, conn, rx[i & 1],
+						    true), target);
+		svc_rtc_queue_send(&f->xprt, &s[i].send);
+	}
+	for (i = 0; i < 2 * RTC_NSENDS && READ_ONCE(nlog) < RTC_NSENDS; i++)
+		flush_work(&conn->work);
+	KUNIT_EXPECT_EQ(test, nlog, RTC_NSENDS);
+	for (i = 0; i < RTC_NSENDS; i++) {
+		KUNIT_EXPECT_EQ(test, log[i], i);
+		KUNIT_EXPECT_EQ(test, s[i].cpu, target);
+	}
+	rtc_fixture_done(test, f);
+}
+
+/* Teardown releases queued replies unsent and stops later diversion. */
+static void rtc_stop_releases_sends(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	rtc_send_set_init(set);
+	for (i = 0; i < RTC_NSENDS; i++)
+		llist_add(&set->sends[i].send.node, &f->xprt.xpt_rtc->sendq);
+	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
+	svc_rtc_xprt_stop(&f->xprt);
+	KUNIT_EXPECT_EQ(test, set->nlog, RTC_NSENDS);
+	for (i = 0; i < RTC_NSENDS; i++) {
+		KUNIT_EXPECT_TRUE(test, set->dead[i]);
+		KUNIT_EXPECT_FALSE(test, set->locked[i]);
+	}
+	clear_bit(XPT_DEAD, &f->xprt.xpt_flags);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	rtc_fixture_done(test, f);
+}
+
+/* A send queued after stop is released by its own pass, not sent. */
+static void rtc_send_after_stop_released(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	rtc_send_set_init(set);
+	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
+	svc_rtc_xprt_stop(&f->xprt);
+	svc_rtc_queue_send(&f->xprt, &set->sends[0].send);
+	flush_work(&f->xprt.xpt_rtc->work);
+	KUNIT_EXPECT_EQ(test, set->nlog, 1);
+	KUNIT_EXPECT_TRUE(test, set->dead[0]);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * TCP flat combining (svcsock.c), run without a socket: the
+ * svc_tcp_kunit_hooks send hook logs each record sent on the test's own
+ * svc_sock in place of sending it.
+ */
+#define RTC_TCP_NSENDERS	(3 * SVC_TCP_SEND_BATCH + 1)
+/* So long that a sender left to its timeout shows in the elapsed time. */
+#define RTC_TCP_WAIT_MS		30000
+/* A record sent by a task that is not one of the senders */
+#define RTC_TCP_NOBODY		UINT_MAX
+
+struct rtc_tcp_set;
+
+struct rtc_tcp_sender {
+	struct work_struct	work;
+	struct rtc_tcp_set	*set;
+	struct svc_rqst		*rqstp;		/* NULL: a backchannel Call */
+	struct xdr_buf		xdr;
+	/* The kworker running this sender, while it runs */
+	struct task_struct	*running;
+	/* Its trylock failed and it is about to sleep (the wait hook ran) */
+	bool			parked;
+	int			result;
+};
+
+struct rtc_tcp_set {
+	struct svc_serv		serv;
+	struct svc_sock		*svsk;
+	struct rtc_tcp_sender	senders[RTC_TCP_NSENDERS];
+	unsigned int		nsenders;
+	/* Written by the send hook, under xpt_mutex */
+	unsigned int		log[RTC_TCP_NSENDERS];	/* whose record */
+	unsigned int		by[RTC_TCP_NSENDERS];	/* sent by sender */
+	unsigned int		nlog;
+	unsigned int		bad;
+};
+
+static struct rtc_tcp_set *rtc_tcp_cur;
+
+static const struct svc_xprt_ops rtc_tcp_xprt_ops = {
+	.xpo_send_unlock = svc_tcp_xpo_send_unlock,
+};
+
+/* The sender running in this task, if any: one sender per kworker at a time. */
+static unsigned int rtc_tcp_sender_id(struct rtc_tcp_set *set)
+{
+	unsigned int i;
+
+	for (i = 0; i < set->nsenders; i++)
+		if (READ_ONCE(set->senders[i].running) == current)
+			return i;
+	return RTC_TCP_NOBODY;
+}
+
+/*
+ * Only the current test's svc_sock is faked; anything else (no test
+ * running, or a live connection) is sent for real.  The senders run in
+ * kworkers, where kunit_get_current_test() is NULL, so the test is
+ * found through rtc_tcp_cur rather than through current.
+ */
+static bool rtc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
+			    struct xdr_buf *xdr, rpc_fraghdr marker, int *sent)
+{
+	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
+	struct rtc_tcp_sender *s;
+
+	if (!set || svsk != set->svsk)
+		return false;
+	s = container_of(xdr, struct rtc_tcp_sender, xdr);
+	if (!mutex_is_locked(&svsk->sk_xprt.xpt_mutex) || s->rqstp != rqstp ||
+	    marker != cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | xdr->len) ||
+	    set->nlog >= RTC_TCP_NSENDERS) {
+		set->bad++;
+	} else {
+		set->log[set->nlog] = s - set->senders;
+		set->by[set->nlog] = rtc_tcp_sender_id(set);
+		set->nlog++;
+	}
+	*sent = xdr->len + sizeof(marker);
+	return true;
+}
+
+/*
+ * Called by a sender whose trylock failed, just before it sleeps: from
+ * here on it sends nothing until it is handed the role, its record is
+ * sent, or its wait times out.
+ */
+static unsigned long rtc_tcp_wait_jiffies(const struct svc_sock *svsk)
+{
+	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
+	unsigned int id;
+
+	if (!set || svsk != set->svsk)
+		return 0;
+	id = rtc_tcp_sender_id(set);
+	if (id != RTC_TCP_NOBODY)
+		WRITE_ONCE(set->senders[id].parked, true);
+	return msecs_to_jiffies(RTC_TCP_WAIT_MS);
+}
+
+static const struct svc_tcp_kunit_hooks rtc_tcp_hooks = {
+	.sendmsg	= rtc_tcp_sendmsg,
+	.wait		= rtc_tcp_wait_jiffies,
+};
+
+static void rtc_tcp_sender_fn(struct work_struct *work)
+{
+	struct rtc_tcp_sender *s = container_of(work, struct rtc_tcp_sender,
+						work);
+
+	WRITE_ONCE(s->running, current);
+	s->result = __svc_tcp_send(s->set->svsk, s->rqstp, &s->xdr,
+				   cpu_to_be32(RPC_LAST_STREAM_FRAGMENT |
+					       s->xdr.len));
+	WRITE_ONCE(s->running, NULL);
+}
+
+/*
+ * Start the senders one at a time, each parked (queued, trylock failed,
+ * about to sleep) before the next starts, so that queue order is index
+ * order and no sender's trylock can still win after the caller's
+ * release.  The caller holds xpt_mutex.  False if one did not park.
+ */
+static bool rtc_tcp_start(struct rtc_tcp_set *set)
+{
+	unsigned int i, tries;
+
+	for (i = 0; i < set->nsenders; i++) {
+		queue_work(system_unbound_wq, &set->senders[i].work);
+		for (tries = 0; !READ_ONCE(set->senders[i].parked); tries++) {
+			if (tries == 20000)
+				return false;
+			usleep_range(200, 500);
+		}
+	}
+	return true;
+}
+
+/*
+ * Wait for every sender to return, then disarm the hooks.  Runs on the
+ * pass path before the checks, and again as a kunit action at test exit
+ * (harmless twice), so a failed assertion cannot leave them armed.
+ */
+static void rtc_tcp_cleanup(void *data)
+{
+	struct rtc_tcp_set *set = data;
+	unsigned int i;
+
+	for (i = 0; i < set->nsenders; i++)
+		flush_work(&set->senders[i].work);
+	RCU_INIT_POINTER(svc_tcp_kunit_hooks, NULL);
+	WRITE_ONCE(rtc_tcp_cur, NULL);
+	/* No caller is left inside the hooks, or reading set, after this. */
+	synchronize_rcu();
+}
+
+/* Senders: every third one a backchannel Call, the rest replies. */
+static struct rtc_tcp_set *rtc_tcp_set_new(struct kunit *test,
+					   unsigned int nsenders, bool attach)
+{
+	struct rtc_tcp_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	struct svc_rqst *rqstp = kunit_kzalloc(test, sizeof(*rqstp),
+					       GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	KUNIT_ASSERT_NOT_NULL(test, rqstp);
+	set->svsk = kunit_kzalloc(test, sizeof(*set->svsk), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, set->svsk);
+	rtc_xprt_setup(test, &set->serv, &set->svsk->sk_xprt, attach);
+	set->svsk->sk_xprt.xpt_ops = &rtc_tcp_xprt_ops;
+	init_llist_head(&set->svsk->sk_send_queue);
+	set->nsenders = nsenders;
+	for (i = 0; i < nsenders; i++) {
+		struct rtc_tcp_sender *s = &set->senders[i];
+
+		INIT_WORK(&s->work, rtc_tcp_sender_fn);
+		s->set = set;
+		s->rqstp = i % 3 ? rqstp : NULL;
+		s->xdr.len = 4 * (i + 1);
+	}
+	/* Registered after the allocations, so it runs before they go. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rtc_tcp_cleanup, set),
+			0);
+	WRITE_ONCE(rtc_tcp_cur, set);
+	rcu_assign_pointer(svc_tcp_kunit_hooks, &rtc_tcp_hooks);
+	return set;
+}
+
+/*
+ * Every record sent once, under xpt_mutex, in queue order; every sender
+ * got its own result; no sender sent more than its bound; the mutex ends
+ * free with nothing queued.
+ */
+static void rtc_tcp_expect_done(struct kunit *test, struct rtc_tcp_set *set,
+				u64 start)
+{
+	struct svc_sock *svsk = set->svsk;
+	unsigned int i, k, n;
+
+	KUNIT_EXPECT_EQ(test, set->bad, 0U);
+	KUNIT_EXPECT_EQ(test, set->nlog, set->nsenders);
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_EQ(test, set->log[k], k);
+	for (i = 0; i < set->nsenders; i++) {
+		struct rtc_tcp_sender *s = &set->senders[i];
+		unsigned int max = SVC_TCP_SEND_BATCH;
+
+		KUNIT_EXPECT_EQ(test, s->result,
+				(int)(s->xdr.len + sizeof(__be32)));
+		if (s->rqstp)
+			max += SVC_TCP_COMBINE_BUDGET;
+		for (n = 0, k = 0; k < set->nlog; k++)
+			n += set->by[k] == i;
+		KUNIT_EXPECT_LE(test, n, max);
+	}
+	/* Nothing waited out its timeout: the role was handed on each time. */
+	KUNIT_EXPECT_LT(test, ktime_get_ns() - start,
+			(u64)RTC_TCP_WAIT_MS * NSEC_PER_MSEC / 2);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&svsk->sk_xprt.xpt_mutex));
+	KUNIT_EXPECT_TRUE(test, llist_empty(&svsk->sk_send_queue));
+	KUNIT_EXPECT_NULL(test, svsk->sk_send_held);
+}
+
+/*
+ * Senders queued behind a holder: the holder's release hands the role to
+ * the oldest, and each combiner sends a bounded run before handing on.
+ */
+static void rtc_tcp_combine_fifo(struct kunit *test)
+{
+	struct rtc_tcp_set *set = rtc_tcp_set_new(test, RTC_TCP_NSENDERS,
+						  false);
+	struct svc_xprt *xprt = &set->svsk->sk_xprt;
+	unsigned int k;
+	bool queued;
+	u64 start;
+
+	mutex_lock(&xprt->xpt_mutex);
+	queued = rtc_tcp_start(set);
+	start = ktime_get_ns();
+	svc_tcp_xpo_send_unlock(xprt);
+	rtc_tcp_cleanup(set);
+	KUNIT_EXPECT_TRUE(test, queued);
+	rtc_tcp_expect_done(test, set, start);
+	/* The releasing holder (this task) sent none of them. */
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
+	rtc_xprt_teardown(test, &set->serv, xprt);
+}
+
+struct rtc_tcp_gate {
+	struct svc_rtc_send	send;
+	struct rtc_tcp_set	*set;
+	bool			locked;
+	bool			queued;
+};
+
+/* An rtc FIFO reply whose "send" queues the TCP senders behind it. */
+static void rtc_tcp_gate_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			    bool dead)
+{
+	struct rtc_tcp_gate *g = container_of(send, struct rtc_tcp_gate, send);
+
+	g->locked = !dead && mutex_is_locked(&xprt->xpt_mutex);
+	g->queued = !dead && rtc_tcp_start(g->set);
+}
+
+/*
+ * The rtc FIFO's release, with senders queued during its batch, sends
+ * none of them (the work item stays within its own budget) and hands the
+ * role to the oldest, which sends its own record first.
+ */
+static void rtc_tcp_rtc_release_hands_off(struct kunit *test)
+{
+	struct rtc_tcp_gate *g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_xprt *xprt;
+	unsigned int k;
+	u64 start;
+
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	set = rtc_tcp_set_new(test, SVC_TCP_SEND_BATCH + 2, true);
+	xprt = &set->svsk->sk_xprt;
+	g->send.fn = rtc_tcp_gate_fn;
+	g->set = set;
+	llist_add(&g->send.node, &xprt->xpt_rtc->sendq);
+	start = ktime_get_ns();
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(xprt->xpt_rtc, false), 1U);
+	rtc_tcp_cleanup(set);
+	KUNIT_EXPECT_TRUE(test, g->locked);
+	KUNIT_EXPECT_TRUE(test, g->queued);
+	rtc_tcp_expect_done(test, set, start);
+	/* The rtc release (this task) sent none of them. */
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
+	if (set->nlog)
+		KUNIT_EXPECT_EQ(test, set->by[0], 0U);
+	rtc_xprt_teardown(test, &set->serv, xprt);
+}
+
+/* One hook per service; unregister returns with no run outstanding. */
+static void rtc_register_once(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), -EBUSY);
+	svc_rtc_unregister(&f->serv);
+	KUNIT_EXPECT_NULL(test, rcu_access_pointer(f->serv.sv_rtc));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * End-to-end: a real svc_serv, a fake TCP-like transport and a fake
+ * program whose procedure RTC_PROC_FAST stands in for NFSv3 READ.  The
+ * same canned call is served once on the thread path and once on the
+ * fast path; the replies must be byte-identical.
+ */
+#define RTC_PROG	0x20000999
+#define RTC_VERS	3
+#define RTC_PROC_SLOW	1
+#define RTC_PROC_FAST	6
+#define RTC_REPLY_WORDS	16
+#define RTC_REPLY_MAX	512
+
+struct rtc_args {
+	u32 offset;
+	u32 count;
+};
+
+struct rtc_res {
+	u32 offset;
+	u32 count;
+};
+
+struct rtc_e2e {
+	struct svc_serv *serv;
+	struct svc_xprt xprt;
+	u32 proc;
+	unsigned int recvs;
+	unsigned int capture;
+	unsigned int reply_len[2];
+	u8 reply[2][RTC_REPLY_MAX];
+	u32 flavor;		/* peeked cred flavor */
+	int mode;		/* RTC_M_*: what the proc does on a work item */
+	bool empty;		/* receive finds no record */
+	struct svc_rqst *pending;	/* async call awaiting completion */
+	int region_held;	/* fake RX-region admissions outstanding */
+	bool complete_eagain;	/* ops->complete() returns -EAGAIN */
+	bool freed;
+};
+
+static struct rtc_e2e *rtc_e2e_cur;
+
+enum { RTC_M_SYNC, RTC_M_MISS, RTC_M_ASYNC, RTC_M_EARLY, RTC_M_REGION };
+
+static __be32 rtc_proc_func(struct svc_rqst *rqstp)
+{
+	struct rtc_args *a = rqstp->rq_argp;
+	struct rtc_res *r = rqstp->rq_resp;
+
+	r->offset = a->offset;
+	r->count = min_t(u32, a->count, RTC_REPLY_WORDS);
+	if (!test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
+		return rpc_success;
+	switch (rtc_e2e_cur->mode) {
+	case RTC_M_REGION:
+		/* As if svc_rqst_rx_region_read() admitted the payload. */
+		rqstp->rq_rx_region_tx =
+			(struct svc_rx_region_tx *)&rtc_e2e_cur->region_held;
+		rtc_e2e_cur->region_held++;
+		fallthrough;
+	case RTC_M_MISS:
+		svc_rtc_miss(rqstp, SVC_RTC_FB_MISS);
+		break;
+	case RTC_M_ASYNC:
+		set_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+		rtc_e2e_cur->pending = rqstp;
+		break;
+	case RTC_M_EARLY:
+		/* Completion before the submitter returns. */
+		set_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+		rtc_e2e_cur->pending = rqstp;
+		svc_rtc_complete(rqstp);
+		break;
+	}
+	return rpc_success;
+}
+
+static bool rtc_proc_decode(struct svc_rqst *rqstp, struct xdr_stream *xdr)
+{
+	struct rtc_args *a = rqstp->rq_argp;
+
+	return !xdr_stream_decode_u32(xdr, &a->offset) &&
+	       !xdr_stream_decode_u32(xdr, &a->count);
+}
+
+static bool rtc_proc_encode(struct svc_rqst *rqstp, struct xdr_stream *xdr)
+{
+	struct rtc_res *r = rqstp->rq_resp;
+	u32 i;
+
+	if (xdr_stream_encode_u32(xdr, r->count) < 0)
+		return false;
+	for (i = 0; i < r->count; i++)
+		if (xdr_stream_encode_u32(xdr, r->offset * 2654435761u + i) < 0)
+			return false;
+	return true;
+}
+
+static int rtc_dispatch(struct svc_rqst *rqstp)
+{
+	const struct svc_procedure *proc = rqstp->rq_procinfo;
+
+	if (!proc->pc_decode(rqstp, &rqstp->rq_arg_stream)) {
+		*rqstp->rq_accept_statp = rpc_garbage_args;
+		return 1;
+	}
+	*rqstp->rq_accept_statp = proc->pc_func(rqstp);
+	if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+	    test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		return 1;
+	if (*rqstp->rq_accept_statp != rpc_success)
+		return 1;
+	return proc->pc_encode(rqstp, &rqstp->rq_res_stream) ? 1 : 0;
+}
+
+#define RTC_PROC_ENT {						\
+	.pc_func	= rtc_proc_func,			\
+	.pc_decode	= rtc_proc_decode,			\
+	.pc_encode	= rtc_proc_encode,			\
+	.pc_argsize	= sizeof(struct rtc_args),		\
+	.pc_argzero	= sizeof(struct rtc_args),		\
+	.pc_ressize	= sizeof(struct rtc_res),		\
+	.pc_xdrressize	= RTC_REPLY_WORDS + 8,			\
+	.pc_name	= "RTC",				\
+}
+
+static const struct svc_procedure rtc_procs[RTC_PROC_FAST + 1] = {
+	[0 ... RTC_PROC_FAST] = RTC_PROC_ENT,
+};
+
+static const struct svc_version rtc_version = {
+	.vs_vers	= RTC_VERS,
+	.vs_nproc	= ARRAY_SIZE(rtc_procs),
+	.vs_proc	= rtc_procs,
+	.vs_xdrsize	= 64,
+	.vs_dispatch	= rtc_dispatch,
+};
+
+static const struct svc_version *rtc_versions[RTC_VERS + 1] = {
+	[RTC_VERS] = &rtc_version,
+};
+
+static enum svc_auth_status rtc_authenticate(struct svc_rqst *rqstp)
+{
+	return SVC_OK;
+}
+
+static struct svc_program rtc_program = {
+	.pg_prog		= RTC_PROG,
+	.pg_lovers		= RTC_VERS,
+	.pg_hivers		= RTC_VERS,
+	.pg_nvers		= ARRAY_SIZE(rtc_versions),
+	.pg_vers		= rtc_versions,
+	.pg_name		= "rtctest",
+	.pg_class		= "rtctest",
+	.pg_authenticate	= rtc_authenticate,
+	.pg_init_request	= svc_generic_init_request,
+};
+
+/* One AUTH_NULL call, delivered whole, as svc_tcp_recvfrom() would. */
+static int rtc_x_recvfrom(struct svc_rqst *rqstp)
+{
+	struct rtc_e2e *e = rtc_e2e_cur;
+	__be32 *p = rqstp->rq_arg.head[0].iov_base;
+	const u32 words[] = { 0x1234abcd, RPC_CALL, RPC_VERSION, RTC_PROG,
+			      RTC_VERS, e->proc, 0, 0, 0, 0, 7, 12 };
+	unsigned int i;
+
+	if (e->empty) {
+		clear_bit(XPT_DATA, &e->xprt.xpt_flags);
+		svc_xprt_received(&e->xprt);
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(words); i++)
+		p[i] = cpu_to_be32(words[i]);
+	rqstp->rq_arg.head[0].iov_len = sizeof(words);
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.len = sizeof(words);
+	rqstp->rq_xprt_ctxt = NULL;
+	rqstp->rq_prot = IPPROTO_TCP;
+	e->recvs++;
+	clear_bit(XPT_DATA, &e->xprt.xpt_flags);
+	svc_xprt_received(&e->xprt);
+	return sizeof(words);
+}
+
+static int rtc_x_sendto(struct svc_rqst *rqstp)
+{
+	struct rtc_e2e *e = rtc_e2e_cur;
+	struct xdr_buf *xb = &rqstp->rq_res;
+	unsigned int i = e->capture;
+
+	if (xb->len > RTC_REPLY_MAX ||
+	    read_bytes_from_xdr_buf(xb, 0, e->reply[i], xb->len))
+		return -EIO;
+	e->reply_len[i] = xb->len;
+	return xb->len;
+}
+
+static int rtc_x_peek(struct svc_xprt *xprt, u32 *prog, u32 *vers, u32 *proc,
+		      u32 *flavor)
+{
+	*flavor = rtc_e2e_cur->flavor;
+	*prog = RTC_PROG;
+	*vers = RTC_VERS;
+	*proc = rtc_e2e_cur->proc;
+	return 0;
+}
+
+static void rtc_x_release_ctxt(struct svc_xprt *xprt, void *ctxt)
+{
+}
+
+static int rtc_x_has_wspace(struct svc_xprt *xprt)
+{
+	return 1;
+}
+
+static void rtc_x_free(struct svc_xprt *xprt)
+{
+	container_of(xprt, struct rtc_e2e, xprt)->freed = true;
+}
+
+/* The transport's region release: returns the share, grant and pages. */
+static void rtc_x_rx_region_unconfine(struct svc_rqst *rqstp, bool served)
+{
+	rtc_e2e_cur->region_held--;
+	rqstp->rq_rx_region_tx = NULL;
+}
+
+static const struct svc_xprt_ops rtc_x_ops = {
+	.xpo_rx_region_unconfine = rtc_x_rx_region_unconfine,
+	.xpo_recvfrom		= rtc_x_recvfrom,
+	.xpo_sendto		= rtc_x_sendto,
+	.xpo_sendto_locked	= rtc_x_sendto,
+	.xpo_peek_call		= rtc_x_peek,
+	.xpo_release_ctxt	= rtc_x_release_ctxt,
+	.xpo_has_wspace		= rtc_x_has_wspace,
+	.xpo_free		= rtc_x_free,
+};
+
+static struct svc_xprt_class rtc_x_class = {
+	.xcl_name		= "rtctest",
+	.xcl_ops		= &rtc_x_ops,
+	.xcl_max_payload	= 65536,
+};
+
+static bool rtc_e2e_want(struct svc_xprt *xprt)
+{
+	return true;
+}
+
+static bool rtc_e2e_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
+			      u32 proc)
+{
+	return prog == RTC_PROG && vers == RTC_VERS && proc == RTC_PROC_FAST;
+}
+
+static int rtc_e2e_complete(struct svc_rqst *rqstp)
+{
+	if (rtc_e2e_cur->complete_eagain)
+		return -EAGAIN;
+	return rtc_proc_encode(rqstp, &rqstp->rq_res_stream) ? 1 : 0;
+}
+
+static unsigned int rtc_e2e_rqst_frees;
+
+static void rtc_e2e_rqst_free(struct svc_rqst *rqstp)
+{
+	rtc_e2e_rqst_frees++;
+}
+
+static const struct svc_rtc_ops rtc_e2e_ops = {
+	.flavor		= RPC_AUTH_NULL,
+	.complete	= rtc_e2e_complete,
+	.rqst_free	= rtc_e2e_rqst_free,
+	.want		= rtc_e2e_want,
+	.want_call	= rtc_e2e_want_call,
+};
+
+static struct rtc_e2e *rtc_e2e_new(struct kunit *test, u32 proc)
+{
+	struct rtc_e2e *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->proc = proc;
+	rtc_e2e_cur = e;
+	e->serv = svc_create(&rtc_program, 65536, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, e->serv);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(e->serv, &rtc_e2e_ops), 0);
+	/* No threads: the pool is sized by hand. */
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 2), 0);
+	svc_xprt_init(&init_net, &rtc_x_class, &e->xprt, e->serv);
+	KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(&e->xprt, GFP_KERNEL), 0);
+	/* svc_xprt_init() leaves XPT_BUSY set, as after xpo_create. */
+	clear_bit(XPT_BUSY, &e->xprt.xpt_flags);
+	return e;
+}
+
+static void rtc_e2e_done(struct kunit *test, struct rtc_e2e *e)
+{
+	svc_rtc_xprt_stop(&e->xprt);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	/* Every pool rqst is back: none pins the idle connection. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 0);
+	svc_rtc_unregister(e->serv);
+	KUNIT_EXPECT_EQ(test, kref_read(&e->xprt.xpt_ref), 1);
+	svc_xprt_put(&e->xprt);
+	KUNIT_EXPECT_TRUE(test, e->freed);
+	svc_destroy(&e->serv);
+}
+
+/* Serve the transport (XPT_BUSY held) on the thread path, into reply[i]. */
+static void rtc_e2e_thread_serve(struct kunit *test, struct rtc_e2e *e,
+				 unsigned int i)
+{
+	struct svc_rqst *rqstp;
+
+	rqstp = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, rqstp);
+	e->capture = i;
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_serve(rqstp, &e->xprt));
+	svc_rqst_free(rqstp);
+}
+
+/* The fast path's READ reply is the thread path's reply, byte for byte. */
+static void rtc_e2e_read_reply_identical(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	set_bit(XPT_BUSY, &e->xprt.xpt_flags);
+	rtc_e2e_thread_serve(test, e, 0);
+	KUNIT_EXPECT_EQ(test, e->recvs, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+
+	svc_rtc_stats_sum(&a);
+	e->capture = 1;
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	svc_xprt_enqueue(&e->xprt);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(&b);
+
+	KUNIT_EXPECT_EQ(test, e->recvs, 2);
+	KUNIT_EXPECT_EQ(test, b.read_offered - a.read_offered, 1);
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed, 1);
+	KUNIT_EXPECT_GT(test, e->reply_len[0], 4 * (RTC_REPLY_WORDS / 2));
+	KUNIT_EXPECT_EQ(test, e->reply_len[0], e->reply_len[1]);
+	KUNIT_EXPECT_EQ(test, memcmp(e->reply[0], e->reply[1], e->reply_len[0]), 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	rtc_e2e_done(test, e);
+}
+
+/* A call the hook does not serve reaches a thread queue unreceived. */
+static void rtc_e2e_other_call_to_thread(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_SLOW);
+	struct svc_rtc_stats a, b;
+	struct svc_xprt *x;
+
+	svc_rtc_stats_sum(&a);
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	svc_xprt_enqueue(&e->xprt);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(&b);
+
+	KUNIT_EXPECT_EQ(test, e->recvs, 0);
+	KUNIT_EXPECT_EQ(test, b.fallback[SVC_RTC_FB_NOT_FAST] -
+			      a.fallback[SVC_RTC_FB_NOT_FAST], 1);
+	KUNIT_EXPECT_EQ(test, b.read_offered - a.read_offered, 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	x = lwq_dequeue(&e->serv->sv_pools[0].sp_xprts, struct svc_xprt,
+			xpt_ready);
+	KUNIT_EXPECT_PTR_EQ(test, x, &e->xprt);
+
+	/* The thread's receive is the only one. */
+	rtc_e2e_thread_serve(test, e, 0);
+	KUNIT_EXPECT_EQ(test, e->recvs, 1);
+	KUNIT_EXPECT_GT(test, e->reply_len[0], 0);
+	rtc_e2e_done(test, e);
+}
+
+/* Thread-path reference reply into reply[0]. */
+static void rtc_e2e_ref(struct kunit *test, struct rtc_e2e *e)
+{
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	set_bit(XPT_BUSY, &e->xprt.xpt_flags);
+	rtc_e2e_thread_serve(test, e, 0);
+	KUNIT_EXPECT_GT(test, e->reply_len[0], 0);
+}
+
+/* A receive kick on the work item, capturing into reply[1]. */
+static void rtc_e2e_kick(struct rtc_e2e *e, struct svc_rtc_stats *a,
+			 struct svc_rtc_stats *b)
+{
+	svc_rtc_stats_sum(a);
+	e->capture = 1;
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	svc_xprt_enqueue(&e->xprt);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(b);
+}
+
+#define RTC_FB(a, b, r)	((b).fallback[r] - (a).fallback[r])
+
+static void rtc_e2e_expect_identical(struct kunit *test, struct rtc_e2e *e)
+{
+	KUNIT_EXPECT_EQ(test, e->reply_len[0], e->reply_len[1]);
+	KUNIT_EXPECT_EQ(test, memcmp(e->reply[0], e->reply[1], e->reply_len[0]), 0);
+}
+
+/* The transport went to a thread queue with nothing received. */
+static void rtc_e2e_expect_thread_unreceived(struct kunit *test,
+					     struct rtc_e2e *e)
+{
+	struct svc_xprt *x;
+
+	KUNIT_EXPECT_EQ(test, e->recvs, 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	x = lwq_dequeue(&e->serv->sv_pools[0].sp_xprts, struct svc_xprt,
+			xpt_ready);
+	KUNIT_EXPECT_PTR_EQ(test, x, &e->xprt);
+	rtc_e2e_thread_serve(test, e, 0);
+	KUNIT_EXPECT_EQ(test, e->recvs, 1);
+}
+
+/* A non-AUTH_NULL (here: AUTH_UNIX) call is peeked and left for a thread. */
+static void rtc_e2e_auth_to_thread(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	e->flavor = RPC_AUTH_UNIX;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_AUTH), 1);
+	KUNIT_EXPECT_EQ(test, b.read_offered - a.read_offered, 1);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* No free pool rqst: the call is left for a thread, unreceived. */
+static void rtc_e2e_pool_empty(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 0), 0);
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * The pool stays empty, whatever the thread count, until a call wants
+ * the fast path; that call goes to a thread and the pool then fills.
+ */
+static void rtc_e2e_pool_lazy(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
+	struct svc_rtc_stats a, b;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 0), 0);
+	/* No threads run: stand in their count until the fill has run. */
+	e->serv->sv_nrthreads = 2;
+	svc_rtc_pool_resize(e->serv);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
+
+	rtc_e2e_kick(e, &a, &b);
+	flush_work(&pool->fill);
+	e->serv->sv_nrthreads = 0;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
+	/* The fill work alone sized the pool to the thread count. */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* F6: the pool grows only for calls parked on async I/O. */
+
+/* The transport went to a thread queue; nothing more was received. */
+static void rtc_e2e_expect_thread_at(struct kunit *test, struct rtc_e2e *e,
+				     unsigned int recvs)
+{
+	struct svc_xprt *x;
+
+	KUNIT_EXPECT_EQ(test, e->recvs, recvs);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	x = lwq_dequeue(&e->serv->sv_pools[0].sp_xprts, struct svc_xprt,
+			xpt_ready);
+	KUNIT_EXPECT_PTR_EQ(test, x, &e->xprt);
+	rtc_e2e_thread_serve(test, e, 0);
+	KUNIT_EXPECT_EQ(test, e->recvs, recvs + 1);
+}
+
+/* Park @n calls on async I/O through the fast path; their rqsts in @p. */
+static void rtc_e2e_park(struct kunit *test, struct rtc_e2e *e,
+			 struct svc_rqst **p, unsigned int n)
+{
+	struct svc_rtc_stats a, b;
+	unsigned int i;
+
+	e->mode = RTC_M_ASYNC;
+	for (i = 0; i < n; i++) {
+		e->pending = NULL;
+		rtc_e2e_kick(e, &a, &b);
+		KUNIT_ASSERT_NOT_NULL(test, e->pending);
+		KUNIT_EXPECT_EQ(test, b.async_submitted - a.async_submitted, 1);
+		p[i] = e->pending;
+	}
+	e->mode = RTC_M_SYNC;
+}
+
+/* Complete @n parked calls; their replies go out and the rqsts return. */
+static void rtc_e2e_unpark(struct rtc_e2e *e, struct svc_rqst **p,
+			   unsigned int n)
+{
+	while (n)
+		svc_rtc_complete(p[--n]);
+	drain_workqueue(e->serv->sv_rtc_wq);
+}
+
+/* A call that finds no free rqst, served by a thread; the fill has run. */
+static void rtc_e2e_kick_empty(struct kunit *test, struct rtc_e2e *e)
+{
+	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
+	unsigned int recvs = e->recvs;
+	struct svc_rtc_stats a, b;
+
+	rtc_e2e_kick(e, &a, &b);
+	flush_work(&pool->fill);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
+	rtc_e2e_expect_thread_at(test, e, recvs);
+}
+
+/* The decay pass, now. */
+static void rtc_pool_decay_pass(struct svc_rtc_pool *pool)
+{
+	mod_delayed_work(system_dfl_wq, &pool->decay, 0);
+	flush_delayed_work(&pool->decay);
+}
+
+/*
+ * A wanted call arms the empty pool with @nthreads threads counted (none
+ * run): the fill work alone sizes it to @nthreads.  Leaves sv_nrthreads
+ * at @nthreads.
+ */
+static struct svc_rtc_pool *rtc_pool_armed_n(struct kunit *test,
+					     struct rtc_e2e *e,
+					     unsigned int nthreads)
+{
+	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
+	struct svc_rtc_stats a, b;
+
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 0), 0);
+	e->serv->sv_nrthreads = nthreads;
+	rtc_e2e_kick(e, &a, &b);
+	flush_work(&pool->fill);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), nthreads);
+	return pool;
+}
+
+static struct svc_rtc_pool *rtc_pool_armed(struct kunit *test,
+					   struct rtc_e2e *e)
+{
+	return rtc_pool_armed_n(test, e, 2);
+}
+
+/* A second connection on @e's service; rtc_e2e_cur picks the receiver. */
+static struct rtc_e2e *rtc_e2e_conn2(struct kunit *test, struct rtc_e2e *e)
+{
+	struct rtc_e2e *e2 = kunit_kzalloc(test, sizeof(*e2), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, e2);
+	e2->proc = e->proc;
+	e2->serv = e->serv;
+	svc_xprt_init(&init_net, &rtc_x_class, &e2->xprt, e->serv);
+	KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(&e2->xprt, GFP_KERNEL), 0);
+	clear_bit(XPT_BUSY, &e2->xprt.xpt_flags);
+	return e2;
+}
+
+/* rtc_e2e_done() for a service with a second connection @e2. */
+static void rtc_e2e_done2(struct kunit *test, struct rtc_e2e *e,
+			  struct rtc_e2e *e2)
+{
+	svc_rtc_xprt_stop(&e2->xprt);
+	svc_rtc_xprt_stop(&e->xprt);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 0);
+	svc_rtc_unregister(e->serv);
+	KUNIT_EXPECT_EQ(test, kref_read(&e2->xprt.xpt_ref), 1);
+	svc_xprt_put(&e2->xprt);
+	KUNIT_EXPECT_TRUE(test, e2->freed);
+	KUNIT_EXPECT_EQ(test, kref_read(&e->xprt.xpt_ref), 1);
+	svc_xprt_put(&e->xprt);
+	KUNIT_EXPECT_TRUE(test, e->freed);
+	svc_destroy(&e->serv);
+}
+
+/*
+ * Every rqst parked on async I/O: the next call misses as pool_empty
+ * through the real fast path, and the fill grows the pool to the parked
+ * calls' headroom.  The third growth, 18 -> 27, is more than one
+ * SVC_RTC_POOL_STEP batch: the fill keeps allocating until the target.
+ */
+static void rtc_e2e_pool_grow_inflight(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[19];
+
+	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED < 19);
+	pool = rtc_pool_armed(test, e);
+	rtc_e2e_park(test, e, p, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 2);
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
+	rtc_e2e_kick_empty(test, e);
+	/* 2 + max(2 / 2, 8) */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
+	rtc_e2e_park(test, e, &p[2], 8);
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
+	rtc_e2e_kick_empty(test, e);
+	/* 10 + max(10 / 2, 8) */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 18);
+	rtc_e2e_park(test, e, &p[10], 8);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 18);
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
+	rtc_e2e_kick_empty(test, e);
+	/* 18 + max(18 / 2, 8): nine rqsts, two batches */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 27);
+	KUNIT_EXPECT_EQ(test, pool->want, 27);
+	/* A grown rqst carries the next call on the fast path. */
+	rtc_e2e_park(test, e, &p[18], 1);
+	rtc_e2e_unpark(e, p, 19);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 0);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * A parked call whose completion returns -EAGAIN is handed to a thread:
+ * it stops counting as parked (svc_rtc_handoff()) while its rqst waits
+ * on sp_rtc_rqsts, so the hand-off never grows the pool.
+ */
+static void rtc_e2e_pool_handoff_no_grow(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[2], *thr;
+
+	pool = rtc_pool_armed(test, e);
+	rtc_e2e_park(test, e, p, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 1);
+	e->complete_eagain = true;
+	svc_rtc_stats_sum(&a);
+	svc_rtc_complete(p[0]);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(&b);
+	e->complete_eagain = false;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_EAGAIN_COMPLETE), 1);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 0);
+	/* The other rqst parks: one of two parked, under 3/4. */
+	rtc_e2e_park(test, e, &p[1], 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 1);
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_EQ(test, pool->want, 0);
+	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
+	svc_rqst_free(thr);
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
+	rtc_e2e_unpark(e, &p[1], 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 0);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * The service ceiling: one thread counted allows SVC_RTC_CONN_PARKED
+ * parked calls across all connections, and caps the pool there.  Two
+ * connections park 16 each, the pool growing with them to 32 (headroom
+ * 37 capped); the next call on the second connection, itself well under
+ * its own ceiling, goes to a thread unreceived as serv_full without
+ * asking for growth.  One completion reopens the fast path.
+ */
+static void rtc_e2e_pool_serv_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rqst *pa[16], *pb[17];
+	struct svc_rtc_stats a, b;
+	struct svc_rtc_pool *pool;
+	struct rtc_e2e *e2;
+	unsigned int recvs;
+
+	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED != 32);
+	pool = rtc_pool_armed_n(test, e, 1);
+	e2 = rtc_e2e_conn2(test, e);
+	rtc_e2e_park(test, e, pa, 1);
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 9);
+	rtc_e2e_park(test, e, &pa[1], 8);
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 17);
+	rtc_e2e_cur = e2;
+	rtc_e2e_park(test, e2, pb, 8);
+	rtc_e2e_cur = e;
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 25);
+	rtc_e2e_cur = e2;
+	rtc_e2e_park(test, e2, &pb[8], 8);
+	rtc_e2e_cur = e;
+	rtc_e2e_kick_empty(test, e);
+	/* headroom(25) = 37, capped at 32 x 1 thread */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, pool->want, SVC_RTC_CONN_PARKED);
+	rtc_e2e_park(test, e, &pa[9], 7);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 16);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e2->xprt.xpt_rtc->parked), 16);
+
+	rtc_e2e_cur = e2;
+	recvs = e2->recvs;
+	e2->mode = RTC_M_ASYNC;
+	e2->pending = NULL;
+	rtc_e2e_kick(e2, &a, &b);
+	e2->mode = RTC_M_SYNC;
+	flush_work(&pool->fill);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_SERV_FULL), 1);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_CONN_FULL), 0);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 0);
+	KUNIT_EXPECT_NULL(test, e2->pending);
+	rtc_e2e_expect_thread_at(test, e2, recvs);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_GROW, &pool->flags));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			SVC_RTC_CONN_PARKED);
+
+	rtc_e2e_cur = e;
+	rtc_e2e_unpark(e, &pa[15], 1);
+	rtc_e2e_cur = e2;
+	rtc_e2e_park(test, e2, &pb[16], 1);
+	rtc_e2e_unpark(e2, pb, 17);
+	rtc_e2e_cur = e;
+	rtc_e2e_unpark(e, pa, 15);
+	KUNIT_EXPECT_EQ(test, atomic_read(&pool->parked), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e2->xprt.xpt_rtc->parked), 0);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_done2(test, e, e2);
+}
+
+/*
+ * A connection with SVC_RTC_CONN_PARKED calls parked sends its next call
+ * to a thread, unreceived, as conn_full, with free rqsts left and no
+ * growth asked; one completion reopens the fast path.
+ */
+static void rtc_e2e_pool_conn_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
+	struct svc_rtc_stats a, b;
+	struct svc_rqst **p;
+	unsigned int recvs;
+
+	p = kunit_kcalloc(test, SVC_RTC_CONN_PARKED, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv,
+					       SVC_RTC_CONN_PARKED + 4), 0);
+	rtc_e2e_park(test, e, p, SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked),
+			SVC_RTC_CONN_PARKED);
+	recvs = e->recvs;
+	e->mode = RTC_M_ASYNC;
+	e->pending = NULL;
+	rtc_e2e_kick(e, &a, &b);
+	e->mode = RTC_M_SYNC;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_CONN_FULL), 1);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 0);
+	KUNIT_EXPECT_NULL(test, e->pending);
+	rtc_e2e_expect_thread_at(test, e, recvs);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&pool->free));
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_GROW, &pool->flags));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			SVC_RTC_CONN_PARKED + 4);
+	rtc_e2e_unpark(e, &p[SVC_RTC_CONN_PARKED - 1], 1);
+	rtc_e2e_park(test, e, &p[SVC_RTC_CONN_PARKED - 1], 1);
+	rtc_e2e_unpark(e, p, SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 0);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * A growth whose allocation fails (the injection counts the attempt)
+ * keeps the pool, lowers the target to it and backs off: a later miss
+ * makes no attempt.  The decay pass lifts the back-off; the next miss
+ * grows.
+ */
+static void rtc_e2e_pool_grow_fail(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[3];
+	unsigned int hits;
+
+	pool = rtc_pool_armed(test, e);
+	rtc_e2e_park(test, e, p, 2);
+	svc_rtc_kunit_no_grow_hits = 0;
+	WRITE_ONCE(svc_rtc_kunit_no_grow, true);
+	rtc_e2e_kick_empty(test, e);
+	hits = READ_ONCE(svc_rtc_kunit_no_grow_hits);
+	KUNIT_EXPECT_GT(test, hits, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_EQ(test, pool->want, 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_NOGROW, &pool->flags));
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(svc_rtc_kunit_no_grow_hits), hits);
+	WRITE_ONCE(svc_rtc_kunit_no_grow, false);
+	rtc_pool_decay_pass(pool);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_NOGROW, &pool->flags));
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			2 + SVC_RTC_POOL_STEP);
+	rtc_e2e_park(test, e, &p[2], 1);
+	rtc_e2e_unpark(e, p, 3);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * Decay: the period that saw two parked keeps the grown pool; a period
+ * with none parked frees the idle rqsts back to the thread count.
+ */
+static void rtc_e2e_pool_grow_decay(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[2];
+
+	pool = rtc_pool_armed(test, e);
+	rtc_e2e_park(test, e, p, 2);
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			2 + SVC_RTC_POOL_STEP);
+	rtc_e2e_unpark(e, p, 2);
+	rtc_pool_decay_pass(pool);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			2 + SVC_RTC_POOL_STEP);
+	rtc_pool_decay_pass(pool);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_EQ(test, pool->want, 0);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * The connection dies with a grown pool, two calls parked and one handed
+ * to a thread that never runs it: the completions release theirs,
+ * unregister releases the hand-off, and every rqst is freed once.
+ */
+static void rtc_e2e_pool_grow_teardown(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+	struct svc_rqst *p[2];
+	unsigned int nr;
+
+	rtc_pool_armed(test, e);
+	rtc_e2e_park(test, e, p, 2);
+	rtc_e2e_kick_empty(test, e);
+	nr = READ_ONCE(e->serv->sv_rtc_nr);
+	KUNIT_EXPECT_EQ(test, nr, 2 + SVC_RTC_POOL_STEP);
+	e->mode = RTC_M_MISS;
+	rtc_e2e_kick(e, &a, &b);
+	e->mode = RTC_M_SYNC;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 3);
+	set_bit(XPT_DEAD, &e->xprt.xpt_flags);
+	svc_rtc_xprt_stop(&e->xprt);
+	rtc_e2e_unpark(e, p, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 1);
+	e->serv->sv_nrthreads = 0;
+	rtc_e2e_rqst_frees = 0;
+	svc_rtc_unregister(e->serv);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 0);
+	KUNIT_EXPECT_EQ(test, rtc_e2e_rqst_frees, nr);
+	KUNIT_EXPECT_EQ(test, kref_read(&e->xprt.xpt_ref), 1);
+	svc_xprt_put(&e->xprt);
+	KUNIT_EXPECT_TRUE(test, e->freed);
+	svc_destroy(&e->serv);
+}
+
+/* The receive finds no record: the pool rqst goes straight back. */
+static void rtc_e2e_recv_empty(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	e->empty = true;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, b.recv_empty - a.recv_empty, 1);
+	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	rtc_e2e_done(test, e);
+}
+
+/* A miss after receive: a thread reruns the received call, same reply. */
+static void rtc_e2e_miss_handoff(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+	struct svc_rqst *thr;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_MISS;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, e->recvs, 2);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
+	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
+
+	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_thread_run(thr));
+	svc_rqst_free(thr);
+	/* No second receive: the thread ran the record the work item took. */
+	KUNIT_EXPECT_EQ(test, e->recvs, 2);
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * A call handed back to a pool that has lost its threads: a thread of the
+ * pool serving it steals and runs it, with the same reply.
+ */
+static void rtc_e2e_miss_steal(struct kunit *test)
+{
+	static const unsigned int threads[] = { 1, 0 };
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+	struct svc_rtc_rqst *r;
+	struct svc_pool_ext *ext;
+	struct svc_pool *pools;
+	struct svc_serv *serv;
+	struct svc_rqst *thr;
+	unsigned int i;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_MISS;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
+
+	/* An unpooled service has no sibling to take the call from. */
+	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_thread_steal(thr));
+	svc_rqst_free(thr);
+
+	/* Two pools on one node; pool 1 has no threads, pool 0 serves it. */
+	pools = kunit_kcalloc(test, 2, sizeof(*pools), GFP_KERNEL);
+	ext = kunit_kcalloc(test, 2, sizeof(*ext), GFP_KERNEL);
+	serv = kunit_kzalloc(test, sizeof(*serv), GFP_KERNEL);
+	thr = kunit_kzalloc(test, sizeof(*thr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pools);
+	KUNIT_ASSERT_NOT_NULL(test, ext);
+	KUNIT_ASSERT_NOT_NULL(test, serv);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	for (i = 0; i < 2; i++) {
+		pools[i].sp_id = i;
+		pools[i].sp_nrthrmax = threads[i];
+		lwq_init(&pools[i].sp_xprts);
+		lwq_init(&pools[i].sp_rtc_rqsts);
+		init_llist_head(&pools[i].sp_idle_threads);
+		KUNIT_ASSERT_EQ(test, percpu_counter_init(&ext[i].steals, 0,
+							  GFP_KERNEL), 0);
+	}
+	svc_pool_ext_layout(pools, ext, 2);
+	serv->sv_is_pooled = true;
+	serv->sv_pools = pools;
+	serv->sv_pool_ext = ext;
+	thr->rq_server = serv;
+	thr->rq_pool = &pools[0];
+
+	r = lwq_dequeue(&e->serv->sv_pools[0].sp_rtc_rqsts,
+			struct svc_rtc_rqst, qnode);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	lwq_enqueue(&r->qnode, &pools[1].sp_rtc_rqsts);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_steal(thr));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_thread_steal(thr));
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pools[1].sp_rtc_rqsts));
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&ext[0].steals), 1);
+	for (i = 0; i < 2; i++)
+		percpu_counter_destroy(&ext[i].steals);
+	/* No second receive: the thief ran the record the work item took. */
+	KUNIT_EXPECT_EQ(test, e->recvs, 2);
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* Async: no reply until the completion; then the thread path's bytes. */
+static void rtc_e2e_async_complete(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b, c;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_ASYNC;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, b.async_submitted - a.async_submitted, 1);
+	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
+	KUNIT_ASSERT_NOT_NULL(test, e->pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->serv->sv_rtc_active), 1);
+
+	svc_rtc_complete(e->pending);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(&c);
+	KUNIT_EXPECT_EQ(test, c.fast_completed - a.fast_completed, 1);
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+static unsigned long rtc_vs_count(struct rtc_e2e *e)
+{
+	unsigned long n = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		n += per_cpu_ptr(e->serv->sv_stats->vs_count[RTC_VERS],
+				 cpu)[RTC_PROC_FAST];
+	return n;
+}
+
+/* vs_count: once per call, whichever path or paths it took. */
+static void rtc_e2e_vs_count_once(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_stat *st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	struct svc_rtc_stats a, b;
+	struct svc_rqst *thr;
+
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->program = &rtc_program;
+	KUNIT_ASSERT_EQ(test, svc_stat_alloc_counts(st), 0);
+	e->serv->sv_stats = st;
+
+	rtc_e2e_ref(test, e);			/* thread path */
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 1);
+	rtc_e2e_kick(e, &a, &b);		/* synchronous fast hit */
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed, 1);
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 2);
+
+	e->mode = RTC_M_MISS;			/* hand-off: the rerun counts */
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 2);
+	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
+	svc_rqst_free(thr);
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 3);
+
+	e->mode = RTC_M_ASYNC;			/* counted when it is sent */
+	e->pending = NULL;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 3);
+	KUNIT_ASSERT_NOT_NULL(test, e->pending);
+	svc_rtc_complete(e->pending);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	KUNIT_EXPECT_EQ(test, rtc_vs_count(e), 4);
+
+	rtc_e2e_done(test, e);
+	svc_stat_free_counts(st);
+}
+
+/* A completion that beats its submitter's return is ordered after it. */
+static void rtc_e2e_early_complete(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_EARLY;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, b.async_submitted - a.async_submitted, 1);
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed, 1);
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* Submitted, then the connection closes, then the I/O completes. */
+static void rtc_e2e_teardown_inflight(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b, c;
+
+	e->mode = RTC_M_ASYNC;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_ASSERT_NOT_NULL(test, e->pending);
+	set_bit(XPT_DEAD, &e->xprt.xpt_flags);
+	svc_rtc_xprt_stop(&e->xprt);
+	svc_rtc_complete(e->pending);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	svc_rtc_stats_sum(&c);
+	/* Released unsent; the pool rqst and its xprt ref are returned. */
+	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
+	KUNIT_EXPECT_EQ(test, c.fast_completed - a.fast_completed, 0);
+	rtc_e2e_done(test, e);
+}
+
+/* M2: a miss hands off with its region credit returned; the rerun admits. */
+static void rtc_e2e_region_handoff_balanced(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+	struct svc_rqst *thr;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_REGION;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
+	/* Released before the thread could see it: no double admission. */
+	KUNIT_EXPECT_EQ(test, e->region_held, 0);
+	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, thr);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
+	svc_rqst_free(thr);
+	KUNIT_EXPECT_EQ(test, e->region_held, 0);
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* Receive pages not available (GFP_NOWAIT): a thread takes it, unreceived. */
+static void rtc_e2e_no_mem(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	WRITE_ONCE(svc_rtc_kunit_no_mem, true);
+	rtc_e2e_kick(e, &a, &b);
+	WRITE_ONCE(svc_rtc_kunit_no_mem, false);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_NO_MEM), 1);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/* Per-connection request limit reached: a thread takes it, unreceived. */
+static void rtc_e2e_no_slot(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	WRITE_ONCE(svc_rtc_kunit_no_slot, true);
+	rtc_e2e_kick(e, &a, &b);
+	WRITE_ONCE(svc_rtc_kunit_no_slot, false);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_NO_SLOT), 1);
+	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+static struct {
+	int n, active;
+	unsigned int ref;
+} rtc_pub;
+
+static void rtc_pub_hook(struct svc_xprt *xprt)
+{
+	rtc_pub.active = atomic_read(&xprt->xpt_server->sv_rtc_active);
+	rtc_pub.ref = kref_read(&xprt->xpt_ref);
+	rtc_pub.n++;
+}
+
+static void rtc_pub_unhook(void *unused)
+{
+	WRITE_ONCE(svc_rtc_kunit_published, NULL);
+}
+
+static void rtc_pub_send_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			    bool dead)
+{
+}
+
+/*
+ * M1, deterministic: from the instant svc_rtc_complete() or
+ * svc_rtc_queue_send() publishes to conn->done or conn->sendq, a pass may
+ * consume the entry and release the rqst's xprt ref and sv_rtc_active.
+ * The publisher's own pin must already be held at that instant.
+ */
+static void rtc_e2e_publish_pinned(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_send send = { .fn = rtc_pub_send_fn };
+	struct svc_rtc_stats a, b;
+	unsigned int ref;
+	int active;
+
+	rtc_e2e_ref(test, e);
+	e->mode = RTC_M_ASYNC;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_ASSERT_NOT_NULL(test, e->pending);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	memset(&rtc_pub, 0, sizeof(rtc_pub));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtc_pub_unhook,
+							NULL), 0);
+	WRITE_ONCE(svc_rtc_kunit_published, rtc_pub_hook);
+
+	active = atomic_read(&e->serv->sv_rtc_active);
+	ref = kref_read(&e->xprt.xpt_ref);
+	svc_rtc_complete(e->pending);
+	KUNIT_EXPECT_EQ(test, rtc_pub.n, 1);
+	KUNIT_EXPECT_EQ(test, rtc_pub.active, active + 1);
+	KUNIT_EXPECT_EQ(test, rtc_pub.ref, ref + 1);
+	drain_workqueue(e->serv->sv_rtc_wq);
+
+	active = atomic_read(&e->serv->sv_rtc_active);
+	ref = kref_read(&e->xprt.xpt_ref);
+	svc_rtc_queue_send(&e->xprt, &send);
+	KUNIT_EXPECT_EQ(test, rtc_pub.n, 2);
+	KUNIT_EXPECT_EQ(test, rtc_pub.active, active + 1);
+	KUNIT_EXPECT_EQ(test, rtc_pub.ref, ref + 1);
+	drain_workqueue(e->serv->sv_rtc_wq);
+	WRITE_ONCE(svc_rtc_kunit_published, NULL);
+
+	rtc_e2e_expect_identical(test, e);
+	rtc_e2e_done(test, e);
+}
+
+struct rtc_race {
+	struct work_struct work;
+	struct svc_rqst *rqstp;
+};
+
+static void rtc_race_complete(struct work_struct *work)
+{
+	svc_rtc_complete(container_of(work, struct rtc_race, work)->rqstp);
+}
+
+/*
+ * M1: svc_rtc_complete() on another CPU races a work pass (a receive
+ * kick) and, every other round, connection teardown.  Every pin is
+ * balanced and the transport is freed exactly once (rtc_e2e_done()).
+ */
+static void rtc_e2e_complete_race(struct kunit *test)
+{
+	unsigned int round, other;
+
+	other = cpumask_next(raw_smp_processor_id(), cpu_online_mask);
+	if (other >= nr_cpu_ids)
+		other = cpumask_first(cpu_online_mask);
+	for (round = 0; round < 64; round++) {
+		struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+		struct svc_rtc_stats a, b;
+		struct rtc_race race;
+
+		e->mode = RTC_M_ASYNC;
+		rtc_e2e_kick(e, &a, &b);
+		KUNIT_ASSERT_NOT_NULL(test, e->pending);
+		e->mode = RTC_M_SYNC;
+		race.rqstp = e->pending;
+		INIT_WORK_ONSTACK(&race.work, rtc_race_complete);
+		queue_work_on(other, system_highpri_wq, &race.work);
+		set_bit(XPT_DATA, &e->xprt.xpt_flags);
+		svc_xprt_enqueue(&e->xprt);
+		if (round & 1) {
+			set_bit(XPT_DEAD, &e->xprt.xpt_flags);
+			svc_rtc_xprt_stop(&e->xprt);
+		}
+		flush_work(&race.work);
+		destroy_work_on_stack(&race.work);
+		drain_workqueue(e->serv->sv_rtc_wq);
+		/* A thread-queued receive (busy pass) is served there. */
+		if (!(round & 1) && test_bit(XPT_BUSY, &e->xprt.xpt_flags) &&
+		    lwq_dequeue(&e->serv->sv_pools[0].sp_xprts, struct svc_xprt,
+				xpt_ready))
+			rtc_e2e_thread_serve(test, e, 0);
+		rtc_e2e_done(test, e);
+	}
+}
+
+static struct kunit_case svc_rtc_test_cases[] = {
+	KUNIT_CASE(rtc_no_work_item_no_divert),
+	KUNIT_CASE(rtc_no_hook),
+	KUNIT_CASE(rtc_hook_declines),
+	KUNIT_CASE(rtc_hook_wants_no_peek_hands_back),
+	KUNIT_CASE(rtc_xprt_state_goes_to_thread),
+	KUNIT_CASE(rtc_dead_xprt_idle),
+	KUNIT_CASE(rtc_send_fifo_budget),
+	KUNIT_CASE(rtc_queue_send_runs_work),
+	KUNIT_CASE(rtc_send_refill_past_budget_rekicks),
+	KUNIT_CASE(rtc_stop_releases_sends),
+	KUNIT_CASE(rtc_send_after_stop_released),
+	KUNIT_CASE(rtc_tcp_combine_fifo),
+	KUNIT_CASE(rtc_tcp_rtc_release_hands_off),
+	KUNIT_CASE(rtc_register_once),
+	KUNIT_CASE(rtc_place_pick_node_not_rx),
+	KUNIT_CASE(rtc_place_pick_empty_falls_back),
+	KUNIT_CASE(rtc_place_conn_stable),
+	KUNIT_CASE(rtc_place_task_no_mark),
+	KUNIT_CASE(rtc_place_fifo_rx_moves),
+	KUNIT_CASE(rtc_e2e_read_reply_identical),
+	KUNIT_CASE(rtc_e2e_other_call_to_thread),
+	KUNIT_CASE(rtc_e2e_auth_to_thread),
+	KUNIT_CASE(rtc_e2e_pool_empty),
+	KUNIT_CASE(rtc_e2e_pool_lazy),
+	KUNIT_CASE(rtc_e2e_pool_grow_inflight),
+	KUNIT_CASE(rtc_e2e_pool_handoff_no_grow),
+	KUNIT_CASE(rtc_e2e_pool_conn_ceiling),
+	KUNIT_CASE(rtc_e2e_pool_serv_ceiling),
+	KUNIT_CASE(rtc_e2e_pool_grow_fail),
+	KUNIT_CASE(rtc_e2e_pool_grow_decay),
+	KUNIT_CASE(rtc_e2e_pool_grow_teardown),
+	KUNIT_CASE(rtc_e2e_recv_empty),
+	KUNIT_CASE(rtc_e2e_miss_handoff),
+	KUNIT_CASE(rtc_e2e_miss_steal),
+	KUNIT_CASE(rtc_e2e_async_complete),
+	KUNIT_CASE(rtc_e2e_early_complete),
+	KUNIT_CASE(rtc_e2e_vs_count_once),
+	KUNIT_CASE(rtc_e2e_teardown_inflight),
+	KUNIT_CASE(rtc_e2e_region_handoff_balanced),
+	KUNIT_CASE(rtc_e2e_no_mem),
+	KUNIT_CASE(rtc_e2e_no_slot),
+	KUNIT_CASE(rtc_e2e_publish_pinned),
+	KUNIT_CASE_SLOW(rtc_e2e_complete_race),
+	{}
+};
+
+static struct kunit_suite svc_rtc_test_suite = {
+	.name = "sunrpc_svc_rtc",
+	.test_cases = svc_rtc_test_cases,
+};
+
+kunit_test_suite(svc_rtc_test_suite);
+
+MODULE_DESCRIPTION("KUnit tests for the SUNRPC server run-to-completion work item");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
+MODULE_LICENSE("GPL");
