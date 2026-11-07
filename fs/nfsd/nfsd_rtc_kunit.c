@@ -390,7 +390,7 @@ static void rtcn_thread_ref(struct rtcn *t, loff_t offset, u32 count)
 	struct nfsd3_readres *resp = rtcn_prep(t, 0, false, count);
 
 	resp->status = nfsd_iter_read(t->rq[0], &resp->fh, &t->nf, offset,
-				      &resp->count, 0, &resp->eof);
+				      &resp->count, &resp->eof);
 	KUNIT_ASSERT_EQ(t->test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(t->test, t->calls, 1);
 	KUNIT_EXPECT_TRUE(t->test, t->flags & IOCB_DIRECT);
@@ -1462,9 +1462,11 @@ static void nfsd_rtc_write_async_export(struct kunit *test)
 
 static void rtcn_serv_destroy(void *unused)
 {
-	mutex_lock(&nfsd_mutex);
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+
+	mutex_lock(&nn->nfsd_mutex);
 	nfsd_destroy_serv(&init_net);
-	mutex_unlock(&nfsd_mutex);
+	mutex_unlock(&nn->nfsd_mutex);
 }
 
 /*
@@ -1487,11 +1489,11 @@ static void rtcn_flip(struct kunit *test, u64 from, u64 to)
 
 	KUNIT_ASSERT_NOT_NULL(test, x);
 	nfsd_io_cache_read = from;
-	mutex_lock(&nfsd_mutex);
+	mutex_lock(&nn->nfsd_mutex);
 	running = nn->nfsd_serv != NULL;
 	err = running ? 0 : nfsd_create_serv(&init_net, true);
 	serv = nn->nfsd_serv;
-	mutex_unlock(&nfsd_mutex);
+	mutex_unlock(&nn->nfsd_mutex);
 	if (running)
 		kunit_skip(test, "nfsd already serves init_net");
 	KUNIT_ASSERT_EQ(test, err, 0);

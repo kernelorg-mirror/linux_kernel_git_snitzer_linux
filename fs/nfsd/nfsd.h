@@ -52,7 +52,7 @@ const struct svc_procedure *nfsd3_procedure(unsigned int procedure);
 const struct svc_procedure *nfsd4_procedure(unsigned int procedure);
 #endif
 #endif
-extern struct mutex		nfsd_mutex;
+extern struct mutex		nfsd_global_mutex;
 extern atomic_t			nfsd_th_cnt;		/* number of available threads */
 
 extern const struct seq_operations nfs_exports_op;
@@ -157,8 +157,6 @@ extern u32 nfsd_direct_misaligned_min_bytes __read_mostly;
 extern bool nfsd_direct_misaligned_dontcache __read_mostly;
 extern bool nfsd_rtc_read_on __read_mostly;
 extern bool nfsd_rtc_write_on __read_mostly;
-
-extern int nfsd_max_blksize;
 
 bool nfsd_v4client(struct svc_rqst *rqstp);
 

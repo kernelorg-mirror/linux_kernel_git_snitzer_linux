@@ -1152,14 +1152,13 @@ EXPORT_SYMBOL_IF_KUNIT(nfsd_direct_read_window_fits);
  *
  * Note that a direct read can be done only when the xdr_buf containing
  * the NFS READ reply does not already have contents in its .pages array.
- * This is due to potentially restrictive alignment requirements on the
- * read buffer. When .page_len and @base are zero, the .pages array is
- * guaranteed to be page-aligned.
+ * Direct I/O alignment can be restrictive, and with .page_len zero the
+ * read buffer starts on a page boundary.
  */
 static u64 nfsd_direct_read_prep(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				 struct nfsd_file *nf, loff_t offset,
-				 unsigned long count, struct kiocb *kiocb,
-				 struct iov_iter *iter)
+				 unsigned long count, struct page **page,
+				 struct kiocb *kiocb, struct iov_iter *iter)
 {
 	u64 dio_start, dio_end;
 	unsigned long v, total;
@@ -1177,28 +1176,29 @@ static u64 nfsd_direct_read_prep(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	/*
 	 * A confined READ reads into region pages, in its own reply slots.
 	 * If they cannot hold the aligned span (an alignment larger than a
-	 * page), it reads into ordinary pages, unconfined and counted.
+	 * page), it reads into ordinary pages, unconfined and counted.  The
+	 * region fills the slots from rq_next_page, so start it at @page.
 	 */
+	rqstp->rq_next_page = page;
 	if (svc_rqst_rx_region_held(rqstp) &&
 	    !svc_rqst_rx_region_fill(rqstp,
 				     min_t(unsigned long,
 					   DIV_ROUND_UP(dio_end - dio_start, PAGE_SIZE),
-					   rqstp->rq_page_end - rqstp->rq_next_page)) &&
+					   rqstp->rq_page_end - page)) &&
 	    !svc_rqst_rx_region_used(rqstp))
 		svc_rqst_rx_region_unconfine(rqstp, true);
 
 	v = 0;
 	total = dio_end - dio_start;
-	while (total && v < rqstp->rq_maxpages &&
-	       rqstp->rq_next_page < rqstp->rq_page_end) {
+	while (total && v < rqstp->rq_maxpages && page < rqstp->rq_page_end) {
 		len = min_t(size_t, total, PAGE_SIZE);
-		bvec_set_page(&rqstp->rq_bvec[v], *rqstp->rq_next_page,
-			      len, 0);
+		bvec_set_page(&rqstp->rq_bvec[v], *page, len, 0);
 
 		total -= len;
-		++rqstp->rq_next_page;
+		++page;
 		++v;
 	}
+	rqstp->rq_next_page = page;
 
 	trace_nfsd_read_direct(rqstp, fhp, offset, count - total);
 	iov_iter_bvec(iter, ITER_DEST, rqstp->rq_bvec, v,
@@ -1214,9 +1214,6 @@ static __be32 nfsd_direct_read_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (host_err >= 0) {
 		unsigned int pad = offset - dio_start;
 
-		/* The returned payload starts after the pad */
-		rqstp->rq_res.page_base = pad;
-
 		/* Compute the count of bytes to be returned */
 		if (host_err > pad + *count)
 			host_err = *count;
@@ -1224,6 +1221,10 @@ static __be32 nfsd_direct_read_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			host_err -= pad;
 		else
 			host_err = 0;
+
+		/* The returned payload starts after the pad */
+		if (host_err)
+			rqstp->rq_res.page_base = pad;
 	} else if (unlikely(host_err == -EINVAL)) {
 		struct inode *inode = d_inode(fhp->fh_dentry);
 
@@ -1254,7 +1255,7 @@ static void nfsd_dio_done_wq_init(struct file *file)
 static noinline_for_stack __be32
 nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		 struct nfsd_file *nf, loff_t offset, unsigned long *count,
-		 u32 *eof)
+		 struct page **page, u32 *eof)
 {
 	struct iov_iter iter;
 	struct kiocb kiocb;
@@ -1262,7 +1263,7 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	u64 dio_start;
 
 	nfsd_dio_done_wq_init(nf->nf_file);
-	dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count,
+	dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count, page,
 					  &kiocb, &iter);
 	host_err = vfs_iocb_iter_read(nf->nf_file, &kiocb, &iter);
 	return nfsd_direct_read_end(rqstp, fhp, nf, offset, dio_start, count,
@@ -1344,19 +1345,24 @@ static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
  * @nf: opened struct nfsd_file of file to be read
  * @offset: starting byte offset
  * @count: IN: requested number of bytes; OUT: number of bytes read
- * @base: offset in first page of read buffer
  * @eof: OUT: set non-zero if operation reached the end of the file
  *
  * Some filesystems or situations cannot use nfsd_splice_read. This
  * function is the slightly less-performant fallback for those cases.
+ * File data lands in @rqstp->rq_res.pages at the offset .page_len
+ * records. On return, @rqstp->rq_next_page points past the last page
+ * offered to the read.
  *
  * Returns nfs_ok on success, otherwise an nfserr stat value is
  * returned.
  */
 __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		      struct nfsd_file *nf, loff_t offset, unsigned long *count,
-		      unsigned int base, u32 *eof)
+		      u32 *eof)
 {
+	struct xdr_buf *buf = &rqstp->rq_res;
+	struct page **page = buf->pages + (buf->page_len >> PAGE_SHIFT);
+	unsigned int base = buf->page_len & ~PAGE_MASK;
 	struct file *file = nf->nf_file;
 	unsigned long v, total;
 	struct iov_iter iter;
@@ -1375,7 +1381,7 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (svc_rqst_rx_region_held(rqstp)) {
 		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
-						count, eof);
+						count, page, eof);
 		nfsd_rx_region_read_unconfined(rqstp, fhp, nf);
 	}
 
@@ -1385,7 +1391,7 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	case NFSD_IO_DIRECT:
 		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
-						count, eof);
+						count, page, eof);
 		fallthrough;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
@@ -1397,17 +1403,16 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	v = 0;
 	total = *count;
-	while (total && v < rqstp->rq_maxpages &&
-	       rqstp->rq_next_page < rqstp->rq_page_end) {
+	while (total && v < rqstp->rq_maxpages && page < rqstp->rq_page_end) {
 		len = min_t(size_t, total, PAGE_SIZE - base);
-		bvec_set_page(&rqstp->rq_bvec[v], *rqstp->rq_next_page,
-			      len, base);
+		bvec_set_page(&rqstp->rq_bvec[v], *page, len, base);
 
 		total -= len;
-		++rqstp->rq_next_page;
+		++page;
 		++v;
 		base = 0;
 	}
+	rqstp->rq_next_page = page;
 
 	trace_nfsd_read_vector(rqstp, fhp, offset, *count - total,
 			       kiocb.ki_flags);
@@ -1967,7 +1972,7 @@ __be32 nfsd_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	    !svc_rqst_rx_region_held(rqstp))
 		err = nfsd_splice_read(rqstp, fhp, file, offset, count, eof);
 	else
-		err = nfsd_iter_read(rqstp, fhp, nf, offset, count, 0, eof);
+		err = nfsd_iter_read(rqstp, fhp, nf, offset, count, eof);
 
 	nfsd_file_put(nf);
 	trace_nfsd_read_done(rqstp, fhp, offset, *count);
@@ -3552,6 +3557,8 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	c->nf = nf;
 	c->offset = offset;
 	c->dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count,
+					     rqstp->rq_res.pages +
+					     (rqstp->rq_res.page_len >> PAGE_SHIFT),
 					     &c->kiocb, &iter);
 	c->kiocb.ki_flags |= IOCB_NOWAIT;
 	c->kiocb.ki_complete = nfsd_rtc_read_complete;

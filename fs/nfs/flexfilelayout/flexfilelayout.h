@@ -94,7 +94,7 @@ struct nfs4_ff_layout_ds_stripe {
 	const struct cred __rcu		*rw_cred;
 	struct nfs_file_localio		nfl;
 	/* Published once by the first I/O; see nfs4_ff_layoutstat_set_start_time() */
-	ktime_t				start_time;
+	atomic64_t			start_time;
 	/* Completed ops, both directions, as of this stripe's last report */
 	__u64				last_reported_ops;
 	struct nfs4_ff_layoutstat	read_stat;
@@ -147,7 +147,7 @@ struct nfs4_flexfile_layout {
 	struct pnfs_ds_commit_info commit_info;
 	struct list_head	mirrors;
 	struct list_head	error_list; /* nfs4_ff_layout_ds_err */
-	ktime_t			last_report_time; /* Layoutstat report times */
+	atomic64_t		last_report_time; /* Layoutstat report times */
 	unsigned long		flags;
 	/*
 	 * Last segment pnfs_update_layout() returned for a READ [0] or RW [1]
