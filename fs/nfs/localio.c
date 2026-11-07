@@ -31,6 +31,9 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/percpu.h>
+#include <linux/magic.h>
+#include <linux/blkdev.h>
+#include <linux/pagemap.h>
 
 #include <linux/nfs.h>
 #include <linux/nfs_fs.h>
@@ -64,6 +67,10 @@ struct nfs_local_kiocb {
 	bool			datasync;
 	bool			bvec_is_inline;
 	bool			write_hold;
+	/* A deferrable read tried inline with IOCB_NOWAIT; see nfs_local_do_read() */
+	bool			internal_nowait;
+	/* ... and refused: the n_iters zero-winner restarts it */
+	bool			refused;
 	/* For nfs_local_count_io(): bytes moved, and why any were copied */
 	bool			moved;
 	u8			copy_causes;
@@ -1268,10 +1275,63 @@ static inline void nfs_local_read_iocb_done(struct nfs_local_kiocb *iocb)
 	nfs_local_pgio_release(iocb);
 }
 
+/*
+ * The internal NOWAIT attempt of nfs_local_do_read() is refused by -EAGAIN,
+ * or by -EOPNOTSUPP when a REQ_NOWAIT bio meets a device without NOWAIT
+ * support (submit_bio_noacct()).  A refusal records nothing; a real error
+ * recurs on the blocking retry.
+ */
+static inline bool nfs_local_read_refusal(const struct nfs_local_kiocb *iocb,
+					  long ret)
+{
+	return (ret == -EAGAIN || ret == -EOPNOTSUPP) && iocb->internal_nowait;
+}
+
+/*
+ * The refused attempt's last token is dropped: re-issue it, blocking, from
+ * nfslocaliod, where nfs_local_do_read() does not try inline again.  The
+ * refusal recorded nothing, so the hdr is as it was before the attempt.
+ */
+static noinline void nfs_local_read_restart_refused(struct nfs_local_kiocb *iocb)
+{
+	WARN_ON_ONCE(iocb->hdr->res.count || iocb->hdr->task.tk_status);
+	iocb->refused = false;
+	INIT_WORK(&iocb->work, nfs_local_pgio_restart_work);
+	queue_work(nfslocaliod_workqueue, &iocb->work);
+}
+
+/*
+ * The two refusal sites are separate noinline functions so that a kprobe
+ * can count each.  Immediate: read_iter() returned the refusal, and the
+ * submitter still holds its token.
+ */
+static noinline void nfs_local_read_refused_now(struct nfs_local_kiocb *iocb)
+{
+	iocb->refused = true;
+	BUG_ON(atomic_dec_and_test(&iocb->n_iters));
+}
+
+/*
+ * Late: iomap returned -EIOCBQUEUED and the bio was refused afterwards.  The
+ * restart is left to whichever of this callback and the submitter drops the
+ * last token, so it cannot race with read_iter().
+ */
+static noinline void nfs_local_read_refused_late(struct nfs_local_kiocb *iocb)
+{
+	iocb->refused = true;
+	if (atomic_dec_and_test(&iocb->n_iters))
+		nfs_local_read_restart_refused(iocb);
+}
+
 static void nfs_local_read_aio_complete(struct kiocb *kiocb, long ret)
 {
 	struct nfs_local_kiocb *iocb =
 		container_of(kiocb, struct nfs_local_kiocb, kiocb);
+
+	if (unlikely(nfs_local_read_refusal(iocb, ret))) {
+		nfs_local_read_refused_late(iocb);
+		return;
+	}
 
 	/* Only the last segment, a direct one, completes here. */
 	nfs_local_count_seg(iocb, &iocb->split.segs[iocb->end_iter_index], ret);
@@ -1330,6 +1390,11 @@ static void nfs_local_call_read(struct work_struct *work)
 			queued = true;
 			break;
 		}
+		if (unlikely(nfs_local_read_refusal(iocb, status))) {
+			/* Record nothing; the restart follows below. */
+			nfs_local_read_refused_now(iocb);
+			break;
+		}
 		nfs_local_count_seg(iocb, seg, status);
 		/* The submitter token prevents synchronous terminal release. */
 		BUG_ON(nfs_local_pgio_done(iocb, status));
@@ -1339,7 +1404,9 @@ static void nfs_local_call_read(struct work_struct *work)
 		}
 	}
 	if (atomic_dec_and_test(&iocb->n_iters)) {
-		if (queued)
+		if (unlikely(iocb->refused))
+			nfs_local_read_restart_refused(iocb);
+		else if (queued)
 			nfs_local_pgio_aio_complete(iocb);
 		else
 			nfs_local_read_iocb_done(iocb);
@@ -1371,6 +1438,42 @@ static inline bool nfs_local_defer_io(void)
 		current_is_workqueue_mem_reclaim();
 }
 
+/*
+ * A read that nfs_local_defer_io() defers only because it is issued from a
+ * WQ_MEM_RECLAIM worker (PF_MEMALLOC clear) is first tried inline with
+ * IOCB_NOWAIT when it is one direct segment of an XFS file.  The defer exists
+ * for a stacked filesystem flushing a !WQ_MEM_RECLAIM workqueue; XFS does
+ * that (xfs_flush_inodes()) only on its buffered write paths, never on a
+ * direct read, and under IOCB_NOWAIT iomap allocates only with GFP_NOWAIT.
+ * The file must also pass the gate nvmet applies before its own NOWAIT
+ * reads (file_nowait_read): a NOWAIT-capable device, and no stable-writes
+ * mapping or encrypted inode, which XFS and iomap always refuse; nor an
+ * integrity-checksum device (IOMAP_F_INTEGRITY), refused likewise.  Like
+ * nvmet's, the device test reads the data device (s_bdev): a file in an XFS
+ * realtime section on a device without NOWAIT is refused every time, with
+ * an iomap fserror report for each -EOPNOTSUPP.  Every
+ * refusal is re-issued, blocking, from nfslocaliod
+ * (nfs_local_read_restart_refused()).
+ *
+ * The s_magic test is XFS-specific on purpose: no filesystem flag says that
+ * a NOWAIT read never flushes a workqueue.  Writes always defer: an XFS
+ * direct write can fall back to the buffered path.
+ */
+static bool nfs_local_read_try_inline(struct nfs_local_kiocb *iocb)
+{
+	struct file *filp = iocb->kiocb.ki_filp;
+	struct inode *inode = file_inode(filp);
+	struct block_device *bdev = inode->i_sb->s_bdev;
+
+	/* 0 only for one direct segment of an O_DIRECT read (iters_init). */
+	return !(current->flags & PF_MEMALLOC) &&
+		iocb->end_iter_index == 0 &&
+		inode->i_sb->s_magic == XFS_SUPER_MAGIC &&
+		(filp->f_mode & FMODE_NOWAIT) && bdev && bdev_nowait(bdev) &&
+		!bdev_has_integrity_csum(bdev) &&
+		!mapping_stable_writes(filp->f_mapping) && !IS_ENCRYPTED(inode);
+}
+
 static void nfs_local_do_read(struct nfs_local_kiocb *iocb,
 			      const struct rpc_call_ops *call_ops)
 {
@@ -1383,10 +1486,17 @@ static void nfs_local_do_read(struct nfs_local_kiocb *iocb,
 	hdr->res.eof = false;
 
 	INIT_WORK(&iocb->submit_work, nfs_local_call_read);
-	if (!test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) && nfs_local_defer_io())
-		queue_work(nfslocaliod_workqueue, &iocb->submit_work);
-	else
-		nfs_local_call_read(&iocb->submit_work);
+	iocb->internal_nowait = false;
+	if (!test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) && nfs_local_defer_io()) {
+		if (!nfs_local_read_try_inline(iocb)) {
+			queue_work(nfslocaliod_workqueue, &iocb->submit_work);
+			return;
+		}
+		/* Through the general loop, which keeps the submitter token. */
+		iocb->internal_nowait = true;
+		iocb->split.segs[0].flags |= IOCB_NOWAIT;
+	}
+	nfs_local_call_read(&iocb->submit_work);
 }
 
 static void
