@@ -89,6 +89,21 @@
   max_held, behind a static key and the new parameter
   page_pool.rx_region_held_mark (default off), with the project's notes
   and rig scripts since v7.3-11.canary
+- jflynn-io500-canary takes the commits of the v7.3.0-11.io500.nfs6.el10
+  tag after v7.3-11.canary (from Jonathan Flynn): the rpc_clnt task list
+  is sharded to remove cl_lock contention; nconnect transports are homed
+  on their NIC's NUMA node and each switch's transports on distinct cores
+  (sunrpc.xprt_numa_map, default Y), with xprtrdma interrupting a
+  transport's completions on its home core; svcrdma spreads each
+  device's connections one per core of its NUMA node and each client's
+  connections on distinct cores, releasing a core when its client
+  disconnects (rpcrdma.svc_cq_per_core, default Y), and a placed
+  transport's work is queued on its home CPU's pool, kept on that pool's
+  own threads under the LAB ONLY sunrpc.svc_pool_siblings=N; NFS no
+  longer reverts the iov_iter of a queued async O_DIRECT request and
+  traces O_DIRECT read completion; and the last close's LAYOUTCOMMIT is
+  sent in the CLOSE compound (from Keith Mannthey), settable at run time
+  with the LAB ONLY nfsv4.close_layoutcommit (default Y)
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-13]
 - Rebase all branches on kernel-7.3.3-0, every topic commit unchanged
