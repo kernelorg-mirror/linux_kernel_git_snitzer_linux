@@ -1660,20 +1660,10 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  * folio_mark_dropbehind - mark an existing folio dropbehind
  * @folio: the folio, locked by the caller
  *
- * Mark @folio so that the writeback that cleans it drops it.  A folio
- * already counted as dirty is added to WB_DONTCACHE_DIRTY, as
- * folio_account_dirtied() would have added it had it been marked when
- * dirtied, so that the clean that subtracts it leaves the counter balanced.
- *
- * folio_account_dirtied() counts a folio under the i_pages lock, in the
- * section that sets its dirty tag, after PG_dirty has been set without the
- * folio lock.  Every path that uncounts a dirty folio holds the folio lock.
- * So with the folio locked and the i_pages lock held, the folio is counted
- * when both PG_dirty and the dirty tag are set.  PG_dirty alone is not
- * enough: a dirtier past folio_test_set_dirty() but not yet counting finds
- * the flag set and adds the folio itself.  The tag alone is not enough
- * either: __folio_cancel_dirty() uncounts a folio and clears PG_dirty, but
- * leaves the tag until writeback or truncation clears it.
+ * Mark @folio so that the writeback that cleans it drops it.  If the folio
+ * is already counted as dirty, which with the i_pages lock held means both
+ * PG_dirty and the dirty tag are set, add it to WB_DONTCACHE_DIRTY so that
+ * the clean that subtracts it leaves the counter balanced.
  */
 void folio_mark_dropbehind(struct folio *folio)
 {
@@ -1698,12 +1688,7 @@ void folio_mark_dropbehind(struct folio *folio)
 }
 EXPORT_SYMBOL_GPL(folio_mark_dropbehind);
 
-/*
- * Is @folio the unit two writes share at an edge: the smallest folio the
- * mapping allows, a single page or, where the block is larger, a single
- * block?  A larger folio, left by readahead or another buffered write, holds
- * more than that unit and is not marked for an edge.
- */
+/* The unit two writes share is the smallest folio the mapping allows. */
 static bool filemap_dontcache_edge_unit(struct address_space *mapping,
 					struct folio *folio)
 {
@@ -1712,17 +1697,12 @@ static bool filemap_dontcache_edge_unit(struct address_space *mapping,
 
 /**
  * folio_dontcache_edge_written - has the neighbouring write written its part?
- * @folio: a locked folio, the edge two uncached writes share
+ * @folio: locked edge folio
  * @pos: file offset of the first byte this write covers in @folio
  * @len: bytes this write covers in @folio
  *
- * An uptodate folio has.  Where the file system tracks uptodate per block, a
- * folio is uptodate only once all its blocks are, so the folio a write is
- * about to complete is not yet uptodate.  Its neighbour has then written its
- * part if every block that this write does not cover in full is uptodate.
- *
- * Return: true if @folio is an edge unit and its neighbour has written its
- * part of it.
+ * Return: true if @folio is an edge unit that is uptodate, or whose blocks
+ * that this write does not cover in full are uptodate.
  */
 bool folio_dontcache_edge_written(struct folio *folio, loff_t pos, size_t len)
 {
@@ -1755,20 +1735,15 @@ bool folio_dontcache_edge_written(struct folio *folio, loff_t pos, size_t len)
 EXPORT_SYMBOL_GPL(folio_dontcache_edge_written);
 
 /**
- * filemap_dontcache_edge_completes - will this write complete a shared page?
+ * filemap_dontcache_edge_completes - will this write complete a shared folio?
  * @mapping: the file's mapping
- * @pos: file offset of the first byte the write covers in the page
- * @len: bytes the write covers in the page
+ * @pos: file offset of the first byte the write covers in the folio
+ * @len: bytes the write covers in the folio
  *
- * For an uncached writer that completes the pages it covers only partly
- * itself (IOCB_DONTCACHE_DEFER).  Call right before writing such a page: it
- * is in the page cache, with the neighbouring write's part written, when
- * that write came first, and this write then completes it (see
- * folio_dontcache_edge_written()).  Two writes that arrive together may both
- * find it absent.  The page is then left cached, unmarked, until reclaim.
+ * For an IOCB_DONTCACHE_DEFER write: call right before the write.
  *
- * Return: true if the caller is to call filemap_dontcache_edge_complete()
- * once its write, including any sync of it, is done.
+ * Return: true if the caller must call filemap_dontcache_edge_complete() once
+ * the write, and any sync of it, is done.
  */
 bool filemap_dontcache_edge_completes(struct address_space *mapping,
 				      loff_t pos, size_t len)
@@ -1776,10 +1751,7 @@ bool filemap_dontcache_edge_completes(struct address_space *mapping,
 	struct folio *folio;
 	bool ret;
 
-	/*
-	 * FGP_DONTCACHE: a plain lookup would clear a drop-behind mark.
-	 * FGP_LOCK: the per-block state of the folio is read under its lock.
-	 */
+	/* FGP_DONTCACHE keeps a mark, FGP_LOCK guards the block state. */
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
 				    FGP_LOCK | FGP_DONTCACHE, 0);
 	if (IS_ERR(folio))
@@ -1792,17 +1764,12 @@ bool filemap_dontcache_edge_completes(struct address_space *mapping,
 EXPORT_SYMBOL_GPL(filemap_dontcache_edge_completes);
 
 /**
- * filemap_dontcache_edge_complete - drop a shared page both writes have written
+ * filemap_dontcache_edge_complete - drop a folio both writes have written
  * @mapping: the file's mapping
- * @pos: any byte offset within the page
+ * @pos: any byte offset within the folio
  *
- * A page already written back is dropped now.  A dirty page is marked
- * drop-behind, counts as DONTCACHE dirty, and the DONTCACHE writeback kick
- * is woken, so the writeback that cleans it drops it.  A caller that syncs
- * its write calls this after the sync.  A page that is clean but mapped is
- * marked for the writeback that cleans a later store through the mapping.
- * A folio larger than the smallest the mapping allows is left as it is: it
- * holds more than the two writes' page, and it cannot be dropped in part.
+ * Call once the write, and any sync of it, is done.  A clean folio is
+ * dropped now, a dirty or mapped one by the writeback that cleans it.
  */
 void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 {
@@ -1815,10 +1782,7 @@ void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 		return;
 	if (!filemap_dontcache_edge_unit(mapping, folio))
 		goto out;
-	/*
-	 * A writeback already in flight was submitted without the mark, and
-	 * its completion would not drop the folio.  Wait for it.
-	 */
+	/* Writeback in flight was submitted unmarked and would not drop it. */
 	folio_wait_writeback(folio);
 	if (folio_test_dirty(folio)) {
 		folio_mark_dropbehind(folio);
@@ -1827,10 +1791,8 @@ void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 		folio_mark_dropbehind(folio);
 	} else {
 		/*
-		 * Drop it now, with the lock still held, and without a mark.
-		 * A mark set here and cleared again outside the i_pages lock
-		 * could miss a store through a mapping that counts the folio
-		 * as DONTCACHE dirty in between.
+		 * Drop it now, unmarked: a mark cleared outside the i_pages
+		 * lock could miss a store that counts the folio.
 		 */
 		folio_unmap_invalidate(mapping, folio, 0);
 	}
@@ -2108,20 +2070,10 @@ out:
 }
 
 /*
- * Clear the uncached flag of a folio a cached lookup found, and take the
- * folio off WB_DONTCACHE_DIRTY if it is counted there.
- *
- * folio_account_dirtied() counts a dropbehind folio under the i_pages lock,
- * in the section that sets its dirty tag, after PG_dirty has been set
- * without the folio lock.  Every path that uncounts a dirty folio holds the
- * folio lock.  So with the folio locked and the i_pages lock held, the folio
- * is counted when both PG_dirty and the dirty tag are set.  PG_dirty alone
- * is not enough: a dirtier past folio_test_set_dirty() but not yet counting
- * finds the flag clear and does not count the folio.  The tag alone is not
- * enough either: __folio_cancel_dirty() uncounts a folio and clears
- * PG_dirty, but leaves the tag until writeback or truncation clears it.  A
- * folio another task has locked keeps the flag, as it would have had this
- * lookup not run.
+ * Clear the uncached flag of a folio that a cached lookup found, and take the
+ * folio off WB_DONTCACHE_DIRTY if it is counted there.  With the folio locked
+ * and the i_pages lock held, the folio is counted if both PG_dirty and the
+ * dirty tag are set.  A folio that another task has locked keeps the flag.
  */
 static void filemap_clear_dropbehind(struct address_space *mapping,
 				     struct folio *folio, bool locked)
@@ -2208,12 +2160,8 @@ repeat:
 		folio_wait_stable(folio);
 
 	/*
-	 * An uncached write that covers this folio only partly, finding it
-	 * uptodate, is the write that completes it: the neighbouring write
-	 * that left it here has written its part.  Mark it now, under the
-	 * folio lock, so the writeback that cleans both writes' data drops it.
-	 * Not a folio larger than the edge the two writes share, which holds
-	 * more than they wrote and cannot be dropped in part.
+	 * An uptodate edge holds the neighbour's part, so this write
+	 * completes it.
 	 */
 	if ((fgp_flags & FGP_DONTCACHE) && (fgp_flags & FGP_DONTCACHE_EDGE) &&
 	    !(fgp_flags & FGP_DONTCACHE_DEFER) && (fgp_flags & FGP_LOCK) &&
@@ -2256,12 +2204,7 @@ no_page:
 			/* Init accessed so avoid atomic mark_page_accessed later */
 			if (fgp_flags & FGP_ACCESSED)
 				__folio_set_referenced(folio);
-			/*
-			 * A folio the write covers only partly is left
-			 * unmarked, so that writing back this write's part
-			 * does not drop it before a neighbouring write has
-			 * written the rest.
-			 */
+			/* A new edge waits for the neighbouring write. */
 			if ((fgp_flags & FGP_DONTCACHE) &&
 			    !(fgp_flags & FGP_DONTCACHE_EDGE))
 				__folio_set_dropbehind(folio);

@@ -226,20 +226,18 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	orig_end = pos + total;
 
 	/*
-	 * The direct middle invalidates the page cache over its range, so it
-	 * must not share a folio with a buffered end.  An aligned end needs no
-	 * buffered segment.  A misaligned one is cut on a boundary of the
-	 * smallest folio the mapping allows, even where the offset alignment
-	 * is finer.  A direct read invalidates nothing and is cut at the
-	 * offset alignment.  A write may end at OFFSET_MAX, so the prefix is
-	 * sized as a distance rather than by rounding @pos up, which could
-	 * wrap.
+	 * The direct middle invalidates the page cache over its range. A
+	 * middle that starts or stops inside the folio of a buffered end
+	 * drops that folio, and the neighboring WRITE reads the folio back.
+	 * A direct read invalidates nothing and is cut at the offset
+	 * alignment.
 	 */
 	cut = offset_align;
 	if (direction == ITER_SOURCE)
 		cut = max_t(unsigned long, offset_align,
 			    mapping_min_folio_nrpages(file->f_mapping) <<
 			    PAGE_SHIFT);
+	/* round_up(pos, cut) can wrap at OFFSET_MAX, so take a distance. */
 	prefix_end = pos;
 	if (!IS_ALIGNED(pos, offset_align))
 		prefix_end += min_t(loff_t, cut - (pos & (cut - 1)), total);

@@ -645,12 +645,7 @@ struct folio *iomap_get_folio(struct iomap_iter *iter, loff_t pos, size_t len)
 		size_t off = pos & (unit - 1);
 
 		fgp |= FGP_DONTCACHE;
-		/*
-		 * The smallest folio the mapping allows, a page or a block
-		 * where the block is larger, that this write covers only
-		 * partly is shared with a neighbouring write: get it as just
-		 * that, which is kept until the write that completes it.
-		 */
+		/* A partly covered unit is shared with the neighbour. */
 		if (off || len < unit) {
 			fgp |= FGP_DONTCACHE_EDGE;
 			if (iter->flags & IOMAP_DONTCACHE_DEFER)
@@ -663,9 +658,8 @@ struct folio *iomap_get_folio(struct iomap_iter *iter, loff_t pos, size_t len)
 	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, fgp,
 				    mapping_gfp_mask(mapping));
 	/*
-	 * The page cache marks an edge it finds uptodate.  With blocks
-	 * smaller than the folio, the edge this write completes is not
-	 * uptodate yet: mark it if its other blocks are.
+	 * With blocks smaller than the folio, an edge is not uptodate
+	 * until this write completes it.
 	 */
 	if ((fgp & FGP_DONTCACHE_EDGE) && !(fgp & FGP_DONTCACHE_DEFER) &&
 	    !IS_ERR(folio) && !folio_test_uptodate(folio) &&
