@@ -69,6 +69,7 @@ int rx_loan_table_alloc(struct rx_loan_table *t, unsigned long entries,
 			gfp_t gfp, int node);
 void rx_loan_table_free(struct rx_loan_table *t);
 bool rx_loan_table_refs_valid(const struct rx_loan_table *t);
+bool rx_loan_table_refs_valid_checked(const struct rx_loan_table *t);
 int rx_loan_table_release(struct rx_loan_table *t);
 void rx_loan_table_reset(struct rx_loan_table *t);
 void rx_loan_table_reset_consumer(struct rx_loan_table *t,
@@ -176,10 +177,10 @@ static inline bool rx_loan_table_can_coalesce(const struct rx_loan_table *t,
 		return false;
 	index = t->count - 1;
 	last = &t->bvec[index];
+	if (last->bv_page != page || last->bv_offset + last->bv_len != offset)
+		return false;
 	return test_bit(index, t->borrowed) == borrowed &&
-		test_bit(index, t->page_pool) == page_pool &&
-		last->bv_page == page &&
-		last->bv_offset + last->bv_len == offset;
+		test_bit(index, t->page_pool) == page_pool;
 }
 
 /*
@@ -231,12 +232,16 @@ static inline bool rx_loan_table_append_ok(const struct rx_loan_table *t,
 	       !check_add_overflow(t->body_bytes, len, &body_bytes);
 }
 
-/* Append, once rx_loan_table_append_ok() said it may. */
-static inline int __rx_loan_table_append(struct rx_loan_table *t,
-					 struct page *page,
-					 unsigned int offset,
-					 unsigned int len, bool borrowed,
-					 bool page_pool)
+/*
+ * Append, once rx_loan_table_append_ok() said it may.  A new borrowed entry
+ * takes a reference on its page unless @take_ref is false: then it holds
+ * one the caller hands it.
+ */
+static inline int __rx_loan_table_append_ref(struct rx_loan_table *t,
+					     struct page *page,
+					     unsigned int offset,
+					     unsigned int len, bool borrowed,
+					     bool page_pool, bool take_ref)
 {
 	struct bio_vec *bvec;
 
@@ -247,15 +252,15 @@ static inline int __rx_loan_table_append(struct rx_loan_table *t,
 		if (t->count == t->capacity)
 			return -ENOSPC;
 		bvec = &t->bvec[t->count];
-		if (borrowed)
+		if (borrowed && take_ref)
 			rx_loan_get_borrowed(page, page_pool);
 		bvec_set_page(bvec, page, len, offset);
 		if (borrowed) {
 			__set_bit(t->count, t->borrowed);
 			t->borrowed_count++;
 			t->refs_acquired++;
-			if (page_pool && page_pool_page_in_rx_region(page) &&
-			    page != t->region_last) {
+			if (page_pool && page != t->region_last &&
+			    page_pool_page_in_rx_region(page)) {
 				t->region_count++;
 				t->region_last = page;
 			}
@@ -273,6 +278,16 @@ static inline int __rx_loan_table_append(struct rx_loan_table *t,
 		t->copied_bytes += len;
 	}
 	return 0;
+}
+
+static inline int __rx_loan_table_append(struct rx_loan_table *t,
+					 struct page *page,
+					 unsigned int offset,
+					 unsigned int len, bool borrowed,
+					 bool page_pool)
+{
+	return __rx_loan_table_append_ref(t, page, offset, len, borrowed,
+					  page_pool, true);
 }
 
 static inline int rx_loan_table_append(struct rx_loan_table *t,
