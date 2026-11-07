@@ -239,15 +239,18 @@ EXPORT_SYMBOL_GPL(svc_seq_show);
  * rpc_alloc_iostats - allocate an rpc_iostats structure
  * @clnt: RPC program, version, and xprt
  *
+ * One array of cl_maxproc entries per task shard (cl_task_nshards, which
+ * must be set), shard-major: a completion counts into its CPU's shard, and
+ * readers sum the shards.
  */
 struct rpc_iostats *rpc_alloc_iostats(struct rpc_clnt *clnt)
 {
+	unsigned int i, n = clnt->cl_task_nshards * clnt->cl_maxproc;
 	struct rpc_iostats *stats;
-	int i;
 
-	stats = kzalloc_objs(*stats, clnt->cl_maxproc);
+	stats = kvzalloc_objs(*stats, n);
 	if (stats) {
-		for (i = 0; i < clnt->cl_maxproc; i++)
+		for (i = 0; i < n; i++)
 			spin_lock_init(&stats[i].om_lock);
 	}
 	return stats;
@@ -261,23 +264,26 @@ EXPORT_SYMBOL_GPL(rpc_alloc_iostats);
  */
 void rpc_free_iostats(struct rpc_iostats *stats)
 {
-	kfree(stats);
+	kvfree(stats);
 }
 EXPORT_SYMBOL_GPL(rpc_free_iostats);
 
 /**
  * rpc_count_iostats_metrics - tally up per-task stats
  * @task: completed rpc_task
- * @op_metrics: stat structure for OP that will accumulate stats from @task
+ * @clnt: rpc_clnt whose statistics accumulate stats from @task
+ * @op: index of the procedure in @clnt's statistics
  */
 void rpc_count_iostats_metrics(const struct rpc_task *task,
-			       struct rpc_iostats *op_metrics)
+			       struct rpc_clnt *clnt, unsigned int op)
 {
 	struct rpc_rqst *req = task->tk_rqstp;
+	struct rpc_iostats *op_metrics = clnt->cl_metrics;
 	ktime_t backlog, execute, now;
 
 	if (!op_metrics || !req)
 		return;
+	op_metrics += rpc_clnt_shard_id(clnt) * clnt->cl_maxproc + op;
 
 	now = ktime_get();
 	spin_lock(&op_metrics->om_lock);
@@ -312,14 +318,14 @@ EXPORT_SYMBOL_GPL(rpc_count_iostats_metrics);
 /**
  * rpc_count_iostats - tally up per-task stats
  * @task: completed rpc_task
- * @stats: array of stat structures
+ * @clnt: rpc_clnt whose statistics accumulate stats from @task
  *
  * Uses the statidx from @task
  */
-void rpc_count_iostats(const struct rpc_task *task, struct rpc_iostats *stats)
+void rpc_count_iostats(const struct rpc_task *task, struct rpc_clnt *clnt)
 {
-	rpc_count_iostats_metrics(task,
-				  &stats[task->tk_msg.rpc_proc->p_statidx]);
+	rpc_count_iostats_metrics(task, clnt,
+				  task->tk_msg.rpc_proc->p_statidx);
 }
 EXPORT_SYMBOL_GPL(rpc_count_iostats);
 
@@ -389,7 +395,11 @@ void rpc_clnt_show_stats(struct seq_file *seq, struct rpc_clnt *clnt)
 		struct rpc_iostats stats = {};
 		struct rpc_clnt *next = clnt;
 		do {
-			_add_rpc_iostats(&stats, &next->cl_metrics[op]);
+			unsigned int i, n = next->cl_maxproc;
+
+			for (i = 0; op < n && i < next->cl_task_nshards; i++)
+				_add_rpc_iostats(&stats,
+						 &next->cl_metrics[i * n + op]);
 			if (next == next->cl_parent)
 				break;
 			next = next->cl_parent;

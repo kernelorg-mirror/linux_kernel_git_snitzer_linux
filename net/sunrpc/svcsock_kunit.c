@@ -17,6 +17,7 @@
 #include <net/sock.h>
 #include <linux/percpu_counter.h>
 #include <linux/skbuff.h>
+#include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/msg_prot.h>
 #include <linux/sunrpc/svcauth.h>
 #include <linux/sunrpc/svcsock.h>
@@ -29,6 +30,8 @@
 #include <net/rx_loan.h>
 #include <net/tcp.h>
 #include <net/xdp.h>
+
+#include "netns.h"
 
 #define SVCSOCK_RX_TEST_PROGRAM	100003
 #define SVCSOCK_RX_TEST_VERSION	3
@@ -10170,6 +10173,562 @@ static struct kunit_suite svcauth_modref_test_suite = {
 };
 
 kunit_test_suite(svcauth_modref_test_suite);
+
+/*
+ * rpc_clnt task shards (clnt.c).  The client's one transport is a loopback
+ * TCP port nobody listens on, so a task takes a request slot, joins its
+ * shard's list and retries the refused connect every 3 s until it is killed
+ * or cancelled: the shape of a server that went away.  A parked task sleeps
+ * in its prepare step, bound to the client but on no shard's list.
+ * Shards follow the clnt's own count and CPU mapping (cl_task_nshards,
+ * cpu & (cl_task_nshards - 1)).
+ */
+#define CLNT_SHARD_TEST_PORT	9	/* discard */
+#define CLNT_SHARD_TEST_WAIT	(5 * HZ)
+
+struct clnt_shard_fixture {
+	struct rpc_clnt *clnt;
+	struct rpc_task **tasks;	/* nr_cpu_ids + 1 entries */
+	unsigned int ntasks;
+	struct rpc_wait_queue park;
+	bool unpark;
+	struct rpc_auth gss_auth;	/* clnt_shard_gss_release_test */
+};
+
+static void clnt_shard_encode(struct rpc_rqst *req, struct xdr_stream *xdr,
+			      const void *obj)
+{
+}
+
+static int clnt_shard_decode(struct rpc_rqst *req, struct xdr_stream *xdr,
+			     void *obj)
+{
+	return 0;
+}
+
+static const struct rpc_procinfo clnt_shard_procs[] = {
+	{
+		.p_proc = 0,
+		.p_encode = clnt_shard_encode,
+		.p_decode = clnt_shard_decode,
+		.p_name = "NULL",
+	},
+};
+
+static unsigned int clnt_shard_counts[ARRAY_SIZE(clnt_shard_procs)];
+
+static const struct rpc_version clnt_shard_version = {
+	.number = 1,
+	.nrprocs = ARRAY_SIZE(clnt_shard_procs),
+	.procs = clnt_shard_procs,
+	.counts = clnt_shard_counts,
+};
+
+static const struct rpc_version *clnt_shard_versions[] = {
+	NULL,
+	&clnt_shard_version,
+};
+
+static const struct rpc_program clnt_shard_program;
+static struct rpc_stat clnt_shard_stats = {
+	.program = &clnt_shard_program,
+};
+
+static const struct rpc_program clnt_shard_program = {
+	.name = "kunit-shard",
+	.number = 0x20000999,
+	.nrvers = ARRAY_SIZE(clnt_shard_versions),
+	.version = clnt_shard_versions,
+	.stats = &clnt_shard_stats,
+};
+
+static void clnt_shard_done(struct rpc_task *task, void *data)
+{
+}
+
+static const struct rpc_call_ops clnt_shard_run_ops = {
+	.rpc_call_done = clnt_shard_done,
+};
+
+static void clnt_shard_park_prepare(struct rpc_task *task, void *data)
+{
+	struct clnt_shard_fixture *f = data;
+
+	if (!READ_ONCE(f->unpark)) {
+		rpc_sleep_on(&f->park, task, NULL);
+		return;
+	}
+	rpc_exit(task, -ECANCELED);
+}
+
+static const struct rpc_call_ops clnt_shard_park_ops = {
+	.rpc_call_prepare = clnt_shard_park_prepare,
+	.rpc_call_done = clnt_shard_done,
+};
+
+static struct clnt_shard_fixture *clnt_shard_setup(struct kunit *test)
+{
+	struct sockaddr_in sin = {
+		.sin_family = AF_INET,
+		.sin_port = htons(CLNT_SHARD_TEST_PORT),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct rpc_create_args args = {
+		.net = &init_net,
+		.protocol = XPRT_TRANSPORT_TCP,
+		.address = (struct sockaddr *)&sin,
+		.addrsize = sizeof(sin),
+		.servername = "kunit-shard",
+		.program = &clnt_shard_program,
+		.version = 1,
+		.authflavor = RPC_AUTH_NULL,
+		.cred = current_cred(),
+		.flags = RPC_CLNT_CREATE_NOPING | RPC_CLNT_CREATE_NONPRIVPORT,
+	};
+	struct clnt_shard_fixture *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->tasks = kunit_kcalloc(test, nr_cpu_ids + 1, sizeof(*f->tasks),
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->tasks);
+	rpc_init_wait_queue(&f->park, "kunit-park");
+	f->clnt = rpc_create(&args);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(f->clnt));
+	return f;
+}
+
+static struct rpc_task *clnt_shard_start(struct clnt_shard_fixture *f,
+					 const struct rpc_call_ops *ops)
+{
+	struct rpc_message msg = { .rpc_proc = &clnt_shard_procs[0] };
+	struct rpc_task_setup setup = {
+		.rpc_client = f->clnt,
+		.rpc_message = &msg,
+		.callback_ops = ops,
+		.callback_data = f,
+		.flags = RPC_TASK_ASYNC,
+	};
+	struct rpc_task *task = rpc_run_task(&setup);
+
+	if (!IS_ERR(task))
+		f->tasks[f->ntasks++] = task;
+	return task;
+}
+
+/*
+ * One task from every online CPU, so every shard an online CPU maps to has
+ * a task, each on the shard of its CPU (cpu & (cl_task_nshards - 1)).  With
+ * at least cl_task_nshards consecutive online CPUs that is every shard; a
+ * smaller guest covers fewer, and the log says how many.
+ */
+static void clnt_shard_start_on_shards(struct kunit *test,
+				       struct clnt_shard_fixture *f)
+{
+	DECLARE_BITMAP(seen, RPC_CLNT_MAX_TASK_SHARDS) = { };
+	DECLARE_BITMAP(expect, RPC_CLNT_MAX_TASK_SHARDS) = { };
+	unsigned int cpu, bad = 0, n = f->clnt->cl_task_nshards;
+	cpumask_var_t saved;
+
+	KUNIT_ASSERT_GE(test, n, 1U);
+	KUNIT_ASSERT_LE(test, n, RPC_CLNT_MAX_TASK_SHARDS);
+	KUNIT_ASSERT_TRUE(test, alloc_cpumask_var(&saved, GFP_KERNEL));
+	cpumask_copy(saved, current->cpus_ptr);
+	for_each_online_cpu(cpu) {
+		struct rpc_task *task;
+
+		if (set_cpus_allowed_ptr(current, cpumask_of(cpu)))
+			continue;
+		__set_bit(cpu & (n - 1), expect);
+		task = clnt_shard_start(f, &clnt_shard_run_ops);
+		if (IS_ERR(task) || task->tk_shard >= n)
+			bad++;
+		else
+			__set_bit(task->tk_shard, seen);
+	}
+	set_cpus_allowed_ptr(current, saved);
+	free_cpumask_var(saved);
+	KUNIT_ASSERT_EQ(test, bad, 0);
+	KUNIT_ASSERT_GT(test, f->ntasks, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_equal(seen, expect, n));
+	/* A walker that visits one shard only must not pass */
+	if (bitmap_weight(expect, n) >= 2)
+		KUNIT_EXPECT_GE(test, bitmap_weight(seen, n), 2);
+	kunit_info(test, "%u tasks on %u of %u shards (%u online CPUs)\n",
+		   f->ntasks, bitmap_weight(seen, n), n, num_online_cpus());
+}
+
+/* Tasks on shard @i's list, or on every shard's list for CLNT_SHARD_ALL. */
+#define CLNT_SHARD_ALL	RPC_CLNT_MAX_TASK_SHARDS
+static unsigned int clnt_shard_listed(struct rpc_clnt *clnt, unsigned int i)
+{
+	unsigned int n = 0, nshards = clnt->cl_task_nshards;
+	unsigned int end = i < nshards ? i + 1 : nshards;
+	struct rpc_task *task;
+
+	for (i = i < nshards ? i : 0; i < end; i++) {
+		struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
+		spin_lock(&shard->lock);
+		list_for_each_entry(task, &shard->tasks, tk_task)
+			n++;
+		spin_unlock(&shard->lock);
+	}
+	return n;
+}
+
+/* Every task is listed, each on its own shard's list. */
+static void clnt_shard_wait_listed(struct kunit *test,
+				   struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	unsigned int i;
+
+	while (clnt_shard_listed(f->clnt, CLNT_SHARD_ALL) < f->ntasks &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_EQ(test, clnt_shard_listed(f->clnt, CLNT_SHARD_ALL),
+			f->ntasks);
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_ASSERT_GE(test,
+				clnt_shard_listed(f->clnt, f->tasks[i]->tk_shard),
+				1);
+}
+
+static bool clnt_shard_wait_done(struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	unsigned int i;
+
+	for (i = 0; i < f->ntasks; i++)
+		while (RPC_IS_ACTIVATED(f->tasks[i])) {
+			if (time_after(jiffies, end))
+				return false;
+			msleep(20);
+		}
+	return true;
+}
+
+static bool clnt_shard_registered(struct rpc_clnt *clnt)
+{
+	struct sunrpc_net *sn = net_generic(&init_net, sunrpc_net_id);
+	struct rpc_clnt *pos;
+	bool found = false;
+
+	/* Compares pointers only: @clnt may already be freed */
+	spin_lock(&sn->rpc_client_lock);
+	list_for_each_entry(pos, &sn->all_clients, cl_clients)
+		if (pos == clnt)
+			found = true;
+	spin_unlock(&sn->rpc_client_lock);
+	return found;
+}
+
+static bool clnt_shard_wait_freed(struct rpc_clnt *clnt)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+
+	while (clnt_shard_registered(clnt)) {
+		if (time_after(jiffies, end))
+			return false;
+		msleep(20);
+	}
+	return true;
+}
+
+/* Park one task: bound to the client, asleep before call_start. */
+static void clnt_shard_park_one(struct kunit *test,
+				struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_task *task = clnt_shard_start(f, &clnt_shard_park_ops);
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &f->park &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &f->park);
+}
+
+static void clnt_shard_unpark(struct clnt_shard_fixture *f)
+{
+	WRITE_ONCE(f->unpark, true);
+	rpc_wake_up(&f->park);
+}
+
+static void clnt_shard_teardown(struct clnt_shard_fixture *f)
+{
+	unsigned int i;
+
+	clnt_shard_unpark(f);
+	if (f->clnt)
+		rpc_shutdown_client(f->clnt);
+	for (i = 0; i < f->ntasks; i++)
+		rpc_put_task(f->tasks[i]);
+	rpc_destroy_wait_queue(&f->park);
+}
+
+/* rpc_killall_tasks() signals the listed tasks of every shard. */
+static void clnt_shard_kill_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	rpc_killall_tasks(f->clnt);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_EXPECT_EQ(test, READ_ONCE(f->tasks[i]->tk_rpc_status),
+				-ERESTARTSYS);
+	KUNIT_EXPECT_EQ(test, clnt_shard_listed(f->clnt, CLNT_SHARD_ALL), 0);
+	clnt_shard_teardown(f);
+}
+
+static bool clnt_shard_match_all(const struct rpc_task *task,
+				 const void *data)
+{
+	return true;
+}
+
+/* rpc_cancel_tasks() finds and cancels the listed tasks of every shard. */
+static void clnt_shard_cancel_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	KUNIT_EXPECT_EQ(test,
+			rpc_cancel_tasks(f->clnt, -EIO, clnt_shard_match_all,
+					 NULL),
+			f->ntasks);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_EXPECT_EQ(test, READ_ONCE(f->tasks[i]->tk_rpc_status),
+				-EIO);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * rpc_shutdown_client() kills the tasks of every shard and returns once the
+ * last is gone, woken by it: without the wake each of its waits runs out
+ * its full second.
+ */
+static void clnt_shard_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long start;
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	start = jiffies;
+	rpc_shutdown_client(f->clnt);
+	f->clnt = NULL;
+	KUNIT_EXPECT_LT(test, jiffies - start, (unsigned long)HZ);
+	for (i = 0; i < f->ntasks; i++) {
+		KUNIT_EXPECT_FALSE(test, RPC_IS_ACTIVATED(f->tasks[i]));
+		KUNIT_EXPECT_NULL(test, f->tasks[i]->tk_client);
+	}
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The RPCSEC_GSS shape: rpc_free_auth() starts a call while it still holds
+ * the clnt's last own reference, after rpc_shutdown_client() has drained
+ * the tasks, and then drops that reference.  The clnt lives until the call
+ * ends, and the call's release frees it.
+ */
+static void clnt_shard_after_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	struct rpc_clnt *clnt = f->clnt;
+
+	refcount_inc(&clnt->cl_count);	/* rpc_free_auth()'s reference */
+	rpc_shutdown_client(clnt);
+	clnt_shard_park_one(test, f);
+	f->clnt = NULL;
+	rpc_release_client(clnt);	/* the final own reference */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	clnt_shard_teardown(f);
+}
+
+/*
+ * A task that passed call_start() before cl_shutdown was set and lists
+ * itself afterwards fails with -EIO at call_reserveresult(): the shutdown
+ * kill's walk may already have passed its shard.  The task is held on the
+ * transport's backlog (XPRT_CONGESTED) across the set; without the check
+ * it goes on to the refused connect and stays active.
+ */
+static void clnt_shard_listed_after_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_xprt *xprt;
+	struct rpc_task *task;
+
+	rcu_read_lock();
+	xprt = xprt_get(rcu_dereference(f->clnt->cl_xprt));
+	rcu_read_unlock();
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	set_bit(XPRT_CONGESTED, &xprt->state);
+	task = clnt_shard_start(f, &clnt_shard_run_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &xprt->backlog &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &xprt->backlog);
+	f->clnt->cl_shutdown = 1;	/* as fs/nfs/sysfs.c sets it */
+	clear_bit(XPRT_CONGESTED, &xprt->state);
+	rpc_wake_up(&xprt->backlog);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(task->tk_status), -EIO);
+	xprt_put(xprt);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The rpcb_getport_async() shape: the creator starts an async task and
+ * drops its only reference at once, with no rpc_shutdown_client().  The
+ * task's release frees the clnt.
+ */
+static void clnt_shard_async_last_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	struct rpc_clnt *clnt = f->clnt;
+
+	clnt_shard_park_one(test, f);
+	f->clnt = NULL;
+	rpc_release_client(clnt);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The rpcb_getport_async() shape past call_start(): the creator drops its
+ * only reference while its async task waits for a request slot, and the
+ * task then binds its cred through cl_auth in call_refresh().  The auth
+ * lives until the last bound task is gone.  The task is held on the
+ * transport's backlog (XPRT_CONGESTED) across the final put.
+ */
+static void clnt_shard_refresh_after_final_put_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_clnt *clnt = f->clnt;
+	struct rpc_rqst *req = NULL;
+	struct rpc_xprt *xprt;
+	struct rpc_task *task;
+
+	rcu_read_lock();
+	xprt = xprt_get(rcu_dereference(clnt->cl_xprt));
+	rcu_read_unlock();
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	set_bit(XPRT_CONGESTED, &xprt->state);
+	task = clnt_shard_start(f, &clnt_shard_run_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &xprt->backlog &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &xprt->backlog);
+	f->clnt = NULL;
+	rpc_release_client(clnt);	/* the final own reference */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	/* The task is still bound: without the auth it would oops below */
+	KUNIT_ASSERT_NOT_NULL(test, READ_ONCE(clnt->cl_auth));
+	clear_bit(XPRT_CONGESTED, &xprt->state);
+	rpc_wake_up(&xprt->backlog);
+	/* call_refresh() bound the cred; the task retries the connect */
+	while (time_before(jiffies, end)) {
+		req = READ_ONCE(task->tk_rqstp);
+		if (req && READ_ONCE(req->rq_cred))
+			break;
+		msleep(20);
+	}
+	KUNIT_EXPECT_TRUE(test, req && READ_ONCE(req->rq_cred));
+	rpc_killall_tasks(clnt);	/* the bound task keeps @clnt */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	xprt_put(xprt);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The RPCSEC_GSS release shape (gss_send_destroy_context()): the auth's
+ * destroy, run by the final own put, starts an async call on the clnt being
+ * released.  The call binds on a dying shard and holds the clnt: it stays
+ * registered with cl_auth NULL, and keeps its reference on its parent, until
+ * the call ends.  The call's release then frees it and drops the parent
+ * reference, once.
+ */
+static void clnt_shard_gss_destroy(struct rpc_auth *auth)
+{
+	struct clnt_shard_fixture *f =
+		container_of(auth, struct clnt_shard_fixture, gss_auth);
+
+	clnt_shard_start(f, &clnt_shard_park_ops);
+}
+
+static const struct rpc_authops clnt_shard_gss_authops = {
+	.au_flavor = RPC_AUTH_NULL,
+	.au_name = "kunit-gss",
+	.destroy = clnt_shard_gss_destroy,
+};
+
+static void clnt_shard_gss_release_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_clnt *parent = f->clnt, *clnt;
+
+	clnt = rpc_clone_client(parent);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(clnt));
+	/* Put the clone's AUTH_NULL reference: a static auth, never the last */
+	refcount_dec(&clnt->cl_auth->au_count);
+	f->gss_auth.au_ops = &clnt_shard_gss_authops;
+	f->gss_auth.au_flavor = RPC_AUTH_NULL;
+	refcount_set(&f->gss_auth.au_count, 1);
+	clnt->cl_auth = &f->gss_auth;
+	f->clnt = clnt;			/* the destroy's call goes to @clnt */
+	rpc_shutdown_client(clnt);	/* the final own reference */
+	f->clnt = parent;
+	KUNIT_ASSERT_EQ(test, f->ntasks, 1);
+	/* The call is parked, so it has not ended: @clnt must be alive */
+	KUNIT_ASSERT_TRUE(test, clnt_shard_registered(clnt));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(clnt->cl_auth));
+	KUNIT_EXPECT_EQ(test, refcount_read(&parent->cl_count), 2);
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	while (refcount_read(&parent->cl_count) != 1 &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_EXPECT_EQ(test, refcount_read(&parent->cl_count), 1);
+	clnt_shard_teardown(f);
+}
+
+static struct kunit_case clnt_shard_test_cases[] = {
+	KUNIT_CASE(clnt_shard_kill_test),
+	KUNIT_CASE(clnt_shard_cancel_test),
+	KUNIT_CASE(clnt_shard_shutdown_test),
+	KUNIT_CASE(clnt_shard_after_shutdown_test),
+	KUNIT_CASE(clnt_shard_listed_after_shutdown_test),
+	KUNIT_CASE(clnt_shard_async_last_test),
+	KUNIT_CASE(clnt_shard_refresh_after_final_put_test),
+	KUNIT_CASE(clnt_shard_gss_release_test),
+	{}
+};
+
+static struct kunit_suite clnt_shard_test_suite = {
+	.name = "sunrpc-clnt-shards",
+	.test_cases = clnt_shard_test_cases,
+};
+
+kunit_test_suite(clnt_shard_test_suite);
 
 MODULE_DESCRIPTION("KUnit tests for SUNRPC TCP receive ownership");
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

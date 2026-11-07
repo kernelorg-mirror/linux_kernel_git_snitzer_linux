@@ -99,7 +99,7 @@ struct rpc_task {
 	unsigned char		tk_priority : 2,/* Task priority */
 				tk_garb_retry : 2,
 				tk_cred_retry : 2;
-	unsigned char		tk_shard;	/* index of the tk_task shard */
+	unsigned char		tk_shard;	/* tk_client->cl_task_shards[] index */
 };
 
 typedef void			(*rpc_action)(struct rpc_task *);

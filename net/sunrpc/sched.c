@@ -294,15 +294,15 @@ static void rpc_task_set_debuginfo(struct rpc_task *task)
 {
 	struct rpc_clnt *clnt = task->tk_client;
 
-	/* Might be a task carrying a reverse-direction operation */
+	/*
+	 * Might be a task carrying a reverse-direction operation; a task
+	 * bound to a clnt got its pid from its shard (rpc_task_set_client()).
+	 */
 	if (!clnt) {
 		static atomic_t rpc_pid;
 
 		task->tk_pid = atomic_inc_return(&rpc_pid);
-		return;
 	}
-
-	task->tk_pid = atomic_inc_return(&clnt->cl_pid);
 }
 #else
 static inline void rpc_task_set_debuginfo(struct rpc_task *task)
@@ -955,7 +955,7 @@ void rpc_exit_task(struct rpc_task *task)
 	if (task->tk_ops->rpc_count_stats)
 		task->tk_ops->rpc_count_stats(task, task->tk_calldata);
 	else if (task->tk_client)
-		rpc_count_iostats(task, task->tk_client->cl_metrics);
+		rpc_count_iostats(task, task->tk_client);
 	if (task->tk_ops->rpc_call_done != NULL) {
 		trace_rpc_task_call_done(task, task->tk_ops->rpc_call_done);
 		task->tk_ops->rpc_call_done(task, task->tk_calldata);

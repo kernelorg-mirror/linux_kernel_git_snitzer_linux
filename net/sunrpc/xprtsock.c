@@ -2865,7 +2865,7 @@ static void xs_tcp_tls_setup_socket(struct work_struct *work)
 out_unlock:
 	current_restore_flags(pflags, PF_MEMALLOC);
 	upper_transport->clnt = NULL;
-	rpc_release_client(upper_clnt);
+	rpc_unpin_client(upper_clnt);
 	xprt_unlock_connect(upper_xprt, upper_transport);
 	return;
 
@@ -2919,7 +2919,7 @@ static void xs_connect(struct rpc_xprt *xprt, struct rpc_task *task)
 	 * cl_xprt and prevent xprt destruction.
 	 */
 	if (xprt->xprtsec.policy != RPC_XPRTSEC_NONE) {
-		rpc_hold_client(task->tk_client);
+		rpc_pin_client(task->tk_client);
 		transport->clnt = task->tk_client;
 	}
 	queue_delayed_work(xprtiod_workqueue,

@@ -409,8 +409,8 @@ static int rpc_clnt_alloc_task_shards(struct rpc_clnt *clnt)
  * Lockless test that every shard was empty when it was examined.  Unlike
  * list_empty() on a single list, this is not a snapshot: a task can be
  * linked on a shard already examined while another task is still linked
- * on a shard not yet examined.  rpc_shutdown_client() and
- * rpc_release_client() explain why that is enough for them.
+ * on a shard not yet examined.  rpc_shutdown_client() explains why that
+ * is enough for it.
  */
 static bool rpc_clnt_tasks_empty(const struct rpc_clnt *clnt)
 {
@@ -423,45 +423,28 @@ static bool rpc_clnt_tasks_empty(const struct rpc_clnt *clnt)
 }
 
 /*
- * Link @task on a shard of @clnt's task list.  Only the task itself links
- * and unlinks tk_task, and does so from its own FSM steps or after it
- * has finished running, so the lockless list_empty() test here and in
- * rpc_clnt_del_task() is reliable: list operations on neighboring tasks
- * change tk_task.next while @task is linked, but never make it point
- * back to tk_task.
+ * Link @task on the list of the shard it is bound to.  Only the task
+ * itself links and unlinks tk_task, and does so from its own FSM steps or
+ * after it has finished running, so the lockless list_empty() test here
+ * is reliable: list operations on neighboring tasks change tk_task.next
+ * while @task is linked, but never make it point back to tk_task.
+ *
+ * Returns true if @clnt is being shut down.  A shutdown kill that walked
+ * this shard before the add set cl_shutdown first, and this reads it under
+ * the shard's lock, so the caller fails the task instead.
  */
-static void rpc_clnt_add_task(struct rpc_clnt *clnt, struct rpc_task *task)
+static bool rpc_clnt_add_task(struct rpc_clnt *clnt, struct rpc_task *task)
 {
-	struct rpc_task_shard *shard;
-	unsigned int idx;
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[task->tk_shard];
+	bool shutdown;
 
+	spin_lock(&shard->lock);
 	/* Already linked by an earlier pass through call_reserveresult()? */
-	if (!list_empty(&task->tk_task))
-		return;
-	/*
-	 * Any shard is correct.  Using the current CPU's shard keeps this
-	 * CPU's insertions on one cache line; migrating right after
-	 * sampling the CPU number is harmless.
-	 */
-	idx = raw_smp_processor_id() & (clnt->cl_task_nshards - 1);
-	shard = &clnt->cl_task_shards[idx];
-	spin_lock(&shard->lock);
-	task->tk_shard = idx;
-	list_add_tail(&task->tk_task, &shard->tasks);
-	spin_unlock(&shard->lock);
-}
-
-static void rpc_clnt_del_task(struct rpc_clnt *clnt, struct rpc_task *task)
-{
-	struct rpc_task_shard *shard;
-
-	/* Tasks that never obtained a request slot were never linked */
 	if (list_empty(&task->tk_task))
-		return;
-	shard = &clnt->cl_task_shards[task->tk_shard];
-	spin_lock(&shard->lock);
-	list_del(&task->tk_task);
+		list_add_tail(&task->tk_task, &shard->tasks);
+	shutdown = clnt->cl_shutdown;
 	spin_unlock(&shard->lock);
+	return shutdown;
 }
 
 static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
@@ -505,14 +488,15 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	clnt->cl_vers     = version->number;
 	clnt->cl_stats    = args->stats ? : program->stats;
 	rpc_stat_alloc_version(clnt->cl_stats, program, clnt->cl_vers);
-	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
 	rpc_init_pipe_dir_head(&clnt->cl_pipedir_objects);
-	err = -ENOMEM;
-	if (clnt->cl_metrics == NULL)
-		goto out_no_stats;
 	err = rpc_clnt_alloc_task_shards(clnt);
 	if (err)
 		goto out_no_shards;
+	/* One iostats array per task shard */
+	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
+	err = -ENOMEM;
+	if (clnt->cl_metrics == NULL)
+		goto out_no_stats;
 	clnt->cl_program  = program;
 	spin_lock_init(&clnt->cl_lock);
 
@@ -548,10 +532,10 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	return clnt;
 
 out_no_path:
-	kfree(clnt->cl_task_shards);
-out_no_shards:
 	rpc_free_iostats(clnt->cl_metrics);
 out_no_stats:
+	kfree(clnt->cl_task_shards);
+out_no_shards:
 	put_cred(clnt->cl_cred);
 	rpc_free_clid(clnt);
 out_no_clid:
@@ -1057,6 +1041,30 @@ void rpc_pm_notifier_unregister(void)
 }
 
 /*
+ * Mark @clnt dying, once.  The caller holds the final own reference or is
+ * rpc_shutdown_client().  cl_drain starts at one for the own references
+ * (dropped by the final cl_count put) and gains each shard's bound tasks
+ * under that shard's lock, so a bind or release on a shard counts in
+ * cl_drain exactly when it sees that shard's @dying.
+ */
+static void rpc_clnt_set_dying(struct rpc_clnt *clnt)
+{
+	unsigned int i;
+
+	if (xchg(&clnt->cl_dying, true))
+		return;
+	atomic_set(&clnt->cl_drain, 1);
+	for (i = 0; i < clnt->cl_task_nshards; i++) {
+		struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
+		spin_lock(&shard->lock);
+		shard->dying = true;
+		atomic_add(shard->count, &clnt->cl_drain);
+		spin_unlock(&shard->lock);
+	}
+}
+
+/*
  * Kill all tasks for the given client.
  * XXX: kill their descendants as well?
  */
@@ -1213,22 +1221,32 @@ void rpc_shutdown_client(struct rpc_clnt *clnt)
 
 	clnt->cl_shutdown = 1;
 	/*
-	 * A task can be linked on a shard that this test has already found
-	 * empty.  Such a task got past call_start() before cl_shutdown took
-	 * effect, for example a backlogged task handed the slot of a task
-	 * that is exiting, and with a single list it could equally have
-	 * been linked just after list_empty().  It holds its own reference
-	 * to @clnt, and the cl_task_count wait below covers it as before.
+	 * From here every task release counts in cl_drain and wakes
+	 * destroy_wait.  Our own reference keeps the bias, so cl_drain == 1
+	 * plus the pins (a TLS connect worker) means no task is bound.
+	 *
+	 * A task can be linked on a shard that the test below has already
+	 * found empty.  Such a task got past call_start() before
+	 * cl_shutdown took effect, for example a backlogged task handed the
+	 * slot of a task that is exiting.  It reads cl_shutdown under its
+	 * shard's lock when it lists itself and fails with -EIO
+	 * (call_reserveresult()), and it counts in cl_drain, which holds the
+	 * clnt until it is released.
 	 */
+	rpc_clnt_set_dying(clnt);
 	while (!rpc_clnt_tasks_empty(clnt)) {
 		rpc_killall_tasks(clnt);
 		wait_event_timeout(destroy_wait,
 			rpc_clnt_tasks_empty(clnt), 1 * HZ);
 	}
 
-	/* wait for tasks still in workqueue or waitqueue */
+	/*
+	 * Wait for tasks still in workqueue or waitqueue.  Best effort: the
+	 * two counts are read apart, and cl_drain holds the clnt regardless.
+	 */
 	wait_event_timeout(destroy_wait,
-			   atomic_read(&clnt->cl_task_count) == 0, 1 * HZ);
+			   atomic_read(&clnt->cl_drain) ==
+			   1 + READ_ONCE(clnt->cl_task_shards[0].pins), 1 * HZ);
 
 	rpc_release_client(clnt);
 }
@@ -1252,6 +1270,8 @@ static void rpc_free_client_work(struct work_struct *work)
 	rpc_free_clid(clnt);
 	rpc_clnt_remove_pipedir(clnt);
 	xprt_put(rcu_dereference_raw(clnt->cl_xprt));
+	/* kvfree() may sleep; rpc_free_client() runs from any task release */
+	rpc_free_iostats(clnt->cl_metrics);
 
 	kfree(clnt->cl_task_shards);
 	kfree(clnt);
@@ -1266,8 +1286,6 @@ rpc_free_client(struct rpc_clnt *clnt)
 	if (clnt->cl_parent != clnt)
 		parent = clnt->cl_parent;
 	rpc_unregister_client(clnt);
-	rpc_free_iostats(clnt->cl_metrics);
-	clnt->cl_metrics = NULL;
 	xprt_iter_destroy(&clnt->cl_xpi);
 	put_cred(clnt->cl_cred);
 
@@ -1277,66 +1295,112 @@ rpc_free_client(struct rpc_clnt *clnt)
 }
 
 /*
- * Free an RPC client
+ * cl_drain of a dying clnt reached zero: no own reference and no bound task
+ * remain.  Release the auth first, as the final cl_count put did while
+ * tasks held cl_count: bound tasks bind their creds through cl_auth
+ * (call_refresh()).  RPCSEC_GSS may send NULL calls in order to release
+ * remaining GSS contexts; they bind on dying shards and count in cl_drain,
+ * set back to one around the release, and the last of them comes back here
+ * with cl_auth NULL.  Returns the parent whose own reference to drop.
+ */
+static struct rpc_clnt *rpc_clnt_drained(struct rpc_clnt *clnt)
+{
+	if (clnt->cl_auth != NULL) {
+		atomic_set(&clnt->cl_drain, 1);
+		rpcauth_release(clnt->cl_auth);
+		clnt->cl_auth = NULL;
+		if (!atomic_dec_and_test(&clnt->cl_drain))
+			return NULL;
+	}
+	return rpc_free_client(clnt);
+}
+
+/*
+ * Drop the final own reference.  Tasks do not hold cl_count, so some may
+ * still be bound (an async child such as rpcb_getport_async()'s); the last
+ * of them releases the auth and frees the clnt.
  */
 static struct rpc_clnt *
 rpc_free_auth(struct rpc_clnt *clnt)
 {
-	/*
-	 * Note: RPCSEC_GSS may need to send NULL RPC calls in order to
-	 *       release remaining GSS contexts. This mechanism ensures
-	 *       that it can do so safely.
-	 */
-	if (clnt->cl_auth != NULL) {
-		rpcauth_release(clnt->cl_auth);
-		clnt->cl_auth = NULL;
-	}
-	if (refcount_dec_and_test(&clnt->cl_count))
-		return rpc_free_client(clnt);
-	return NULL;
+	if (!refcount_dec_and_test(&clnt->cl_count))
+		return NULL;
+	rpc_clnt_set_dying(clnt);
+	if (!atomic_dec_and_test(&clnt->cl_drain))
+		return NULL;
+	return rpc_clnt_drained(clnt);
 }
 
-/**
- * rpc_hold_client - acquire a reference on an rpc_clnt
- * @clnt: rpc_clnt to pin
- *
- * Pairs with rpc_release_client().
+/*
+ * A task, or a pin taken on a task's behalf, leaves its shard of a dying
+ * clnt.  Do not touch @clnt after a decrement that is not the last: whoever
+ * takes cl_drain to zero frees it.
  */
-void rpc_hold_client(struct rpc_clnt *clnt)
+static void rpc_clnt_drain_put(struct rpc_clnt *clnt)
 {
-	refcount_inc(&clnt->cl_count);
+	struct rpc_clnt *parent;
+
+	if (!atomic_dec_and_test(&clnt->cl_drain)) {
+		wake_up(&destroy_wait);
+		return;
+	}
+	parent = rpc_clnt_drained(clnt);
+	if (parent)
+		rpc_release_client(parent);
 }
 
 /**
- * rpc_release_client - release a reference on an rpc_clnt
+ * rpc_pin_client - pin an rpc_clnt on behalf of a bound task
+ * @clnt: rpc_clnt to pin; the caller's task is bound to it
+ *
+ * The pin counts as a bound task on shard 0, so it keeps @clnt alive even
+ * after the final own reference is gone, as the task's cl_count reference
+ * did before tasks were counted per shard.  rpc_shutdown_client() does not
+ * wait for pins.  Pairs with rpc_unpin_client().
+ */
+void rpc_pin_client(struct rpc_clnt *clnt)
+{
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[0];
+
+	spin_lock(&shard->lock);
+	shard->count++;
+	shard->pins++;
+	if (unlikely(shard->dying))
+		atomic_inc(&clnt->cl_drain);
+	spin_unlock(&shard->lock);
+}
+
+/**
+ * rpc_unpin_client - drop a pin taken by rpc_pin_client()
+ * @clnt: rpc_clnt to unpin; may be freed on return
+ */
+void rpc_unpin_client(struct rpc_clnt *clnt)
+{
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[0];
+	bool dying;
+
+	spin_lock(&shard->lock);
+	shard->count--;
+	shard->pins--;
+	dying = shard->dying;
+	spin_unlock(&shard->lock);
+	if (unlikely(dying))
+		rpc_clnt_drain_put(clnt);
+}
+
+/**
+ * rpc_release_client - release an own reference on an rpc_clnt
  * @clnt: rpc_clnt to release
  *
- * Pairs with rpc_hold_client(). The rpc_clnt's resources are
- * freed once its reference count drops to zero.
+ * Drops a cl_count reference: the creator's, a clone's on its parent, or
+ * one taken with refcount_inc_not_zero().  Tasks and rpc_pin_client() pins
+ * hold none.  The rpc_clnt's resources are freed once no own reference and
+ * no bound task remain.
  */
 void
 rpc_release_client(struct rpc_clnt *clnt)
 {
 	do {
-		/*
-		 * Wake rpc_shutdown_client().  The full barrier in
-		 * wq_has_sleeper() pairs with the one in
-		 * prepare_to_wait_event(): either the waiter sees the task
-		 * list removal or cl_task_count decrement that preceded
-		 * this call, or this call sees the waiter.  The same
-		 * barrier separates this caller's unlink from its scan of
-		 * the other shards, so concurrent unlinks on different
-		 * shards cannot all miss one another: an execution in
-		 * which every scan misses some unlink would contain a
-		 * cycle of full barriers and from-read edges, which the
-		 * kernel memory model forbids.  Once every shard is empty,
-		 * either the waiter's own test sees that, or at least one
-		 * caller here sees the waiter and every shard empty.  Keep
-		 * wq_has_sleeper() as the first test.
-		 */
-		if (wq_has_sleeper(&destroy_wait) &&
-		    rpc_clnt_tasks_empty(clnt))
-			wake_up(&destroy_wait);
 		if (refcount_dec_not_one(&clnt->cl_count))
 			break;
 		clnt = rpc_free_auth(clnt);
@@ -1435,12 +1499,23 @@ void rpc_task_release_client(struct rpc_task *task)
 
 	rpc_task_release_transport(task);
 	if (clnt != NULL) {
-		/* Remove from client task list */
-		rpc_clnt_del_task(clnt, task);
-		task->tk_client = NULL;
-		atomic_dec(&clnt->cl_task_count);
+		struct rpc_task_shard *shard =
+			&clnt->cl_task_shards[task->tk_shard];
+		bool dying;
 
-		rpc_release_client(clnt);
+		/*
+		 * Remove from the shard's task list: a task that never
+		 * obtained a request slot was never linked, and an unlinked
+		 * tk_task is self-linked.
+		 */
+		spin_lock(&shard->lock);
+		list_del(&task->tk_task);
+		shard->count--;
+		dying = shard->dying;
+		spin_unlock(&shard->lock);
+		task->tk_client = NULL;
+		if (unlikely(dying))
+			rpc_clnt_drain_put(clnt);
 	}
 }
 
@@ -1480,9 +1555,19 @@ void rpc_task_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 static
 void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 {
+	unsigned int i = rpc_clnt_shard_id(clnt);
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
 	rpc_task_set_transport(task, clnt);
 	task->tk_client = clnt;
-	refcount_inc(&clnt->cl_count);
+	task->tk_shard = i;
+	spin_lock(&shard->lock);
+	shard->count++;
+	/* Distinct per clnt: the shard index is in the low bits */
+	task->tk_pid = (++shard->pid << RPC_CLNT_TASK_SHARD_SHIFT) | i;
+	if (unlikely(shard->dying))
+		atomic_inc(&clnt->cl_drain);
+	spin_unlock(&shard->lock);
 	if (clnt->cl_softrtry)
 		task->tk_flags |= RPC_TASK_SOFT;
 	if (clnt->cl_softerr)
@@ -1491,7 +1576,6 @@ void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 		task->tk_flags |= RPC_TASK_NO_RETRANS_TIMEOUT;
 	if (clnt->cl_netunreach_fatal)
 		task->tk_flags |= RPC_TASK_NETUNREACH_FATAL;
-	atomic_inc(&clnt->cl_task_count);
 }
 
 static void
@@ -2098,7 +2182,8 @@ call_reserveresult(struct rpc_task *task)
 			task->tk_action = call_refresh;
 
 			/* Add to the client's list of all tasks */
-			rpc_clnt_add_task(task->tk_client, task);
+			if (unlikely(rpc_clnt_add_task(task->tk_client, task)))
+				rpc_call_rpcerror(task, -EIO);
 			return;
 		}
 		rpc_call_rpcerror(task, -EIO);
@@ -3689,9 +3774,9 @@ EXPORT_SYMBOL_GPL(rpc_clnt_xprt_switch_has_addr);
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
 static void rpc_show_header(struct rpc_clnt *clnt)
 {
-	printk(KERN_INFO "clnt[%pISpc] RPC tasks[%d]\n",
+	printk(KERN_INFO "clnt[%pISpc] RPC tasks[%u]\n",
 	       (struct sockaddr *)&clnt->cl_xprt->addr,
-	       atomic_read(&clnt->cl_task_count));
+	       rpc_clnt_nr_tasks(clnt));
 	printk(KERN_INFO "-pid- flgs status -client- --rqstp- "
 		"-timeout ---ops--\n");
 }

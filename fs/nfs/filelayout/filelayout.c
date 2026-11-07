@@ -310,7 +310,7 @@ static void filelayout_read_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
-	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client);
 }
 
 static int filelayout_write_done_cb(struct rpc_task *task,
@@ -406,7 +406,7 @@ static void filelayout_write_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
-	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client);
 }
 
 static void filelayout_commit_prepare(struct rpc_task *task, void *data)
@@ -423,7 +423,7 @@ static void filelayout_commit_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_commit_data *cdata = data;
 
-	rpc_count_iostats(task, NFS_SERVER(cdata->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(cdata->inode)->client);
 }
 
 static const struct rpc_call_ops filelayout_read_call_ops = {

@@ -16,6 +16,7 @@
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/refcount.h>
+#include <linux/smp.h>
 
 #include <linux/sunrpc/msg_prot.h>
 #include <linux/sunrpc/sched.h>
@@ -43,30 +44,44 @@ struct rpc_sysfs_client {
  * has obtained a transport request slot, and stays linked, also while it
  * waits for a new slot after a restart, until rpc_task_release_client().
  * rpc_killall_tasks(), rpc_cancel_tasks(), rpc_shutdown_client() and
- * debugfs find tasks there.  The shard is chosen by the CPU that links
- * the task, and its index is kept in task->tk_shard so that the task can
+ * debugfs find tasks there.  The shard is chosen by the CPU that binds
+ * the task to the clnt, and its index is kept in task->tk_shard so that the task can
  * be unlinked from any CPU.  Splitting the list keeps concurrent RPCs on
  * one rpc_clnt from serializing on a single lock.
  *
- * RPC_CLNT_MAX_TASK_SHARDS must be a power of two that fits in tk_shard.
+ * The shard also holds the rest of the per-task client state, so that tasks
+ * submitted from different CPUs do not write one lock or counter: the
+ * number of tasks bound to the clnt from the shard's CPUs (plus, on shard
+ * 0, the rpc_pin_client() pins, also counted in @pins) and the task PID
+ * counter.  A task binds to the shard of the CPU that runs
+ * rpc_task_set_client() and is listed on that shard's list.  @dying is set
+ * once, under @lock, by rpc_clnt_set_dying(); from then on every bind and
+ * release on this shard also counts in the clnt's cl_drain.
+ *
+ * RPC_CLNT_MAX_TASK_SHARDS must be a power of two that fits in tk_shard,
+ * and 1 << RPC_CLNT_TASK_SHARD_SHIFT.
  */
-#define RPC_CLNT_MAX_TASK_SHARDS	16
+#define RPC_CLNT_TASK_SHARD_SHIFT	4
+#define RPC_CLNT_MAX_TASK_SHARDS	(1U << RPC_CLNT_TASK_SHARD_SHIFT)
 
 struct rpc_task_shard {
-	spinlock_t		lock;		/* protects tasks */
-	struct list_head	tasks;
+	spinlock_t		lock;		/* protects all below */
+	bool			dying;
+	unsigned int		count;		/* tasks bound from this shard */
+	unsigned int		pins;		/* of @count, rpc_pin_client() */
+	unsigned int		pid;		/* task PID counter */
+	struct list_head	tasks;		/* tasks holding a request slot */
 } ____cacheline_aligned_in_smp;
 
 /*
  * The high-level client handle
  */
 struct rpc_clnt {
-	refcount_t		cl_count;	/* Number of references */
+	refcount_t		cl_count;	/* Number of own references */
 	unsigned int		cl_clid;	/* client id */
 	struct list_head	cl_clients;	/* Global list of clients */
 	struct rpc_task_shard	*cl_task_shards; /* Task list, sharded */
 	unsigned int		cl_task_nshards; /* Number of shards (2^n) */
-	atomic_t		cl_pid;		/* task PID counter */
 	spinlock_t		cl_lock;	/* serializes cl_xprt changes */
 	struct rpc_xprt __rcu *	cl_xprt;	/* transport */
 	const struct rpc_procinfo *cl_procinfo;	/* procedure info */
@@ -115,8 +130,34 @@ struct rpc_clnt {
 	const struct cred	*cl_cred;
 	unsigned int		cl_max_connect; /* max number of transports not to the same IP */
 	struct super_block *pipefs_sb;
-	atomic_t		cl_task_count;
+
+	/*
+	 * Set by the final cl_count put or by rpc_shutdown_client().  From
+	 * then on cl_drain counts the tasks still bound, plus one until the
+	 * final cl_count put; whoever takes cl_drain to zero frees the clnt.
+	 */
+	bool			cl_dying;
+	atomic_t		cl_drain;
 };
+
+/*
+ * The task shard of the running CPU; preemption only picks another.  Any
+ * shard is correct for every user.
+ */
+static inline unsigned int rpc_clnt_shard_id(const struct rpc_clnt *clnt)
+{
+	return raw_smp_processor_id() & (clnt->cl_task_nshards - 1);
+}
+
+/* For diagnostics only: a racy sum of the tasks bound to @clnt. */
+static inline unsigned int rpc_clnt_nr_tasks(const struct rpc_clnt *clnt)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < clnt->cl_task_nshards; i++)
+		n += READ_ONCE(clnt->cl_task_shards[i].count);
+	return n;
+}
 
 /*
  * General RPC program info
@@ -210,7 +251,6 @@ int		rpc_switch_client_transport(struct rpc_clnt *,
 				const struct rpc_timeout *);
 
 void		rpc_shutdown_client(struct rpc_clnt *);
-void		rpc_hold_client(struct rpc_clnt *);
 void		rpc_release_client(struct rpc_clnt *);
 void		rpc_task_release_transport(struct rpc_task *);
 void		rpc_task_release_client(struct rpc_task *);

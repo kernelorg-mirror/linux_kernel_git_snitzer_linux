@@ -98,9 +98,9 @@ tasks_stop(struct seq_file *f, void *v)
 
 	if (task)
 		spin_unlock(&clnt->cl_task_shards[task->tk_shard].lock);
-	seq_printf(f, "clnt[%pISpc] RPC tasks[%d]\n",
+	seq_printf(f, "clnt[%pISpc] RPC tasks[%u]\n",
 		   (struct sockaddr *)&clnt->cl_xprt->addr,
-		   atomic_read(&clnt->cl_task_count));
+		   rpc_clnt_nr_tasks(clnt));
 }
 
 static const struct seq_operations tasks_seq_operations = {

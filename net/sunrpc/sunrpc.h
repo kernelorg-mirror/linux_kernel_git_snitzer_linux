@@ -42,6 +42,9 @@ bool rpc_sleep_move_timeout(struct rpc_wait_queue *from,
 		rpc_action callback, unsigned long timeout);
 bool rpc_task_set_transmit_done(struct rpc_task *task);
 
+void rpc_pin_client(struct rpc_clnt *clnt);
+void rpc_unpin_client(struct rpc_clnt *clnt);
+
 struct svc_serv;
 struct svc_rqst;
 struct rpc_clnt;
