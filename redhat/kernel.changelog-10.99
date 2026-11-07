@@ -83,6 +83,12 @@
   nfs-and-nfsd-performance-canary's run-to-completion READ uses the READ
   page cursor of "nfsd: locate the READ sink page from the reply buffer";
   the KUnit suites take nn->nfsd_mutex
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part3, built on jflynn-io500-canary:
+  the receive region counts the pages each partition holds and their
+  peak since its debugfs file was last written, shown there as held and
+  max_held, behind a static key and the new parameter
+  page_pool.rx_region_held_mark (default off), with the project's notes
+  and rig scripts since v7.3-11.canary
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-13]
 - Rebase all branches on kernel-7.3.3-0, every topic commit unchanged
