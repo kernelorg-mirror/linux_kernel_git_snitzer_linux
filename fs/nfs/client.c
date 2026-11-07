@@ -39,6 +39,7 @@
 #include <linux/nsproxy.h>
 #include <linux/pid_namespace.h>
 #include <linux/nfslocalio.h>
+#include <kunit/visibility.h>
 
 #include "nfs4_fs.h"
 #include "callback.h"
@@ -140,6 +141,124 @@ void unregister_nfs_version(struct nfs_subversion *nfs)
 EXPORT_SYMBOL_GPL(unregister_nfs_version);
 
 /*
+ * Transport growth for an nfs_client created without nconnect=.
+ *
+ * Such a client starts on one transport.  Once a period it samples its
+ * rpc_clnt's transports: a connected one with tasks queued on its sending
+ * queue (waiting for the transport write lock, which the TCP transport
+ * takes per send) is waiting, unless its holder waits for socket write
+ * space; an idle one (connected or not) is not, and one that is not
+ * connected but has tasks queued is left out: it is connecting or in
+ * reconnect backoff, holding its write lock for the connect, so its queue
+ * says nothing about send capacity.  A transport out of write space is
+ * limited by the network or the server, which another transport does not
+ * relieve, so it is counted but not waiting.  When more than
+ * half of the counted transports are waiting in two periods running, it
+ * adds as many transports as it has, at most NFS_GROW_STEP_MAX at a time:
+ * nfsd closes the oldest unvalidated connection past 64 server-wide, so a
+ * doubling step stays under that.  It stops at NFS_MAX_CONNECTIONS.
+ * Transports are never removed.
+ *
+ * A transport's write lock is held either by a task sending on a CPU or
+ * by one waiting for write space, which is not counted as waiting.  So a
+ * load submitted from k CPUs keeps at most about k transports waiting,
+ * whichever way sunrpc's nconnect_percpu routes tasks to transports, and
+ * stops growing once there are 2k or more (a one-CPU load stops at 2); a
+ * load across every CPU keeps doubling, and a client of an unreachable
+ * server does not grow.  With nconnect_percpu=Y each submitting CPU sends
+ * on its own transport and an added one stays idle and unconnected until
+ * a CPU is routed to it; with N (the default) tasks go round-robin to the
+ * least-queued transports, so an added transport connects and carries
+ * load at once, and the bound comes from the k senders alone.  queuelen
+ * (every outstanding RPC) and the backlog (TCP grows slots to 65536) do
+ * not say a transport is the limit.
+ */
+#define NFS_GROW_PERIOD		HZ
+#define NFS_GROW_STEP_MAX	32U
+
+struct nfs_grow_sample {
+	unsigned int	nxprts;
+	unsigned int	counted;	/* idle, or connected */
+	unsigned int	waiting;	/* connected, with a sending queue, and
+					 * not out of write space */
+};
+
+static int nfs_grow_sample_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt,
+				void *data)
+{
+	struct nfs_grow_sample *sample = data;
+
+	bool queued = READ_ONCE(xprt->sending.qlen);
+
+	sample->nxprts++;
+	if (!xprt_connected(xprt)) {
+		if (!queued)
+			sample->counted++;
+		return 0;
+	}
+	sample->counted++;
+	if (queued && !test_bit(XPRT_WRITE_SPACE, &xprt->state))
+		sample->waiting++;
+	return 0;
+}
+
+static void nfs_client_grow_work(struct work_struct *work)
+{
+	struct nfs_client *clp = container_of(to_delayed_work(work),
+					      struct nfs_client, cl_grow_work);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct nfs_grow_sample sample = { };
+	/* rpc_create()'s transport arguments, which it does not keep */
+	struct xprt_create args = {
+		.net		= clp->cl_net,
+		.ident		= clp->cl_proto,
+		.dstaddr	= (struct sockaddr *)&clp->cl_addr,
+		.addrlen	= clp->cl_addrlen,
+		.servername	= clp->cl_hostname,
+	};
+	unsigned int n;
+	bool grow;
+
+	rpc_clnt_iterate_for_each_xprt(clnt, nfs_grow_sample_xprt, &sample);
+	if (sample.nxprts >= NFS_MAX_CONNECTIONS)
+		return;
+	grow = 2 * sample.waiting > sample.counted;
+	if (!grow || !clp->cl_grow_ready) {
+		/* Only this work reads or writes cl_grow_ready */
+		clp->cl_grow_ready = grow;
+	} else {
+		/* Two periods running */
+		clp->cl_grow_ready = false;
+		n = min3(sample.nxprts, NFS_GROW_STEP_MAX,
+			 NFS_MAX_CONNECTIONS - sample.nxprts);
+		while (n--)
+			/* -EAGAIN: the transport switch is gone */
+			if (rpc_clnt_add_xprt(clnt, &args, NULL, NULL) == -EAGAIN)
+				return;
+	}
+	schedule_delayed_work(&clp->cl_grow_work, NFS_GROW_PERIOD);
+}
+
+/**
+ * nfs_client_start_grow - start transport growth for a new nfs_client
+ * @clp: nfs_client whose cl_rpcclient was just created
+ *
+ * Only an NFSv3 TCP client to one server address that was created without
+ * nconnect= grows; every other client keeps the transports it was created
+ * with.  cl_hostname is the servername each added transport needs.
+ * nfs_free_client() cancels the work before it shuts the rpc_clnt down.
+ */
+VISIBLE_IF_KUNIT void nfs_client_start_grow(struct nfs_client *clp)
+{
+	if (clp->cl_nconnect || clp->rpc_ops->version != 3 ||
+	    clp->cl_proto != XPRT_TRANSPORT_TCP || !clp->cl_hostname ||
+	    test_bit(NFS_CS_DS, &clp->cl_flags))
+		return;
+	schedule_delayed_work(&clp->cl_grow_work, NFS_GROW_PERIOD);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_client_start_grow);
+
+/*
  * Allocate a shared client record
  *
  * Since these are allocated/deallocated very rarely, we don't
@@ -179,6 +298,7 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	clp->cl_flags = cl_init->init_flags;
 	clp->cl_proto = cl_init->proto;
 	clp->cl_nconnect = cl_init->nconnect;
+	INIT_DEFERRABLE_WORK(&clp->cl_grow_work, nfs_client_grow_work);
 	clp->cl_max_connect = cl_init->max_connect ? cl_init->max_connect : 1;
 	clp->cl_net = get_net_track(cl_init->net, &clp->cl_ns_tracker, GFP_KERNEL);
 
@@ -264,6 +384,9 @@ static void pnfs_init_server(struct nfs_server *server)
 void nfs_free_client(struct nfs_client *clp)
 {
 	nfs_localio_free_client(clp);
+
+	/* No transport is added once the rpc_clnt is being shut down */
+	cancel_delayed_work_sync(&clp->cl_grow_work);
 
 	/* -EIO all pending I/O */
 	if (!IS_ERR(clp->cl_rpcclient))
@@ -704,7 +827,8 @@ struct nfs_client *nfs_init_client(struct nfs_client *clp,
 	if (error < 0) {
 		nfs_put_client(clp);
 		clp = ERR_PTR(error);
-	}
+	} else
+		nfs_client_start_grow(clp);
 	return clp;
 }
 EXPORT_SYMBOL_GPL(nfs_init_client);

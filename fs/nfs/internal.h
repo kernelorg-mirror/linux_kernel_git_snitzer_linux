@@ -409,6 +409,9 @@ extern const struct rpc_program nfs_program;
 extern void nfs_clients_init(struct net *net);
 extern void nfs_clients_exit(struct net *net);
 extern struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *);
+#if IS_ENABLED(CONFIG_KUNIT)
+void nfs_client_start_grow(struct nfs_client *clp);
+#endif
 int nfs_create_rpc_client(struct nfs_client *, const struct nfs_client_initdata *, rpc_authflavor_t);
 struct nfs_client *nfs_get_client(const struct nfs_client_initdata *);
 int nfs_probe_server(struct nfs_server *, struct nfs_fh *);
