@@ -44,31 +44,77 @@ static void svc_unregister(const struct svc_serv *serv, struct net *net);
  * Setup once during sunrpc initialisation.
  */
 
-struct svc_pool_map {
-	int count;			/* How many svc_servs use us */
-	unsigned int npools;
-	unsigned int *pool_to;		/* maps pool id to node */
-	unsigned int *to_pool;		/* maps node to pool id */
+#define SVC_POOL_DEFAULT	SVC_POOL_AUTO
+
+/*
+ * Mode for mapping cpus to pools.
+ */
+enum {
+	SVC_POOL_AUTO = -1,	/* choose one of the others */
+	SVC_POOL_GLOBAL,	/* no mapping, just a single global pool
+				 * (legacy & UP mode) */
+	SVC_POOL_PERCPU,	/* one pool per cpu */
+	SVC_POOL_PERNODE	/* one pool per numa node */
 };
 
-static struct svc_pool_map svc_pool_map;
+struct svc_pool_map {
+	int count;			/* How many svc_servs use us */
+	int mode;			/* Note: int not enum to avoid
+					 * warnings about "enumeration value
+					 * not handled in switch" */
+	unsigned int npools;
+	unsigned int *pool_to;		/* maps pool id to cpu or node */
+	unsigned int *to_pool;		/* maps cpu or node to pool id */
+};
+
+static struct svc_pool_map svc_pool_map = {
+	.mode = SVC_POOL_DEFAULT
+};
 
 static DEFINE_MUTEX(svc_pool_map_mutex);/* protects svc_pool_map.count only */
 
-/*
- * Pool modes that were historically accepted. They no longer select
- * anything: the pool mode is always pernode. The names are retained
- * only so that writing a previously-valid value still succeeds.
- */
-static const char * const pool_mode_names[] = {
-	"auto", "global", "percpu", "pernode",
-};
+static int
+__param_set_pool_mode(const char *val, struct svc_pool_map *m)
+{
+	int err, mode;
+
+	mutex_lock(&svc_pool_map_mutex);
+
+	err = 0;
+	if (!strncmp(val, "auto", 4))
+		mode = SVC_POOL_AUTO;
+	else if (!strncmp(val, "global", 6))
+		mode = SVC_POOL_GLOBAL;
+	else if (!strncmp(val, "percpu", 6))
+		mode = SVC_POOL_PERCPU;
+	else if (!strncmp(val, "pernode", 7))
+		mode = SVC_POOL_PERNODE;
+	else
+		err = -EINVAL;
+
+	if (err)
+		goto out;
+
+	if (m->count == 0)
+		m->mode = mode;
+	else if (mode != m->mode)
+		err = -EBUSY;
+out:
+	mutex_unlock(&svc_pool_map_mutex);
+	return err;
+}
+
+static int
+param_set_pool_mode(const char *val, const struct kernel_param *kp)
+{
+	struct svc_pool_map *m = kp->arg;
+
+	return __param_set_pool_mode(val, m);
+}
 
 int sunrpc_set_pool_mode(const char *val)
 {
-	int idx = sysfs_match_string(pool_mode_names, val);
-
-	return idx < 0 ? idx : 0;
+	return __param_set_pool_mode(val, &svc_pool_map);
 }
 EXPORT_SYMBOL(sunrpc_set_pool_mode);
 
@@ -77,31 +123,63 @@ EXPORT_SYMBOL(sunrpc_set_pool_mode);
  * @buf: where to write the current pool_mode
  * @size: size of @buf
  *
- * Write the pool_mode string to @buf. Returns the number of characters
+ * Grab the current pool_mode from the svc_pool_map and write
+ * the resulting string to @buf. Returns the number of characters
  * written to @buf (a'la snprintf()).
  */
 int
 sunrpc_get_pool_mode(char *buf, size_t size)
 {
-	return snprintf(buf, size, "pernode");
+	struct svc_pool_map *m = &svc_pool_map;
+
+	switch (m->mode)
+	{
+	case SVC_POOL_AUTO:
+		return snprintf(buf, size, "auto");
+	case SVC_POOL_GLOBAL:
+		return snprintf(buf, size, "global");
+	case SVC_POOL_PERCPU:
+		return snprintf(buf, size, "percpu");
+	case SVC_POOL_PERNODE:
+		return snprintf(buf, size, "pernode");
+	default:
+		return snprintf(buf, size, "%d", m->mode);
+	}
 }
 EXPORT_SYMBOL(sunrpc_get_pool_mode);
 
 static int
-param_set_pool_mode(const char *val, const struct kernel_param *kp)
-{
-	pr_notice_once("sunrpc: the pool_mode module parameter is deprecated and no longer has any effect; the pool mode is always 'pernode'\n");
-	return sunrpc_set_pool_mode(val);
-}
-
-static int
 param_get_pool_mode(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "pernode\n");
+	char str[16];
+	int len;
+
+	len = sunrpc_get_pool_mode(str, ARRAY_SIZE(str));
+
+	/* Ensure we have room for newline and NUL */
+	len = min_t(int, len, ARRAY_SIZE(str) - 2);
+
+	/* tack on the newline */
+	str[len] = '\n';
+	str[len + 1] = '\0';
+
+	return sysfs_emit(buf, "%s", str);
 }
 
 module_param_call(pool_mode, param_set_pool_mode, param_get_pool_mode,
-		  NULL, 0644);
+		  &svc_pool_map, 0644);
+
+/*
+ * "auto" picks one pool per cpu on every topology: a node-wide pool
+ * serialises every wakeup of the node's threads on that pool's queue.
+ * Idle threads of sibling pools pick up a busy pool's backlog (see
+ * svc_pool_wake_sibling()).
+ */
+static int
+svc_pool_map_choose_mode(void)
+{
+	return SVC_POOL_PERCPU;
+}
 
 /*
  * Allocate the to_pool[] and pool_to[] arrays.
@@ -154,6 +232,88 @@ svc_pool_map_init_pernode(struct svc_pool_map *m)
 	return pidx;
 }
 
+static unsigned int
+svc_pool_cpu_node(unsigned int cpu,
+		  int (*node_of)(unsigned int cpu, const void *arg),
+		  const void *arg, unsigned int nr_nodes)
+{
+	int n = node_of(cpu, arg);
+
+	return n < 0 || n >= (int)nr_nodes ? 0 : n;
+}
+
+/**
+ * svc_pool_map_fill_percpu - number one pool per cpu, node by node
+ * @to_pool: cpu to pool id, filled for every cpu in @possible
+ * @pool_to: pool id to cpu, filled for every pool
+ * @cpus: the cpus that get a pool (the online cpus)
+ * @possible: every cpu that can come online
+ * @node_of: the node of a cpu
+ * @arg: passed to @node_of
+ * @nr_nodes: node ids are below this; others count as node 0
+ *
+ * Pools of one node are numbered consecutively, so each node's pools
+ * form one run of pool ids, which the sibling wake and steal look in
+ * before they look at other nodes.
+ * A cpu of @possible that has no pool yet (it comes online later)
+ * queues on the first pool of its own node, or on pool 0 when its node
+ * has no pool.
+ *
+ * Returns the number of pools.
+ */
+VISIBLE_IF_KUNIT unsigned int
+svc_pool_map_fill_percpu(unsigned int *to_pool, unsigned int *pool_to,
+			 const struct cpumask *cpus,
+			 const struct cpumask *possible,
+			 int (*node_of)(unsigned int cpu, const void *arg),
+			 const void *arg, unsigned int nr_nodes)
+{
+	unsigned int pidx = 0;
+	unsigned int node, cpu;
+
+	for (node = 0; node < nr_nodes; node++) {
+		unsigned int first = pidx;
+
+		for_each_cpu(cpu, cpus) {
+			if (svc_pool_cpu_node(cpu, node_of, arg,
+					      nr_nodes) != node)
+				continue;
+			to_pool[cpu] = pidx;
+			pool_to[pidx] = cpu;
+			pidx++;
+		}
+		for_each_cpu_andnot(cpu, possible, cpus) {
+			if (svc_pool_cpu_node(cpu, node_of, arg,
+					      nr_nodes) == node)
+				to_pool[cpu] = pidx > first ? first : 0;
+		}
+	}
+	return pidx;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_pool_map_fill_percpu);
+
+static int svc_cpu_node(unsigned int cpu, const void *arg)
+{
+	return cpu_to_node(cpu);
+}
+
+/*
+ * Initialise the pool map for SVC_POOL_PERCPU mode.
+ * Returns number of pools or <0 on error.
+ */
+static int
+svc_pool_map_init_percpu(struct svc_pool_map *m)
+{
+	int err;
+
+	err = svc_pool_map_alloc_arrays(m, nr_cpu_ids);
+	if (err)
+		return err;
+	return svc_pool_map_fill_percpu(m->to_pool, m->pool_to,
+					cpu_online_mask, cpu_possible_mask,
+					svc_cpu_node, NULL, nr_node_ids);
+}
+
 
 /*
  * Add a reference to the global map of nodes to pools (and
@@ -165,7 +325,7 @@ static unsigned int
 svc_pool_map_get(void)
 {
 	struct svc_pool_map *m = &svc_pool_map;
-	int npools;
+	int npools = -1;
 
 	mutex_lock(&svc_pool_map_mutex);
 	if (m->count++) {
@@ -173,11 +333,22 @@ svc_pool_map_get(void)
 		return m->npools;
 	}
 
-	npools = svc_pool_map_init_pernode(m);
+	if (m->mode == SVC_POOL_AUTO)
+		m->mode = svc_pool_map_choose_mode();
+
+	switch (m->mode) {
+	case SVC_POOL_PERCPU:
+		npools = svc_pool_map_init_percpu(m);
+		break;
+	case SVC_POOL_PERNODE:
+		npools = svc_pool_map_init_pernode(m);
+		break;
+	}
+
 	if (npools <= 0) {
-		m->count = 0;
-		mutex_unlock(&svc_pool_map_mutex);
-		return 0;
+		/* default, or memory allocation failure */
+		npools = 1;
+		m->mode = SVC_POOL_GLOBAL;
 	}
 	m->npools = npools;
 	mutex_unlock(&svc_pool_map_mutex);
@@ -209,7 +380,30 @@ static int svc_pool_map_get_node(unsigned int pidx)
 {
 	const struct svc_pool_map *m = &svc_pool_map;
 
-	return m->pool_to[pidx];
+	if (m->count) {
+		if (m->mode == SVC_POOL_PERCPU)
+			return cpu_to_node(m->pool_to[pidx]);
+		if (m->mode == SVC_POOL_PERNODE)
+			return m->pool_to[pidx];
+	}
+	return NUMA_NO_NODE;
+}
+
+/* The NUMA node of @pool's threads (NUMA_NO_NODE if not per-node). */
+int svc_pool_node(struct svc_serv *serv, struct svc_pool *pool)
+{
+	/* The pool map describes only pooled services. */
+	if (!serv->sv_is_pooled)
+		return NUMA_NO_NODE;
+	return svc_pool_map_get_node(pool->sp_id);
+}
+
+/* An rtc attempt that set RQ_RTC_COUNT ended on its work item: count it. */
+void svc_rtc_count_proc(struct svc_rqst *rqstp)
+{
+	if (test_and_clear_bit(RQ_RTC_COUNT, &rqstp->rq_flags))
+		this_cpu_inc(rqstp->rq_server->sv_stats->vs_count
+				[rqstp->rq_vers][rqstp->rq_proc]);
 }
 
 /*
@@ -220,7 +414,7 @@ static inline void
 svc_pool_map_set_cpumask(struct task_struct *task, unsigned int pidx)
 {
 	struct svc_pool_map *m = &svc_pool_map;
-	unsigned int node = m->pool_to[pidx];
+	unsigned int id = m->pool_to[pidx];	/* a cpu or a node */
 
 	/*
 	 * The caller checks for more than one pool, which
@@ -230,7 +424,19 @@ svc_pool_map_set_cpumask(struct task_struct *task, unsigned int pidx)
 	if (m->count == 0)
 		return;
 
-	set_cpus_allowed_ptr(task, cpumask_of_node(node));
+	switch (m->mode) {
+	case SVC_POOL_PERCPU:
+		/*
+		 * kthread() resets a plain mask to the housekeeping cpus
+		 * when the thread first runs; a preferred affinity
+		 * survives that.
+		 */
+		kthread_affine_preferred(task, cpumask_of(id));
+		break;
+	case SVC_POOL_PERNODE:
+		set_cpus_allowed_ptr(task, cpumask_of_node(id));
+		break;
+	}
 }
 
 /**
@@ -276,12 +482,19 @@ struct svc_pool *svc_pool_for_cpu(struct svc_serv *serv)
 	 * they are spread evenly across the pools, but when there are fewer
 	 * threads than pools some pools can end up with none.
 	 *
-	 * A transport enqueued on a threadless pool would never be picked up,
-	 * since each thread only services its own pool. Fall back to the next
-	 * populated pool, trading NUMA locality for a guarantee that the
-	 * transport is serviced.
+	 * A transport enqueued on a threadless pool goes to the pool of the
+	 * same node that serves it (svc_pool_ext_layout()), and from there,
+	 * should that one have lost its threads too, to the next populated
+	 * pool, trading NUMA locality for a guarantee that the transport is
+	 * serviced.
 	 */
-	pidx = m->to_pool[cpu_to_node(raw_smp_processor_id())];
+	if (m->mode == SVC_POOL_PERCPU)
+		pidx = m->to_pool[raw_smp_processor_id()];
+	else
+		pidx = m->to_pool[cpu_to_node(raw_smp_processor_id())];
+	if (likely(data_race(serv->sv_pools[pidx].sp_nrthreads)))
+		return &serv->sv_pools[pidx];
+	pidx = READ_ONCE(serv->sv_pool_ext[pidx].serve);
 	for (i = 0; i < nrpools; i++) {
 		struct svc_pool *pool = &serv->sv_pools[pidx];
 
@@ -388,6 +601,194 @@ static void svc_pool_destroy_counters(struct svc_pool *pool)
 	percpu_counter_destroy(&pool->sp_threads_woken);
 }
 
+static int svc_pool_ext_init(struct svc_pool_ext *ext)
+{
+	int err;
+
+	ext->node = NUMA_NO_NODE;
+	err = percpu_counter_init(&ext->sibling_wakes, 0, GFP_KERNEL);
+	if (err)
+		return err;
+	err = percpu_counter_init(&ext->steals, 0, GFP_KERNEL);
+	if (err)
+		goto err_steals;
+	err = percpu_counter_init(&ext->spin_hits, 0, GFP_KERNEL);
+	if (err)
+		goto err_spin;
+	return 0;
+
+err_spin:
+	percpu_counter_destroy(&ext->steals);
+err_steals:
+	percpu_counter_destroy(&ext->sibling_wakes);
+	return err;
+}
+
+static void svc_pool_ext_destroy(struct svc_pool_ext *ext)
+{
+	percpu_counter_destroy(&ext->sibling_wakes);
+	percpu_counter_destroy(&ext->steals);
+	percpu_counter_destroy(&ext->spin_hits);
+}
+
+static bool svc_pool_has_threads(const struct svc_pool *pool)
+{
+	return READ_ONCE(pool->sp_nrthrmax);
+}
+
+/* Pool @d places after (@d > 0) or before @i, in the run @first + @count */
+static unsigned int svc_pool_run_step(unsigned int first, unsigned int count,
+				      unsigned int i, int d)
+{
+	return first + (i - first + count + d) % count;
+}
+
+/* Lay out one run of @count pools from @first; see svc_pool_ext_layout() */
+static void svc_pool_ext_layout_run(const struct svc_pool *pools,
+				    struct svc_pool_ext *ext,
+				    unsigned int first, unsigned int count)
+{
+	unsigned int range = first << 16 | count;
+	unsigned int cur = UINT_MAX;
+	unsigned int i, j, d, back, fwd;
+
+	/* the last pool with threads, which comes before the first one */
+	for (j = count; j-- > 0 && cur == UINT_MAX;)
+		if (svc_pool_has_threads(&pools[first + j]))
+			cur = first + j;
+
+	/* range, and the ring of pools with threads, via prev and next */
+	for (j = 0; j < count; j++) {
+		i = first + j;
+		WRITE_ONCE(ext[i].range, range);
+		if (cur == UINT_MAX || !svc_pool_has_threads(&pools[i])) {
+			/* serve and next of a served pool are set below */
+			if (cur == UINT_MAX) {
+				WRITE_ONCE(ext[i].serve, i);
+				WRITE_ONCE(ext[i].next, i);
+			}
+			WRITE_ONCE(ext[i].prev, i);
+			WRITE_ONCE(ext[i].gap, 0);
+			continue;
+		}
+		WRITE_ONCE(ext[i].prev, cur);
+		WRITE_ONCE(ext[cur].next, i);
+		cur = i;
+	}
+	if (cur == UINT_MAX)
+		return;
+
+	/*
+	 * serve and gap: a pool without threads is served by the nearest
+	 * pool with threads, the next one on a tie.  So each of those serves
+	 * the nearer half of the threadless pools on either side.
+	 */
+	for (j = 0; j < count; j++) {
+		i = first + j;
+		if (!svc_pool_has_threads(&pools[i]))
+			continue;
+		back = (i - ext[i].prev + count - 1) % count;
+		fwd = (ext[i].next - i + count - 1) % count;
+		back = (back + 1) / 2;
+		fwd /= 2;
+		WRITE_ONCE(ext[i].serve, i);
+		WRITE_ONCE(ext[i].gap, back << 16 | fwd);
+		for (d = 1; d <= back + fwd; d++) {
+			unsigned int k = d <= back ?
+				svc_pool_run_step(first, count, i, -(int)d) :
+				svc_pool_run_step(first, count, i, d - back);
+
+			WRITE_ONCE(ext[k].serve, i);
+			WRITE_ONCE(ext[k].next, i);
+		}
+	}
+}
+
+/**
+ * svc_pool_ext_layout - recompute which pools serve which
+ * @pools: a service's pools, with their sp_nrthrmax set
+ * @ext: their svc_pool_ext, with node set
+ * @npools: number of pools
+ *
+ * Each node's pools are one run of consecutive pool ids (per-cpu pools
+ * are numbered node by node).  Within its run, a pool without threads is
+ * served by the nearest pool that has threads, the next one on a tie: its
+ * enqueues go there, and that pool's threads look at its queue before
+ * they sleep.  Pools with threads are chained both ways (prev, next), so
+ * svc_pool_wake_sibling() and the steal walk step from one to the next.
+ * When some node has no threads at all, every pool is put in one run, so
+ * that node is served from the others.
+ *
+ * Otherwise each pool's far is the first pool of the next node's run (by
+ * node order, wrapping); following far from node to node reaches every
+ * node.  The wake and the steal walk go there only when their own node
+ * has no idle thread or no work at all, and look at the pools near their
+ * own relative place (svc_pool_far_window()).  far is the pool itself
+ * when there is one run, or when every run is a single pool (pernode), so
+ * those never reach across nodes.
+ *
+ * Each node's run of pools (by node, whatever the runs above) also has
+ * an idle map in the service's idle lines, from a line of its own, with
+ * bit place of each pool (svc_pool_idle_add()).  Node runs change only
+ * when the pools' nodes are set, before the service has threads, so no
+ * bit moves while it may be set.  Without lines (a test rig) idle is
+ * NULL and the maps are not kept.
+ *
+ * Called whenever a pool's thread count changes, under the caller's
+ * service mutex.  It allocates nothing and takes no lock.
+ */
+VISIBLE_IF_KUNIT void svc_pool_ext_layout(const struct svc_pool *pools,
+					  struct svc_pool_ext *ext,
+					  unsigned int npools)
+{
+	unsigned int first, end, next, j, line = 0;
+	bool whole = false, multi = false;
+
+	/* range packs a pool id and a pool count into 16 bits each */
+	BUILD_BUG_ON(NR_CPUS > 0xffff || MAX_NUMNODES > 0xffff);
+
+	/* a node run of c pools takes at most c lines: npools suffice */
+	for (first = 0; first < npools; first = end) {
+		for (end = first + 1; end < npools &&
+		     ext[end].node == ext[first].node; end++)
+			;
+		for (j = first; j < end; j++) {
+			WRITE_ONCE(ext[j].place, j - first);
+			WRITE_ONCE(ext[j].idle,
+				   ext[0].lines ? ext[0].lines[line].map : NULL);
+		}
+		line += DIV_ROUND_UP(end - first, SVC_POOL_IDLE_LINE_BITS);
+	}
+
+	for (first = 0; first < npools && !whole; first = end) {
+		bool served = false;
+
+		for (end = first; end < npools &&
+		     ext[end].node == ext[first].node; end++)
+			served |= svc_pool_has_threads(&pools[end]);
+		whole = !served;
+	}
+	for (first = 0; first < npools; first = end) {
+		end = first + 1;
+		if (whole)
+			end = npools;
+		while (end < npools && ext[end].node == ext[first].node)
+			end++;
+		svc_pool_ext_layout_run(pools, ext, first, end - first);
+		multi |= end - first > 1;
+	}
+	for (first = 0; first < npools; first = end) {
+		for (end = first + 1; end < npools &&
+		     ext[end].node == ext[first].node; end++)
+			;
+		next = end < npools ? end : 0;
+		for (j = first; j < end; j++)
+			WRITE_ONCE(ext[j].far,
+				   whole || !multi || next == first ? j : next);
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_pool_ext_layout);
+
 /*
  * Create an RPC service
  */
@@ -438,6 +839,23 @@ __svc_create(struct svc_program *prog, int nprogs, struct svc_stat *stats,
 		kfree(serv);
 		return NULL;
 	}
+	serv->sv_pool_ext = kzalloc_objs(struct svc_pool_ext, npools);
+	if (!serv->sv_pool_ext) {
+		kfree(serv->sv_pools);
+		kfree(serv);
+		return NULL;
+	}
+	/* a power of two, so kmalloc aligns it to a cache line at least */
+	serv->sv_pool_ext[0].lines =
+		kzalloc(roundup_pow_of_two(npools *
+					   sizeof(struct svc_pool_idle_line)),
+			GFP_KERNEL);
+	if (!serv->sv_pool_ext[0].lines) {
+		kfree(serv->sv_pool_ext);
+		kfree(serv->sv_pools);
+		kfree(serv);
+		return NULL;
+	}
 
 	for (i = 0; i < npools; i++) {
 		struct svc_pool *pool = &serv->sv_pools[i];
@@ -447,18 +865,29 @@ __svc_create(struct svc_program *prog, int nprogs, struct svc_stat *stats,
 
 		pool->sp_id = i;
 		lwq_init(&pool->sp_xprts);
+		lwq_init(&pool->sp_rtc_rqsts);
 		INIT_LIST_HEAD(&pool->sp_all_threads);
 		init_llist_head(&pool->sp_idle_threads);
 
 		if (svc_pool_init_counters(pool))
 			goto out_err;
+		if (svc_pool_ext_init(&serv->sv_pool_ext[i])) {
+			svc_pool_destroy_counters(pool);
+			goto out_err;
+		}
+		serv->sv_pool_ext[i].lines = serv->sv_pool_ext[0].lines;
 	}
+	svc_pool_ext_layout(serv->sv_pools, serv->sv_pool_ext, npools);
 
 	return serv;
 
 out_err:
-	while (i--)
+	while (i--) {
+		svc_pool_ext_destroy(&serv->sv_pool_ext[i]);
 		svc_pool_destroy_counters(&serv->sv_pools[i]);
+	}
+	kfree(serv->sv_pool_ext[0].lines);
+	kfree(serv->sv_pool_ext);
 	kfree(serv->sv_pools);
 	kfree(serv);
 	return NULL;
@@ -497,6 +926,7 @@ struct svc_serv *svc_create_pooled(struct svc_program *prog,
 {
 	struct svc_serv *serv;
 	unsigned int npools = svc_pool_map_get();
+	unsigned int i;
 
 	if (!npools)
 		return NULL;
@@ -505,6 +935,9 @@ struct svc_serv *svc_create_pooled(struct svc_program *prog,
 	if (!serv)
 		goto out_err;
 	serv->sv_is_pooled = true;
+	for (i = 0; i < npools; i++)
+		serv->sv_pool_ext[i].node = svc_pool_map_get_node(i);
+	svc_pool_ext_layout(serv->sv_pools, serv->sv_pool_ext, npools);
 	return serv;
 out_err:
 	svc_pool_map_put();
@@ -536,16 +969,20 @@ svc_destroy(struct svc_serv **servp)
 		  "SVC: tempsocks remain for %s\n", serv->sv_programs->pg_name);
 
 	cache_clean_deferred(serv);
+	svc_rtc_serv_destroy(serv);
 
 	for (i = 0; i < svc_serv_nrpools(serv); i++) {
 		struct svc_pool *pool = &serv->sv_pools[i];
 
 		svc_pool_destroy_counters(pool);
+		svc_pool_ext_destroy(&serv->sv_pool_ext[i]);
 	}
 
 	if (serv->sv_is_pooled)
 		svc_pool_map_put();
 
+	kfree(serv->sv_pool_ext[0].lines);
+	kfree(serv->sv_pool_ext);
 	kfree(serv->sv_pools);
 	kfree(serv);
 }
@@ -610,21 +1047,38 @@ static void svc_rqst_free_rcu(struct rcu_head *head)
 	kfree(rqstp);
 }
 
-static void
+/**
+ * svc_rqst_free - Free an svc_rqst from svc_rqst_alloc()
+ * @rqstp: request to free
+ */
+void
 svc_rqst_free(struct svc_rqst *rqstp)
 {
 	folio_batch_release(&rqstp->rq_fbatch);
 	svc_tcp_rx_state_free(rqstp->rq_tcp_rx);
 	kfree(rqstp->rq_bvec);
+	kfree(rqstp->rq_rx_region_pages);
+	kfree(rqstp->rq_rx_region_saved);
+	bitmap_free(rqstp->rq_rx_region_map);
 	svc_release_buffer(rqstp);
 	if (rqstp->rq_scratch_folio)
 		folio_put(rqstp->rq_scratch_folio);
 	kfree(rqstp->rq_auth_data);
 	call_rcu(&rqstp->rq_rcu_head, svc_rqst_free_rcu);
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_rqst_free);
 
-static struct svc_rqst *
-svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
+/**
+ * svc_rqst_alloc - Allocate an svc_rqst and its buffers
+ * @serv: RPC service
+ * @pool: pool the request counts against
+ * @node: NUMA node for the allocations
+ *
+ * The request is not a thread: no thread accounting is done.  Free it
+ * with svc_rqst_free().
+ */
+struct svc_rqst *
+svc_rqst_alloc(struct svc_serv *serv, struct svc_pool *pool, int node)
 {
 	struct svc_rqst	*rqstp;
 
@@ -661,12 +1115,41 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
 	if (!rqstp->rq_bvec)
 		goto out_enomem;
 
-	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc(rqstp->rq_maxpages, GFP_KERNEL,
-						    node);
+	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(rqstp->rq_maxbvecs,
+							  rqstp->rq_maxpages,
+							  GFP_KERNEL, node);
 	if (!rqstp->rq_tcp_rx)
 		goto out_enomem;
 
+	rqstp->rq_rx_region_pages = kcalloc_node(rqstp->rq_maxpages,
+						 sizeof(struct page *),
+						 GFP_KERNEL, node);
+	rqstp->rq_rx_region_saved = kcalloc_node(rqstp->rq_maxpages,
+						 sizeof(struct page *),
+						 GFP_KERNEL, node);
+	rqstp->rq_rx_region_map = bitmap_zalloc_node(rqstp->rq_maxpages,
+						     GFP_KERNEL, node);
+	if (!rqstp->rq_rx_region_pages || !rqstp->rq_rx_region_saved ||
+	    !rqstp->rq_rx_region_map)
+		goto out_enomem;
+
 	rqstp->rq_err = -EAGAIN; /* No error yet */
+	return rqstp;
+
+out_enomem:
+	svc_rqst_free(rqstp);
+	return NULL;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rqst_alloc);
+
+static struct svc_rqst *
+svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
+{
+	struct svc_rqst	*rqstp;
+
+	rqstp = svc_rqst_alloc(serv, pool, node);
+	if (!rqstp)
+		return NULL;
 
 	serv->sv_nrthreads += 1;
 	pool->sp_nrthreads += 1;
@@ -677,10 +1160,6 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
 	list_add_rcu(&rqstp->rq_all, &pool->sp_all_threads);
 
 	return rqstp;
-
-out_enomem:
-	svc_rqst_free(rqstp);
-	return NULL;
 }
 
 /**
@@ -691,8 +1170,16 @@ out_enomem:
  * service thread and marking it BUSY is atomic with respect to
  * other calls to svc_pool_wake_idle_thread().
  *
+ * The first idle thread is claimed with RQ_WAKING, once per idle period:
+ * the thread clears the bit each time it goes idle.  A claimed thread
+ * looks for work in its own pool and its steal window before it sleeps
+ * again, so each claim stands for one piece of work.
+ *
+ * Returns true when this call claimed a thread.  Returns false when
+ * @pool has no idle thread, or its first idle thread is already claimed
+ * for earlier work; the caller then looks to a sibling pool.
  */
-void svc_pool_wake_idle_thread(struct svc_pool *pool)
+bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 {
 	struct svc_rqst	*rqstp;
 	struct llist_node *ln;
@@ -709,24 +1196,33 @@ void svc_pool_wake_idle_thread(struct svc_pool *pool)
 		if (trace_svc_xprt_dequeue_enabled())
 			WRITE_ONCE(rqstp->rq_qtime, ktime_get());
 		/* A woken thread stays first on the idle list until it
-		 * runs, and while its wake is in flight it is not yet
-		 * running. RQ_WAKING lets one caller wake it; the others
-		 * leave it to that wake, as they would a running thread.
-		 * The thread clears the bit each time it goes idle.
+		 * runs.  A running thread on the list is spinning or about
+		 * to sleep: it rechecks its queue and RQ_WAKING after
+		 * setting its task state, and the test_and_set_bit() here
+		 * orders the work queued by the caller before the
+		 * task_is_running() read, so it needs no wakeup.
 		 */
-		if (!task_is_running(rqstp->rq_task) &&
+		if (!test_bit(RQ_WAKING, &rqstp->rq_flags) &&
 		    !test_and_set_bit(RQ_WAKING, &rqstp->rq_flags)) {
-			wake_up_process(rqstp->rq_task);
-			trace_svc_pool_thread_wake(pool, rqstp->rq_task->pid);
-			percpu_counter_inc(&pool->sp_threads_woken);
-		} else {
-			trace_svc_pool_thread_running(pool, rqstp->rq_task->pid);
+			if (!task_is_running(rqstp->rq_task)) {
+				wake_up_process(rqstp->rq_task);
+				trace_svc_pool_thread_wake(pool,
+							   rqstp->rq_task->pid);
+				percpu_counter_inc(&pool->sp_threads_woken);
+			} else {
+				trace_svc_pool_thread_running(pool,
+							rqstp->rq_task->pid);
+			}
+			rcu_read_unlock();
+			return true;
 		}
+		trace_svc_pool_thread_running(pool, rqstp->rq_task->pid);
 		rcu_read_unlock();
-		return;
+		return false;
 	}
 	rcu_read_unlock();
 	trace_svc_pool_thread_noidle(pool, 0);
+	return false;
 }
 EXPORT_SYMBOL_GPL(svc_pool_wake_idle_thread);
 
@@ -842,6 +1338,11 @@ svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 
 	pool->sp_nrthrmin = min_threads;
 	pool->sp_nrthrmax = max_threads;
+	/* pools left without threads are served by one that has them */
+	svc_pool_ext_layout(serv->sv_pools, serv->sv_pool_ext,
+			    svc_serv_nrpools(serv));
+	/* the receive region's floor follows the threads */
+	svc_tcp_rx_serv_threads(serv);
 
 	/*
 	 * When min_threads is set, then only change the number of
@@ -867,21 +1368,96 @@ svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 }
 EXPORT_SYMBOL_GPL(svc_set_pool_threads);
 
+/* One past the last pool of the node that @first is on */
+static unsigned int svc_pool_node_end(const struct svc_pool_ext *ext,
+				      unsigned int npools, unsigned int first)
+{
+	unsigned int end = first + 1;
+
+	while (end < npools && ext[end].node == ext[first].node)
+		end++;
+	return end;
+}
+
+/* A node's threads before the remainder: its share by pool count */
+static unsigned int svc_pool_node_base(unsigned int total, unsigned int count,
+				       unsigned int npools)
+{
+	return div_u64((u64)total * count, npools);
+}
+
+/**
+ * svc_pool_split_init - start splitting threads over a service's pools
+ * @s: cursor to set up
+ * @ext: the pools' svc_pool_ext, with node set
+ * @npools: number of pools
+ * @total: threads to split
+ *
+ * Each node (a run of consecutive pools with the same node) gets @total
+ * threads in proportion to its pool count, with the remainder one each
+ * on the lowest nodes; svc_pool_split_next() spreads that evenly over
+ * the node's pools.
+ */
+VISIBLE_IF_KUNIT void svc_pool_split_init(struct svc_pool_split *s,
+					  const struct svc_pool_ext *ext,
+					  unsigned int npools,
+					  unsigned int total)
+{
+	unsigned int first, end, sum = 0;
+
+	for (first = 0; first < npools; first = end) {
+		end = svc_pool_node_end(ext, npools, first);
+		sum += svc_pool_node_base(total, end - first, npools);
+	}
+	*s = (struct svc_pool_split){
+		.total = total, .npools = npools, .rem = total - sum,
+	};
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_init);
+
+/**
+ * svc_pool_split_next - the threads of the next pool
+ * @s: cursor from svc_pool_split_init()
+ * @ext: the same svc_pool_ext
+ * @i: the pool; call for pools 0, 1, ... in order
+ *
+ * Returns pool @i's share of its node's threads.
+ */
+VISIBLE_IF_KUNIT unsigned int
+svc_pool_split_next(struct svc_pool_split *s, const struct svc_pool_ext *ext,
+		    unsigned int i)
+{
+	if (i >= s->end) {
+		s->first = s->end;
+		s->end = svc_pool_node_end(ext, s->npools, s->first);
+		s->threads = svc_pool_node_base(s->total, s->end - s->first,
+						s->npools) +
+			     (s->node++ < s->rem);
+	}
+	return svc_pool_share(s->threads, i - s->first, s->end - s->first);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
+
 /**
  * svc_set_num_threads - adjust number of threads in serv
  * @serv: RPC service to adjust
- * @min_threads: min number of threads to run per pool
+ * @min_threads: min number of threads to run, split over the pools
  * @nrservs: New number of threads for @serv (0 means kill all threads)
  *
- * Create or destroy threads in @serv to bring it to @nrservs. If there
- * are multiple pools then the new threads or victims will be distributed
- * evenly among them.
+ * Create or destroy threads in @serv to bring it to exactly @nrservs.
+ * svc_pool_split_init() gives each node a share of them by its pool
+ * count, with the remainder on the lowest nodes, and svc_pool_share()
+ * spreads a node's share evenly over its pools.  With fewer threads than
+ * pools some pools get none; svc_pool_ext_layout() has each of those
+ * served by the nearest pool of its node that has threads, so each such
+ * pool serves a short block of its neighbours, or by the pools of other
+ * nodes when its node got no thread at all.  Pool 0 may be one of them:
+ * svc_wake_up() kicks the pool that serves it.
  *
- * When @nrservs is non-zero but smaller than the number of pools, even
- * distribution would leave some pools empty. Since each pool maps to a
- * NUMA node and only services transports steered to that node, every
- * pool is instead guaranteed at least one thread. The resulting total
- * may therefore exceed @nrservs.
+ * @min_threads is split the same way over the pools that get threads,
+ * with at least one each, so the minimum for @serv is @min_threads, or
+ * the number of pools with threads when that is larger, and never more
+ * than @nrservs.
  *
  * Caller must ensure mutual exclusion between this and server startup or
  * shutdown.
@@ -895,33 +1471,27 @@ svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 		    unsigned int nrservs)
 {
 	unsigned int nrpools = svc_serv_nrpools(serv);
-	unsigned int base = nrservs / nrpools;
-	unsigned int remain = nrservs % nrpools;
-	int i, err = 0;
+	unsigned int served = min(nrservs, nrpools);
+	struct svc_pool_split split;
+	unsigned int i, rank = 0;
+	int err = 0;
 
-	/*
-	 * Don't let a pool sit empty while threads are being
-	 * auto-distributed: a transport steered to its node would have
-	 * nothing to service it. Every pool maps to a CPU-bearing node,
-	 * so hand each one a thread. This may push the total above
-	 * @nrservs.
-	 */
-	if (base == 0 && nrservs != 0)
-		remain = nrpools;
-
+	svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, nrservs);
 	for (i = 0; i < nrpools; ++i) {
-		struct svc_pool *pool = &serv->sv_pools[i];
-		int threads = base;
+		unsigned int threads = svc_pool_split_next(&split,
+							   serv->sv_pool_ext,
+							   i);
+		unsigned int min = 0;
 
-		if (remain) {
-			++threads;
-			--remain;
-		}
-
-		err = svc_set_pool_threads(serv, pool, min_threads, threads);
+		if (threads && min_threads)
+			min = max(1U, svc_pool_share(min_threads, rank++,
+						     served));
+		err = svc_set_pool_threads(serv, &serv->sv_pools[i], min,
+					   threads);
 		if (err)
 			break;
 	}
+	svc_rtc_pool_resize(serv);
 	return err;
 }
 EXPORT_SYMBOL_GPL(svc_set_num_threads);
@@ -1021,6 +1591,167 @@ void svc_rqst_release_payload(struct svc_rqst *rqstp)
 		xprt->xpt_ops->xpo_release_payload(rqstp);
 }
 EXPORT_SYMBOL_GPL(svc_rqst_release_payload);
+
+/**
+ * svc_rqst_bounce_payload - Lay a loaned payload out page-tiled
+ * @rqstp: RPC transaction context
+ * @payload: the argument payload, a view of the request's arguments
+ * @align: in-page offset for the first byte (the file position's), so a
+ *	   direct write's aligned middle starts memory-aligned
+ * @mem_align: the memory alignment, against the file position, that the
+ *	       copy's start and every page joint must meet
+ * @bvec: receives the page-tiled payload
+ * @bvec_size: entries in @bvec
+ *
+ * For a direct WRITE whose loaned fragments the device cannot take: the
+ * transport copies the payload once into whole pages (its fixed receive
+ * region when the record holds region credit), returns the loan, and
+ * describes the copy in @bvec.  Never waits.  Returns the number of
+ * entries, or a negative errno when the payload is not loaned or cannot be
+ * bounced; the payload is then untouched.  A positive return must be
+ * paired with svc_rqst_bounce_done() once the device has the data.
+ */
+int svc_rqst_bounce_payload(struct svc_rqst *rqstp,
+			    const struct xdr_buf *payload, unsigned int align,
+			    unsigned int mem_align, struct bio_vec *bvec,
+			    unsigned int bvec_size)
+{
+	struct svc_xprt *xprt = rqstp->rq_xprt;
+
+	if (!xprt || !xprt->xpt_ops->xpo_bounce_payload)
+		return -EOPNOTSUPP;
+	return xprt->xpt_ops->xpo_bounce_payload(rqstp, payload, align,
+						 mem_align, bvec, bvec_size);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_bounce_payload);
+
+/**
+ * svc_rqst_bounce_done - Return a bounce once the device has the data
+ * @rqstp: RPC transaction context
+ * @bvec: the entries svc_rqst_bounce_payload() filled; clobbered
+ * @nvecs: its return value
+ */
+void svc_rqst_bounce_done(struct svc_rqst *rqstp, struct bio_vec *bvec,
+			  unsigned int nvecs)
+{
+	struct svc_xprt *xprt = rqstp->rq_xprt;
+
+	if (xprt && xprt->xpt_ops->xpo_bounce_done)
+		xprt->xpt_ops->xpo_bounce_done(rqstp, bvec, nvecs);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_bounce_done);
+
+/**
+ * svc_rqst_rx_region_read - Confine a READ payload to region pages
+ * @rqstp: RPC transaction context, its call decoded
+ * @pages: payload pages the reply will carry
+ *
+ * Called before the duplicate-reply cache and before any operation runs.
+ * The transport either installs region pages as the reply's payload pages
+ * (svc_rqst_rx_region_held()), leaves the request unconfined, or parks it
+ * until pages are free.
+ *
+ * Return values:
+ *   %0: process the request
+ *   %-EAGAIN: parked; do not process or reply, the transport replays it
+ */
+int svc_rqst_rx_region_read(struct svc_rqst *rqstp, unsigned int pages)
+{
+	struct svc_xprt *xprt = rqstp->rq_xprt;
+
+	if (!pages || !xprt || !xprt->xpt_ops->xpo_rx_region_read)
+		return 0;
+	return xprt->xpt_ops->xpo_rx_region_read(rqstp, pages);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_rx_region_read);
+
+/**
+ * svc_rqst_rx_region_unconfine - Serve a confined READ from ordinary pages
+ * @rqstp: RPC transaction context
+ * @served: the READ is served from ordinary pages (counted as unconfined);
+ *	false for a reply that is never sent
+ *
+ * Returns the region pages and credit before they are used (for example
+ * a file without direct I/O) and puts the request's own pages back.
+ */
+void svc_rqst_rx_region_unconfine(struct svc_rqst *rqstp, bool served)
+{
+	struct svc_xprt *xprt = rqstp->rq_xprt;
+
+	if (svc_rqst_rx_region_held(rqstp) &&
+	    xprt->xpt_ops->xpo_rx_region_unconfine)
+		xprt->xpt_ops->xpo_rx_region_unconfine(rqstp, served);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_rx_region_unconfine);
+
+/**
+ * svc_rqst_rx_region_fill - Read a READ's payload into region pages
+ * @rqstp: RPC transaction context holding region pages
+ * @n: pages the READ consumes from rq_next_page on
+ *
+ * Swaps the next @n reply page slots for region pages, saving the pages
+ * they held.  Each READ fills its own slots when it runs, so slots other
+ * operations already encoded into are never touched.
+ *
+ * Return: false when too few region pages are left; the READ then uses
+ * the request's own pages.
+ */
+bool svc_rqst_rx_region_fill(struct svc_rqst *rqstp, unsigned int n)
+{
+	unsigned int slot = rqstp->rq_next_page - rqstp->rq_respages;
+	unsigned int i;
+
+	if (!svc_rqst_rx_region_held(rqstp) ||
+	    rqstp->rq_rx_region_used + n > rqstp->rq_rx_region_count ||
+	    n > rqstp->rq_page_end - rqstp->rq_next_page)
+		return false;
+	for (i = 0; i < n; i++, slot++) {
+		rqstp->rq_rx_region_saved[slot] = rqstp->rq_respages[slot];
+		rqstp->rq_respages[slot] =
+			rqstp->rq_rx_region_pages[rqstp->rq_rx_region_used++];
+		__set_bit(slot, rqstp->rq_rx_region_map);
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(svc_rqst_rx_region_fill);
+
+/**
+ * svc_rqst_rx_region_uninstall - Empty the reply slots holding region pages
+ * @rqstp: RPC transaction context
+ * @restore: put the saved pages back now (else after the reply is released)
+ */
+void svc_rqst_rx_region_uninstall(struct svc_rqst *rqstp, bool restore)
+{
+	unsigned int slot;
+
+	for_each_set_bit(slot, rqstp->rq_rx_region_map, rqstp->rq_maxpages)
+		rqstp->rq_respages[slot] = NULL;
+	if (restore)
+		svc_rqst_rx_region_restore(rqstp);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_rx_region_uninstall);
+
+/**
+ * svc_rqst_rx_region_restore - Put displaced reply pages back after a send
+ * @rqstp: RPC transaction context
+ *
+ * The send handed the region pages to TCP and left their slots empty;
+ * refilling them with the pages they displaced spares the allocator.
+ */
+void svc_rqst_rx_region_restore(struct svc_rqst *rqstp)
+{
+	unsigned int slot;
+
+	for_each_set_bit(slot, rqstp->rq_rx_region_map, rqstp->rq_maxpages) {
+		if (rqstp->rq_respages[slot])
+			put_page(rqstp->rq_rx_region_saved[slot]);
+		else
+			rqstp->rq_respages[slot] =
+				rqstp->rq_rx_region_saved[slot];
+	}
+	bitmap_zero(rqstp->rq_rx_region_map, rqstp->rq_maxpages);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_rx_region_restore);
 
 /**
  * svc_exit_thread - finalise the termination of a sunrpc server thread
@@ -1466,9 +2197,14 @@ svc_generic_init_request(struct svc_rqst *rqstp,
 	if (rqstp->rq_server->sv_stats &&
 	    rqstp->rq_server->sv_stats->program == progp &&
 	    rqstp->rq_server->sv_stats->vs_count &&
-	    rqstp->rq_server->sv_stats->vs_count[rqstp->rq_vers])
-		this_cpu_inc(rqstp->rq_server->sv_stats->vs_count
-				[rqstp->rq_vers][rqstp->rq_proc]);
+	    rqstp->rq_server->sv_stats->vs_count[rqstp->rq_vers]) {
+		/* An rtc attempt may be handed to a thread: count at the end. */
+		if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
+			set_bit(RQ_RTC_COUNT, &rqstp->rq_flags);
+		else
+			this_cpu_inc(rqstp->rq_server->sv_stats->vs_count
+					[rqstp->rq_vers][rqstp->rq_proc]);
+	}
 
 	ret->dispatch = versp->vs_dispatch;
 	return rpc_success;
@@ -1538,6 +2274,60 @@ EXPORT_SYMBOL_GPL(svc_stat_free_counts);
 /*
  * Common routine for processing the RPC request.
  */
+/*
+ * The part of svc_process_common() after the program's dispatch: shared
+ * with svc_rtc_process_resume(), which runs it after an async completion.
+ */
+static int svc_process_dispatched(struct svc_rqst *rqstp, int rc,
+				  unsigned int aoffset)
+{
+	const struct svc_procedure *procp = rqstp->rq_procinfo;
+	struct xdr_stream *xdr = &rqstp->rq_res_stream;
+	struct svc_serv *serv = rqstp->rq_server;
+
+	xdr_finish_decode(xdr);
+
+	/* rtc: a thread reruns the call; nothing may be sent for it. */
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		goto dropit;
+	if (!rc)
+		goto dropit;
+	if (rqstp->rq_auth_stat != rpc_auth_ok)
+		goto err_bad_auth;
+
+	if (*rqstp->rq_accept_statp != rpc_success)
+		xdr_truncate_encode(xdr, aoffset);
+
+	if (procp->pc_encode == NULL)
+		goto dropit;
+
+sendit:
+	if (svc_authorise(rqstp))
+		goto close_xprt;
+	return 1;		/* Caller can now send it */
+
+dropit:
+	svc_authorise(rqstp);	/* doesn't hurt to call this twice */
+	return 0;
+
+close_xprt:
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		return 0;
+	if (rqstp->rq_xprt && test_bit(XPT_TEMP, &rqstp->rq_xprt->xpt_flags))
+		svc_xprt_close(rqstp->rq_xprt);
+	return 0;
+
+err_bad_auth:
+	if (serv->sv_stats)
+		serv->sv_stats->rpcbadauth++;
+	/* Restore write pointer to location of reply status: */
+	xdr_truncate_encode(xdr, XDR_UNIT * 2);
+	xdr_stream_encode_u32(xdr, RPC_MSG_DENIED);
+	xdr_stream_encode_u32(xdr, RPC_AUTH_ERROR);
+	xdr_stream_encode_be32(xdr, rqstp->rq_auth_stat);
+	goto sendit;
+}
+
 static int
 svc_process_common(struct svc_rqst *rqstp)
 {
@@ -1630,7 +2420,8 @@ svc_process_common(struct svc_rqst *rqstp)
 
 	/* Syntactic check complete */
 	if (serv->sv_stats)
-		serv->sv_stats->rpccnt++;
+		/* data_race: best-effort aggregate statistics counter. */
+		data_race(serv->sv_stats->rpccnt++);
 	trace_svc_process(rqstp, progp->pg_name);
 
 	aoffset = xdr_stream_pos(xdr);
@@ -1643,18 +2434,12 @@ svc_process_common(struct svc_rqst *rqstp)
 
 	/* Call the function that processes the request. */
 	rc = process.dispatch(rqstp);
-	xdr_finish_decode(xdr);
-
-	if (!rc)
-		goto dropit;
-	if (rqstp->rq_auth_stat != rpc_auth_ok)
-		goto err_bad_auth;
-
-	if (*rqstp->rq_accept_statp != rpc_success)
-		xdr_truncate_encode(xdr, aoffset);
-
-	if (procp->pc_encode == NULL)
-		goto dropit;
+	if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags)) {
+		/* svc_rtc_process_resume() finishes it after completion. */
+		rqstp->rq_rtc_aoffset = aoffset;
+		return 2;
+	}
+	return svc_process_dispatched(rqstp, rc, aoffset);
 
  sendit:
 	if (svc_authorise(rqstp))
@@ -1669,6 +2454,9 @@ svc_process_common(struct svc_rqst *rqstp)
  close:
 	svc_authorise(rqstp);
 close_xprt:
+	/* rtc: a lookup miss goes to a thread; it is no reason to close. */
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		return 0;
 	if (rqstp->rq_xprt && test_bit(XPT_TEMP, &rqstp->rq_xprt->xpt_flags))
 		svc_xprt_close(rqstp->rq_xprt);
 	dprintk("svc: svc_process close\n");
@@ -1797,9 +2585,12 @@ void svc_process(struct svc_rqst *rqstp)
 	if (unlikely(*p != rpc_call))
 		goto out_baddir;
 
-	if (!svc_process_common(rqstp)) {
+	switch (svc_process_common(rqstp)) {
+	case 0:
 		svc_release_rqst(rqstp);
 		goto out_drop;
+	case 2:
+		return;	/* rtc async: svc_rtc_process_resume() sends it */
 	}
 	svc_send(rqstp);
 	svc_release_rqst(rqstp);
@@ -1811,6 +2602,36 @@ out_baddir:
 	if (rqstp->rq_server->sv_stats)
 		rqstp->rq_server->sv_stats->rpcbadfmt++;
 out_drop:
+	svc_drop(rqstp);
+}
+
+/**
+ * svc_rtc_process_resume - Finish an RQ_RTC_ASYNC call after completion
+ * @rqstp: rqst whose svc_process() returned with RQ_RTC_ASYNC set
+ * @rc: the program's dispatch result once its completion ran
+ *
+ * Runs the part of svc_process() the async call skipped: the reply goes
+ * through svc_send() exactly as on the synchronous path.
+ */
+void svc_rtc_process_resume(struct svc_rqst *rqstp, int rc)
+{
+	clear_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	if (svc_process_dispatched(rqstp, rc, rqstp->rq_rtc_aoffset))
+		svc_send(rqstp);
+	else
+		svc_drop(rqstp);
+	svc_release_rqst(rqstp);
+}
+
+/**
+ * svc_rtc_process_abandon - Undo an RQ_RTC_ASYNC call for a thread rerun
+ * @rqstp: rqst whose svc_process() returned with RQ_RTC_ASYNC set
+ */
+void svc_rtc_process_abandon(struct svc_rqst *rqstp)
+{
+	clear_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	svc_authorise(rqstp);
+	svc_release_rqst(rqstp);
 	svc_drop(rqstp);
 }
 

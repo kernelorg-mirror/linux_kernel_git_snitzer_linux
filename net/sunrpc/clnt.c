@@ -678,6 +678,7 @@ static struct rpc_clnt *__rpc_clone_client(struct rpc_create_args *args,
 	new->cl_netunreach_fatal = clnt->cl_netunreach_fatal;
 	new->cl_principal = clnt->cl_principal;
 	new->cl_max_connect = clnt->cl_max_connect;
+	new->cl_idmap = clnt->cl_idmap;
 	return new;
 
 out_err:
@@ -1121,30 +1122,16 @@ EXPORT_SYMBOL_GPL(rpc_bind_new_program);
 struct rpc_xprt *
 rpc_task_get_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
-	struct rpc_xprt_switch *xps;
-
 	if (!xprt)
 		return NULL;
-	rcu_read_lock();
-	xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
-	atomic_long_inc(&xps->xps_queuelen);
-	rcu_read_unlock();
 	atomic_long_inc(&xprt->queuelen);
-
 	return xprt;
 }
 
 static void
 rpc_task_release_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
-	struct rpc_xprt_switch *xps;
-
 	atomic_long_dec(&xprt->queuelen);
-	rcu_read_lock();
-	xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
-	atomic_long_dec(&xps->xps_queuelen);
-	rcu_read_unlock();
-
 	xprt_put(xprt);
 }
 
@@ -2387,6 +2374,23 @@ call_transmit_status(struct rpc_task *task)
 	rpc_check_timeout(task);
 }
 
+/*
+ * The transmit lock holder sent @task's request while @task slept on
+ * xprt->sending in call_transmit().  Give @task the state that
+ * call_transmit_status() sets on success, so that it can be put to sleep
+ * on xprt->pending without running.  Returns false if @task is not
+ * waiting in call_transmit().
+ */
+bool rpc_task_set_transmit_done(struct rpc_task *task)
+{
+	if (task->tk_action != call_transmit_status ||
+	    !rpc_task_transmitted(task))
+		return false;
+	task->tk_status = 0;
+	task->tk_action = call_status;
+	return true;
+}
+
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)
 static void call_bc_transmit(struct rpc_task *task);
 static void call_bc_transmit_status(struct rpc_task *task);
@@ -3170,7 +3174,7 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 				connect_timeout,
 				reconnect_timeout);
 
-	rpc_xprt_switch_set_roundrobin(xps);
+	rpc_xprt_switch_set_percpu(xps);
 	if (setup) {
 		ret = setup(clnt, xps, xprt, data);
 		if (ret != 0)

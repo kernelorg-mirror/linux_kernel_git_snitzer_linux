@@ -599,6 +599,52 @@ rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *queue,
 	spin_unlock(&queue->lock);
 }
 
+/**
+ * rpc_sleep_move_timeout - move a sleeping task to another wait queue
+ * @from: wait queue @task is expected to sleep on
+ * @to: wait queue @task is to sleep on instead
+ * @task: task to move
+ * @action: called with both queue locks held; returns false to refuse
+ * @data: argument for @action
+ * @callback: tk_callback to run when @task is woken from @to
+ * @timeout: absolute timeout on @to, in jiffies
+ *
+ * Has the effect of waking a parked @task from @from and letting it
+ * put itself back to sleep on @to, without running it.  Only a task that
+ * has finished going to sleep (queued on @from and no longer running)
+ * is moved.  Returns false, leaving @task untouched, otherwise.
+ */
+bool rpc_sleep_move_timeout(struct rpc_wait_queue *from,
+		struct rpc_wait_queue *to, struct rpc_task *task,
+		bool (*action)(struct rpc_task *, void *), void *data,
+		rpc_action callback, unsigned long timeout)
+{
+	bool moved = false;
+
+	if (!RPC_IS_QUEUED(task))
+		return false;
+	spin_lock(&from->lock);
+	spin_lock_nested(&to->lock, SINGLE_DEPTH_NESTING);
+	if (RPC_IS_QUEUED(task) && task->tk_waitqueue == from &&
+	    !test_bit(RPC_TASK_RUNNING, &task->tk_runstate) &&
+	    !task->tk_callback && time_is_after_jiffies(timeout) &&
+	    READ_ONCE(task->tk_rpc_status) == 0 && action(task, data)) {
+		trace_rpc_task_wakeup(task, from);
+		__rpc_remove_wait_queue(from, task);
+		task->tk_callback = callback;
+		__rpc_do_sleep_on_priority(to, task, task->tk_priority);
+		__rpc_add_timer(to, task, timeout);
+		moved = true;
+		/* Pairs with rpc_task_set_rpc_status() in rpc_signal_task() */
+		smp_mb();
+		if (READ_ONCE(task->tk_rpc_status) != 0)
+			rpc_wake_up_task_queue_locked(to, task);
+	}
+	spin_unlock(&to->lock);
+	spin_unlock(&from->lock);
+	return moved;
+}
+
 /*
  * Wake up the next task on a priority queue.
  */
@@ -763,6 +809,58 @@ void rpc_wake_up_status(struct rpc_wait_queue *queue, int status)
 	spin_unlock(&queue->lock);
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_status);
+
+static void rpc_completion_init(struct rpc_completion *rc)
+{
+	rc->done = 0;
+	rpc_init_wait_queue(&rc->queue, "rpc_completion");
+}
+
+static void rpc_completion_destroy(struct rpc_completion *rc)
+{
+	rpc_destroy_wait_queue(&rc->queue);
+}
+
+struct rpc_completion *rpc_completion_alloc(gfp_t flags)
+{
+	struct rpc_completion *rc;
+
+	rc = kmalloc(sizeof(*rc), flags);
+	if (rc)
+		rpc_completion_init(rc);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(rpc_completion_alloc);
+
+void rpc_completion_free_rcu(struct rpc_completion *rc)
+{
+	rpc_completion_destroy(rc);
+	kfree_rcu(rc, rcu_head);
+}
+EXPORT_SYMBOL_GPL(rpc_completion_free_rcu);
+
+void rpc_completion_complete(struct rpc_completion *rc)
+{
+	spin_lock(&rc->queue.lock);
+	rc->done = 1;
+	rpc_wake_up_locked(&rc->queue);
+	spin_unlock(&rc->queue.lock);
+}
+EXPORT_SYMBOL_GPL(rpc_completion_complete);
+
+bool rpc_completion_wait(struct rpc_completion *rc, struct rpc_task *task)
+{
+	bool ret = false;
+
+	spin_lock(&rc->queue.lock);
+	if (!rc->done) {
+		__rpc_sleep_on_priority(&rc->queue, task, task->tk_priority);
+		ret = true;
+	}
+	spin_unlock(&rc->queue.lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rpc_completion_wait);
 
 static void __rpc_queue_timer_fn(struct work_struct *work)
 {
@@ -1004,6 +1102,30 @@ out:
 }
 
 /*
+ * An async task runs its first FSM leg in the caller instead of on rpciod
+ * only when its submitter opted in with RPC_TASK_INLINE_OK, after auditing
+ * that its rpc_call_prepare and rpc_call_done callbacks may run under the
+ * locks it holds at rpc_run_task() time, and only from a plain process
+ * context: no spinlock held, irqs and BH enabled, not in reclaim, not a
+ * workqueue worker, and not already inside an RPC state machine
+ * (__rpc_execute always runs under memalloc_nofs).  Without
+ * CONFIG_PREEMPT_COUNT preemptible() is always false and every task is
+ * queued.  A TLS transport is excluded: its transmit takes the kTLS tx_lock
+ * mutex under the caller's locks.  The leg ends when the task first sleeps.
+ */
+static bool rpc_execute_inline_ok(const struct rpc_task *task)
+{
+	if (!(task->tk_flags & RPC_TASK_INLINE_OK))
+		return false;
+	if (task->tk_client &&
+	    task->tk_client->cl_xprtsec.policy != RPC_XPRTSEC_NONE)
+		return false;
+	return in_task() && preemptible() && !rcu_preempt_depth() &&
+	       !(current->flags & (PF_MEMALLOC | PF_MEMALLOC_NOFS)) &&
+	       !RPC_IS_SWAPPER(task) && !current_work();
+}
+
+/*
  * User-visible entry point to the scheduler.
  *
  * This may be called recursively if e.g. an async NFS task updates
@@ -1017,6 +1139,19 @@ void rpc_execute(struct rpc_task *task)
 	bool is_async = RPC_IS_ASYNC(task);
 
 	rpc_set_active(task);
+	if (is_async && rpc_execute_inline_ok(task)) {
+		/* As rpc_make_runnable(), but run here instead of queueing */
+		bool need_run = !rpc_test_and_set_running(task);
+		unsigned int pflags;
+
+		rpc_clear_queued(task);
+		if (!need_run)
+			return;
+		pflags = memalloc_nofs_save();
+		__rpc_execute(task);
+		memalloc_nofs_restore(pflags);
+		return;
+	}
 	rpc_make_runnable(rpciod_workqueue, task);
 	if (!is_async) {
 		unsigned int pflags = memalloc_nofs_save();
@@ -1277,8 +1412,15 @@ static int rpciod_start(void)
 
 	/*
 	 * Create the rpciod thread and wait for it to start.
+	 *
+	 * rpciod is per-CPU: an async task is woken on the CPU that saw its
+	 * reply and runs there.  An unbound rpciod shares one nr_active limit
+	 * per NUMA node, so with tens of thousands of RPCs in flight most
+	 * work items go inactive and every completion must activate one under
+	 * the node's lock.  A per-CPU pwq has its own max_active and never
+	 * touches the node limit.  WQ_MEM_RECLAIM still gives it a rescuer.
 	 */
-	wq = alloc_workqueue("rpciod", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	wq = alloc_workqueue("rpciod", WQ_MEM_RECLAIM | WQ_PERCPU, 0);
 	if (!wq)
 		goto out_failed;
 	rpciod_workqueue = wq;
