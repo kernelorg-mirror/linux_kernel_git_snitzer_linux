@@ -53,6 +53,7 @@
 #define _NET_PAGE_POOL_HELPERS_H
 
 #include <linux/dma-mapping.h>
+#include <linux/jump_label.h>
 
 #include <net/page_pool/types.h>
 #include <net/net_debug.h>
@@ -326,6 +327,48 @@ static inline bool page_pool_unref_and_test(netmem_ref netmem)
 {
 	/* If page_pool_unref_page() returns 0, we were the last user */
 	return page_pool_unref_netmem(netmem, 1) == 0;
+}
+
+#ifdef CONFIG_PAGE_POOL
+unsigned long page_pool_rx_region_size(void);
+
+DECLARE_STATIC_KEY_FALSE(page_pool_rx_region_key);
+
+/**
+ * page_pool_rx_region_exists() - does the fixed receive region exist
+ *
+ * No page is a region page unless it does, so a caller that looks for
+ * region pages can skip the search when it does not, at the cost of a
+ * patched-out branch.
+ */
+static inline bool page_pool_rx_region_exists(void)
+{
+	return static_branch_unlikely(&page_pool_rx_region_key);
+}
+#else
+static inline unsigned long page_pool_rx_region_size(void)
+{
+	return 0;
+}
+
+static inline bool page_pool_rx_region_exists(void)
+{
+	return false;
+}
+#endif
+
+/**
+ * page_pool_page_in_rx_region() - is @page from a pool bound to the region
+ * @page: any page
+ *
+ * True for a page that a pool bound to the fixed receive region owns: such
+ * a pool allocates only from the region, so its pages are region pages,
+ * wherever they are while the pool owns them (in a ring, an skb or a loan).
+ */
+static inline bool page_pool_page_in_rx_region(struct page *page)
+{
+	return page_pool_page_is_pp(page) &&
+	       netmem_get_pp(page_to_netmem(page))->rx_region;
 }
 
 static inline void page_pool_put_netmem(struct page_pool *pool,

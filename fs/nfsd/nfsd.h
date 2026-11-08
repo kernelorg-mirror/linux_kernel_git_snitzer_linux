@@ -46,6 +46,12 @@ enum {
 
 extern struct svc_program	nfsd_programs[];
 extern const struct svc_version	nfsd_version2, nfsd_version3, nfsd_version4;
+#if IS_ENABLED(CONFIG_KUNIT)
+const struct svc_procedure *nfsd3_procedure(unsigned int procedure);
+#if IS_ENABLED(CONFIG_NFSD_V4)
+const struct svc_procedure *nfsd4_procedure(unsigned int procedure);
+#endif
+#endif
 extern struct mutex		nfsd_global_mutex;
 extern atomic_t			nfsd_th_cnt;		/* number of available threads */
 
@@ -54,6 +60,11 @@ extern const struct seq_operations nfs_exports_op;
 struct nfsd_thread_local_info {
 	struct nfs4_client	**ntli_lease_breaker;
 	int			ntli_cachetype;
+	/* the last cred nfsd_setuser() built, to install again */
+	const struct cred	*ntli_user_cred;
+	/* the decode's raised copy of ntli_fh_base (nfsd_set_fh_dentry()) */
+	const struct cred	*ntli_fh_base;
+	const struct cred	*ntli_fh_cred;
 };
 
 /*
