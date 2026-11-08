@@ -198,6 +198,7 @@ struct rpc_wait_queue {
 	unsigned char		maxpriority;		/* maximum priority (0 if queue is not a priority queue) */
 	unsigned char		priority;		/* current priority */
 	unsigned char		nr;			/* # tasks remaining for cookie */
+	unsigned char		fifo;			/* no per-owner grouping within a priority level */
 	unsigned int		qlen;			/* total # tasks waiting in queue */
 	struct rpc_timer	timer_list;
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG) || IS_ENABLED(CONFIG_TRACEPOINTS)
@@ -268,6 +269,10 @@ struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 struct rpc_task *rpc_wake_up_first(struct rpc_wait_queue *,
 					bool (*)(struct rpc_task *, void *),
 					void *);
+struct rpc_task *rpc_wake_up_first_deferred(struct rpc_wait_queue *,
+					bool (*)(struct rpc_task *, void *),
+					void *, struct rpc_task **);
+void		rpc_wake_up_finish_deferred(struct rpc_task *);
 void		rpc_wake_up_status(struct rpc_wait_queue *, int);
 void		rpc_delay(struct rpc_task *, unsigned long);
 int		rpc_malloc(struct rpc_task *);

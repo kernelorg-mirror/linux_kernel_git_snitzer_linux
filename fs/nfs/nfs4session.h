@@ -93,6 +93,8 @@ extern void nfs4_free_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
 extern void nfs4_slot_tbl_drain_complete(struct nfs4_slot_table *tbl);
 bool nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
 		struct nfs4_slot *slot);
+bool nfs41_wake_and_assign_slot_deferred(struct nfs4_slot_table *tbl,
+		struct nfs4_slot *slot, struct rpc_task **start);
 void nfs41_wake_slot_table(struct nfs4_slot_table *tbl);
 
 static inline bool nfs4_slot_tbl_draining(struct nfs4_slot_table *tbl)

@@ -16,6 +16,7 @@
 #include <linux/nfs4.h>
 #include <linux/nfs_fs.h>
 #include <linux/module.h>
+#include <kunit/visibility.h>
 
 #include "nfs4_fs.h"
 #include "internal.h"
@@ -29,6 +30,12 @@ static void nfs4_init_slot_table(struct nfs4_slot_table *tbl, const char *queue)
 	tbl->highest_used_slotid = NFS4_NO_SLOT;
 	spin_lock_init(&tbl->slot_tbl_lock);
 	rpc_init_priority_wait_queue(&tbl->slot_tbl_waitq, queue);
+	/*
+	 * A full table queues thousands of tasks, and the per-owner walk
+	 * would run under slot_tbl_lock on nearly every sleep.  Waiters are
+	 * served in arrival order within a priority level.
+	 */
+	tbl->slot_tbl_waitq.fifo = 1;
 	init_waitqueue_head(&tbl->slot_waitq);
 	init_completion(&tbl->complete);
 }
@@ -100,6 +107,7 @@ void nfs4_free_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
 	dprintk("%s: slotid %u highest_used_slotid %u\n", __func__,
 		slotid, tbl->highest_used_slotid);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_free_slot);
 
 static struct nfs4_slot *nfs4_new_slot(struct nfs4_slot_table  *tbl,
 		u32 slotid, u32 seq_init, gfp_t gfp_mask)
@@ -258,6 +266,7 @@ struct nfs4_slot *nfs4_alloc_slot(struct nfs4_slot_table *tbl)
 		!IS_ERR(ret) ? ret->slot_nr : NFS4_NO_SLOT);
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_alloc_slot);
 
 static int nfs4_grow_slot_table(struct nfs4_slot_table *tbl,
 		 u32 max_reqs, u32 ivalue)
@@ -284,11 +293,11 @@ static void nfs4_reset_slot_table(struct nfs4_slot_table *tbl,
 		p = &(*p)->next;
 	}
 	tbl->highest_used_slotid = NFS4_NO_SLOT;
-	tbl->target_highest_slotid = server_highest_slotid;
-	tbl->server_highest_slotid = server_highest_slotid;
-	tbl->d_target_highest_slotid = 0;
-	tbl->d2_target_highest_slotid = 0;
-	tbl->max_slotid = server_highest_slotid;
+	WRITE_ONCE(tbl->target_highest_slotid, server_highest_slotid);
+	WRITE_ONCE(tbl->server_highest_slotid, server_highest_slotid);
+	WRITE_ONCE(tbl->d_target_highest_slotid, 0);
+	WRITE_ONCE(tbl->d2_target_highest_slotid, 0);
+	WRITE_ONCE(tbl->max_slotid, server_highest_slotid);
 }
 
 /*
@@ -338,6 +347,7 @@ void nfs4_shutdown_slot_table(struct nfs4_slot_table *tbl)
 	nfs4_release_slot_table(tbl);
 	rpc_destroy_wait_queue(&tbl->slot_tbl_waitq);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_shutdown_slot_table);
 
 /**
  * nfs4_setup_slot_table - prepare a stand-alone slot table for use
@@ -353,6 +363,7 @@ int nfs4_setup_slot_table(struct nfs4_slot_table *tbl, unsigned int max_reqs,
 	nfs4_init_slot_table(tbl, queue);
 	return nfs4_realloc_slot_table(tbl, max_reqs, 0);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_setup_slot_table);
 
 static bool nfs41_assign_slot(struct rpc_task *task, void *pslot)
 {
@@ -373,26 +384,37 @@ static bool nfs41_assign_slot(struct rpc_task *task, void *pslot)
 }
 
 static bool __nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot)
+		struct nfs4_slot *slot, struct rpc_task **start)
 {
-	if (rpc_wake_up_first(&tbl->slot_tbl_waitq, nfs41_assign_slot, slot))
-		return true;
-	return false;
+	return rpc_wake_up_first_deferred(&tbl->slot_tbl_waitq,
+			nfs41_assign_slot, slot, start) != NULL;
 }
+
+/*
+ * The slot is assigned here, under the caller's slot_tbl_lock.  If *@start
+ * is set (the caller initialises it to NULL) the caller must pass it to
+ * rpc_wake_up_finish_deferred() after dropping that lock.
+ */
+bool nfs41_wake_and_assign_slot_deferred(struct nfs4_slot_table *tbl,
+		struct nfs4_slot *slot, struct rpc_task **start)
+{
+	if (slot->slot_nr > tbl->max_slotid)
+		return false;
+	return __nfs41_wake_and_assign_slot(tbl, slot, start);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs41_wake_and_assign_slot_deferred);
 
 bool nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
 		struct nfs4_slot *slot)
 {
-	if (slot->slot_nr > tbl->max_slotid)
-		return false;
-	return __nfs41_wake_and_assign_slot(tbl, slot);
+	return nfs41_wake_and_assign_slot_deferred(tbl, slot, NULL);
 }
 
 static bool nfs41_try_wake_next_slot_table_entry(struct nfs4_slot_table *tbl)
 {
 	struct nfs4_slot *slot = nfs4_alloc_slot(tbl);
 	if (!IS_ERR(slot)) {
-		bool ret = __nfs41_wake_and_assign_slot(tbl, slot);
+		bool ret = __nfs41_wake_and_assign_slot(tbl, slot, NULL);
 		if (ret)
 			return ret;
 		nfs4_free_slot(tbl, slot);
@@ -407,6 +429,7 @@ void nfs41_wake_slot_table(struct nfs4_slot_table *tbl)
 			break;
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs41_wake_slot_table);
 
 static void nfs41_set_max_slotid_locked(struct nfs4_slot_table *tbl,
 		u32 target_highest_slotid)
@@ -418,7 +441,7 @@ static void nfs41_set_max_slotid_locked(struct nfs4_slot_table *tbl,
 		max_slotid = tbl->server_highest_slotid;
 	if (max_slotid > tbl->target_highest_slotid)
 		max_slotid = tbl->target_highest_slotid;
-	tbl->max_slotid = max_slotid;
+	WRITE_ONCE(tbl->max_slotid, max_slotid);
 	nfs41_wake_slot_table(tbl);
 }
 
@@ -428,7 +451,7 @@ static void nfs41_set_target_slotid_locked(struct nfs4_slot_table *tbl,
 {
 	if (tbl->target_highest_slotid == target_highest_slotid)
 		return;
-	tbl->target_highest_slotid = target_highest_slotid;
+	WRITE_ONCE(tbl->target_highest_slotid, target_highest_slotid);
 	tbl->generation++;
 }
 
@@ -437,8 +460,8 @@ void nfs41_set_target_slotid(struct nfs4_slot_table *tbl,
 {
 	spin_lock(&tbl->slot_tbl_lock);
 	nfs41_set_target_slotid_locked(tbl, target_highest_slotid);
-	tbl->d_target_highest_slotid = 0;
-	tbl->d2_target_highest_slotid = 0;
+	WRITE_ONCE(tbl->d_target_highest_slotid, 0);
+	WRITE_ONCE(tbl->d2_target_highest_slotid, 0);
 	nfs41_set_max_slotid_locked(tbl, target_highest_slotid);
 	spin_unlock(&tbl->slot_tbl_lock);
 }
@@ -452,7 +475,7 @@ static void nfs41_set_server_slotid_locked(struct nfs4_slot_table *tbl,
 		return;
 	/* Deallocate slots */
 	nfs4_shrink_slot_table(tbl, highest_slotid + 1);
-	tbl->server_highest_slotid = highest_slotid;
+	WRITE_ONCE(tbl->server_highest_slotid, highest_slotid);
 }
 
 static s32 nfs41_derivative_target_slotid(s32 s1, s32 s2)
@@ -500,9 +523,47 @@ static bool nfs41_is_outlier_target_slotid(struct nfs4_slot_table *tbl,
 	/* Is second derivative same sign? */
 	if (nfs41_same_sign_or_zero_s32(d2_target, tbl->d2_target_highest_slotid))
 		ret = false;
-	tbl->d_target_highest_slotid = d_target;
-	tbl->d2_target_highest_slotid = d2_target;
+	WRITE_ONCE(tbl->d_target_highest_slotid, d_target);
+	WRITE_ONCE(tbl->d2_target_highest_slotid, d2_target);
 	return ret;
+}
+
+/*
+ * Would the locked update in nfs41_update_target_slotid() change nothing?
+ * With the target unchanged d_target computes to 0, and d2_target to
+ * derivative(0, d_old), so both stay 0 only if both already are.  The
+ * generation check only gates a server_highest_slotid write, which equality
+ * here rules out.  target_highest_slotid is clamped to NFS4_MAX_SLOTID, so
+ * nfs41_set_max_slotid_locked() would set min(target, highest).
+ *
+ * max_slotid staying put means this reply makes no slot allocatable, so its
+ * nfs41_wake_slot_table() has nothing to hand out: a task only sleeps here
+ * with no free slot under max_slotid, a slot freed with waiters present went
+ * through nfs41_wake_and_assign_slot() first, the only refusal is a drain
+ * and ending one wakes the table, and -ENOMEM sleepers have their own timer.
+ * One retry is lost: nfs41_wake_slot_table() stops at the first failed
+ * allocation, so after a GFP_NOWAIT failure while growing, -EBUSY sleepers
+ * can sit with free slots under max_slotid until the next release hands off,
+ * a new caller allocates or max_slotid next moves.  Such a sleeper has a
+ * slot holder ahead of it, so it is delayed and not stranded.
+ *
+ * The max_slotid test cannot fail on its own today: every locked update that
+ * leaves d and d2 at zero had the reply equal to the target, and set
+ * max_slotid to min(target, server).  It states the condition directly.
+ *
+ * The reads are not one snapshot.  A concurrent reply may land between them;
+ * that only orders this no-op reply before it, as if it had taken the lock
+ * first.  Replies have no order of their own to preserve.
+ */
+static bool nfs41_slotid_update_is_noop(const struct nfs4_slot_table *tbl,
+		u32 target_highest_slotid, u32 highest_slotid)
+{
+	return READ_ONCE(tbl->target_highest_slotid) == target_highest_slotid &&
+	       READ_ONCE(tbl->d_target_highest_slotid) == 0 &&
+	       READ_ONCE(tbl->d2_target_highest_slotid) == 0 &&
+	       READ_ONCE(tbl->server_highest_slotid) == highest_slotid &&
+	       READ_ONCE(tbl->max_slotid) == min(target_highest_slotid,
+						 highest_slotid);
 }
 
 void nfs41_update_target_slotid(struct nfs4_slot_table *tbl,
@@ -513,6 +574,10 @@ void nfs41_update_target_slotid(struct nfs4_slot_table *tbl,
 					NFS4_MAX_SLOTID);
 	u32 highest_slotid = min(res->sr_highest_slotid, NFS4_MAX_SLOTID);
 
+	if (nfs41_slotid_update_is_noop(tbl, target_highest_slotid,
+					highest_slotid))
+		return;
+
 	spin_lock(&tbl->slot_tbl_lock);
 	if (!nfs41_is_outlier_target_slotid(tbl, target_highest_slotid))
 		nfs41_set_target_slotid_locked(tbl, target_highest_slotid);
@@ -521,6 +586,7 @@ void nfs41_update_target_slotid(struct nfs4_slot_table *tbl,
 	nfs41_set_max_slotid_locked(tbl, target_highest_slotid);
 	spin_unlock(&tbl->slot_tbl_lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs41_update_target_slotid);
 
 static void nfs4_release_session_slot_tables(struct nfs4_session *session)
 {

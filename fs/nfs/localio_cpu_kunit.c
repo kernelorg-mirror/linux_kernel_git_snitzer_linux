@@ -24,6 +24,11 @@
 
 #include "internal.h"
 #include "localio_cpu.h"
+#if IS_REACHABLE(CONFIG_NFS_V4)
+#include <linux/sunrpc/sched.h>
+#include "nfs4_fs.h"
+#include "nfs4session.h"
+#endif
 
 struct localio_cpu_masks {
 	struct cpumask *node;
@@ -906,7 +911,483 @@ static struct kunit_suite localio_copy_test_suite = {
 	.test_cases = localio_copy_test_cases,
 };
 
-kunit_test_suites(&localio_cpu_test_suite, &localio_copy_test_suite);
+#if IS_REACHABLE(CONFIG_NFS_V4)
+/*
+ * The NFSv4.1 session slot table: which SEQUENCE replies may skip
+ * slot_tbl_lock, and how waiters on slot_tbl_waitq are ordered and handed a
+ * slot.  Tasks are synthetic synchronous rpc_tasks, so a wake only flips
+ * runstate bits and nothing runs.
+ */
+struct slot_test_task {
+	struct rpc_task task;
+	struct nfs4_sequence_args args;
+	struct nfs4_sequence_res res;
+};
 
-MODULE_DESCRIPTION("KUnit tests for the LOCALIO completion CPU choice and copy accounting");
+static struct slot_test_task *slot_test_task(struct kunit *test, pid_t owner,
+					     bool privileged)
+{
+	struct slot_test_task *st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->task.tk_owner = owner;
+	st->task.tk_priority = RPC_PRIORITY_NORMAL - RPC_PRIORITY_LOW;
+	st->task.tk_msg.rpc_argp = &st->args;
+	st->task.tk_msg.rpc_resp = &st->res;
+	st->args.sa_privileged = privileged;
+	set_bit(RPC_TASK_ACTIVE, &st->task.tk_runstate);
+	return st;
+}
+
+static void slot_test_sleep(struct rpc_wait_queue *q, struct slot_test_task *st)
+{
+	if (st->args.sa_privileged)
+		rpc_sleep_on_priority(q, &st->task, RPC_PRIORITY_PRIVILEGED);
+	else
+		rpc_sleep_on(q, &st->task, NULL);
+}
+
+static struct nfs4_slot_table *slot_test_table(struct kunit *test,
+					       unsigned int slots)
+{
+	struct nfs4_slot_table *tbl = kunit_kzalloc(test, sizeof(*tbl), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tbl);
+	KUNIT_ASSERT_EQ(test, nfs4_setup_slot_table(tbl, slots, "slot-test"), 0);
+	return tbl;
+}
+
+static void slot_test_put_table(struct nfs4_slot_table *tbl)
+{
+	rpc_wake_up(&tbl->slot_tbl_waitq);
+	nfs4_shutdown_slot_table(tbl);
+}
+
+static struct nfs4_slot *slot_test_alloc(struct kunit *test,
+					 struct nfs4_slot_table *tbl)
+{
+	struct nfs4_slot *slot;
+
+	spin_lock(&tbl->slot_tbl_lock);
+	slot = nfs4_alloc_slot(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(slot));
+	return slot;
+}
+
+static void slot_test_free(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+{
+	spin_lock(&tbl->slot_tbl_lock);
+	nfs4_free_slot(tbl, slot);
+	spin_unlock(&tbl->slot_tbl_lock);
+}
+
+static void slot_test_reply(struct nfs4_slot_table *tbl, struct nfs4_slot *slot,
+			    u32 target, u32 highest)
+{
+	struct nfs4_sequence_res res = {
+		.sr_target_highest_slotid = target,
+		.sr_highest_slotid = highest,
+	};
+
+	nfs41_update_target_slotid(tbl, slot, &res);
+}
+
+/*
+ * The predicate's clauses, one case each.  Each case reaches a state where
+ * every other clause says "no change", so only the clause under test can
+ * send the reply to the locked path.
+ */
+static void slot_noop_reply_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	/* Free slots and a waiter: the locked path would hand one out. */
+	slot_test_sleep(&tbl->slot_tbl_waitq, st);
+	slot_test_reply(tbl, slot, 3, 3);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&st->task));
+	KUNIT_EXPECT_EQ(test, tbl->highest_used_slotid, 0U);
+	KUNIT_EXPECT_EQ(test, tbl->slot_tbl_waitq.qlen, 1U);
+	slot_test_put_table(tbl);
+}
+
+static void slot_target_clause_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 8);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	/* target 8 > highest 7: max_slotid stays min(8, 7) == 7. */
+	slot_test_reply(tbl, slot, 8, 7);
+	KUNIT_EXPECT_EQ(test, tbl->target_highest_slotid, 8U);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, 1);
+	slot_test_put_table(tbl);
+}
+
+static void slot_d_clause_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 8);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	slot_test_reply(tbl, slot, 5, 7);	/* d -2, d2 -2 */
+	slot_test_reply(tbl, slot, 3, 7);	/* same step: d -2, d2 0 */
+	KUNIT_ASSERT_EQ(test, tbl->d_target_highest_slotid, -2);
+	KUNIT_ASSERT_EQ(test, tbl->d2_target_highest_slotid, 0);
+	KUNIT_ASSERT_EQ(test, tbl->max_slotid, 3U);
+
+	slot_test_reply(tbl, slot, 3, 7);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, 0);
+	KUNIT_EXPECT_EQ(test, tbl->d2_target_highest_slotid, 1);
+	slot_test_put_table(tbl);
+}
+
+/* Also the d2 clause: step 4 has d == 0, d2 != 0 and all else unchanged. */
+static void slot_outlier_then_repeats_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 8);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	/* Accepted drop from 7 to 5: d = -2, d2 = -2. */
+	slot_test_reply(tbl, slot, 5, 7);
+	KUNIT_EXPECT_EQ(test, tbl->target_highest_slotid, 5U);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, -2);
+	KUNIT_EXPECT_EQ(test, tbl->d2_target_highest_slotid, -2);
+
+	/* Opposite sign on both derivatives: an outlier, target stays. */
+	slot_test_reply(tbl, slot, 6, 7);
+	KUNIT_EXPECT_EQ(test, tbl->target_highest_slotid, 5U);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, 1);
+	KUNIT_EXPECT_EQ(test, tbl->d2_target_highest_slotid, 2);
+
+	/* Target unchanged, but d != 0: must not skip. */
+	slot_test_reply(tbl, slot, 5, 7);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, 0);
+	KUNIT_EXPECT_EQ(test, tbl->d2_target_highest_slotid, -1);
+
+	/* d == 0 but d2 != 0: must not skip either. */
+	slot_test_reply(tbl, slot, 5, 7);
+	KUNIT_EXPECT_EQ(test, tbl->d_target_highest_slotid, 0);
+	KUNIT_EXPECT_EQ(test, tbl->d2_target_highest_slotid, 0);
+	slot_test_put_table(tbl);
+}
+
+static void slot_server_clause_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	/* Settle at target 1, server 3, max_slotid 1, d == d2 == 0. */
+	slot_test_reply(tbl, slot, 1, 3);
+	slot_test_reply(tbl, slot, 1, 3);
+	slot_test_reply(tbl, slot, 1, 3);
+	KUNIT_ASSERT_EQ(test, tbl->d_target_highest_slotid, 0);
+	KUNIT_ASSERT_EQ(test, tbl->d2_target_highest_slotid, 0);
+	KUNIT_ASSERT_EQ(test, tbl->max_slotid, 1U);
+	KUNIT_ASSERT_EQ(test, tbl->server_highest_slotid, 3U);
+
+	/* highest 2 keeps max_slotid at min(1, 2): only the server differs. */
+	slot->generation = tbl->generation;
+	slot_test_reply(tbl, slot, 1, 2);
+	KUNIT_EXPECT_EQ(test, tbl->server_highest_slotid, 2U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slots, 3U);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * No sequence of replies reaches d == d2 == 0 with max_slotid out of step
+ * (see slot_low_outlier_repairs_max_test), so this case writes the field
+ * directly to exercise the clause.
+ */
+static void slot_max_clause_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	tbl->max_slotid = 1;
+	slot_test_reply(tbl, slot, 3, 3);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 3U);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * A rejected outlier below the target pulls max_slotid down to the raw reply
+ * value.  It leaves d and d2 non-zero, so the next steady reply locks and
+ * repairs it.  Guards a contract: no single clause removal fails this case,
+ * since either of the d and d2 clauses alone still sends that reply to the
+ * lock.
+ */
+static void slot_low_outlier_repairs_max_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 8);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+
+	slot_test_reply(tbl, slot, 5, 7);	/* target 5 */
+	slot_test_reply(tbl, slot, 5, 7);
+	slot_test_reply(tbl, slot, 5, 7);	/* d == d2 == 0 */
+	slot_test_reply(tbl, slot, 7, 7);	/* target 7, d 1, d2 1 */
+	KUNIT_ASSERT_EQ(test, tbl->target_highest_slotid, 7U);
+	KUNIT_ASSERT_EQ(test, tbl->max_slotid, 7U);
+
+	slot_test_reply(tbl, slot, 3, 7);	/* outlier: d -3, d2 -3 */
+	KUNIT_ASSERT_EQ(test, tbl->target_highest_slotid, 7U);
+	KUNIT_ASSERT_EQ(test, tbl->max_slotid, 3U);
+	KUNIT_ASSERT_NE(test, tbl->d_target_highest_slotid, 0);
+	KUNIT_ASSERT_NE(test, tbl->d2_target_highest_slotid, 0);
+
+	slot_test_reply(tbl, slot, 7, 7);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 7U);
+	slot_test_put_table(tbl);
+}
+
+/* Guards a contract: growth takes the locked path whatever the predicate says. */
+static void slot_grow_under_use_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+	int i;
+
+	for (i = 1; i < 4; i++)
+		slot_test_alloc(test, tbl);
+	slot_test_sleep(&tbl->slot_tbl_waitq, st);
+
+	/* The target moves; this slot's generation is now stale. */
+	slot_test_reply(tbl, slot, 7, 7);
+	KUNIT_EXPECT_EQ(test, tbl->target_highest_slotid, 7U);
+	KUNIT_EXPECT_EQ(test, tbl->server_highest_slotid, 3U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 3U);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&st->task));
+
+	/* A reply on a current slot raises the limit and wakes the waiter. */
+	slot->generation = tbl->generation;
+	slot_test_reply(tbl, slot, 7, 7);
+	KUNIT_EXPECT_EQ(test, tbl->server_highest_slotid, 7U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 7U);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&st->task));
+	KUNIT_ASSERT_NOT_NULL(test, st->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, st->res.sr_slot->slot_nr, 4U);
+	slot_test_put_table(tbl);
+}
+
+/* Guards a contract: a shrink differs in both server and max_slotid. */
+static void slot_shrink_under_use_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct nfs4_slot *slot[4];
+	int i;
+
+	for (i = 0; i < 4; i++)
+		slot[i] = slot_test_alloc(test, tbl);
+
+	/* Slots above the new limit are in use, so the limit must wait. */
+	slot_test_reply(tbl, slot[0], 3, 1);
+	KUNIT_EXPECT_EQ(test, tbl->server_highest_slotid, 3U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 3U);
+
+	slot_test_free(tbl, slot[3]);
+	slot_test_free(tbl, slot[2]);
+	slot_test_reply(tbl, slot[0], 3, 1);
+	KUNIT_EXPECT_EQ(test, tbl->server_highest_slotid, 1U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slotid, 1U);
+	KUNIT_EXPECT_EQ(test, tbl->max_slots, 2U);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The hand-off nfs41_release_slot() uses.  Guards a contract: nothing in this
+ * overlay's fixes changes the drain refusal.  The async task is never
+ * started; it is left marked RUNNING with no work queued.
+ */
+static void slot_drain_with_waiters_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *normal = slot_test_task(test, 1, false);
+	struct slot_test_task *privileged = slot_test_task(test, 2, true);
+	struct nfs4_slot *held = slot_test_alloc(test, tbl);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+	struct rpc_task *start = NULL;
+	bool assigned;
+
+	privileged->task.tk_flags |= RPC_TASK_ASYNC;
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	slot_test_sleep(&tbl->slot_tbl_waitq, normal);
+	slot_test_sleep(&tbl->slot_tbl_waitq, privileged);
+
+	/* The privileged task gets the first slot released. */
+	spin_lock(&tbl->slot_tbl_lock);
+	assigned = nfs41_wake_and_assign_slot_deferred(tbl, slot, &start);
+	spin_unlock(&tbl->slot_tbl_lock);
+	KUNIT_EXPECT_TRUE(test, assigned);
+	KUNIT_EXPECT_PTR_EQ(test, start, &privileged->task);
+	KUNIT_EXPECT_PTR_EQ(test, privileged->res.sr_slot, slot);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&normal->task));
+
+	/* The next release is refused for the normal task and freed. */
+	start = NULL;
+	spin_lock(&tbl->slot_tbl_lock);
+	assigned = nfs41_wake_and_assign_slot_deferred(tbl, held, &start);
+	if (!assigned)
+		nfs4_free_slot(tbl, held);
+	spin_unlock(&tbl->slot_tbl_lock);
+	KUNIT_EXPECT_FALSE(test, assigned);
+	KUNIT_EXPECT_NULL(test, start);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&normal->task));
+	KUNIT_EXPECT_NULL(test, normal->res.sr_slot);
+
+	/* Ending the drain hands the free slot to the waiter. */
+	clear_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	spin_lock(&tbl->slot_tbl_lock);
+	nfs41_wake_slot_table(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&normal->task));
+	KUNIT_EXPECT_PTR_EQ(test, normal->res.sr_slot, held);
+	slot_test_put_table(tbl);
+}
+
+static bool slot_test_take(struct rpc_task *task, void *data)
+{
+	return true;
+}
+
+static void slot_test_expect_order(struct kunit *test, struct rpc_wait_queue *q,
+				   struct slot_test_task **order, int nr)
+{
+	int i;
+
+	for (i = 0; i < nr; i++)
+		KUNIT_EXPECT_PTR_EQ(test, rpc_wake_up_first(q, slot_test_take, NULL),
+				    &order[i]->task);
+	KUNIT_EXPECT_EQ(test, q->qlen, 0U);
+}
+
+/* Serves the slot queue in arrival order; other priority queues still group. */
+static void slot_queue_fifo_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *a1 = slot_test_task(test, 1, false);
+	struct slot_test_task *a2 = slot_test_task(test, 1, false);
+	struct slot_test_task *b1 = slot_test_task(test, 2, false);
+	struct slot_test_task *c1 = slot_test_task(test, 1, false);
+	struct slot_test_task *c2 = slot_test_task(test, 1, false);
+	struct slot_test_task *d1 = slot_test_task(test, 2, false);
+	struct rpc_wait_queue *grouped = kunit_kzalloc(test, sizeof(*grouped), GFP_KERNEL);
+	struct slot_test_task *fifo_order[] = { a1, a2, b1 };
+	struct slot_test_task *grouped_order[] = { c1, d1, c2 };
+
+	slot_test_sleep(&tbl->slot_tbl_waitq, a1);
+	slot_test_sleep(&tbl->slot_tbl_waitq, a2);
+	slot_test_sleep(&tbl->slot_tbl_waitq, b1);
+	slot_test_expect_order(test, &tbl->slot_tbl_waitq, fifo_order, 3);
+
+	KUNIT_ASSERT_NOT_NULL(test, grouped);
+	rpc_init_priority_wait_queue(grouped, "slot-test-grouped");
+	slot_test_sleep(grouped, c1);
+	slot_test_sleep(grouped, c2);
+	slot_test_sleep(grouped, d1);
+	slot_test_expect_order(test, grouped, grouped_order, 3);
+	rpc_destroy_wait_queue(grouped);
+	slot_test_put_table(tbl);
+}
+
+/* Guards a contract: FIFO applies within a level, so this holds without it. */
+static void slot_queue_privileged_first_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *normal = slot_test_task(test, 1, false);
+	struct slot_test_task *privileged = slot_test_task(test, 2, true);
+	struct slot_test_task *order[] = { privileged, normal };
+
+	slot_test_sleep(&tbl->slot_tbl_waitq, normal);
+	slot_test_sleep(&tbl->slot_tbl_waitq, privileged);
+	slot_test_expect_order(test, &tbl->slot_tbl_waitq, order, 2);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The deferred hand-off of an async task: assigned, off the queue and with
+ * RPC_TASK_QUEUED clear before the slot table lock is dropped, and left for
+ * the caller to queue.  Sequential, so it shows the state later wakers see;
+ * races themselves are for KCSAN and lockdep on a real kernel.  The task is
+ * not passed to rpc_wake_up_finish_deferred(): rpciod would run it.
+ */
+static void slot_deferred_async_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+	struct rpc_task *start = NULL;
+	bool assigned;
+
+	st->task.tk_flags |= RPC_TASK_ASYNC;
+	slot_test_sleep(&tbl->slot_tbl_waitq, st);
+	spin_lock(&tbl->slot_tbl_lock);
+	assigned = nfs41_wake_and_assign_slot_deferred(tbl, slot, &start);
+	spin_unlock(&tbl->slot_tbl_lock);
+
+	KUNIT_EXPECT_TRUE(test, assigned);
+	KUNIT_ASSERT_PTR_EQ(test, start, &st->task);
+	KUNIT_EXPECT_PTR_EQ(test, st->res.sr_slot, slot);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&st->task));
+	KUNIT_EXPECT_TRUE(test, test_bit(RPC_TASK_RUNNING, &st->task.tk_runstate));
+	KUNIT_EXPECT_EQ(test, tbl->slot_tbl_waitq.qlen, 0U);
+
+	/* A later waker finds nothing to do and does not touch the queue. */
+	rpc_wake_up_queued_task(&tbl->slot_tbl_waitq, &st->task);
+	KUNIT_EXPECT_EQ(test, tbl->slot_tbl_waitq.qlen, 0U);
+	slot_test_put_table(tbl);
+}
+
+/* A sync task is woken under the lock and never handed to the caller. */
+static void slot_deferred_sync_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot = slot_test_alloc(test, tbl);
+	struct rpc_task *start = NULL;
+	bool assigned;
+
+	slot_test_sleep(&tbl->slot_tbl_waitq, st);
+	spin_lock(&tbl->slot_tbl_lock);
+	assigned = nfs41_wake_and_assign_slot_deferred(tbl, slot, &start);
+	spin_unlock(&tbl->slot_tbl_lock);
+
+	KUNIT_EXPECT_TRUE(test, assigned);
+	KUNIT_EXPECT_NULL(test, start);
+	KUNIT_EXPECT_PTR_EQ(test, st->res.sr_slot, slot);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&st->task));
+	slot_test_put_table(tbl);
+}
+
+static struct kunit_case nfs4_slot_table_test_cases[] = {
+	KUNIT_CASE(slot_noop_reply_test),
+	KUNIT_CASE(slot_target_clause_test),
+	KUNIT_CASE(slot_d_clause_test),
+	KUNIT_CASE(slot_outlier_then_repeats_test),
+	KUNIT_CASE(slot_server_clause_test),
+	KUNIT_CASE(slot_max_clause_test),
+	KUNIT_CASE(slot_low_outlier_repairs_max_test),
+	KUNIT_CASE(slot_grow_under_use_test),
+	KUNIT_CASE(slot_shrink_under_use_test),
+	KUNIT_CASE(slot_drain_with_waiters_test),
+	KUNIT_CASE(slot_queue_fifo_test),
+	KUNIT_CASE(slot_queue_privileged_first_test),
+	KUNIT_CASE(slot_deferred_async_test),
+	KUNIT_CASE(slot_deferred_sync_test),
+	{}
+};
+
+static struct kunit_suite nfs4_slot_table_test_suite = {
+	.name = "nfs4-slot-table",
+	.test_cases = nfs4_slot_table_test_cases,
+};
+
+kunit_test_suites(&localio_cpu_test_suite, &localio_copy_test_suite,
+		  &nfs4_slot_table_test_suite);
+#else
+kunit_test_suites(&localio_cpu_test_suite, &localio_copy_test_suite);
+#endif
+
+MODULE_DESCRIPTION("KUnit tests for the LOCALIO completion CPU choice, copy accounting and the NFSv4.1 slot table");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_LICENSE("GPL");

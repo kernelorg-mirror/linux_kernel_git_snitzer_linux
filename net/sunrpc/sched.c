@@ -196,6 +196,12 @@ static void __rpc_add_wait_queue_priority(struct rpc_wait_queue *queue,
 {
 	if (unlikely(queue_priority > queue->maxpriority))
 		queue_priority = queue->maxpriority;
+	if (queue->fifo) {
+		/* A one-task owner group: __rpc_list_dequeue_task() needs this */
+		INIT_LIST_HEAD(&task->u.tk_wait.links);
+		list_add_tail(&task->u.tk_wait.list, &queue->tasks[queue_priority]);
+		return;
+	}
 	__rpc_list_enqueue_task(&queue->tasks[queue_priority], task);
 }
 
@@ -248,6 +254,7 @@ static void __rpc_init_priority_wait_queue(struct rpc_wait_queue *queue, const c
 	for (i = 0; i < ARRAY_SIZE(queue->tasks); i++)
 		INIT_LIST_HEAD(&queue->tasks[i]);
 	queue->maxpriority = nr_queues - 1;
+	queue->fifo = 0;
 	rpc_reset_waitqueue_priority(queue);
 	queue->qlen = 0;
 	queue->timer_list.expires = 0;
@@ -358,8 +365,20 @@ EXPORT_SYMBOL_GPL(rpc_wait_for_completion_task);
  * lockless RPC_IS_QUEUED() test) before we've had a chance to test
  * the RPC_TASK_RUNNING flag.
  */
-static void rpc_make_runnable(struct workqueue_struct *wq,
+static void rpc_queue_runnable(struct workqueue_struct *wq,
 		struct rpc_task *task)
+{
+	INIT_WORK(&task->u.tk_work, rpc_async_schedule);
+	queue_work(wq, &task->u.tk_work);
+}
+
+/*
+ * If @deferred is not NULL an async task that needs starting is left to the
+ * caller through it.  A sync task never is: it needs only RPC_TASK_QUEUED
+ * clear to run, so it may finish and be freed at any point after that.
+ */
+static void rpc_make_runnable(struct workqueue_struct *wq,
+		struct rpc_task *task, struct rpc_task **deferred)
 {
 	bool need_wakeup = !rpc_test_and_set_running(task);
 
@@ -367,8 +386,10 @@ static void rpc_make_runnable(struct workqueue_struct *wq,
 	if (!need_wakeup)
 		return;
 	if (RPC_IS_ASYNC(task)) {
-		INIT_WORK(&task->u.tk_work, rpc_async_schedule);
-		queue_work(wq, &task->u.tk_work);
+		if (deferred)
+			*deferred = task;
+		else
+			rpc_queue_runnable(wq, task);
 	} else {
 		smp_mb__after_atomic();
 		wake_up_bit(&task->tk_runstate, RPC_TASK_QUEUED);
@@ -502,12 +523,13 @@ EXPORT_SYMBOL_GPL(rpc_sleep_on_priority);
  * @wq: workqueue on which to run task
  * @queue: wait queue
  * @task: task to be woken up
+ * @deferred: if not NULL, leave starting an async @task to the caller
  *
  * Caller must hold queue->lock, and have cleared the task queued flag.
  */
 static void __rpc_do_wake_up_task_on_wq(struct workqueue_struct *wq,
 		struct rpc_wait_queue *queue,
-		struct rpc_task *task)
+		struct rpc_task *task, struct rpc_task **deferred)
 {
 	/* Has the task been executed yet? If not, we cannot wake it up! */
 	if (!RPC_IS_ACTIVATED(task)) {
@@ -519,7 +541,7 @@ static void __rpc_do_wake_up_task_on_wq(struct workqueue_struct *wq,
 
 	__rpc_remove_wait_queue(queue, task);
 
-	rpc_make_runnable(wq, task);
+	rpc_make_runnable(wq, task, deferred);
 }
 
 /*
@@ -528,13 +550,15 @@ static void __rpc_do_wake_up_task_on_wq(struct workqueue_struct *wq,
 static struct rpc_task *
 rpc_wake_up_task_on_wq_queue_action_locked(struct workqueue_struct *wq,
 		struct rpc_wait_queue *queue, struct rpc_task *task,
-		bool (*action)(struct rpc_task *, void *), void *data)
+		bool (*action)(struct rpc_task *, void *), void *data,
+		struct rpc_task **deferred)
 {
 	if (RPC_IS_QUEUED(task)) {
 		smp_rmb();
 		if (task->tk_waitqueue == queue) {
 			if (action == NULL || action(task, data)) {
-				__rpc_do_wake_up_task_on_wq(wq, queue, task);
+				__rpc_do_wake_up_task_on_wq(wq, queue, task,
+							    deferred);
 				return task;
 			}
 		}
@@ -549,7 +573,7 @@ static void rpc_wake_up_task_queue_locked(struct rpc_wait_queue *queue,
 					  struct rpc_task *task)
 {
 	rpc_wake_up_task_on_wq_queue_action_locked(rpciod_workqueue, queue,
-						   task, NULL, NULL);
+						   task, NULL, NULL, NULL);
 }
 
 /*
@@ -576,7 +600,7 @@ rpc_wake_up_task_queue_set_status_locked(struct rpc_wait_queue *queue,
 		struct rpc_task *task, int status)
 {
 	rpc_wake_up_task_on_wq_queue_action_locked(rpciod_workqueue, queue,
-			task, rpc_task_action_set_status, &status);
+			task, rpc_task_action_set_status, &status, NULL);
 }
 
 /**
@@ -704,12 +728,10 @@ static struct rpc_task *__rpc_find_next_queued(struct rpc_wait_queue *queue)
 	return NULL;
 }
 
-/*
- * Wake up the first task on the wait queue.
- */
-struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
+static struct rpc_task *__rpc_wake_up_first(struct workqueue_struct *wq,
 		struct rpc_wait_queue *queue,
-		bool (*func)(struct rpc_task *, void *), void *data)
+		bool (*func)(struct rpc_task *, void *), void *data,
+		struct rpc_task **deferred)
 {
 	struct rpc_task	*task = NULL;
 
@@ -717,10 +739,20 @@ struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 	task = __rpc_find_next_queued(queue);
 	if (task != NULL)
 		task = rpc_wake_up_task_on_wq_queue_action_locked(wq, queue,
-				task, func, data);
+				task, func, data, deferred);
 	spin_unlock(&queue->lock);
 
 	return task;
+}
+
+/*
+ * Wake up the first task on the wait queue.
+ */
+struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
+		struct rpc_wait_queue *queue,
+		bool (*func)(struct rpc_task *, void *), void *data)
+{
+	return __rpc_wake_up_first(wq, queue, func, data, NULL);
 }
 
 /*
@@ -732,6 +764,41 @@ struct rpc_task *rpc_wake_up_first(struct rpc_wait_queue *queue,
 	return rpc_wake_up_first_on_wq(rpciod_workqueue, queue, func, data);
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_first);
+
+/**
+ * rpc_wake_up_first_deferred - wake the first task, leaving the queue_work
+ * @queue: rpc_wait_queue to wake from
+ * @func: called under queue->lock; returns false to refuse the task
+ * @data: argument for @func
+ * @deferred: if not NULL, set to an async task the caller must pass to
+ *	rpc_wake_up_finish_deferred(); left alone if there is none
+ *
+ * As rpc_wake_up_first(), except that an async task's queue_work() is left
+ * to the caller, so it can drop its own locks first.  The task leaves @queue
+ * and clears RPC_TASK_QUEUED under queue->lock exactly as in a normal wake,
+ * so every other wake route sees an ordinary already-woken task.
+ */
+struct rpc_task *rpc_wake_up_first_deferred(struct rpc_wait_queue *queue,
+		bool (*func)(struct rpc_task *, void *), void *data,
+		struct rpc_task **deferred)
+{
+	return __rpc_wake_up_first(rpciod_workqueue, queue, func, data, deferred);
+}
+EXPORT_SYMBOL_GPL(rpc_wake_up_first_deferred);
+
+/**
+ * rpc_wake_up_finish_deferred - queue a task from rpc_wake_up_first_deferred
+ * @task: the task it returned through @deferred
+ *
+ * Touches only @task's work item.  The caller's rpc_make_runnable() set
+ * RPC_TASK_RUNNING, and only this queue_work() can run the task, so nothing
+ * else can run or release it first.
+ */
+void rpc_wake_up_finish_deferred(struct rpc_task *task)
+{
+	rpc_queue_runnable(rpciod_workqueue, task);
+}
+EXPORT_SYMBOL_GPL(rpc_wake_up_finish_deferred);
 
 static bool rpc_wake_up_next_func(struct rpc_task *task, void *data)
 {
@@ -1100,7 +1167,7 @@ void rpc_execute(struct rpc_task *task)
 		memalloc_nofs_restore(pflags);
 		return;
 	}
-	rpc_make_runnable(rpciod_workqueue, task);
+	rpc_make_runnable(rpciod_workqueue, task, NULL);
 	if (!is_async) {
 		unsigned int pflags = memalloc_nofs_save();
 		__rpc_execute(task);

@@ -811,6 +811,7 @@ static void nfs41_release_slot(struct nfs4_slot *slot)
 	struct nfs4_session *session;
 	struct nfs4_slot_table *tbl;
 	bool send_new_highest_used_slotid = false;
+	struct rpc_task *start = NULL;
 
 	if (!slot)
 		return;
@@ -829,7 +830,7 @@ static void nfs41_release_slot(struct nfs4_slot *slot)
 	if (tbl->highest_used_slotid > tbl->target_highest_slotid)
 		send_new_highest_used_slotid = true;
 
-	if (nfs41_wake_and_assign_slot(tbl, slot)) {
+	if (nfs41_wake_and_assign_slot_deferred(tbl, slot, &start)) {
 		send_new_highest_used_slotid = false;
 		goto out_unlock;
 	}
@@ -839,6 +840,8 @@ static void nfs41_release_slot(struct nfs4_slot *slot)
 		send_new_highest_used_slotid = false;
 out_unlock:
 	spin_unlock(&tbl->slot_tbl_lock);
+	if (start)
+		rpc_wake_up_finish_deferred(start);
 	if (send_new_highest_used_slotid)
 		nfs41_notify_server(session->clp);
 	if (waitqueue_active(&tbl->slot_waitq))
