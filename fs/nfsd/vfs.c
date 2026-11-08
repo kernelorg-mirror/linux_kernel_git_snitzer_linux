@@ -67,11 +67,10 @@ u32 nfsd_direct_misaligned_min_bytes __read_mostly = 8192;
 bool nfsd_direct_misaligned_dontcache __read_mostly = true;
 /*
  * NFSv3 READ / WRITE run-to-completion, per direction (debugfs rtc_read,
- * rtc_write).  READ defaults on; WRITE defaults off and runs on nfsd
- * threads, where it measured faster.
+ * rtc_write).  Both default on.
  */
 bool nfsd_rtc_read_on __read_mostly = true;
-bool nfsd_rtc_write_on __read_mostly;
+bool nfsd_rtc_write_on __read_mostly = true;
 
 /**
  * nfserrno - Map Linux errnos to NFS errnos
