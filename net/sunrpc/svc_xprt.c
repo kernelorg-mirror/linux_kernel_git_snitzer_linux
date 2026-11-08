@@ -1690,12 +1690,12 @@ static const struct cpumask *svc_rtc_allowed(void)
  * fewest connections' work items, rather than on one chosen by a hash of
  * the connection.  A hash puts two or three busy connections on one CPU
  * while others hold none; one connection that reads at full rate keeps
- * most of a CPU busy, so such a CPU saturates.
+ * most of a CPU busy, so such a CPU saturates.  Defaults on.
  */
-static bool svc_rtc_balance __read_mostly;
+static bool svc_rtc_balance __read_mostly = true;
 module_param(svc_rtc_balance, bool, 0644);
 MODULE_PARM_DESC(svc_rtc_balance,
-		 "Place each run-to-completion work item on the eligible CPU holding the fewest (default: by a hash of the connection)");
+		 "Place each run-to-completion work item on the eligible CPU holding the fewest (default Y; N: by a hash of the connection)");
 
 /*
  * svc_rtc_send_more: send a FIFO reply that has another after it with
