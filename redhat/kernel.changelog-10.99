@@ -104,6 +104,13 @@
   traces O_DIRECT read completion; and the last close's LAYOUTCOMMIT is
   sent in the CLOSE compound (from Keith Mannthey), settable at run time
   with the LAB ONLY nfsv4.close_layoutcommit (default Y)
+- NFSD_TCP_WRITE_ZEROCOPY-canary-part3 adds hs-gitlab's
+  kernel-7.3/canary-WIP: SUNRPC hands an enqueued transport to the idle
+  thread claimed for it, prefetches a pool's transport queue at the
+  start of svc_recv(), reads a pool's flags before clearing them on each
+  wakeup, and keeps each of struct svc_pool's counters within one cache
+  line and the fault hook's flag for the KUnit suites off hot lines, with
+  the project's notes
 
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-13]
 - Rebase all branches on kernel-7.3.3-0, every topic commit unchanged
