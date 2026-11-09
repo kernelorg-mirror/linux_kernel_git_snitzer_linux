@@ -1413,6 +1413,15 @@ static void nfsd_rtc_drc_count(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, percpu_counter_read(&nn->num_drc_entries),
 			n - n / 2);
 
+	/*
+	 * Complete the rest, as dispatch does before shutdown: an in-progress
+	 * entry is only in the rbtree, and shutdown frees only the LRU.
+	 */
+	for (i = n / 2; i < n; i++)
+		nfsd_cache_update(r, rp[i], RC_NOCACHE, NULL);
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&nn->num_drc_entries), 0);
+	KUNIT_EXPECT_EQ(test, percpu_counter_read(&nn->num_drc_entries), 0);
+
 	ntli->ntli_cachetype = RC_NOCACHE;
 	r->rq_arg.head[0].iov_base = NULL;
 	r->rq_arg.head[0].iov_len = 0;
