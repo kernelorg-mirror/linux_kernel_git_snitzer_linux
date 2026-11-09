@@ -1086,7 +1086,7 @@ nfsd4_read(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	if (status)
 		return status;
 
-	/* The NFSv4 reply-space checks do not account for rq_res.page_base */
+	/* Nothing is yet encoded behind a direct READ's payload */
 	read->rd_dio_ok = nfsd4_last_compound_op(rqstp);
 	if (!read->rd_dio_ok && nfsd_io_cache_read == NFSD_IO_DIRECT)
 		trace_nfsd_read_dio_not_last_op(rqstp, read->rd_fhp,
