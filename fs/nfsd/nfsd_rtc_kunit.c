@@ -45,7 +45,10 @@
 #include <linux/highmem.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
+#include <linux/netdevice.h>
 #include <linux/pseudo_fs.h>
+#include <linux/rtnetlink.h>
+#include <linux/nfs4.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <linux/sunrpc/xdr.h>
@@ -57,8 +60,11 @@
 #include "vfs.h"
 #include "xdr3.h"
 #include "nfs3xdr_gen.h"
+#include "xdr4.h"
 #include "filecache.h"
 #include "nfserr.h"
+#include "nfs4ctl.h"
+#include "nfsd_kunit_svc.h"
 
 enum { RTCN_SYNC, RTCN_ASYNC, RTCN_EAGAIN };
 
@@ -1828,6 +1834,14 @@ static void nfsd_rtc_flip_to_buffered(struct kunit *test)
 	rtcn_flip(test, NFSD_IO_DIRECT, NFSD_IO_BUFFERED);
 }
 
+static bool rtcn_want_call(const struct svc_rtc_ops *ops, struct svc_xprt *x,
+			   u32 prog, u32 vers, u32 proc)
+{
+	struct svc_call_peek pk = { .prog = prog, .vers = vers, .proc = proc };
+
+	return ops->want_call(x, &pk);
+}
+
 /*
  * rtc_read and rtc_write, both modes direct: a receive is diverted while
  * either direction is on, and the peek admits only an on direction's call.
@@ -1846,13 +1860,13 @@ static void nfsd_rtc_switch_matrix(struct kunit *test)
 		nfsd_rtc_read_on = rd;
 		nfsd_rtc_write_on = wr;
 		KUNIT_EXPECT_EQ(test, ops->want(x), rd || wr);
-		KUNIT_EXPECT_EQ(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
+		KUNIT_EXPECT_EQ(test, rtcn_want_call(ops, x, RTCN_NFS_PROGRAM, 3,
 						     NFSPROC3_READ), rd);
-		KUNIT_EXPECT_EQ(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
+		KUNIT_EXPECT_EQ(test, rtcn_want_call(ops, x, RTCN_NFS_PROGRAM, 3,
 						     NFSPROC3_WRITE), wr);
-		KUNIT_EXPECT_FALSE(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
+		KUNIT_EXPECT_FALSE(test, rtcn_want_call(ops, x, RTCN_NFS_PROGRAM, 3,
 							NFSPROC3_GETATTR));
-		KUNIT_EXPECT_FALSE(test, ops->want_call(x, RTCN_NFS_PROGRAM, 4,
+		KUNIT_EXPECT_FALSE(test, rtcn_want_call(ops, x, RTCN_NFS_PROGRAM, 4,
 							NFSPROC3_READ));
 	}
 
@@ -2341,6 +2355,1730 @@ static struct kunit_suite nfsd_rtc_lru_suite = {
 	.test_cases	= nfsd_rtc_lru_cases,
 };
 
-kunit_test_suites(&nfsd_rtc_suite, &nfsd_rtc_lru_suite);
+/*
+ * NFSv4 COMPOUND on the rtc path, without nfsd state: the peek reads the
+ * first opnums (svc_tcp_peek_parse()), the hook's want_call admits only the
+ * fast shapes, and the decoder (nfsd4_rtc_decode_op()) or the compound's
+ * shape check (nfsd4_rtc_shape()) misses before SEQUENCE with v4_shape or
+ * v4_stateid.
+ */
+enum { RTCV4_SID_OPEN, RTCV4_SID_ZERO, RTCV4_SID_ONE, RTCV4_SID_CURRENT };
+
+struct rtcv4_call {
+	const char	*name;
+	u32		minor;
+	u32		opcnt;
+	u32		ops[4];
+	u32		bm[2];		/* GETATTR bitmap words 0 and 1 */
+	int		sid;
+	bool		fast;		/* want_call admits it */
+	int		reason;		/* the attempt's miss reason */
+};
+
+#define RTCV4_WORDS	128
+
+static const struct rtcv4_call rtcv4_calls[] = {
+	{ "seq-putfh-getattr", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_GETATTR },
+	  { FATTR4_WORD0_SIZE, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+	{ "seq-putfh-lookup", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_LOOKUP },
+	  { 0, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+	{ "seq-putfh-read-getattr", 1, 4,
+	  { OP_SEQUENCE, OP_PUTFH, OP_READ, OP_GETATTR },
+	  { FATTR4_WORD0_SIZE, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+	{ "v40-putfh-read", 0, 2, { OP_PUTFH, OP_READ },
+	  { 0, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+	{ "write-getattr-owner", 1, 4,
+	  { OP_SEQUENCE, OP_PUTFH, OP_WRITE, OP_GETATTR },
+	  { 0, FATTR4_WORD1_OWNER }, RTCV4_SID_OPEN, true, SVC_RTC_FB_V4_SHAPE },
+	{ "read-zero-stateid", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ },
+	  { 0, 0 }, RTCV4_SID_ZERO, true, SVC_RTC_FB_V4_STATEID },
+	{ "read-one-stateid", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ },
+	  { 0, 0 }, RTCV4_SID_ONE, true, SVC_RTC_FB_V4_STATEID },
+	{ "write-current-stateid", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_WRITE },
+	  { 0, 0 }, RTCV4_SID_CURRENT, true, SVC_RTC_FB_V4_STATEID },
+	{ "write-getattr-zero-stateid", 1, 4,
+	  { OP_SEQUENCE, OP_PUTFH, OP_WRITE, OP_GETATTR },
+	  { FATTR4_WORD0_CHANGE | FATTR4_WORD0_SIZE,
+	    FATTR4_WORD1_TIME_METADATA | FATTR4_WORD1_TIME_MODIFY },
+	  RTCV4_SID_ZERO, true, SVC_RTC_FB_V4_STATEID },
+};
+
+static __be32 *rtcv4_stateid(__be32 *p, int sid)
+{
+	static const u8 other[3][12] = {
+		{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 },
+		{ 0 },
+		{ [0 ... 11] = 0xff },
+	};
+
+	switch (sid) {
+	case RTCV4_SID_OPEN:
+		*p++ = cpu_to_be32(1);
+		return xdr_encode_opaque_fixed(p, other[0], 12);
+	case RTCV4_SID_ZERO:
+		*p++ = 0;
+		return xdr_encode_opaque_fixed(p, other[1], 12);
+	case RTCV4_SID_ONE:
+		*p++ = cpu_to_be32(~0U);
+		return xdr_encode_opaque_fixed(p, other[2], 12);
+	default:
+		*p++ = cpu_to_be32(1);
+		return xdr_encode_opaque_fixed(p, other[1], 12);
+	}
+}
+
+/*
+ * The record of @c (marker, RPC call header with an AUTH_UNIX credential
+ * of @credlen bytes, COMPOUND): returns its length, *@args the offset of
+ * the COMPOUND arguments.
+ */
+static unsigned int rtcv4_wire(__be32 *w, const struct rtcv4_call *c,
+			       u32 credlen, unsigned int *args)
+{
+	static const u8 fh[28] = { 1, 0, 1, 0, 7, 7, 7, 7 };
+	static const u8 sessionid[16] = { 0x5e, 0x55 };
+	__be32 *p = w + 1;
+	unsigned int i, len;
+
+	*p++ = cpu_to_be32(0x1234);		/* xid */
+	*p++ = rpc_call;
+	*p++ = cpu_to_be32(RPC_VERSION);
+	*p++ = cpu_to_be32(NFS_PROGRAM);
+	*p++ = cpu_to_be32(4);
+	*p++ = cpu_to_be32(NFSPROC4_COMPOUND);
+	*p++ = cpu_to_be32(RPC_AUTH_UNIX);
+	*p++ = cpu_to_be32(credlen);
+	memset(p, 0, XDR_QUADLEN(credlen) * 4);
+	p += XDR_QUADLEN(credlen);
+	*p++ = cpu_to_be32(RPC_AUTH_NULL);
+	*p++ = 0;
+	*args = (p - w) * 4;
+	*p++ = 0;				/* tag */
+	*p++ = cpu_to_be32(c->minor);
+	*p++ = cpu_to_be32(c->opcnt);
+	for (i = 0; i < c->opcnt; i++) {
+		*p++ = cpu_to_be32(c->ops[i]);
+		switch (c->ops[i]) {
+		case OP_SEQUENCE:
+			p = xdr_encode_opaque_fixed(p, sessionid, 16);
+			*p++ = cpu_to_be32(1);
+			*p++ = 0;
+			*p++ = 0;
+			*p++ = cpu_to_be32(1);
+			break;
+		case OP_PUTFH:
+			p = xdr_encode_opaque(p, fh, sizeof(fh));
+			break;
+		case OP_READ:
+			p = rtcv4_stateid(p, c->sid);
+			p = xdr_encode_hyper(p, 0);
+			*p++ = cpu_to_be32(RTCN_ALIGN);
+			break;
+		case OP_WRITE:
+			p = rtcv4_stateid(p, c->sid);
+			p = xdr_encode_hyper(p, 0);
+			*p++ = cpu_to_be32(UNSTABLE);
+			p = xdr_encode_opaque(p, "data", 4);
+			break;
+		case OP_GETATTR:
+			*p++ = cpu_to_be32(2);
+			*p++ = cpu_to_be32(c->bm[0]);
+			*p++ = cpu_to_be32(c->bm[1]);
+			break;
+		case OP_LOOKUP:
+			p = xdr_encode_opaque(p, "a", 1);
+			break;
+		}
+	}
+	len = (p - w) * 4;
+	w[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | (len - 4));
+	return len;
+}
+
+static void nfsd_rtc_v4_peek_parse(struct kunit *test)
+{
+	__be32 *w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	struct svc_call_peek pk;
+	unsigned int len, args, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	for (i = 0; i < ARRAY_SIZE(rtcv4_calls); i++) {
+		const struct rtcv4_call *c = &rtcv4_calls[i];
+
+		len = rtcv4_wire(w, c, 40, &args);
+		KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, len, &pk), 0);
+		KUNIT_EXPECT_EQ(test, pk.prog, NFS_PROGRAM);
+		KUNIT_EXPECT_EQ(test, pk.vers, 4U);
+		KUNIT_EXPECT_EQ(test, pk.proc, NFSPROC4_COMPOUND);
+		KUNIT_EXPECT_EQ(test, pk.flavor, RPC_AUTH_UNIX);
+		KUNIT_EXPECT_EQ(test, pk.minorversion, c->minor);
+		KUNIT_EXPECT_EQ(test, pk.opcnt, c->opcnt);
+		KUNIT_EXPECT_EQ(test, pk.ops[0], c->ops[0]);
+		/* op[1] only after SEQUENCE, op[2] only after SEQUENCE, PUTFH */
+		KUNIT_EXPECT_EQ(test, pk.ops[1],
+				c->ops[0] == OP_SEQUENCE ? c->ops[1] : 0);
+		KUNIT_EXPECT_EQ(test, pk.ops[2],
+				c->ops[0] == OP_SEQUENCE ? c->ops[2] : 0);
+	}
+	/* Fewer bytes at hand than op[2]: the header, no opnums past them. */
+	len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, args + 16, &pk), 0);
+	KUNIT_EXPECT_EQ(test, pk.ops[0], (u32)OP_SEQUENCE);
+	KUNIT_EXPECT_EQ(test, pk.ops[1], 0U);
+	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, args, &pk), 0);
+	KUNIT_EXPECT_EQ(test, pk.opcnt, 0U);
+	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
+	/* A credential larger than RPC_MAX_AUTH_SIZE: no opnums. */
+	len = rtcv4_wire(w, &rtcv4_calls[0], RPC_MAX_AUTH_SIZE + 4, &args);
+	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, len, &pk), 0);
+	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
+	/* A record shorter than the bytes read stops the parse at its end. */
+	len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	w[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | (args + 8 - 4));
+	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, len, &pk), 0);
+	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
+	/* Less than a call header, or not a single-fragment call: -EAGAIN. */
+	KUNIT_EXPECT_EQ(test, svc_tcp_peek_parse(w, 28, &pk), -EAGAIN);
+	w[0] = cpu_to_be32(len - 4);
+	KUNIT_EXPECT_EQ(test, svc_tcp_peek_parse(w, len, &pk), -EAGAIN);
+	/* An NFSv3 call: its header, no COMPOUND fields. */
+	len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	w[5] = cpu_to_be32(3);
+	w[6] = cpu_to_be32(NFSPROC3_READ);
+	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, len, &pk), 0);
+	KUNIT_EXPECT_EQ(test, pk.vers, 3U);
+	KUNIT_EXPECT_EQ(test, pk.proc, (u32)NFSPROC3_READ);
+	KUNIT_EXPECT_EQ(test, pk.opcnt, 0U);
+	/*
+	 * The header's words only: an NFSv3 call is classified (0), an
+	 * NFSv4 COMPOUND asks for its opnums' window (1).
+	 */
+	KUNIT_EXPECT_EQ(test, svc_tcp_peek_parse(w, SVC_TCP_PEEK_HDR_WORDS * 4,
+						 &pk), 0);
+	len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	KUNIT_EXPECT_EQ(test, svc_tcp_peek_parse(w, SVC_TCP_PEEK_HDR_WORDS * 4,
+						 &pk), 1);
+	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
+}
+
+static const __be32 *rtcv4_cur_wire;
+static unsigned int rtcv4_cur_len, rtcv4_recvs;
+
+/* svc_tcp_peek_call() on rtcv4_cur_wire: the header, then for v4 the window */
+static int rtcv4_peek(struct svc_xprt *xprt, struct svc_call_peek *pk)
+{
+	__be32 w[SVC_TCP_PEEK_WORDS];
+	unsigned int n = min_t(unsigned int, rtcv4_cur_len,
+			       SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
+	int ret;
+
+	memcpy(w, rtcv4_cur_wire, n);
+	ret = svc_tcp_peek_parse(w, n, pk);
+	if (ret <= 0)
+		return ret;
+	n = min_t(unsigned int, rtcv4_cur_len, sizeof(w));
+	memcpy(w, rtcv4_cur_wire, n);
+	ret = svc_tcp_peek_parse(w, n, pk);
+	return ret > 0 ? 0 : ret;
+}
+
+/* The reference: a header-only peek, as before NFSv4 opnums were peeked */
+static int rtcv4_peek_hdr(struct svc_xprt *xprt, struct svc_call_peek *pk)
+{
+	__be32 w[SVC_TCP_PEEK_HDR_WORDS];
+	unsigned int n = min_t(unsigned int, rtcv4_cur_len, sizeof(w));
+	int ret;
+
+	memcpy(w, rtcv4_cur_wire, n);
+	ret = svc_tcp_peek_parse(w, n, pk);
+	return ret > 0 ? 0 : ret;
+}
+
+static int rtcv4_recvfrom(struct svc_rqst *rqstp)
+{
+	rtcv4_recvs++;
+	return 0;
+}
+
+static const struct svc_xprt_ops rtcv4_xprt_ops = {
+	.xpo_peek_call	= rtcv4_peek,
+	.xpo_recvfrom	= rtcv4_recvfrom,
+};
+
+static const struct svc_xprt_ops rtcv4_xprt_ops_hdr = {
+	.xpo_peek_call	= rtcv4_peek_hdr,
+	.xpo_recvfrom	= rtcv4_recvfrom,
+};
+
+static u64 rtcv4_step_ns(struct svc_xprt *x, unsigned int n)
+{
+	enum svc_rtc_reason reason;
+	unsigned int i;
+	u64 t0 = ktime_get_ns();
+
+	for (i = 0; i < n; i++)
+		svc_rtc_recv_step(x, &reason, NULL);
+	return div_u64(ktime_get_ns() - t0, n);
+}
+
+/*
+ * Cost row (MO#060133).  Each non-fast COMPOUND is declined at the peek
+ * (not_fast): the work item hands the transport to a thread with nothing
+ * received, so a thread receives and decodes it once (the work-item run
+ * after a not_fast step receives nothing: sunrpc_svc_rtc's
+ * NOT_FAST e2e case).  The fast shapes are offered.  The per-call
+ * classifier time is printed against a v3 call's and the hook-off step
+ * (no_hook), and each declined call against a reference peek of the
+ * header's 32 bytes only (the peek before NFSv4 opnums were read: v3 pays
+ * the same, v4 its window's second copy); UML timings are functional and
+ * relative only, not product performance evidence.
+ */
+static void nfsd_rtc_v4_peek_decline(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_xprt *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	__be32 *w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	__be32 *w3 = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	enum svc_rtc_reason reason;
+	unsigned int i, args, len3;
+	u64 ns_v4, ns_v3, ns_off, ns_v4_hdr, ns_v3_hdr;
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, w3);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(t->serv, &nfsd3_rtc_ops),
+			0);
+	kref_init(&x->xpt_ref);
+	mutex_init(&x->xpt_mutex);
+	x->xpt_server = t->serv;
+	x->xpt_ops = &rtcv4_xprt_ops;
+	x->xpt_net = &init_net;
+	set_bit(XPT_TEMP, &x->xpt_flags);
+	set_bit(XPT_DATA, &x->xpt_flags);
+	set_bit(XPT_BUSY, &x->xpt_flags);
+	KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(x, GFP_KERNEL), 0);
+	rtcv4_recvs = 0;
+
+	for (i = 0; i < ARRAY_SIZE(rtcv4_calls); i++) {
+		const struct rtcv4_call *c = &rtcv4_calls[i];
+
+		rtcv4_cur_wire = w;
+		rtcv4_cur_len = rtcv4_wire(w, c, 40, &args);
+		reason = SVC_RTC_NR_REASONS;
+		KUNIT_EXPECT_EQ_MSG(test, svc_rtc_recv_step(x, &reason, NULL),
+				    c->fast ? SVC_RTC_FAST : SVC_RTC_THREAD,
+				    "%s", c->name);
+		if (!c->fast)
+			KUNIT_EXPECT_EQ_MSG(test, reason, SVC_RTC_FB_NOT_FAST,
+					    "%s", c->name);
+	}
+	/* A direction switched off declines its compound at the peek too. */
+	rtcv4_cur_len = rtcv4_wire(w, &rtcv4_calls[5], 40, &args);
+	nfsd_rtc_read_on = false;
+	nfsd_rtc_write_on = true;
+	reason = SVC_RTC_NR_REASONS;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NOT_FAST);
+	nfsd_rtc_read_on = true;
+	KUNIT_EXPECT_EQ(test, rtcv4_recvs, 0U);
+
+	/* Classifier cost: v4 GETATTR declined, v3 GETATTR declined, no hook */
+	len3 = rtcv4_wire(w3, &rtcv4_calls[0], 40, &args);
+	w3[5] = cpu_to_be32(3);
+	w3[6] = cpu_to_be32(NFSPROC3_GETATTR);
+	rtcv4_cur_len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	ns_v4 = rtcv4_step_ns(x, 100000);
+	rtcv4_cur_wire = w3;
+	rtcv4_cur_len = len3;
+	ns_v3 = rtcv4_step_ns(x, 100000);
+	x->xpt_ops = &rtcv4_xprt_ops_hdr;
+	ns_v3_hdr = rtcv4_step_ns(x, 100000);
+	rtcv4_cur_wire = w;
+	rtcv4_cur_len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	ns_v4_hdr = rtcv4_step_ns(x, 100000);
+	x->xpt_ops = &rtcv4_xprt_ops;
+	svc_rtc_unregister(t->serv);
+	ns_off = rtcv4_step_ns(x, 100000);
+	reason = SVC_RTC_NR_REASONS;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NO_HOOK);
+	KUNIT_EXPECT_EQ(test, rtcv4_recvs, 0U);
+	kunit_info(test,
+		   "cost-row (UML, functional/relative only): v4 SEQ+PUTFH+GETATTR declined %llu ns/step (32-byte reference peek %llu), v3 GETATTR declined %llu ns/step (32-byte reference peek %llu), hook off %llu ns/step, work-item receives %u, second decodes 0\n",
+		   ns_v4, ns_v4_hdr, ns_v3, ns_v3_hdr, ns_off, rtcv4_recvs);
+
+	svc_rtc_xprt_stop(x);
+	KUNIT_EXPECT_EQ(test, kref_read(&x->xpt_ref), 1);
+	svc_rtc_xprt_detach(x);
+}
+
+/* The READ decoder sizes its reply by the transport's class. */
+static struct svc_xprt_class rtcv4_class = {
+	.xcl_name		= "rtcv4",
+	.xcl_max_payload	= RPCSVC_MAXPAYLOAD_TCP,
+};
+
+/* Run @c's COMPOUND on @r as an rtc attempt; returns its args. */
+static struct nfsd4_compoundargs *rtcv4_attempt(struct kunit *test,
+						struct svc_rqst *r,
+						const struct rtcv4_call *c,
+						__be32 *w)
+{
+	struct nfsd4_compoundargs *args;
+	struct kvec *resv = &r->rq_res.head[0];
+	unsigned int len, off;
+
+	args = kunit_kzalloc(test, sizeof(*args), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, args);
+	r->rq_resp = kunit_kzalloc(test, sizeof(struct nfsd4_compoundres),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->rq_resp);
+	r->rq_argp = args;
+	len = rtcv4_wire(w, c, 40, &off);
+	memset(&r->rq_arg, 0, sizeof(r->rq_arg));
+	r->rq_arg.head[0].iov_base = (u8 *)w + off;
+	r->rq_arg.head[0].iov_len = len - off;
+	r->rq_arg.len = len - off;
+	r->rq_arg.buflen = len - off;
+	xdr_init_decode(&r->rq_arg_stream, &r->rq_arg,
+			r->rq_arg.head[0].iov_base, NULL);
+	clear_bit(RQ_RTC_MISS, &r->rq_flags);
+	set_bit(RQ_RTC_TRY, &r->rq_flags);
+	KUNIT_ASSERT_TRUE(test, nfs4svc_decode_compoundargs(r,
+							    &r->rq_arg_stream));
+
+	r->rq_vers = 4;
+	r->rq_proc = NFSPROC4_COMPOUND;
+	r->rq_procinfo = nfsd4_procedure(NFSPROC4_COMPOUND);
+	r->rq_next_page = &r->rq_respages[1];
+	resv->iov_base = page_address(r->rq_respages[0]);
+	resv->iov_len = 0;
+	r->rq_res.pages = r->rq_next_page;
+	r->rq_res.len = 0;
+	r->rq_res.page_base = 0;
+	r->rq_res.page_len = 0;
+	r->rq_res.tail[0].iov_base = NULL;
+	r->rq_res.tail[0].iov_len = 0;
+	svcxdr_init_encode(r);
+	/* As nfsd_dispatch(): a decode that missed runs nothing. */
+	if (!test_bit(RQ_RTC_MISS, &r->rq_flags))
+		KUNIT_EXPECT_EQ(test, (__force u32)r->rq_procinfo->pc_func(r),
+				(__force u32)rpc_success);
+	clear_bit(RQ_RTC_TRY, &r->rq_flags);
+	return args;
+}
+
+/*
+ * The compound's shape check: each decoded COMPOUND the fast path does not
+ * serve misses before SEQUENCE runs, so no slot is claimed and nothing is
+ * carried or encoded; a special stateid misses with v4_stateid.
+ */
+static void nfsd_rtc_v4_shape(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *rc = r->rq_rtc_priv;
+	void *argp = r->rq_argp, *resp = r->rq_resp;
+	__be32 *w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	t->xprt.xpt_class = &rtcv4_class;
+	for (i = 0; i < ARRAY_SIZE(rtcv4_calls); i++) {
+		const struct rtcv4_call *c = &rtcv4_calls[i];
+		struct nfsd4_compoundres *res;
+
+		rtcv4_attempt(test, r, c, w);
+		res = r->rq_resp;
+		KUNIT_EXPECT_TRUE_MSG(test, test_bit(RQ_RTC_MISS, &r->rq_flags),
+				      "%s", c->name);
+		KUNIT_EXPECT_EQ_MSG(test, r->rq_rtc_reason, c->reason,
+				    "%s", c->name);
+		KUNIT_EXPECT_EQ_MSG(test, res->opcnt, 0U, "%s", c->name);
+		KUNIT_EXPECT_FALSE(test, res->cstate.slot_owned);
+		KUNIT_EXPECT_PTR_EQ(test, res->cstate.session, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, rc->v4_slot, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, rc->v4_ses, NULL);
+		nfsd4_release_compoundargs(r);
+	}
+	clear_bit(RQ_RTC_MISS, &r->rq_flags);
+	t->xprt.xpt_class = NULL;
+	r->rq_argp = argp;
+	r->rq_resp = resp;
+}
+
+static struct kunit_case nfsd_rtc_v4_cases[] = {
+	KUNIT_CASE(nfsd_rtc_v4_peek_parse),
+	KUNIT_CASE(nfsd_rtc_v4_peek_decline),
+	KUNIT_CASE(nfsd_rtc_v4_shape),
+	{}
+};
+
+static struct kunit_suite nfsd_rtc_v4_suite = {
+	.name		= "sunrpc-nfsd-rtc-v4",
+	.init		= rtcn_init,
+	.exit		= rtcn_exit,
+	.test_cases	= nfsd_rtc_v4_cases,
+};
+
+
+/*
+ * The SEQUENCE slot an rtc attempt claims, against a real session: nfsd's
+ * NFSv4 state comes up in init_net for the test (nfsd4_kunit_state_up()),
+ * and EXCHANGE_ID and CREATE_SESSION make a client and a one-slot session
+ * on a connected transport, as on a server.  Each call is decoded and run
+ * as nfsd_dispatch() runs it: an attempt with RQ_RTC_TRY set ends at a
+ * miss with no reply; a thread call is encoded, which ends its SEQUENCE
+ * (nfsd4_sequence_done() caches the reply and frees the slot).
+ */
+#define RTCS_PROGRAM	0x2000f4b5
+#define RTCS_PAGES	3
+
+static const struct svc_version rtcs_version = {
+	.vs_vers	= 4,
+	.vs_xdrsize	= NFS4_SVC_XDRSIZE,
+	.vs_hidden	= true,
+};
+
+static const struct svc_version *rtcs_versions[] = {
+	[4] = &rtcs_version,
+};
+
+static struct svc_program rtcs_program = {
+	.pg_prog	= RTCS_PROGRAM,
+	.pg_lovers	= 4,
+	.pg_hivers	= 4,
+	.pg_nvers	= ARRAY_SIZE(rtcs_versions),
+	.pg_vers	= rtcs_versions,
+	.pg_name	= "nfsd-rtc-v4-slot-kunit",
+	.pg_rpcbind_set	= svc_generic_rpcbind_set,
+};
+
+struct rtcs {
+	struct kunit		*test;
+	struct svc_rqst		*r;
+	struct nfsd_rtc_ctx	*rc;
+	struct nfsd4_session	*ses;
+	struct nfsd4_slot	*slot;		/* slot 0 */
+	__be32			*w;
+	clientid_t		clientid;
+	struct nfs4_sessionid	sessionid;
+	bool			client_live;
+	bool			session_live;
+	/* rtcs_io_setup(): an exported file, opened; argument pages */
+	struct rtcn		*t;		/* the file's I/O */
+	struct vfsmount		*mnt;
+	struct file		*pf;		/* holds the file's dentry */
+	struct auth_domain	*dom;
+	struct svc_export	*exp;
+	u8			fh[NFS4_FHSIZE];
+	unsigned int		fhlen;
+	stateid_t		sid;		/* the OPEN's */
+	u32			seq;		/* slot 0's last seqid */
+	struct page		*apage;		/* a WRITE's payload */
+	unsigned int		plen;
+	__be32			*tail;		/* what follows the payload */
+	unsigned int		tail_len;
+	u8			*reply[2];	/* 0: thread path, 1: rtc */
+	unsigned int		reply_len[2];
+	u64			saved_io_cache_read;
+	u64			saved_io_cache_write;
+	bool			saved_rtc_read_on;
+	bool			saved_rtc_write_on;
+};
+
+static void rtcs_lo_down(void *dev)
+{
+	rtnl_lock();
+	dev_close(dev);
+	rtnl_unlock();
+}
+
+/* A built-in KUnit run starts before anything brings up lo. */
+static void rtcs_lo_up(struct kunit *test)
+{
+	struct net_device *lo = init_net.loopback_dev;
+	int err;
+
+	if (netif_running(lo))
+		return;
+	rtnl_lock();
+	err = dev_open(lo, NULL);
+	rtnl_unlock();
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_lo_down, lo),
+			0);
+}
+
+static void rtcs_umount(void *mnt)
+{
+	kern_unmount(mnt);
+}
+
+/* nfsd's own fs in init_net: a client's directory goes in its clients/. */
+static void rtcs_nfsdfs(struct kunit *test)
+{
+	struct file_system_type *type = get_fs_type("nfsd");
+	struct vfsmount *mnt;
+
+	KUNIT_ASSERT_NOT_NULL(test, type);
+	mnt = kern_mount(type);
+	module_put(type->owner);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(mnt));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_umount, mnt),
+			0);
+}
+
+static void rtcs_state_down(void *unused)
+{
+	nfsd4_kunit_state_down(&init_net);
+}
+
+static void rtcs_free_cred(void *data)
+{
+	free_svc_cred(data);
+}
+
+static void rtcs_cleanup(void *data)
+{
+	struct rtcs *s = data;
+	struct nfsd4_compound_state cs = {};
+	union nfsd4_op_u u = {};
+
+	nfsd4_rtc_kunit_encode_miss = false;
+	clear_bit(RQ_RTC_TRY, &s->r->rq_flags);
+	clear_bit(RQ_RTC_MISS, &s->r->rq_flags);
+	/* Every session reference was dropped, else DESTROY_SESSION delays. */
+	if (s->session_live) {
+		u.destroy_session.sessionid = s->sessionid;
+		KUNIT_EXPECT_EQ(s->test, (__force u32)nfsd4_kunit_destroy_session(
+					s->r, &cs, &u), (__force u32)nfs_ok);
+	}
+	if (s->client_live) {
+		memset(&u, 0, sizeof(u));
+		memset(&cs, 0, sizeof(cs));
+		u.destroy_clientid.clientid = s->clientid;
+		KUNIT_EXPECT_EQ(s->test, (__force u32)nfsd4_kunit_destroy_clientid(
+					s->r, &cs, &u), (__force u32)nfs_ok);
+	}
+	s->r->rq_rtc_priv = NULL;
+	s->r->rq_private = NULL;
+}
+
+/*
+ * Decode @len bytes of COMPOUND arguments at s->w and run them, an rtc
+ * attempt if @try; returns whether the call missed.
+ */
+static bool rtcs_run(struct rtcs *s, unsigned int len, bool try)
+{
+	struct kunit *test = s->test;
+	struct svc_rqst *r = s->r;
+	struct kvec *resv = &r->rq_res.head[0];
+	unsigned int i;
+	bool miss;
+
+	memset(r->rq_argp, 0, sizeof(struct nfsd4_compoundargs));
+	memset(r->rq_resp, 0, sizeof(struct nfsd4_compoundres));
+	memset(&r->rq_arg, 0, sizeof(r->rq_arg));
+	r->rq_arg.head[0].iov_base = s->w;
+	r->rq_arg.head[0].iov_len = len;
+	/* A WRITE's payload in a page and the rest in the tail, as received */
+	if (s->plen) {
+		r->rq_arg.pages = &s->apage;
+		r->rq_arg.page_len = s->plen;
+		r->rq_arg.tail[0].iov_base = s->tail;
+		r->rq_arg.tail[0].iov_len = s->tail_len;
+	}
+	r->rq_arg.len = len + s->plen + (s->plen ? s->tail_len : 0);
+	r->rq_arg.buflen = r->rq_arg.len;
+	xdr_init_decode(&r->rq_arg_stream, &r->rq_arg, s->w, NULL);
+	for (i = 0; i < RTCS_PAGES; i++) {
+		if (!r->rq_respages[i])
+			r->rq_respages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, r->rq_respages[i]);
+	}
+	r->rq_vers = 4;
+	r->rq_proc = NFSPROC4_COMPOUND;
+	r->rq_procinfo = nfsd4_procedure(NFSPROC4_COMPOUND);
+	r->rq_next_page = &r->rq_respages[1];
+	r->rq_page_end = &r->rq_respages[RTCS_PAGES];
+	resv->iov_base = page_address(r->rq_respages[0]);
+	resv->iov_len = 0;
+	r->rq_res.pages = r->rq_next_page;
+	r->rq_res.page_mode = XDRBUF_PAGE_ARRAY;
+	r->rq_res.len = 0;
+	r->rq_res.page_base = 0;
+	r->rq_res.page_len = 0;
+	r->rq_res.tail[0].iov_base = NULL;
+	r->rq_res.tail[0].iov_len = 0;
+	svcxdr_init_encode(r);
+	clear_bit(RQ_RTC_MISS, &r->rq_flags);
+	if (try)
+		set_bit(RQ_RTC_TRY, &r->rq_flags);
+
+	KUNIT_ASSERT_TRUE(test, r->rq_procinfo->pc_decode(r,
+							  &r->rq_arg_stream));
+	if (!test_bit(RQ_RTC_MISS, &r->rq_flags))
+		KUNIT_EXPECT_EQ(test, (__force u32)r->rq_procinfo->pc_func(r),
+				(__force u32)rpc_success);
+	/* I/O in flight: rtcs_complete() finishes the call. */
+	if (test_bit(RQ_RTC_ASYNC, &r->rq_flags))
+		return false;
+	miss = test_bit(RQ_RTC_MISS, &r->rq_flags);
+	if (miss)
+		KUNIT_EXPECT_TRUE(test, try);
+	if (!miss)
+		KUNIT_EXPECT_TRUE(test, r->rq_procinfo->pc_encode(r,
+							&r->rq_res_stream));
+	r->rq_procinfo->pc_release(r);
+	clear_bit(RQ_RTC_TRY, &r->rq_flags);
+	return miss;
+}
+
+/* channel_attrs4: one slot, calls and replies of a page of data */
+static __be32 *rtcs_channel(__be32 *p)
+{
+	*p++ = 0;
+	*p++ = cpu_to_be32(2 * PAGE_SIZE);
+	*p++ = cpu_to_be32(2 * PAGE_SIZE);
+	*p++ = cpu_to_be32(PAGE_SIZE);
+	*p++ = cpu_to_be32(8);
+	*p++ = cpu_to_be32(1);
+	*p++ = 0;
+	return p;
+}
+
+/* SEQUENCE (slot 0, @seqid, cachethis), PUTFH, READ; returns its length */
+static unsigned int rtcs_read(struct rtcs *s, u32 seqid,
+			      const struct nfs4_sessionid *sessionid)
+{
+	static const struct rtcv4_call c = {
+		"seq-putfh-read", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ },
+		{ 0, 0 }, RTCV4_SID_OPEN, true, 0
+	};
+	__be32 *w = kunit_kzalloc(s->test, RTCV4_WORDS * 4, GFP_KERNEL);
+	unsigned int len, off;
+	__be32 *p;
+
+	KUNIT_ASSERT_NOT_NULL(s->test, w);
+	len = rtcv4_wire(w, &c, 40, &off);
+	len -= off;
+	memcpy(s->w, (u8 *)w + off, len);
+	p = s->w + 4;				/* tag, minor, opcnt, opnum */
+	memcpy(p, sessionid, NFS4_MAX_SESSIONID_LEN);
+	p += XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN);
+	*p++ = cpu_to_be32(seqid);
+	*p++ = 0;				/* slotid */
+	*p++ = 0;				/* highest slotid */
+	*p++ = cpu_to_be32(1);			/* cachethis */
+	return len;
+}
+
+/*
+ * Slot 0 free at @seqid, nothing carried; after an attempt, its compound
+ * state holds no slot or session either.
+ */
+static void rtcs_expect_free(struct kunit *test, struct rtcs *s, u32 seqid,
+			     bool attempt)
+{
+	struct nfsd4_compoundres *res = s->r->rq_resp;
+
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, seqid);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_flags & NFSD4_SLOT_INUSE, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_slot, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_ses, NULL);
+	if (attempt) {
+		KUNIT_EXPECT_FALSE(test, res->cstate.slot_owned);
+		KUNIT_EXPECT_PTR_EQ(test, res->cstate.session, NULL);
+	}
+}
+
+static void rtcs_io_init(struct kunit *test, struct rtcs *s);
+static void rtcs_io_open(struct kunit *test, struct rtcs *s);
+
+static struct rtcs *__rtcs_setup(struct kunit *test, bool io)
+{
+	static const u8 verifier[NFS4_VERIFIER_SIZE] = { 'r', 't', 'c' };
+	static const char name[] = "nfsd-rtc-v4-slot";
+	struct nfsd4_compoundres *res;
+	struct nfsd_kunit_env *env;
+	struct nfsd4_compoundargs *args;
+	struct nfsd_thread_local_info *ntli;
+	struct rtcs *s;
+	__be32 *p;
+	u32 seqid;
+
+	rtcs_lo_up(test);
+	nfsd_kunit_env_init(test, &rtcs_program);
+	env = test->priv;
+	rtcs_nfsdfs(test);
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_state_up(&init_net, env->serv), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_state_down,
+							NULL), 0);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	ntli = kunit_kzalloc(test, sizeof(*ntli), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, ntli);
+	s->rc = kunit_kzalloc(test, sizeof(*s->rc), GFP_KERNEL);
+	s->w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->rc);
+	KUNIT_ASSERT_NOT_NULL(test, s->w);
+	s->test = test;
+	s->r = nfsd_kunit_rqst(test);
+	s->rc->rqstp = s->r;
+	s->r->rq_rtc_priv = s->rc;
+	s->r->rq_private = ntli;
+	s->r->rq_prot = IPPROTO_TCP;
+	s->r->rq_cred.cr_uid = current_uid();
+	s->r->rq_cred.cr_gid = current_gid();
+	s->r->rq_cred.cr_group_info = get_current_groups();
+	s->r->rq_cred.cr_flavor = RPC_AUTH_UNIX;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_free_cred,
+							&s->r->rq_cred), 0);
+	/* Torn down after rtcs_cleanup() has destroyed the client's state */
+	if (io)
+		rtcs_io_init(test, s);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_cleanup, s),
+			0);
+	args = s->r->rq_argp;
+
+	p = s->w;
+	*p++ = 0;
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(OP_EXCHANGE_ID);
+	p = xdr_encode_opaque_fixed(p, verifier, sizeof(verifier));
+	p = xdr_encode_opaque(p, name, sizeof(name) - 1);
+	*p++ = 0;				/* flags */
+	*p++ = cpu_to_be32(SP4_NONE);
+	*p++ = 0;				/* no impl id */
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
+	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	s->clientid = args->ops[0].u.exchange_id.clientid;
+	seqid = args->ops[0].u.exchange_id.seqid;
+	s->client_live = true;
+
+	p = s->w;
+	*p++ = 0;
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(OP_CREATE_SESSION);
+	p = xdr_encode_opaque_fixed(p, &s->clientid, sizeof(s->clientid));
+	*p++ = cpu_to_be32(seqid);
+	*p++ = 0;				/* flags: no back channel */
+	p = rtcs_channel(p);
+	p = rtcs_channel(p);
+	*p++ = 0;				/* cb_program */
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(RPC_AUTH_NULL);
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
+	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	s->sessionid = args->ops[0].u.create_session.sessionid;
+	s->session_live = true;
+
+	/* A first call on slot 0 (seqid 1) caches a reply: the slot is set. */
+	nfsd4_rtc_kunit_slot_stores = 0;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, rtcs_read(s, 1, &s->sessionid),
+					  false));
+	res = s->r->rq_resp;
+	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	KUNIT_ASSERT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	s->ses = res->cstate.session;
+	s->slot = res->cstate.slot;
+	KUNIT_ASSERT_NOT_NULL(test, s->slot);
+	nfsd4_rtc_kunit_slot_stores = 0;
+	rtcs_expect_free(test, s, 1, false);
+	s->seq = 1;
+	if (io)
+		rtcs_io_open(test, s);
+	return s;
+}
+
+static struct rtcs *rtcs_setup(struct kunit *test)
+{
+	return __rtcs_setup(test, false);
+}
+
+/*
+ * A miss after SEQUENCE claimed the slot: the slot (in use, seqid taken)
+ * and the session reference go to the rtc context, nothing is cached; the
+ * thread rerun takes them and caches its reply once, and a retransmission
+ * is answered from that cache with no second store.
+ */
+static void nfsd_rtc_v4_slot_carry(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	struct nfsd4_compoundres *res = s->r->rq_resp;
+	unsigned int len = rtcs_read(s, 2, &s->sessionid);
+	__be32 status;
+
+	KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+	KUNIT_EXPECT_EQ(test, s->r->rq_rtc_reason, SVC_RTC_FB_V4_SHAPE);
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_ses, s->ses);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, 2U);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_INUSE, 0U);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 0U);
+
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_CACHED, 0U);
+	rtcs_expect_free(test, s, 2, false);
+	status = res->cstate.status;		/* PUTFH's: no export here */
+
+	/* The retransmission: the cached reply, no store, slot free. */
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)status);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	rtcs_expect_free(test, s, 2, false);
+}
+
+/*
+ * A carry no rerun took (rqst_done's nfsd4_rtc_carry_release()) puts the
+ * slot back exactly as before the attempt's claim (seqid, flags with
+ * REUSED and CACHED, generation): the retransmission runs as a new request
+ * on a thread, as if the attempt never ran, and is cached once.
+ */
+static void nfsd_rtc_v4_slot_release(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	unsigned int len = rtcs_read(s, 2, &s->sessionid);
+	u16 gen;
+	u8 flags;
+
+	/* Fields the claim changes, set so their restore shows */
+	s->slot->sl_flags |= NFSD4_SLOT_REUSED;
+	s->slot->sl_generation = s->ses->se_slot_gen + 1;
+	gen = s->slot->sl_generation;
+	flags = s->slot->sl_flags;
+	KUNIT_ASSERT_NE(test, flags & NFSD4_SLOT_CACHED, 0);
+
+	KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+	KUNIT_ASSERT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, 2U);
+	nfsd4_rtc_carry_release(s->r);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_flags, flags);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, gen);
+	rtcs_expect_free(test, s, 1, true);
+
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_CACHED, 0U);
+	rtcs_expect_free(test, s, 2, false);
+}
+
+/*
+ * A carried rerun whose SEQUENCE fails (too many ops for the session)
+ * answers that error as the thread path would, and the slot goes back to
+ * its state before the attempt's claim: the retransmission then runs and
+ * is cached once.
+ */
+static void nfsd_rtc_v4_slot_rerun_seq_error(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	unsigned int len = rtcs_read(s, 2, &s->sessionid);
+	u32 maxops = s->ses->se_fchannel.maxops;
+	u8 flags = s->slot->sl_flags;
+
+	KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+	KUNIT_ASSERT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	s->ses->se_fchannel.maxops = 2;
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	s->ses->se_fchannel.maxops = maxops;
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfserr_too_many_ops);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_flags, flags);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 0U);
+	rtcs_expect_free(test, s, 1, false);
+
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[0].status,
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	rtcs_expect_free(test, s, 2, false);
+}
+
+/*
+ * A SEQUENCE error on an attempt (a misordered seqid, an unknown session,
+ * a retransmission of the cached reply) misses with v4_seq and claims
+ * nothing: no carry, no session reference, the slot as it was.
+ */
+static void nfsd_rtc_v4_slot_seq_error(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_sessionid bad = s->sessionid;
+	u32 seqids[] = { 7, 2, 1 };
+	unsigned int i;
+
+	bad.data[0] ^= 0xff;
+	for (i = 0; i < ARRAY_SIZE(seqids); i++) {
+		KUNIT_ASSERT_TRUE(test, rtcs_run(s, rtcs_read(s, seqids[i],
+				  i == 1 ? &bad : &s->sessionid), true));
+		KUNIT_EXPECT_EQ_MSG(test, s->r->rq_rtc_reason,
+				    SVC_RTC_FB_V4_SEQ, "seqid %u", seqids[i]);
+		rtcs_expect_free(test, s, 1, true);
+	}
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 0U);
+}
+
+/*
+ * The attempt allocates no connection: on a transport not bound to the
+ * session (its first SEQUENCE there) it misses, v4_seq, before the claim;
+ * the thread call on the bound transport claims the slot itself.
+ */
+static void nfsd_rtc_v4_slot_conn_unbound(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct svc_xprt *xprt = s->r->rq_xprt;
+	struct svc_xprt *other = kunit_kmalloc(test, sizeof(*other),
+					       GFP_KERNEL);
+	unsigned int len = rtcs_read(s, 2, &s->sessionid);
+
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	memcpy(other, xprt, sizeof(*other));
+	s->r->rq_xprt = other;
+	KUNIT_EXPECT_TRUE(test, rtcs_run(s, len, true));
+	s->r->rq_xprt = xprt;
+	KUNIT_EXPECT_EQ(test, s->r->rq_rtc_reason, SVC_RTC_FB_V4_SEQ);
+	rtcs_expect_free(test, s, 1, true);
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	rtcs_expect_free(test, s, 2, false);
+}
+
+/* Word of op[2]'s opnum in rtcs_read(): header, SEQUENCE, PUTFH of 28 */
+#define RTCS_OP2	(4 + XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4 + 2 + 7)
+
+/*
+ * The decoder on an attempt allocates nothing: an op outside the fast
+ * shapes is not decoded (its decoder may allocate), and a decode that
+ * would copy out of the scratch buffer misses instead; both v4_shape,
+ * nothing claimed.
+ */
+static void nfsd_rtc_v4_decode_nowait(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	unsigned int len = rtcs_read(s, 2, &s->sessionid);
+
+	KUNIT_ASSERT_EQ(test, be32_to_cpu(s->w[RTCS_OP2]), (u32)OP_READ);
+	s->w[RTCS_OP2] = cpu_to_be32(OP_SETATTR);
+	KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+	KUNIT_EXPECT_EQ(test, s->r->rq_rtc_reason, SVC_RTC_FB_V4_SHAPE);
+	KUNIT_EXPECT_PTR_EQ(test, args->to_free, NULL);
+	rtcs_expect_free(test, s, 1, true);
+
+	memset(args, 0, sizeof(*args));
+	args->rqstp = s->r;
+	args->xdr = &s->r->rq_arg_stream;
+	set_bit(RQ_RTC_TRY, &s->r->rq_flags);
+	clear_bit(RQ_RTC_MISS, &s->r->rq_flags);
+	KUNIT_EXPECT_PTR_EQ(test, nfsd4_kunit_savemem(args,
+				args->xdr->scratch.iov_base, 8), NULL);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &s->r->rq_flags));
+	KUNIT_EXPECT_EQ(test, s->r->rq_rtc_reason, SVC_RTC_FB_V4_SHAPE);
+	KUNIT_EXPECT_PTR_EQ(test, args->to_free, NULL);
+	clear_bit(RQ_RTC_TRY, &s->r->rq_flags);
+	clear_bit(RQ_RTC_MISS, &s->r->rq_flags);
+}
+
+/*
+ * The I/O fixture (rtcs_io_setup()): a file on a pseudo fs with export
+ * ops, exported through init_net's expkey and export caches as mountd
+ * would answer (FSID_NUM, no_subtree_check), on a file cache that is up,
+ * opened for read and write by a real OPEN (CLAIM_FH, no delegation), with
+ * io_cache_read and io_cache_write direct.  The file's read_iter and
+ * write_iter are the NFSv3 suite's (struct rtcn): synchronous, deferred
+ * (RTCN_ASYNC) or -EAGAIN under IOCB_NOWAIT (RTCN_EAGAIN).
+ */
+#define RTCS_FSID	7
+#define RTCS_EX_FLAGS	(NFSEXP_NOSUBTREECHECK | NFSEXP_INSECURE_PORT | \
+			 NFSEXP_FSID)
+#define RTCS_REPLY	(4 * PAGE_SIZE)
+/* Byte offset of SEQUENCE's sr_status_flags in a COMPOUND reply */
+#define RTCS_SEQ_FLAGS	(4 * (3 + 2 + XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4))
+/* Byte offset of a SEQUENCE, PUTFH, READ reply's data */
+#define RTCS_READ_DATA	(RTCS_SEQ_FLAGS + 4 + 8 + 16)
+
+static struct dentry *rtcs_dentry;	/* what the fixture's handles decode to */
+
+static struct dentry *rtcs_fh_to_dentry(struct super_block *sb,
+					struct fid *fid, int fh_len,
+					int fh_type)
+{
+	return rtcs_dentry ? dget(rtcs_dentry) : ERR_PTR(-ESTALE);
+}
+
+static const struct export_operations rtcs_export_ops = {
+	.encode_fh	= generic_encode_ino32_fh,
+	.fh_to_dentry	= rtcs_fh_to_dentry,
+};
+
+static int rtcs_init_fs_context(struct fs_context *fc)
+{
+	struct pseudo_fs_context *ctx = init_pseudo(fc, ANON_INODE_FS_MAGIC);
+
+	if (!ctx)
+		return -ENOMEM;
+	ctx->eops = &rtcs_export_ops;
+	return 0;
+}
+
+static struct file_system_type rtcs_fs_type = {
+	.owner		= THIS_MODULE,
+	.name		= "nfsd_rtc_v4_kunit",
+	.init_fs_context = rtcs_init_fs_context,
+	.kill_sb	= kill_anon_super,
+};
+
+/* A local fs's ->getattr: the inode, and its direct I/O alignment */
+static int rtcs_getattr(const struct mnt_idmap *idmap,
+			const struct path *path, struct kstat *stat,
+			u32 request_mask,
+			unsigned int query_flags)
+{
+	generic_fillattr(idmap, request_mask, d_inode(path->dentry), stat);
+	stat->result_mask |= STATX_DIOALIGN;
+	stat->dio_mem_align = RTCN_ALIGN;
+	stat->dio_offset_align = RTCN_ALIGN;
+	return 0;
+}
+
+static const struct inode_operations rtcs_iops = {
+	.getattr	= rtcs_getattr,
+};
+
+static int rtcs_fopen(struct inode *inode, struct file *file)
+{
+	file->private_data = inode->i_private;
+	file->f_mode |= FMODE_NOWAIT;
+	return 0;
+}
+
+static const struct file_operations rtcs_fops = {
+	.open		= rtcs_fopen,
+	.read_iter	= rtcn_read_iter,
+	.write_iter	= rtcn_write_iter,
+};
+
+static void rtcs_io_umount(void *data)
+{
+	struct rtcs *s = data;
+
+	rtcs_dentry = NULL;
+	if (s->pf)
+		fput(s->pf);
+	flush_delayed_fput();
+	kern_unmount(s->mnt);
+}
+
+static void rtcs_dom_put(void *dom)
+{
+	auth_domain_put(dom);
+}
+
+static void rtcs_io_purge(void *data)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = data;
+
+	s->r->rq_client = NULL;
+	cache_purge(nn->svc_expkey_cache);
+	cache_purge(nn->svc_export_cache);
+}
+
+static void rtcs_fcache_down(void *unused)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+
+	mutex_lock(&nn->nfsd_mutex);
+	mutex_lock(&nfsd_global_mutex);
+	nfs4_state_shutdown();
+	nfsd_file_cache_shutdown_net(&init_net);
+	nfsd_file_cache_shutdown();
+	mutex_unlock(&nfsd_global_mutex);
+	mutex_unlock(&nn->nfsd_mutex);
+}
+
+static void rtcs_io_restore(void *data)
+{
+	struct rtcs *s = data;
+
+	nfsd4_rtc_kunit_post_write_miss = false;
+	nfsd_io_cache_read = s->saved_io_cache_read;
+	nfsd_io_cache_write = s->saved_io_cache_write;
+	nfsd_rtc_read_on = s->saved_rtc_read_on;
+	nfsd_rtc_write_on = s->saved_rtc_write_on;
+	/* fh_verify()'s nfsd_setuser() overrode this thread's creds. */
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	__free_page(s->apage);
+}
+
+/* The file, its export and the file cache; before rtcs_cleanup(). */
+static void rtcs_io_init(struct kunit *test, struct rtcs *s)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct svc_expkey ekey = { }, *ek;
+	struct svc_export xkey = { }, *exp;
+	struct inode *inode;
+	struct svc_fh fh;
+	struct path root;
+	unsigned int i;
+	u8 *a;
+	int ret;
+
+	s->t = kunit_kzalloc(test, sizeof(*s->t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->t);
+	s->t->test = test;
+	s->t->data = kunit_kmalloc(test, RTCN_SIZE, GFP_KERNEL);
+	s->t->wdata = kunit_kzalloc(test, RTCN_SIZE, GFP_KERNEL);
+	s->tail = kunit_kzalloc(test, 16 * 4, GFP_KERNEL);
+	s->reply[0] = kunit_kzalloc(test, RTCS_REPLY, GFP_KERNEL);
+	s->reply[1] = kunit_kzalloc(test, RTCS_REPLY, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->t->data);
+	KUNIT_ASSERT_NOT_NULL(test, s->t->wdata);
+	KUNIT_ASSERT_NOT_NULL(test, s->tail);
+	KUNIT_ASSERT_NOT_NULL(test, s->reply[0]);
+	KUNIT_ASSERT_NOT_NULL(test, s->reply[1]);
+	for (i = 0; i < RTCN_SIZE; i++)
+		s->t->data[i] = (u8)(i * 31U + 7U);
+
+	s->mnt = kern_mount(&rtcs_fs_type);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->mnt));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_io_umount,
+							s), 0);
+	KUNIT_ASSERT_EQ(test, sb_init_dio_done_wq(s->mnt->mnt_sb), 0);
+	inode = alloc_anon_inode(s->mnt->mnt_sb);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(inode));
+	inode->i_mode = S_IFREG | 0644;
+	inode->i_op = &rtcs_iops;
+	inode->i_fop = &rtcs_fops;
+	inode->i_private = s->t;
+	i_size_write(inode, RTCN_SIZE);
+	s->pf = alloc_file_pseudo(inode, s->mnt, "nfsd-rtc-v4-io", O_RDWR,
+				  &rtcs_fops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->pf));
+	s->pf->private_data = s->t;
+	rtcs_dentry = s->pf->f_path.dentry;
+
+	/* What mountd answers: fsid 7 of this client is the fs's root ... */
+	s->dom = unix_domain_find("nfsd-rtc-v4-io");
+	KUNIT_ASSERT_NOT_NULL(test, s->dom);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_dom_put,
+							s->dom), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_io_purge,
+							s), 0);
+	root.mnt = s->mnt;
+	root.dentry = s->mnt->mnt_root;
+	ekey.ek_client = s->dom;
+	ekey.ek_fsidtype = FSID_NUM;
+	ekey.ek_fsid[0] = RTCS_FSID;
+	ek = svc_expkey_lookup(nn->svc_expkey_cache, &ekey);
+	KUNIT_ASSERT_NOT_NULL(test, ek);
+	ekey.h.expiry_time = seconds_since_boot() + 3600;
+	ekey.ek_path = root;
+	ek = svc_expkey_update(nn->svc_expkey_cache, &ekey, ek);
+	KUNIT_ASSERT_NOT_NULL(test, ek);
+	cache_put(&ek->h, nn->svc_expkey_cache);
+	/* ... exported to it, sync, with fsid=7. */
+	xkey.ex_client = s->dom;
+	xkey.ex_path = root;
+	xkey.cd = nn->svc_export_cache;
+	exp = svc_export_lookup(&xkey);
+	KUNIT_ASSERT_NOT_NULL(test, exp);
+	xkey.ex_flags = RTCS_EX_FLAGS;
+	xkey.ex_fsid = RTCS_FSID;
+	xkey.ex_xprtsec_modes = NFSEXP_XPRTSEC_ALL;
+	xkey.h.expiry_time = seconds_since_boot() + 3600;
+	exp = svc_export_update(&xkey, exp);
+	KUNIT_ASSERT_NOT_NULL(test, exp);
+	s->exp = exp;			/* the hash keeps it */
+	exp_put(exp);
+
+	/* What nfsd_startup_generic() brings up: the file caches */
+	mutex_lock(&nn->nfsd_mutex);
+	mutex_lock(&nfsd_global_mutex);
+	ret = nfsd_file_cache_init();
+	if (!ret)
+		ret = nfsd_file_cache_start_net(&init_net);
+	if (!ret) {
+		ret = nfs4_state_start();
+		if (ret)
+			nfsd_file_cache_shutdown();
+	}
+	mutex_unlock(&nfsd_global_mutex);
+	mutex_unlock(&nn->nfsd_mutex);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_fcache_down,
+							NULL), 0);
+
+	s->apage = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->apage);
+	a = page_address(s->apage);
+	for (i = 0; i < PAGE_SIZE; i++)
+		a[i] = (u8)(i * 5U + 3U);
+	s->saved_io_cache_read = nfsd_io_cache_read;
+	s->saved_io_cache_write = nfsd_io_cache_write;
+	s->saved_rtc_read_on = nfsd_rtc_read_on;
+	s->saved_rtc_write_on = nfsd_rtc_write_on;
+	nfsd_io_cache_read = NFSD_IO_DIRECT;
+	nfsd_io_cache_write = NFSD_IO_DIRECT;
+	nfsd_rtc_read_on = true;
+	nfsd_rtc_write_on = true;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_io_restore,
+							s), 0);
+
+	fh_init(&fh, NFS4_FHSIZE);
+	KUNIT_ASSERT_EQ(test, (__force u32)fh_compose(&fh, s->exp, rtcs_dentry,
+						      NULL),
+			(__force u32)nfs_ok);
+	s->fhlen = fh.fh_handle.fh_size;
+	memcpy(s->fh, fh.fh_handle.fh_raw, s->fhlen);
+	fh_put(&fh);
+}
+
+/*
+ * COMPOUND v4.1 header, SEQUENCE (slot 0, @seqid, not cachethis, as the
+ * Linux client sends READ and WRITE), PUTFH
+ */
+static __be32 *rtcs_seq_putfh(struct rtcs *s, u32 seqid, u32 opcnt)
+{
+	__be32 *p = s->w;
+
+	*p++ = 0;
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(opcnt);
+	*p++ = cpu_to_be32(OP_SEQUENCE);
+	p = xdr_encode_opaque_fixed(p, &s->sessionid, NFS4_MAX_SESSIONID_LEN);
+	*p++ = cpu_to_be32(seqid);
+	*p++ = 0;
+	*p++ = 0;
+	*p++ = 0;
+	*p++ = cpu_to_be32(OP_PUTFH);
+	return xdr_encode_opaque(p, s->fh, s->fhlen);
+}
+
+static __be32 *rtcs_put_stateid(__be32 *p, const stateid_t *sid)
+{
+	*p++ = cpu_to_be32(sid->si_generation);
+	return xdr_encode_opaque_fixed(p, &sid->si_opaque,
+				       sizeof(sid->si_opaque));
+}
+
+static void rtcs_expect_ok(struct kunit *test, struct rtcs *s, u32 opcnt)
+{
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	struct nfsd4_compoundres *res = s->r->rq_resp;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, res->opcnt, opcnt);
+	for (i = 0; i < opcnt; i++)
+		KUNIT_EXPECT_EQ_MSG(test, (__force u32)args->ops[i].status,
+				    (__force u32)nfs_ok, "op %u", i);
+}
+
+/* CLOSE the open, else DESTROY_CLIENTID finds the client busy */
+static void rtcs_io_close(void *data)
+{
+	struct rtcs *s = data;
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	__be32 *p;
+
+	clear_bit(RQ_RTC_TRY, &s->r->rq_flags);
+	s->t->mode = RTCN_SYNC;
+	p = rtcs_seq_putfh(s, s->slot->sl_seqid + 1, 3);
+	*p++ = cpu_to_be32(OP_CLOSE);
+	*p++ = 0;
+	p = rtcs_put_stateid(p, &s->sid);
+	s->plen = 0;
+	KUNIT_EXPECT_FALSE(s->test, rtcs_run(s, (p - s->w) * 4, false));
+	KUNIT_EXPECT_EQ(s->test, (__force u32)args->ops[2].status,
+			(__force u32)nfs_ok);
+}
+
+/* A real OPEN of the file, by its handle: the open stateid for I/O */
+static void rtcs_io_open(struct kunit *test, struct rtcs *s)
+{
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	__be32 *p;
+
+	/*
+	 * The client, from here on: setup's first call has a handle of no
+	 * export, whose lookup would upcall (this cache has no mountd).
+	 */
+	s->r->rq_client = s->dom;
+
+	/* RECLAIM_COMPLETE (not one fs): a new OPEN is no longer refused. */
+	p = rtcs_seq_putfh(s, ++s->seq, 2);
+	p = s->w + 3 + 1 + XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4;
+	*p++ = cpu_to_be32(OP_RECLAIM_COMPLETE);
+	*p++ = 0;
+	s->plen = 0;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
+	rtcs_expect_ok(test, s, 2);
+
+	p = rtcs_seq_putfh(s, ++s->seq, 3);
+	*p++ = cpu_to_be32(OP_OPEN);
+	*p++ = 0;				/* seqid */
+	*p++ = cpu_to_be32(NFS4_SHARE_ACCESS_BOTH | NFS4_SHARE_WANT_NO_DELEG);
+	*p++ = 0;				/* deny none */
+	p = xdr_encode_opaque_fixed(p, &s->clientid, sizeof(s->clientid));
+	p = xdr_encode_opaque(p, "rtc-v4-owner", 12);
+	*p++ = cpu_to_be32(NFS4_OPEN_NOCREATE);
+	*p++ = cpu_to_be32(NFS4_OPEN_CLAIM_FH);
+	s->plen = 0;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
+	rtcs_expect_ok(test, s, 3);
+	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[2].status,
+			(__force u32)nfs_ok);
+	s->sid = args->ops[2].u.open.op_stateid;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_io_close,
+							s), 0);
+	KUNIT_ASSERT_EQ(test, nfsd4_rtc_kunit_slot_stores, 2U);
+	nfsd4_rtc_kunit_slot_stores = 0;
+}
+
+static struct rtcs *rtcs_io_setup(struct kunit *test)
+{
+	return __rtcs_setup(test, true);
+}
+
+/* WRITE of the payload page at @offset [+ GETATTR of the client's mask] */
+static unsigned int rtcs_write(struct rtcs *s, u32 seqid, loff_t offset,
+			       bool getattr, const stateid_t *sid)
+{
+	__be32 *p = rtcs_seq_putfh(s, seqid, getattr ? 4 : 3);
+	__be32 *q = s->tail;
+
+	*p++ = cpu_to_be32(OP_WRITE);
+	p = rtcs_put_stateid(p, sid ? sid : &s->sid);
+	p = xdr_encode_hyper(p, offset);
+	*p++ = cpu_to_be32(UNSTABLE);
+	*p++ = cpu_to_be32(PAGE_SIZE);
+	s->plen = PAGE_SIZE;
+	if (getattr) {
+		/* The Linux client's WRITE cache_consistency_bitmask */
+		*q++ = cpu_to_be32(OP_GETATTR);
+		*q++ = cpu_to_be32(2);
+		*q++ = cpu_to_be32(FATTR4_WORD0_CHANGE | FATTR4_WORD0_SIZE);
+		*q++ = cpu_to_be32(FATTR4_WORD1_TIME_METADATA |
+				   FATTR4_WORD1_TIME_MODIFY);
+	}
+	s->tail_len = (q - s->tail) * 4;
+	return (p - s->w) * 4;
+}
+
+static unsigned int rtcs_rd(struct rtcs *s, u32 seqid, loff_t offset,
+			    u32 count, const stateid_t *sid)
+{
+	__be32 *p = rtcs_seq_putfh(s, seqid, 3);
+
+	*p++ = cpu_to_be32(OP_READ);
+	p = rtcs_put_stateid(p, sid ? sid : &s->sid);
+	p = xdr_encode_hyper(p, offset);
+	*p++ = cpu_to_be32(count);
+	s->plen = 0;
+	s->tail_len = 0;
+	return (p - s->w) * 4;
+}
+
+static void rtcs_capture(struct rtcs *s, unsigned int i)
+{
+	struct xdr_buf *res = &s->r->rq_res;
+
+	KUNIT_ASSERT_LE(s->test, res->len, RTCS_REPLY);
+	KUNIT_ASSERT_GT(s->test, res->len, RTCS_SEQ_FLAGS + 4);
+	KUNIT_ASSERT_EQ(s->test, read_bytes_from_xdr_buf(res, 0, s->reply[i],
+							 res->len), 0);
+	s->reply_len[i] = res->len;
+}
+
+/*
+ * The two replies are the same bytes.  sr_status_flags alone is masked:
+ * SEQ4_STATUS_CB_PATH_DOWN follows the callback probe CREATE_SESSION
+ * queued, which runs on a workqueue between the two calls.
+ */
+static void rtcs_expect_same(struct kunit *test, struct rtcs *s)
+{
+	KUNIT_ASSERT_EQ(test, s->reply_len[0], s->reply_len[1]);
+	memset(s->reply[0] + RTCS_SEQ_FLAGS, 0, 4);
+	memset(s->reply[1] + RTCS_SEQ_FLAGS, 0, 4);
+	KUNIT_EXPECT_EQ(test, memcmp(s->reply[0], s->reply[1],
+				     s->reply_len[0]), 0);
+}
+
+/* Finish an rtc call whose I/O was deferred, as the work item does. */
+static void rtcs_complete(struct kunit *test, struct rtcs *s)
+{
+	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &s->r->rq_flags));
+	KUNIT_ASSERT_PTR_EQ(test, s->t->pending, &s->rc->kiocb);
+	s->t->pending = NULL;
+	s->rc->res = s->t->res;
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_complete(s->r), 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &s->r->rq_flags));
+	s->r->rq_procinfo->pc_release(s->r);
+	clear_bit(RQ_RTC_TRY, &s->r->rq_flags);
+}
+
+/* The payload landed at @offset, the rest of the file is untouched. */
+static void rtcs_expect_written(struct kunit *test, struct rtcs *s,
+				loff_t offset)
+{
+	u8 *w = s->t->wdata;
+
+	KUNIT_EXPECT_EQ(test, memcmp(w + offset, page_address(s->apage),
+				     PAGE_SIZE), 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(w, 0, offset));
+	KUNIT_EXPECT_NULL(test, memchr_inv(w + offset + PAGE_SIZE, 0,
+					   RTCN_SIZE - offset - PAGE_SIZE));
+}
+
+/*
+ * One call on a thread, then the same call (slot 0 back at the seqid
+ * before it) as an rtc attempt, @mode for its I/O: the attempt is served
+ * on the work item, and both replies are the same bytes.  Each caches its
+ * reply once.
+ */
+static void rtcs_pair(struct kunit *test, struct rtcs *s, unsigned int len,
+		      u32 opcnt, int mode, bool write)
+{
+	unsigned int calls;
+
+	nfsd4_rtc_kunit_slot_stores = 0;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, len, false));
+	rtcs_expect_ok(test, s, opcnt);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	rtcs_capture(s, 0);
+	rtcs_expect_free(test, s, s->seq, false);
+
+	if (write)
+		memset(s->t->wdata, 0, RTCN_SIZE);
+	s->slot->sl_seqid = s->seq - 1;
+	s->t->mode = mode;
+	calls = s->t->calls;
+	nfsd4_rtc_kunit_slot_stores = 0;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, len, true));
+	if (mode == RTCN_ASYNC)
+		rtcs_complete(test, s);
+	s->t->mode = RTCN_SYNC;
+	rtcs_expect_ok(test, s, opcnt);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, calls + 1);
+	KUNIT_EXPECT_TRUE(test, s->t->flags & IOCB_NOWAIT);
+	KUNIT_EXPECT_TRUE(test, s->t->flags & IOCB_DIRECT);
+	rtcs_capture(s, 1);
+	rtcs_expect_free(test, s, s->seq, false);
+	rtcs_expect_same(test, s);
+}
+
+/* SEQUENCE, PUTFH, WRITE [, GETATTR]: served, byte-identical, written */
+static void nfsd_rtc_v4_write_hit(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	static const int modes[] = { RTCN_SYNC, RTCN_ASYNC };
+	unsigned int m, g;
+
+	for (m = 0; m < ARRAY_SIZE(modes); m++)
+		for (g = 0; g < 2; g++) {
+			unsigned int len = rtcs_write(s, ++s->seq, PAGE_SIZE,
+						      g, NULL);
+
+			rtcs_pair(test, s, len, 3 + g, modes[m], true);
+			rtcs_expect_written(test, s, PAGE_SIZE);
+		}
+}
+
+/* SEQUENCE, PUTFH, READ: served and byte-identical, at and before EOF */
+static void nfsd_rtc_v4_read_hit(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	static const struct { loff_t off; u32 count, n, eof; } c[] = {
+		{ PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, 0 },
+		{ 3 * PAGE_SIZE, RTCN_ALIGN, RTCN_SIZE - 3 * PAGE_SIZE, 1 },
+	};
+	static const int modes[] = { RTCN_SYNC, RTCN_ASYNC };
+	unsigned int i, m;
+	__be32 *w;
+
+	for (m = 0; m < ARRAY_SIZE(modes); m++)
+		for (i = 0; i < ARRAY_SIZE(c); i++) {
+			rtcs_pair(test, s, rtcs_rd(s, ++s->seq, c[i].off,
+						   c[i].count, NULL),
+				  3, modes[m], false);
+			w = (__be32 *)(s->reply[1] + RTCS_READ_DATA - 8);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[0]), c[i].eof);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[1]), c[i].n);
+			KUNIT_EXPECT_EQ(test, memcmp(s->reply[1] +
+						     RTCS_READ_DATA,
+						     s->t->data + c[i].off,
+						     c[i].n), 0);
+		}
+}
+
+/*
+ * The WRITE's submit gets -EAGAIN after PUTFH succeeded: a miss with
+ * nothing written, the slot carried; the thread rerun writes once and
+ * caches its reply once, and a retransmission is answered from the cache.
+ */
+static void nfsd_rtc_v4_write_eagain(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	unsigned int len = rtcs_write(s, ++s->seq, 0, true, NULL);
+
+	s->t->mode = RTCN_EAGAIN;
+	KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+	s->t->mode = RTCN_SYNC;
+	KUNIT_EXPECT_EQ(test, s->r->rq_rtc_reason, SVC_RTC_FB_EAGAIN_SUBMIT);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(s->t->wdata, 0, RTCN_SIZE));
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_ses, s->ses);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, s->seq);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_INUSE, 0U);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 0U);
+
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, len, false));
+	rtcs_expect_ok(test, s, 4);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 2U);
+	KUNIT_EXPECT_FALSE(test, s->t->flags & IOCB_NOWAIT);
+	rtcs_expect_written(test, s, 0);
+	rtcs_expect_free(test, s, s->seq, false);
+
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 2U);
+	rtcs_expect_free(test, s, s->seq, false);
+}
+
+/*
+ * Zero, one and current stateids: a v4_stateid miss before SEQUENCE, so
+ * nothing is read or written and the slot is not claimed.
+ */
+static void nfsd_rtc_v4_special_stateid(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	stateid_t sids[3] = { };
+	unsigned int i, len;
+
+	memset(&sids[1], 0xff, sizeof(sids[1]));
+	sids[2].si_generation = 1;
+	for (i = 0; i < 2 * ARRAY_SIZE(sids); i++) {
+		len = i & 1 ? rtcs_rd(s, s->seq + 1, 0, PAGE_SIZE, &sids[i / 2]) :
+			      rtcs_write(s, s->seq + 1, 0, i == 2, &sids[i / 2]);
+		KUNIT_ASSERT_TRUE(test, rtcs_run(s, len, true));
+		KUNIT_EXPECT_EQ_MSG(test, s->r->rq_rtc_reason,
+				    SVC_RTC_FB_V4_STATEID, "case %u", i);
+		rtcs_expect_free(test, s, s->seq, true);
+	}
+	KUNIT_EXPECT_EQ(test, s->t->calls, 0U);
+	KUNIT_EXPECT_NULL(test, memchr_inv(s->t->wdata, 0, RTCN_SIZE));
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 0U);
+}
+
+/*
+ * A miss after the WRITE has written (a KUnit seam): no rerun, which would
+ * write twice; the WRITE answers SERVERFAULT, the GETATTR does not run,
+ * the reply is cached once and the miss is counted (and WARNs once).
+ */
+static void nfsd_rtc_v4_written_miss(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	struct nfsd4_compoundres *res = s->r->rq_resp;
+	unsigned int len = rtcs_write(s, ++s->seq, 0, true, NULL);
+
+	nfsd4_rtc_kunit_written_misses = 0;
+	nfsd4_rtc_kunit_post_write_miss = true;
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+	nfsd4_rtc_kunit_post_write_miss = false;
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_written_misses, 1U);
+	KUNIT_EXPECT_EQ(test, res->opcnt, 3U);
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[2].status,
+			(__force u32)nfserr_serverfault);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
+	rtcs_expect_written(test, s, 0);
+	rtcs_expect_free(test, s, s->seq, false);
+
+	/* The retransmission gets the cached SERVERFAULT, no second write. */
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
+}
+
+/*
+ * A miss in the trailing GETATTR's encode after the WRITE has written (a
+ * KUnit seam): no rerun; the GETATTR answers SERVERFAULT in place of its
+ * attributes, the reply is cached once and the miss counted.
+ */
+static void nfsd_rtc_v4_written_encode_miss(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	struct nfsd4_compoundres *res = s->r->rq_resp;
+	unsigned int len = rtcs_write(s, ++s->seq, 0, true, NULL);
+
+	nfsd4_rtc_kunit_written_misses = 0;
+	nfsd4_rtc_kunit_encode_miss = true;
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+	nfsd4_rtc_kunit_encode_miss = false;
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_written_misses, 1U);
+	KUNIT_EXPECT_EQ(test, res->opcnt, 4U);
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[2].status,
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, (__force u32)args->ops[3].status,
+			(__force u32)nfserr_serverfault);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
+	rtcs_expect_written(test, s, 0);
+	rtcs_expect_free(test, s, s->seq, false);
+
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, false));
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
+}
+
+static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
+	KUNIT_CASE(nfsd_rtc_v4_slot_carry),
+	KUNIT_CASE(nfsd_rtc_v4_slot_release),
+	KUNIT_CASE(nfsd_rtc_v4_slot_rerun_seq_error),
+	KUNIT_CASE(nfsd_rtc_v4_slot_seq_error),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_unbound),
+	KUNIT_CASE(nfsd_rtc_v4_decode_nowait),
+	KUNIT_CASE(nfsd_rtc_v4_write_hit),
+	KUNIT_CASE(nfsd_rtc_v4_read_hit),
+	KUNIT_CASE(nfsd_rtc_v4_write_eagain),
+	KUNIT_CASE(nfsd_rtc_v4_special_stateid),
+	KUNIT_CASE(nfsd_rtc_v4_written_miss),
+	KUNIT_CASE(nfsd_rtc_v4_written_encode_miss),
+	{}
+};
+
+static struct kunit_suite nfsd_rtc_v4_slot_suite = {
+	.name		= "sunrpc-nfsd-rtc-v4-slot",
+	.test_cases	= nfsd_rtc_v4_slot_cases,
+};
+
+unsigned int nfsd4_rtc_kunit_slot_stores;
+bool nfsd4_rtc_kunit_post_write_miss;
+bool nfsd4_rtc_kunit_encode_miss;
+unsigned int nfsd4_rtc_kunit_written_misses;
+
+kunit_test_suites(&nfsd_rtc_suite, &nfsd_rtc_lru_suite, &nfsd_rtc_v4_suite,
+		  &nfsd_rtc_v4_slot_suite);
 
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

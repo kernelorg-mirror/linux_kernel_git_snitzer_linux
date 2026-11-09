@@ -1336,6 +1336,9 @@ void svc_rtc_stats_show(struct seq_file *m)
 		[SVC_RTC_FB_SERV_FULL]	= "serv_full",
 		[SVC_RTC_FB_DIR_OFF]	= "dir_off",
 		[SVC_RTC_FB_PARTIAL]	= "partial",
+		[SVC_RTC_FB_V4_SHAPE]	= "v4_shape",
+		[SVC_RTC_FB_V4_STATEID]	= "v4_stateid",
+		[SVC_RTC_FB_V4_SEQ]	= "v4_seq",
 	};
 	struct svc_rtc_stats s;
 	int i;
@@ -2018,7 +2021,7 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 		  const struct svc_rtc_ops **opsp)
 {
 	const struct svc_rtc_ops *ops;
-	u32 prog, vers, proc, flavor;
+	struct svc_call_peek pk;
 	bool want = false;
 
 	if (test_bit(SVC_RTC_STOPPING, &xprt->xpt_rtc->flags) ||
@@ -2058,8 +2061,7 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 		*reason = SVC_RTC_FB_NO_PEEK;
 		return SVC_RTC_THREAD;
 	}
-	switch (xprt->xpt_ops->xpo_peek_call(xprt, &prog, &vers, &proc,
-					     &flavor)) {
+	switch (xprt->xpt_ops->xpo_peek_call(xprt, &pk)) {
 	case 0:
 		break;
 	case -ENODATA:
@@ -2069,14 +2071,14 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 		*reason = SVC_RTC_FB_NO_PEEK;
 		return SVC_RTC_THREAD;
 	}
-	if (!ops->want_call || !ops->want_call(xprt, prog, vers, proc)) {
+	if (!ops->want_call || !ops->want_call(xprt, &pk)) {
 		set_bit(SVC_RTC_THREAD_CALLS, &xprt->xpt_rtc->flags);
 		*reason = SVC_RTC_FB_NOT_FAST;
 		return SVC_RTC_THREAD;
 	}
 	svc_rtc_stat_inc(read_offered);
 	/* Other flavors (GSS: upcalls, sequence windows) stay on threads. */
-	if (flavor != ops->flavor) {
+	if (pk.flavor != ops->flavor) {
 		set_bit(SVC_RTC_THREAD_CALLS, &xprt->xpt_rtc->flags);
 		*reason = SVC_RTC_FB_AUTH;
 		return SVC_RTC_THREAD;
@@ -4024,6 +4026,7 @@ static void svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 {
 	struct svc_rtc_conn *conn = smp_load_acquire(&xprt->xpt_rtc);
 	const struct svc_rtc_ops *ops;
+	struct svc_call_peek pk;
 	const __be32 *p;
 	bool want;
 
@@ -4036,11 +4039,15 @@ static void svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 	p = rqstp->rq_arg.head[0].iov_base;
 	if (p[1] != rpc_call || be32_to_cpu(p[2]) != RPC_VERSION)
 		return;
+	/* No opnums are read: an NFSv4 COMPOUND is not served from here */
+	pk = (struct svc_call_peek){
+		.prog	= be32_to_cpu(p[3]),
+		.vers	= be32_to_cpu(p[4]),
+		.proc	= be32_to_cpu(p[5]),
+	};
 	rcu_read_lock();
 	ops = rcu_dereference(xprt->xpt_server->sv_rtc);
-	want = ops && ops->want_call &&
-	       ops->want_call(xprt, be32_to_cpu(p[3]), be32_to_cpu(p[4]),
-			      be32_to_cpu(p[5]));
+	want = ops && ops->want_call && ops->want_call(xprt, &pk);
 	rcu_read_unlock();
 	if (want)
 		clear_bit(SVC_RTC_THREAD_CALLS, &conn->flags);

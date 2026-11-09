@@ -1174,13 +1174,14 @@ static int rtc_x_sendto(struct svc_rqst *rqstp)
 	return xb->len;
 }
 
-static int rtc_x_peek(struct svc_xprt *xprt, u32 *prog, u32 *vers, u32 *proc,
-		      u32 *flavor)
+static int rtc_x_peek(struct svc_xprt *xprt, struct svc_call_peek *pk)
 {
-	*flavor = rtc_e2e_cur->flavor;
-	*prog = RTC_PROG;
-	*vers = RTC_VERS;
-	*proc = rtc_e2e_cur->proc;
+	*pk = (struct svc_call_peek){
+		.prog	= RTC_PROG,
+		.vers	= RTC_VERS,
+		.proc	= rtc_e2e_cur->proc,
+		.flavor	= rtc_e2e_cur->flavor,
+	};
 	return 0;
 }
 
@@ -1227,10 +1228,11 @@ static bool rtc_e2e_want(struct svc_xprt *xprt)
 	return true;
 }
 
-static bool rtc_e2e_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
-			      u32 proc)
+static bool rtc_e2e_want_call(struct svc_xprt *xprt,
+			      const struct svc_call_peek *pk)
 {
-	return prog == RTC_PROG && vers == RTC_VERS && proc == RTC_PROC_FAST;
+	return pk->prog == RTC_PROG && pk->vers == RTC_VERS &&
+	       pk->proc == RTC_PROC_FAST;
 }
 
 static int rtc_e2e_complete(struct svc_rqst *rqstp)

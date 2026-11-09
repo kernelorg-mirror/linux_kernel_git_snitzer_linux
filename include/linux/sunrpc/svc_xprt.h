@@ -15,6 +15,8 @@
 
 struct module;
 
+struct svc_call_peek;
+
 struct svc_xprt_ops {
 	struct svc_xprt	*(*xpo_create)(struct svc_serv *,
 				       struct net *net,
@@ -73,16 +75,47 @@ struct svc_xprt_ops {
 	 */
 	struct sock	*(*xpo_tx_volatile)(struct svc_xprt *xprt);
 	/*
-	 * Read the next call's program, version and procedure without
+	 * Read the next call's header (struct svc_call_peek) without
 	 * consuming it.  Called with XPT_BUSY held; must not sleep.
 	 * Returns 0; -ENODATA when a fresh record has not all of its
 	 * header in yet, with XPT_DATA cleared unless more data came since,
 	 * so that the arrival of the rest enqueues the transport again; or
 	 * -EAGAIN when the header is not at hand otherwise.
 	 */
-	int		(*xpo_peek_call)(struct svc_xprt *xprt, u32 *prog,
-					   u32 *vers, u32 *proc, u32 *flavor);
+	int		(*xpo_peek_call)(struct svc_xprt *xprt,
+					 struct svc_call_peek *pk);
 };
+
+/*
+ * A call's header as xpo_peek_call() reads it.  For an NFSv4 COMPOUND
+ * (prog 100003, vers 4, proc 1) the transport also reads the COMPOUND
+ * header after the credential, verifier and tag, and the first opnums
+ * it can place without decoding an op's arguments: op[1] only after a
+ * SEQUENCE (fixed-size arguments), op[2] only after SEQUENCE, PUTFH.
+ * An opnum not read is 0, which no operation has.
+ */
+struct svc_call_peek {
+	u32	prog;
+	u32	vers;
+	u32	proc;
+	u32	flavor;
+	u32	minorversion;
+	u32	opcnt;
+	u32	ops[3];
+};
+
+/*
+ * A TCP peek reads a call header's words; for an NFSv4 COMPOUND only, it
+ * reads again up to the window that holds a usual AUTH_UNIX credential,
+ * an empty tag, SEQUENCE and a PUTFH with an nfsd file handle.
+ */
+#define SVC_TCP_PEEK_HDR_WORDS	8
+#define SVC_TCP_PEEK_WORDS	64
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
+		       struct svc_call_peek *pk);
+#endif
 
 struct svc_xprt_class {
 	const char		*xcl_name;
@@ -182,6 +215,9 @@ enum svc_rtc_reason {
 	SVC_RTC_FB_DIR_OFF,		/* its direction switched off after peek */
 	SVC_RTC_FB_PARTIAL,		/* header not all in: wait for the rest */
 	SVC_RTC_FB_READ_MODE,		/* READ with io_cache_read not direct */
+	SVC_RTC_FB_V4_SHAPE,		/* COMPOUND not a fast shape, or an op failed */
+	SVC_RTC_FB_V4_STATEID,		/* READ/WRITE with a special stateid */
+	SVC_RTC_FB_V4_SEQ,		/* SEQUENCE claimed no slot (error, replay) */
 	SVC_RTC_NR_REASONS
 };
 
@@ -207,8 +243,8 @@ struct svc_rtc_ops {
 	 * Called after want() with the peeked call header.  Returns true
 	 * to receive and process the call on the work item.  Must not sleep.
 	 */
-	bool	(*want_call)(struct svc_xprt *xprt, u32 prog, u32 vers,
-			     u32 proc);
+	bool	(*want_call)(struct svc_xprt *xprt,
+			     const struct svc_call_peek *pk);
 	/* Set up / tear down a pool rqst's upper-layer state (may sleep). */
 	int	(*rqst_init)(struct svc_rqst *rqstp);
 	void	(*rqst_free)(struct svc_rqst *rqstp);

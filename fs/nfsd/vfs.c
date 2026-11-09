@@ -3591,17 +3591,6 @@ out:
  * IOCB_NOWAIT.  Anything the thread path would do differently, or that
  * would block, is a miss: the received call reruns on a thread.
  */
-#if !IS_ENABLED(CONFIG_KUNIT)
-static __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
-				 struct nfsd_file *nf, loff_t offset,
-				 unsigned long *count, u32 *eof);
-static __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
-				  struct nfsd_file *nf, loff_t offset,
-				  const struct xdr_buf *payload,
-				  unsigned long *cnt, int iocb_flags,
-				  __be32 *verf);
-#endif
-
 static void nfsd_rtc_read_complete(struct kiocb *kiocb, long ret)
 {
 	struct nfsd_rtc_ctx *c = container_of(kiocb, struct nfsd_rtc_ctx,
@@ -3626,6 +3615,34 @@ static void nfsd_rtc_file_put(struct svc_fh *fhp, struct nfsd_file *nf)
 }
 
 /**
+ * nfsd_rtc_io_ok - May an rtc attempt do this READ or WRITE's I/O
+ * @rqstp: the attempt
+ * @write: a WRITE (else a READ)
+ *
+ * The one gate for NFSv3 (nfsd_rtc_read(), nfsd_rtc_write()) and NFSv4
+ * (nfsd4_rtc_io_check()).  Misses with the reason when it may not.
+ */
+bool nfsd_rtc_io_ok(struct svc_rqst *rqstp, bool write)
+{
+	enum svc_rtc_reason why;
+
+	/* Switched off after the peek: from this op, it runs on a thread. */
+	if (write ? !READ_ONCE(nfsd_rtc_write_on) : !READ_ONCE(nfsd_rtc_read_on))
+		why = SVC_RTC_FB_DIR_OFF;
+	/* A buffered READ can block in the page cache: never on the work item. */
+	else if (!write && READ_ONCE(nfsd_io_cache_read) != NFSD_IO_DIRECT)
+		why = SVC_RTC_FB_READ_MODE;
+	/* nfsd_vfs_write() would not take nfsd_direct_write(), or throttles. */
+	else if (write && (READ_ONCE(nfsd_io_cache_write) != NFSD_IO_DIRECT ||
+			   test_bit(RQ_LOCAL, &rqstp->rq_flags)))
+		why = SVC_RTC_FB_WRITE_MODE;
+	else
+		return true;
+	svc_rtc_miss(rqstp, why);
+	return false;
+}
+
+/**
  * nfsd_rtc_read - Start an NFS READ on an rtc work item
  * @rqstp: pool rqst with RQ_RTC_TRY set
  * @fhp: file handle of file to be read
@@ -3644,16 +3661,8 @@ __be32 nfsd_rtc_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	struct nfsd_file *nf;
 	__be32 err;
 
-	/* Switched off after the peek: from this op, READ runs on a thread. */
-	if (!READ_ONCE(nfsd_rtc_read_on)) {
-		svc_rtc_miss(rqstp, SVC_RTC_FB_DIR_OFF);
+	if (!nfsd_rtc_io_ok(rqstp, false))
 		return nfs_ok;
-	}
-	/* A buffered READ can block in the page cache: never on the work item. */
-	if (READ_ONCE(nfsd_io_cache_read) != NFSD_IO_DIRECT) {
-		svc_rtc_miss(rqstp, SVC_RTC_FB_READ_MODE);
-		return nfs_ok;
-	}
 
 	err = nfsd_file_lookup_cached(rqstp, fhp, NFSD_MAY_READ, &nf);
 	if (err != nfs_ok || !nf) {
@@ -3675,10 +3684,9 @@ __be32 nfsd_rtc_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
  *
  * Return values: as nfsd_rtc_read().
  */
-VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
-					   struct svc_fh *fhp,
-					   struct nfsd_file *nf, loff_t offset,
-					   unsigned long *count, u32 *eof)
+__be32 nfsd_rtc_read_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			  struct nfsd_file *nf, loff_t offset,
+			  unsigned long *count, u32 *eof)
 {
 	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
 	struct file *file = nf->nf_file;
@@ -3742,7 +3750,8 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 		return nfs_ok;
 	}
 	/* Served here: count and trace it once (a miss reruns on a thread). */
-	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
+	if (rqstp->rq_vers != 4)
+		nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_direct_read_end(rqstp, fhp, nf, offset, c->dio_start,
 				   count, eof, host_err, c->storage_start);
@@ -3776,7 +3785,8 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			svc_rtc_miss(rqstp, SVC_RTC_FB_NOWAIT_ERR);
 		return -EAGAIN;
 	}
-	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
+	if (rqstp->rq_vers != 4)
+		nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
 	trace_nfsd_read_start(rqstp, fhp, c->offset, *count);
 	*status = nfsd_direct_read_end(rqstp, fhp, nf, c->offset,
 				       c->dio_start, count, eof, c->res,
@@ -3836,7 +3846,9 @@ static __be32 nfsd_rtc_write_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * Served here: count it and emit the thread path's traces for it
 	 * once (a miss emits none; its rerun on a thread emits them).
 	 */
-	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_WRITE);
+	/* NFSv4's file came from its stateid, which the thread path counts not. */
+	if (rqstp->rq_vers != 4)
+		nfsd_file_count_cached(rqstp, nf, NFSD_MAY_WRITE);
 	trace_nfsd_write_start(rqstp, fhp, offset, c->cnt);
 	trace_nfsd_write_opened(rqstp, fhp, offset, c->cnt);
 	nfsd_trace_write_dio(rqstp, fhp, offset, c->cnt, &policy, &split);
@@ -3926,17 +3938,8 @@ __be32 nfsd_rtc_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	struct nfsd_file *nf;
 	__be32 err;
 
-	/* Switched off after the peek: from this op, WRITE runs on a thread. */
-	if (!READ_ONCE(nfsd_rtc_write_on)) {
-		svc_rtc_miss(rqstp, SVC_RTC_FB_DIR_OFF);
+	if (!nfsd_rtc_io_ok(rqstp, true))
 		return nfs_ok;
-	}
-	/* nfsd_vfs_write() would not take nfsd_direct_write(), or throttles. */
-	if (READ_ONCE(nfsd_io_cache_write) != NFSD_IO_DIRECT ||
-	    test_bit(RQ_LOCAL, &rqstp->rq_flags)) {
-		svc_rtc_miss(rqstp, SVC_RTC_FB_WRITE_MODE);
-		return nfs_ok;
-	}
 	err = nfsd_file_lookup_cached(rqstp, fhp, NFSD_MAY_WRITE, &nf);
 	if (err != nfs_ok || !nf) {
 		svc_rtc_miss(rqstp, SVC_RTC_FB_FILE_MISS);
@@ -3959,12 +3962,10 @@ __be32 nfsd_rtc_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
  *
  * Return values: as nfsd_rtc_read().
  */
-VISIBLE_IF_KUNIT __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp,
-					    struct svc_fh *fhp,
-					    struct nfsd_file *nf, loff_t offset,
-					    const struct xdr_buf *payload,
-					    unsigned long *cnt, int iocb_flags,
-					    __be32 *verf)
+__be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
+			   struct nfsd_file *nf, loff_t offset,
+			   const struct xdr_buf *payload,
+			   unsigned long *cnt, int iocb_flags, __be32 *verf)
 {
 	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;

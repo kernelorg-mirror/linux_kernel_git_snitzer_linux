@@ -1205,6 +1205,9 @@ out_cached_reply:
 	return 1;
 
 out_decode_err:
+	/* An rtc decode that would allocate: a thread decodes the call. */
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		goto out_dropit;
 	trace_nfsd_garbage_args_err(rqstp);
 	*statp = rpc_garbage_args;
 	return 1;

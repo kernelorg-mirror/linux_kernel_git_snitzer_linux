@@ -54,6 +54,8 @@
 #include <linux/jump_label.h>
 #include <kunit/visibility.h>
 
+#include <linux/nfs.h>
+#include <linux/nfs4.h>
 #include <linux/sunrpc/types.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/xdr.h>
@@ -7184,10 +7186,107 @@ static struct svc_xprt *svc_tcp_create(struct svc_serv *serv,
 	return svc_create_socket(serv, IPPROTO_TCP, net, sa, salen, flags);
 }
 
+/* Step over the XDR opaque at @*i; false when it does not end by @end. */
+static bool svc_tcp_peek_skip(const __be32 *w, unsigned int end,
+			      unsigned int *i, u32 max)
+{
+	u32 n;
+
+	if (*i >= end)
+		return false;
+	n = be32_to_cpu(w[*i]);
+	if (n > max)
+		return false;
+	*i += 1 + XDR_QUADLEN(n);
+	return *i <= end;
+}
+
+/**
+ * svc_tcp_peek_parse - Read a call's header from its first bytes
+ * @w: the bytes from the record marker on, @len of them
+ * @len: byte count
+ * @pk: the header (see struct svc_call_peek)
+ *
+ * A COMPOUND whose ops lie beyond SVC_TCP_PEEK_WORDS is classified
+ * without its opnums.
+ *
+ * Return values:
+ *   %0: @pk is filled in
+ *   %1: @pk has the header of an NFSv4 COMPOUND, and @len is only the
+ *       header's SVC_TCP_PEEK_HDR_WORDS: peek its opnums' window
+ *   %-EAGAIN: the bytes do not start a whole single-fragment call header
+ */
+VISIBLE_IF_KUNIT int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
+					struct svc_call_peek *pk)
+{
+	unsigned int i = 8, end;
+	u32 marker;
+
+	/* record marker, xid, type, rpcvers, prog, vers, proc, cred flavor */
+	if (len < 8 * sizeof(*w))
+		return -EAGAIN;
+	marker = be32_to_cpu(w[0]);
+	if (!(marker & RPC_LAST_STREAM_FRAGMENT) ||
+	    (marker & RPC_FRAGMENT_SIZE_MASK) < 7 * sizeof(*w))
+		return -EAGAIN;
+	if (w[2] != rpc_call || be32_to_cpu(w[3]) != RPC_VERSION)
+		return -EAGAIN;
+	*pk = (struct svc_call_peek){
+		.prog	= be32_to_cpu(w[4]),
+		.vers	= be32_to_cpu(w[5]),
+		.proc	= be32_to_cpu(w[6]),
+		.flavor	= be32_to_cpu(w[7]),
+	};
+	if (pk->prog != NFS_PROGRAM || pk->vers != 4 ||
+	    pk->proc != NFSPROC4_COMPOUND)
+		return 0;
+	if (len == SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
+		return 1;
+
+	/* This record's words at hand: cred, verifier, tag, COMPOUND header */
+	end = min_t(unsigned int, len,
+		    (marker & RPC_FRAGMENT_SIZE_MASK) + sizeof(*w)) /
+	      sizeof(*w);
+	if (!svc_tcp_peek_skip(w, end, &i, RPC_MAX_AUTH_SIZE))
+		return 0;
+	i++;	/* verifier flavor */
+	if (!svc_tcp_peek_skip(w, end, &i, RPC_MAX_AUTH_SIZE) ||
+	    !svc_tcp_peek_skip(w, end, &i, SVC_TCP_PEEK_WORDS * sizeof(*w)) ||
+	    i + 3 > end)
+		return 0;
+	pk->minorversion = be32_to_cpu(w[i++]);
+	pk->opcnt = be32_to_cpu(w[i++]);
+	pk->ops[0] = be32_to_cpu(w[i++]);
+	/* SEQUENCE4args: sessionid, seqid, slotid, highest_slotid, cachethis */
+	if (pk->ops[0] != OP_SEQUENCE ||
+	    i + XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4 >= end)
+		return 0;
+	i += XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4;
+	pk->ops[1] = be32_to_cpu(w[i++]);
+	if (pk->ops[1] != OP_PUTFH ||
+	    !svc_tcp_peek_skip(w, end, &i, NFS4_FHSIZE) || i >= end)
+		return 0;
+	pk->ops[2] = be32_to_cpu(w[i]);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_peek_parse);
+
+/* Copy up to @n bytes of the socket's receive queue, consuming nothing. */
+static int svc_tcp_peek_bytes(struct svc_sock *svsk, __be32 *w, size_t n)
+{
+	struct kvec iov = { .iov_base = w, .iov_len = n };
+	struct msghdr msg = { .msg_flags = MSG_PEEK | MSG_DONTWAIT };
+
+	return kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, n,
+			      MSG_PEEK | MSG_DONTWAIT);
+}
+
 /*
  * Peek at the next call's header without consuming it.  Only a call that
  * starts a fresh, single-fragment record with nothing buffered is peeked;
- * anything else is left to the thread path's receive.
+ * anything else is left to the thread path's receive.  Every call copies
+ * the header's SVC_TCP_PEEK_HDR_WORDS; only an NFSv4 COMPOUND is peeked
+ * again, for its opnums, and classified without them if they are not in.
  *
  * A fresh record whose header is not all in yet is waited for: XPT_DATA
  * is cleared and the socket peeked again, so that the rest, arriving
@@ -7195,44 +7294,37 @@ static struct svc_xprt *svc_tcp_create(struct svc_serv *serv,
  * XPT_DATA again), enqueues the transport once its holder releases it.
  * A thread would only find the same partial header.
  */
-static int svc_tcp_peek_call(struct svc_xprt *xprt, u32 *prog, u32 *vers,
-			     u32 *proc, u32 *flavor)
+static int svc_tcp_peek_call(struct svc_xprt *xprt, struct svc_call_peek *pk)
 {
 	struct svc_sock *svsk = container_of(xprt, struct svc_sock, sk_xprt);
-	/* record marker, xid, type, rpcvers, prog, vers, proc, cred flavor */
-	__be32 w[8];
-	struct kvec iov = { .iov_base = w, .iov_len = sizeof(w) };
-	struct msghdr msg = { .msg_flags = MSG_PEEK | MSG_DONTWAIT };
-	u32 marker;
-	int len;
+	__be32 w[SVC_TCP_PEEK_WORDS];
+	int len, ret;
 
 	if (svsk->sk_tcplen || svsk->sk_datalen || svsk->sk_rx_want ||
 	    test_bit(XPT_TLS_SESSION, &xprt->xpt_flags))
 		return -EAGAIN;
-	len = kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, sizeof(w),
-			     MSG_PEEK | MSG_DONTWAIT);
-	if (len == -EAGAIN || (len > 0 && len < (int)sizeof(w))) {
+	len = svc_tcp_peek_bytes(svsk, w, SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
+	if (len == -EAGAIN ||
+	    (len > 0 && len < SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))) {
 		clear_bit(XPT_DATA, &xprt->xpt_flags);
 		smp_mb__after_atomic();
-		len = kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, sizeof(w),
-				     MSG_PEEK | MSG_DONTWAIT);
-		if (len == sizeof(w))
+		len = svc_tcp_peek_bytes(svsk, w,
+					 SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
+		if (len == SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 			set_bit(XPT_DATA, &xprt->xpt_flags);
 		return -ENODATA;
 	}
-	if (len != sizeof(w))
+	if (len != SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 		return -EAGAIN;
-	marker = be32_to_cpu(w[0]);
-	if (!(marker & RPC_LAST_STREAM_FRAGMENT) ||
-	    (marker & RPC_FRAGMENT_SIZE_MASK) < sizeof(w) - sizeof(w[0]))
+	ret = svc_tcp_peek_parse(w, len, pk);
+	if (ret <= 0)
+		return ret;
+	len = svc_tcp_peek_bytes(svsk, w, sizeof(w));
+	if (len < 0)
 		return -EAGAIN;
-	if (w[2] != rpc_call || be32_to_cpu(w[3]) != RPC_VERSION)
-		return -EAGAIN;
-	*prog = be32_to_cpu(w[4]);
-	*vers = be32_to_cpu(w[5]);
-	*proc = be32_to_cpu(w[6]);
-	*flavor = be32_to_cpu(w[7]);
-	return 0;
+	/* Still only the header at hand: classified without opnums */
+	ret = svc_tcp_peek_parse(w, len, pk);
+	return ret > 0 ? 0 : ret;
 }
 
 /*

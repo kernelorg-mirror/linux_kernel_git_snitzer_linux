@@ -2491,7 +2491,7 @@ static struct nfsd4_conn *alloc_conn(struct svc_rqst *rqstp, u32 flags)
 {
 	struct nfsd4_conn *conn;
 
-	conn = kmalloc_obj(struct nfsd4_conn);
+	conn = kmalloc_obj(struct nfsd4_conn, GFP_KERNEL);
 	if (!conn)
 		return NULL;
 	svc_xprt_get(rqstp->rq_xprt);
@@ -4381,6 +4381,9 @@ nfsd4_store_cache_entry(struct nfsd4_compoundres *resp)
 	if (resp->opcnt == 1 && resp->cstate.status != nfs_ok)
 		return;
 
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+	nfsd4_rtc_kunit_slot_stores++;
+#endif
 	slot->sl_flags |= NFSD4_SLOT_INITIALIZED;
 	slot->sl_opcnt = resp->opcnt;
 	slot->sl_status = resp->cstate.status;
@@ -5290,6 +5293,8 @@ static bool nfsd4_slots_inuse(struct nfsd4_session *ses, int from)
 	return false;
 }
 
+static void nfsd4_rtc_carry_drop_locked(struct nfsd_rtc_ctx *rc, bool release);
+
 __be32
 nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		union nfsd4_op_u *u)
@@ -5298,27 +5303,34 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	struct nfsd4_sequence *seq = &u->sequence;
 	struct nfsd4_compoundres *resp = rqstp->rq_resp;
 	struct xdr_stream *xdr = resp->xdr;
+	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
 	struct nfsd4_session *session;
 	struct nfs4_client *clp;
 	struct nfsd4_slot *slot;
-	struct nfsd4_conn *conn;
+	struct nfsd4_conn *conn = NULL;
 	bool retired = false;
 	__be32 status;
 	int buflen;
 	u32 maxlen, respsize;
 	struct net *net = SVC_NET(rqstp);
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	bool rtc_try = test_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	/* The rerun of an rtc attempt that claimed this call's slot */
+	bool carried = rc && rc->v4_slot;
 
 	if (resp->opcnt != 1)
 		return nfserr_sequence_pos;
 
 	/*
 	 * Will be either used or freed by nfsd4_sequence_check_conn
-	 * below.
+	 * below.  The attempt of a carried call has checked its conn; an
+	 * rtc attempt allocates none (it only looks its conn up).
 	 */
-	conn = alloc_conn(rqstp, NFS4_CDFC4_FORE);
-	if (!conn)
-		return nfserr_jukebox;
+	if (!carried && !rtc_try) {
+		conn = alloc_conn(rqstp, NFS4_CDFC4_FORE);
+		if (!conn)
+			return nfserr_jukebox;
+	}
 
 	spin_lock(&nn->client_lock);
 	session = find_in_sessionid_hashtbl(&seq->sessionid, net, &status);
@@ -5341,10 +5353,24 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	slot = xa_load(&session->se_slots, seq->slotid);
 	dprintk("%s: slotid %d\n", __func__, seq->slotid);
 
-	trace_nfsd_slot_seqid_sequence(clp, seq, slot);
+	/* An attempt's SEQUENCE traces fire on its hit (nfsd4_compound_ops()). */
+	if (!rtc_try)
+		trace_nfsd_slot_seqid_sequence(clp, seq, slot);
 
 	nfsd4_construct_sequence_response(session, seq);
 
+	if (carried) {
+		/*
+		 * Same request bytes, so the same slot, its seqid accepted
+		 * and still in use: check_slot_seqid() would say jukebox.
+		 */
+		status = nfserr_serverfault;
+		if (WARN_ON_ONCE(slot != rc->v4_slot ||
+				 seq->seqid != slot->sl_seqid ||
+				 !(slot->sl_flags & NFSD4_SLOT_INUSE)))
+			goto out_put_session;
+		goto claim;
+	}
 	status = check_slot_seqid(seq->seqid, slot->sl_seqid, slot->sl_flags);
 	if (status == nfserr_replay_cache) {
 		status = nfserr_seq_misordered;
@@ -5365,8 +5391,19 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	if (status)
 		goto out_put_session;
 
-	status = nfsd4_sequence_check_conn(conn, session);
-	conn = NULL;
+	if (rtc_try) {
+		/*
+		 * A connection not yet bound to the session (its first
+		 * SEQUENCE) misses, v4_seq; the thread rerun binds it.
+		 */
+		spin_lock(&clp->cl_lock);
+		status = __nfsd4_find_conn(rqstp->rq_xprt, session) ?
+			 nfs_ok : nfserr_jukebox;
+		spin_unlock(&clp->cl_lock);
+	} else {
+		status = nfsd4_sequence_check_conn(conn, session);
+		conn = NULL;
+	}
 	if (status)
 		goto out_put_session;
 
@@ -5380,6 +5417,7 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		retired = true;
 	}
 
+claim:
 	buflen = (seq->cachethis) ?
 			session->se_fchannel.maxresp_cached :
 			session->se_fchannel.maxresp_sz;
@@ -5405,6 +5443,12 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	svc_reserve_auth(rqstp, buflen);
 
 	status = nfs_ok;
+	/* What a released carry restores (nfsd4_rtc_carry_drop_locked()) */
+	if (rtc_try) {
+		rc->v4_pre_seqid = slot->sl_seqid;
+		rc->v4_pre_generation = slot->sl_generation;
+		rc->v4_pre_flags = slot->sl_flags;
+	}
 	/* Success! accept new slot seqid */
 	slot->sl_seqid = seq->seqid;
 	slot->sl_flags &= ~NFSD4_SLOT_REUSED;
@@ -5442,7 +5486,7 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	 * retired, the slot returns BADSLOT, which the client
 	 * recovers from.
 	 */
-	if (!retired &&
+	if (!retired && !carried &&
 	    seq->slotid == session->se_fchannel.maxreqs - 1 &&
 	    session->se_target_maxslots >= session->se_fchannel.maxreqs) {
 		int s = session->se_fchannel.maxreqs;
@@ -5481,16 +5525,87 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	}
 
 out:
-	trace_nfsd_seq4_status(rqstp, seq);
+	if (!rtc_try)
+		trace_nfsd_seq4_status(rqstp, seq);
 out_no_session:
 	if (conn)
 		free_conn(conn);
+	/* The carried slot is now this cstate's, or released uncached. */
+	if (carried)
+		nfsd4_rtc_carry_drop_locked(rc, status != nfs_ok);
 	spin_unlock(&nn->client_lock);
 	return status;
 out_put_session:
 	nfsd4_put_session_locked(session);
 	goto out_no_session;
 }
+
+/*
+ * Drop the carried session reference; with @release, also put the slot
+ * back exactly as it was before the attempt claimed it (seqid, flags,
+ * generation; not in use), as a SEQUENCE that never ran leaves it
+ * (RFC 8881 2.10.6.1.2): the call's retransmission, or a deferred
+ * revisit, then runs as a new request on the thread path, and the cached
+ * reply of the request before it is still the slot's.
+ */
+static void nfsd4_rtc_carry_drop_locked(struct nfsd_rtc_ctx *rc, bool release)
+{
+	if (release) {
+		struct nfsd4_slot *slot = rc->v4_slot;
+
+		slot->sl_seqid = rc->v4_pre_seqid;
+		slot->sl_generation = rc->v4_pre_generation;
+		slot->sl_flags = rc->v4_pre_flags;
+	}
+	nfsd4_put_session_locked(rc->v4_ses);
+	rc->v4_ses = NULL;
+	rc->v4_slot = NULL;
+}
+
+/**
+ * nfsd4_rtc_carry - Keep an rtc attempt's SEQUENCE slot for its rerun
+ * @rqstp: the attempt, RQ_RTC_MISS set
+ * @cstate: its compound state
+ *
+ * The attempt sends no reply, so nfsd4_sequence_done() never runs for it:
+ * a claimed slot (in use, seqid accepted) moves with its session reference
+ * to the rtc context, and the rerun's SEQUENCE takes it (or rqst_done
+ * releases it).  A SEQUENCE that claimed nothing only drops its reference.
+ */
+void nfsd4_rtc_carry(struct svc_rqst *rqstp,
+		     struct nfsd4_compound_state *cstate)
+{
+	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
+
+	if (cstate->slot_owned) {
+		rc->v4_ses = cstate->session;
+		rc->v4_slot = cstate->slot;
+		cstate->slot_owned = false;
+	} else if (cstate->session) {
+		nfsd4_put_session(cstate->session);
+	}
+	cstate->session = NULL;
+	cstate->slot = NULL;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_rtc_carry);
+
+/**
+ * nfsd4_rtc_carry_release - Release a carried slot no rerun took
+ * @rqstp: rtc pool rqst whose rerun stopped before SEQUENCE, or never ran
+ *
+ * The slot goes back to its state before the attempt claimed it.
+ */
+void nfsd4_rtc_carry_release(struct svc_rqst *rqstp)
+{
+	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
+	struct nfsd_net *nn = net_generic(rc->v4_ses->se_client->net,
+					  nfsd_net_id);
+
+	spin_lock(&nn->client_lock);
+	nfsd4_rtc_carry_drop_locked(rc, true);
+	spin_unlock(&nn->client_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_rtc_carry_release);
 
 void
 nfsd4_sequence_done(struct nfsd4_compoundres *resp)
@@ -8738,6 +8853,11 @@ nfs4_check_file(struct svc_rqst *rqstp, struct svc_fh *fhp, struct nfs4_stid *s,
 			goto out;
 		}
 	} else {
+		/* nfsd_file_acquire() may open and sleep: a thread reruns. */
+		if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+			svc_rtc_miss(rqstp, SVC_RTC_FB_FILE_MISS);
+			return nfserr_jukebox;
+		}
 		status = nfsd_file_acquire(rqstp, fhp, acc, &nf);
 		if (status)
 			return status;
@@ -11350,4 +11470,39 @@ __be32 nfsd4_kunit_destroy_clientid(struct svc_rqst *rqstp,
 	return nfsd4_destroy_clientid(rqstp, cstate, u);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_destroy_clientid);
+
+/*
+ * nfsd's NFSv4 client and session state in @net, for a built-in suite to
+ * make sessions in without nfsd up: @serv stands for nfsd's service (its
+ * sv_max_mesg bounds a session's channels).  No grace period, laundromat,
+ * client tracking or callback channel.
+ */
+int nfsd4_kunit_state_up(struct net *net, struct svc_serv *serv)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	int ret = -EBUSY;
+
+	mutex_lock(&nn->nfsd_mutex);
+	if (!nn->nfsd_serv) {
+		ret = nfs4_state_create_net(net);
+		if (!ret)
+			nn->nfsd_serv = serv;
+	}
+	mutex_unlock(&nn->nfsd_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_state_up);
+
+void nfsd4_kunit_state_down(struct net *net)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+
+	mutex_lock(&nn->nfsd_mutex);
+	shrinker_free(nn->nfsd_courtesy_shrinker);
+	shrinker_free(nn->nfsd_deleg_shrinker);
+	nfs4_state_destroy_net(net);
+	nn->nfsd_serv = NULL;
+	mutex_unlock(&nn->nfsd_mutex);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_state_down);
 #endif

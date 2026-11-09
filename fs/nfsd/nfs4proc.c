@@ -1165,17 +1165,36 @@ nfsd4_lookup(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 			   &cstate->current_fh);
 }
 
+/*
+ * An rtc attempt's READ or WRITE on @stid's file: the gate the NFSv3 path
+ * uses (nfsd_rtc_io_ok()), and no delegation.  Consumes @stid.
+ */
+static void nfsd4_rtc_io_check(struct svc_rqst *rqstp, struct nfs4_stid *stid,
+			       bool write)
+{
+	/* Delegations are not served on the work item. */
+	if (stid->sc_type == SC_TYPE_DELEG)
+		svc_rtc_miss(rqstp, SVC_RTC_FB_V4_STATEID);
+	else
+		nfsd_rtc_io_ok(rqstp, write);
+	nfs4_put_stid(stid);
+}
+
 static __be32
 nfsd4_read(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	   union nfsd4_op_u *u)
 {
 	struct nfsd4_read *read = &u->read;
+	bool rtc_try = test_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	struct nfs4_stid *stid = NULL;
 	__be32 status;
 
 	read->rd_nf = NULL;
 
-	trace_nfsd_read_start(rqstp, &cstate->current_fh,
-			      read->rd_offset, read->rd_length);
+	/* An rtc READ traces once, when served (nfsd_rtc_read_file()). */
+	if (!rtc_try)
+		trace_nfsd_read_start(rqstp, &cstate->current_fh,
+				      read->rd_offset, read->rd_length);
 
 	read->rd_length = min_t(u32, read->rd_length, svc_max_payload(rqstp));
 	if (read->rd_offset > (u64)OFFSET_MAX)
@@ -1201,8 +1220,14 @@ nfsd4_read(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	/* check stateid */
 	status = nfs4_preprocess_stateid_op(rqstp, cstate, &cstate->current_fh,
 					&read->rd_stateid, RD_STATE,
-					&read->rd_nf, NULL);
-	if (status == nfserr_bad_stateid)
+					&read->rd_nf, rtc_try ? &stid : NULL);
+	if (stid)
+		nfsd4_rtc_io_check(rqstp, stid, false);
+	/*
+	 * A COPY_NOTIFY stateid is looked up on a thread only: an rtc attempt
+	 * returns the error, which misses (v4_shape) to the thread rerun.
+	 */
+	else if (status == nfserr_bad_stateid && !rtc_try)
 		status = nfs4_preprocess_cpntf_stateid(rqstp, cstate,
 						       &cstate->current_fh,
 						       &read->rd_stateid,
@@ -1218,8 +1243,10 @@ static void
 nfsd4_read_release(union nfsd4_op_u *u)
 {
 	if (u->read.rd_nf) {
-		trace_nfsd_read_done(u->read.rd_rqstp, u->read.rd_fhp,
-				     u->read.rd_offset, u->read.rd_length);
+		if (!test_bit(RQ_RTC_TRY, &u->read.rd_rqstp->rq_flags))
+			trace_nfsd_read_done(u->read.rd_rqstp, u->read.rd_fhp,
+					     u->read.rd_offset,
+					     u->read.rd_length);
 		nfsd_file_put(u->read.rd_nf);
 	}
 }
@@ -1549,6 +1576,74 @@ VISIBLE_IF_KUNIT bool nfsd4_payload_shared(struct svc_rqst *rqstp)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_payload_shared);
 
+/*
+ * nfsd4_write() on an rtc work item: the stateid and every condition of
+ * nfsd_rtc_write() and of the GETATTR after it are checked before the
+ * write is submitted, so once nfsd_rtc_write_file() has written, nothing
+ * misses: a thread rerun would write a second time.
+ */
+static __be32 nfsd4_rtc_write(struct svc_rqst *rqstp,
+			      struct nfsd4_compound_state *cstate,
+			      struct nfsd4_write *write)
+{
+	struct nfsd4_compoundargs *args = rqstp->rq_argp;
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct svc_fh *fhp = &cstate->current_fh;
+	unsigned long cnt = write->wr_buflen;
+	struct file_lock_context *flctx;
+	struct nfs4_stid *stid = NULL;
+	struct nfsd_file *nf = NULL;
+	__be32 status;
+
+	status = nfs4_preprocess_stateid_op(rqstp, cstate, fhp,
+					    &write->wr_stateid, WR_STATE,
+					    &nf, &stid);
+	if (status)
+		return status;	/* a miss: a thread gives the error */
+	/*
+	 * A special stateid has no nfs4_stid: nfsd4_rtc_shape() misses on
+	 * it first, so reaching here is a bug of that check.
+	 */
+	if (WARN_ON_ONCE(!stid)) {
+		if (nf)
+			nfsd_file_put(nf);
+		svc_rtc_miss(rqstp, SVC_RTC_FB_V4_STATEID);
+		return nfs_ok;
+	}
+	nfsd4_file_mark_deleg_written(stid->sc_file);
+	nfsd4_rtc_io_check(rqstp, stid, true);
+	/*
+	 * The GETATTR's nfsd4_encode_fattr4() runs on the work item after
+	 * the write: no lease to recall for it (nfsd4_deleg_getattr_conflict()
+	 * would wait for a CB_GETATTR).  The local fs's ->getattr reads the
+	 * inode, as the NFSv3 WRITE's post-op attributes do on the work item.
+	 */
+	flctx = locks_inode_context(file_inode(nf->nf_file));
+	if (args->opcnt == 4 && flctx &&
+	    !list_empty_careful(&flctx->flc_lease))
+		svc_rtc_miss(rqstp, SVC_RTC_FB_V4_SHAPE);
+	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+		nfsd_file_put(nf);
+		return nfs_ok;
+	}
+
+	write->wr_how_written = write->wr_stable_how;
+	status = nfsd_rtc_write_file(rqstp, fhp, nf, write->wr_offset,
+				     &write->wr_payload, &cnt,
+				     nfsd4_iocb_flags(write->wr_how_written),
+				     (__be32 *)write->wr_verifier.data);
+	if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+	    test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		return nfs_ok;
+	c->v4_written = true;
+	write->wr_bytes_written = cnt;
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+	if (nfsd4_rtc_kunit_post_write_miss)
+		svc_rtc_miss(rqstp, SVC_RTC_FB_V4_SHAPE);
+#endif
+	return status;
+}
+
 static __be32
 nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	    union nfsd4_op_u *u)
@@ -1565,6 +1660,8 @@ nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		return nfserr_fbig;
 
 	cnt = write->wr_buflen;
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
+		return nfsd4_rtc_write(rqstp, cstate, write);
 	trace_nfsd_write_start(rqstp, &cstate->current_fh,
 			       write->wr_offset, cnt);
 	status = nfs4_preprocess_stateid_op(rqstp, cstate, &cstate->current_fh,
@@ -3473,6 +3570,76 @@ check_if_stalefh_allowed(struct nfsd4_compoundargs *args)
 #endif
 
 /*
+ * Attributes a GETATTR after an rtc WRITE may ask for: what the Linux
+ * client's WRITE asks for (nfs4_proc_write_setup(): its
+ * cache_consistency_bitmask, CHANGE, SIZE, TIME_METADATA, TIME_MODIFY,
+ * with SPACE_USED and, by the inode's cache_validity, nfs4_bitmask_set()'s
+ * additions that nfsd supports), less OWNER and OWNER_GROUP, which need an
+ * idmap upcall.  None needs an allocation or a statfs.
+ */
+static const u32 nfsd4_rtc_getattr_mask[3] = {
+	FATTR4_WORD0_CHANGE | FATTR4_WORD0_SIZE,
+	FATTR4_WORD1_MODE | FATTR4_WORD1_NUMLINKS | FATTR4_WORD1_SPACE_USED |
+	FATTR4_WORD1_TIME_ACCESS | FATTR4_WORD1_TIME_CREATE |
+	FATTR4_WORD1_TIME_METADATA | FATTR4_WORD1_TIME_MODIFY,
+	0,
+};
+
+/*
+ * The compounds the rtc fast path serves, as decoded (the peek admitted
+ * them by opnum, nfsd4_rtc_want_call(), and the decoder decoded only their
+ * ops, nfsd4_rtc_decode_op(), allocating nothing): a supported v4.1+
+ * SEQUENCE, PUTFH, READ, or SEQUENCE, PUTFH, WRITE with at most a GETATTR
+ * of nfsd4_rtc_getattr_mask after it; whole, without a decode error, and
+ * with a stateid that is not special.
+ *
+ * Returns the miss reason, or SVC_RTC_NR_REASONS to serve the call.
+ */
+static enum svc_rtc_reason nfsd4_rtc_shape(struct nfsd_net *nn,
+					   struct nfsd4_compoundargs *args)
+{
+	struct nfsd4_op *rw = &args->ops[2];
+	const u32 *bm;
+	stateid_t *sid;
+	unsigned int i;
+
+	if (args->minorversion < 1 ||
+	    nfsd_minorversion(nn, args->minorversion, NFSD_TEST) <= 0 ||
+	    args->opcnt != args->client_opcnt)
+		return SVC_RTC_FB_V4_SHAPE;
+	for (i = 0; i < args->opcnt; i++)
+		if (args->ops[i].status)
+			return SVC_RTC_FB_V4_SHAPE;
+	if (rw->opnum == OP_READ) {
+		sid = &rw->u.read.rd_stateid;
+	} else {
+		if (args->opcnt == 4) {
+			bm = args->ops[3].u.getattr.ga_bmval;
+			for (i = 0; i < 3; i++)
+				if (bm[i] & ~nfsd4_rtc_getattr_mask[i])
+					return SVC_RTC_FB_V4_SHAPE;
+		}
+		sid = &rw->u.write.wr_stateid;
+	}
+	/* Zero, one, current and close stateids: "other" all 0s or all 1s */
+	if (!memchr_inv(&sid->si_opaque, 0, sizeof(sid->si_opaque)) ||
+	    !memchr_inv(&sid->si_opaque, 0xff, sizeof(sid->si_opaque)))
+		return SVC_RTC_FB_V4_STATEID;
+	return SVC_RTC_NR_REASONS;
+}
+
+/* Where nfsd4_compound_ops() starts */
+enum nfsd4_ops_from {
+	NFSD4_OPS_START,	/* the first op */
+	NFSD4_OPS_ENCODE,	/* encode the current op's preset status */
+	NFSD4_OPS_RAN,		/* rtc: the current op's I/O completed */
+	NFSD4_OPS_ENCODED,	/* rtc: the current op is encoded */
+};
+
+static __be32 nfsd4_compound_ops(struct svc_rqst *rqstp,
+				 enum nfsd4_ops_from from);
+
+/*
  * COMPOUND call.
  */
 static __be32
@@ -3480,12 +3647,12 @@ nfsd4_proc_compound(struct svc_rqst *rqstp)
 {
 	struct nfsd4_compoundargs *args = rqstp->rq_argp;
 	struct nfsd4_compoundres *resp = rqstp->rq_resp;
-	struct nfsd4_op	*op;
 	struct nfsd4_compound_state *cstate = &resp->cstate;
 	struct svc_fh *current_fh = &cstate->current_fh;
 	struct svc_fh *save_fh = &cstate->save_fh;
 	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
+	bool rtc_try = test_bit(RQ_RTC_TRY, &rqstp->rq_flags);
 	__be32		status;
 
 	resp->xdr = &rqstp->rq_res_stream;
@@ -3508,25 +3675,100 @@ nfsd4_proc_compound(struct svc_rqst *rqstp)
 	 */
 	clear_bit(RQ_USEDEFERRAL, &rqstp->rq_flags);
 
+	if (rtc_try) {
+		enum svc_rtc_reason why = nfsd4_rtc_shape(nn, args);
+		struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+
+		c->v4_written = false;
+		if (why != SVC_RTC_NR_REASONS) {
+			svc_rtc_miss(rqstp, why);
+			fh_put(current_fh);
+			fh_put(save_fh);
+			nfsd4_rtc_carry(rqstp, cstate);
+			return rpc_success;
+		}
+	}
+
 	/*
 	 * According to RFC3010, this takes precedence over all other errors.
 	 */
-	status = nfserr_minor_vers_mismatch;
-	if (nfsd_minorversion(nn, args->minorversion, NFSD_TEST) <= 0)
-		goto out;
+	if (nfsd_minorversion(nn, args->minorversion, NFSD_TEST) <= 0) {
+		cstate->status = nfserr_minor_vers_mismatch;
+		return rpc_success;
+	}
 
 	status = nfs41_check_op_ordering(args);
 	if (status) {
-		op = &args->ops[0];
-		op->status = status;
+		args->ops[0].status = status;
 		resp->opcnt = 1;
-		goto encode_op;
+		return nfsd4_compound_ops(rqstp, NFSD4_OPS_ENCODE);
 	}
 	check_if_stalefh_allowed(args);
 
 	ntli->ntli_lease_breaker = &cstate->clp;
 
-	trace_nfsd_compound(rqstp, args->tag, args->taglen, args->client_opcnt);
+	/* An attempt's compound traces fire on its hit (nfsd4_compound_ops()). */
+	if (!rtc_try)
+		trace_nfsd_compound(rqstp, args->tag, args->taglen,
+				    args->client_opcnt);
+	return nfsd4_compound_ops(rqstp, NFSD4_OPS_START);
+}
+
+/*
+ * A miss once the attempt's WRITE has written is a bug of the checks
+ * before the write, and a rerun would write again: WARN and clear the
+ * miss, so the call is answered here.  False when nothing was written:
+ * the miss stands.
+ */
+static bool nfsd4_rtc_written_miss(struct svc_rqst *rqstp)
+{
+	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
+
+	if (!WARN_ON_ONCE(rc->v4_written))
+		return false;
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+	nfsd4_rtc_kunit_written_misses++;
+#endif
+	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
+	return true;
+}
+
+/**
+ * nfsd4_compound_ops - Run a COMPOUND's ops and encode their results
+ * @rqstp: the call, its reply header reserved by nfsd4_proc_compound()
+ * @from: where to start; an rtc completion resumes its current op
+ *
+ * An rtc attempt (RQ_RTC_TRY) returns with RQ_RTC_ASYNC set when its
+ * READ or WRITE was submitted, and with RQ_RTC_MISS set, no reply and its
+ * slot carried when a thread is to rerun the call.  Once its WRITE has
+ * written, it misses no more.
+ */
+static __be32 nfsd4_compound_ops(struct svc_rqst *rqstp,
+				 enum nfsd4_ops_from from)
+{
+	struct nfsd4_compoundargs *args = rqstp->rq_argp;
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	struct nfsd4_compound_state *cstate = &resp->cstate;
+	struct svc_fh *current_fh = &cstate->current_fh;
+	struct svc_fh *save_fh = &cstate->save_fh;
+	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
+	bool rtc_try = test_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
+	struct nfsd4_op *op = &args->ops[resp->opcnt ? resp->opcnt - 1 : 0];
+	__be32 status = nfs_ok;
+	u32 i;
+
+	switch (from) {
+	case NFSD4_OPS_START:
+		break;
+	case NFSD4_OPS_ENCODE:
+		goto encode_op;
+	case NFSD4_OPS_RAN:
+		goto op_ran;
+	case NFSD4_OPS_ENCODED:
+		goto op_encoded;
+	}
+
 	while (!status && resp->opcnt < args->opcnt) {
 		op = &args->ops[resp->opcnt++];
 
@@ -3600,10 +3842,21 @@ nfsd4_proc_compound(struct svc_rqst *rqstp)
 		if (op->opdesc->op_get_currentstateid)
 			op->opdesc->op_get_currentstateid(cstate, &op->u);
 		op->status = op->opdesc->op_func(rqstp, cstate, &op->u);
-		trace_nfsd_compound_op_err(rqstp, op->opnum, op->status);
+		/* An rtc WRITE in flight: nfsd4_rtc_complete() resumes here. */
+		if (rtc_try && test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags))
+			return rpc_success;
+op_ran:
+		if (!rtc_try)
+			trace_nfsd_compound_op_err(rqstp, op->opnum,
+						   op->status);
 
 		/* Only from SEQUENCE */
 		if (cstate->status == nfserr_replay_cache) {
+			/* A replay is answered from the slot by a thread. */
+			if (rtc_try) {
+				svc_rtc_miss(rqstp, SVC_RTC_FB_V4_SEQ);
+				goto encode_op;
+			}
 			dprintk("%s NFS4.1 replay from cache\n", __func__);
 			status = op->status;
 			goto out;
@@ -3625,31 +3878,155 @@ nfsd4_proc_compound(struct svc_rqst *rqstp)
 			}
 		}
 encode_op:
+		/*
+		 * An rtc attempt answers no error: a thread reruns the call
+		 * and gives the error (first reason wins, so a lookup miss
+		 * inside the op keeps its own).
+		 */
+		if (rtc_try && !rc->v4_written &&
+		    (op->status || test_bit(RQ_RTC_MISS, &rqstp->rq_flags))) {
+			svc_rtc_miss(rqstp, op->opnum == OP_SEQUENCE ?
+					    SVC_RTC_FB_V4_SEQ :
+					    SVC_RTC_FB_V4_SHAPE);
+			goto rtc_miss;
+		}
+		/* Written: the reply goes out with this op's status. */
+		if (rtc_try && test_bit(RQ_RTC_MISS, &rqstp->rq_flags) &&
+		    nfsd4_rtc_written_miss(rqstp) && !op->status)
+			op->status = nfserr_serverfault;
 		if (op->status == nfserr_replay_me) {
 			op->replay = &cstate->replay_owner->so_replay;
 			nfsd4_encode_replay(resp->xdr, op);
 			status = op->status = op->replay->rp_status;
 		} else {
 			nfsd4_encode_operation(resp, op);
+			/* An rtc READ in flight, or missed at submit */
+			if (rtc_try && test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags))
+				return rpc_success;
+			if (rtc_try && test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+				if (!nfsd4_rtc_written_miss(rqstp))
+					goto rtc_miss;
+				/* SERVERFAULT in place of what it encoded */
+				xdr_truncate_encode(resp->xdr,
+						    rc->v4_status_offset +
+						    XDR_UNIT);
+				op->status = nfserr_serverfault;
+				nfsd4_encode_operation_resume(resp, op,
+						rc->v4_status_offset);
+			}
+op_encoded:
 			status = op->status;
 		}
 
 		if (op->opdesc && op->opdesc->op_release)
 			op->opdesc->op_release(&op->u);
 
-		trace_nfsd_compound_status(args->client_opcnt, resp->opcnt,
-					   status, nfsd4_op_name(op->opnum));
+		if (!rtc_try)
+			trace_nfsd_compound_status(args->client_opcnt,
+						   resp->opcnt, status,
+						   nfsd4_op_name(op->opnum));
 
 		nfsd4_cstate_clear_replay(cstate);
-		nfsd4_increment_op_stats(nn, op->opnum);
+		/* An attempt's ops are counted when it is answered, below. */
+		if (!rtc_try)
+			nfsd4_increment_op_stats(nn, op->opnum);
 	}
 
+	/*
+	 * Answered on the work item: its traces and op counts, once, as the
+	 * thread path's (the slot trace shows the slot after its claim).
+	 */
+	if (rtc_try) {
+		struct nfsd4_sequence *seq = &args->ops[0].u.sequence;
+
+		trace_nfsd_compound(rqstp, args->tag, args->taglen,
+				    args->client_opcnt);
+		trace_nfsd_slot_seqid_sequence(cstate->clp, seq, cstate->slot);
+		trace_nfsd_seq4_status(rqstp, seq);
+		for (i = 0; i < resp->opcnt; i++) {
+			op = &args->ops[i];
+			trace_nfsd_compound_op_err(rqstp, op->opnum,
+						   op->status);
+			trace_nfsd_compound_status(args->client_opcnt, i + 1,
+						   op->status,
+						   nfsd4_op_name(op->opnum));
+			nfsd4_increment_op_stats(nn, op->opnum);
+		}
+	}
 	fh_put(current_fh);
 	fh_put(save_fh);
 	BUG_ON(cstate->replay_owner);
 out:
 	cstate->status = status;
 	return rpc_success;
+
+rtc_miss:
+	/* No reply: the slot a SEQUENCE claimed goes to the rerun. */
+	if (op->opdesc && op->opdesc->op_release)
+		op->opdesc->op_release(&op->u);
+	fh_put(current_fh);
+	fh_put(save_fh);
+	nfsd4_rtc_carry(rqstp, cstate);
+	return rpc_success;
+}
+
+/**
+ * nfsd4_rtc_complete - Finish an rtc COMPOUND after its READ or WRITE
+ * @rqstp: pool rqst, on its connection's work item
+ *
+ * Its current op is the READ (encoded up to the data) or the WRITE (run up
+ * to its I/O).  Encodes it, runs what follows (a GETATTR after a WRITE)
+ * and sends the reply; or, when the I/O must rerun on a thread, carries
+ * the slot and returns -EAGAIN.
+ */
+int nfsd4_rtc_complete(struct svc_rqst *rqstp)
+{
+	struct nfsd4_compoundargs *args = rqstp->rq_argp;
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	struct nfsd4_compound_state *cstate = &resp->cstate;
+	struct nfsd4_op *op = &args->ops[resp->opcnt - 1];
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	enum nfsd4_ops_from from = NFSD4_OPS_RAN;
+	int ret;
+
+	clear_bit(RQ_RTC_ASYNC, &rqstp->rq_flags);
+	if (op->opnum == OP_WRITE) {
+		unsigned long cnt = 0;
+
+		if (nfsd_rtc_write_finish(rqstp, &cstate->current_fh, &cnt,
+					  &op->status) == -EAGAIN)
+			goto abandon;
+		c->v4_written = true;
+		op->u.write.wr_bytes_written = cnt;
+	} else {
+		struct nfsd4_read *read = &op->u.read;
+		unsigned long count = read->rd_length;
+		__be32 nfserr;
+
+		if (nfsd_rtc_read_finish(rqstp, read->rd_fhp, &count,
+					 &read->rd_eof, &nfserr) == -EAGAIN)
+			goto abandon;
+		op->status = nfsd4_encode_read_end(resp, read, c->v4_eof_offset,
+						   count, nfserr);
+		nfsd4_encode_operation_resume(resp, op, c->v4_status_offset);
+		from = NFSD4_OPS_ENCODED;
+	}
+	nfsd4_compound_ops(rqstp, from);
+	ret = nfsd_rtc_dispatch_finish(rqstp, false);
+	goto out;
+
+abandon:
+	if (op->opdesc->op_release)
+		op->opdesc->op_release(&op->u);
+	fh_put(&cstate->current_fh);
+	fh_put(&cstate->save_fh);
+	nfsd4_rtc_carry(rqstp, cstate);
+	nfsd_rtc_dispatch_finish(rqstp, true);
+	ret = -EAGAIN;
+out:
+	/* A GETATTR's fh_verify() set the user's creds on this kworker. */
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	return ret;
 }
 
 #define op_encode_hdr_size		(2)

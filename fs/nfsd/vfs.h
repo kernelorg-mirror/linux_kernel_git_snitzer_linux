@@ -339,6 +339,8 @@ int nfsd_direct_write_kunit(struct svc_rqst *rqstp, struct svc_fh *fhp,
 /* Run-to-completion READ state, one per rtc pool rqst (rq_rtc_priv) */
 struct nfsd_cacherep;
 struct nfsd_file;
+struct nfsd4_session;
+struct nfsd4_slot;
 struct nfsd_rtc_ctx {
 	struct kiocb		kiocb;
 	struct svc_rqst		*rqstp;
@@ -361,11 +363,61 @@ struct nfsd_rtc_ctx {
 	 * rerun on a thread, which uses it instead of a second lookup.
 	 */
 	struct nfsd_cacherep	*drc_rp;
+	/*
+	 * An NFSv4 attempt's claimed SEQUENCE slot (NFSD4_SLOT_INUSE set,
+	 * seqid accepted) and its session reference, kept for the rerun on
+	 * a thread, whose SEQUENCE takes them instead of claiming again.
+	 */
+	struct nfsd4_session	*v4_ses;
+	struct nfsd4_slot	*v4_slot;
+	/* The slot before the attempt's claim, which a release restores */
+	u32			v4_pre_seqid;
+	u16			v4_pre_generation;
+	u8			v4_pre_flags;
+	/*
+	 * An NFSv4 READ submitted in its encoder: where its eof/count words
+	 * and its op status go (nfsd4_encode_read_end(),
+	 * nfsd4_encode_operation_resume()).
+	 */
+	unsigned int		v4_eof_offset;
+	unsigned int		v4_status_offset;
+	/* The attempt's WRITE wrote: from here it answers, never misses. */
+	bool			v4_written;
 };
+
+struct nfsd4_compound_state;
+void		nfsd4_rtc_carry(struct svc_rqst *rqstp,
+				struct nfsd4_compound_state *cstate);
+void		nfsd4_rtc_carry_release(struct svc_rqst *rqstp);
+int		nfsd4_rtc_complete(struct svc_rqst *rqstp);
+struct nfsd4_compoundres;
+struct nfsd4_op;
+struct nfsd4_read;
+__be32		nfsd4_encode_read_end(struct nfsd4_compoundres *resp,
+				      struct nfsd4_read *read,
+				      unsigned int eof_offset,
+				      unsigned long maxcount, __be32 nfserr);
+void		nfsd4_encode_operation_resume(struct nfsd4_compoundres *resp,
+					      struct nfsd4_op *op,
+					      unsigned int op_status_offset);
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/*
+ * Test seams: slot reply stores are counted; an rtc WRITE misses after
+ * writing, or the GETATTR after it misses in its encode; such misses are
+ * counted.  NFSv4 state up and down for the tests (nfs4state.c).
+ */
+extern unsigned int nfsd4_rtc_kunit_slot_stores;
+extern bool nfsd4_rtc_kunit_post_write_miss;
+extern bool nfsd4_rtc_kunit_encode_miss;
+extern unsigned int nfsd4_rtc_kunit_written_misses;
+int nfsd4_kunit_state_up(struct net *net, struct svc_serv *serv);
+void nfsd4_kunit_state_down(struct net *net);
+#endif
 
 void		nfsd_file_count_cached(struct svc_rqst *rqstp,
 				       struct nfsd_file *nf,
 				       unsigned int may_flags);
+bool		nfsd_rtc_io_ok(struct svc_rqst *rqstp, bool write);
 __be32		nfsd_rtc_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			      loff_t offset, unsigned long *count, u32 *eof);
 int		nfsd_rtc_read_finish(struct svc_rqst *rqstp,
@@ -385,17 +437,18 @@ __be32		nfsd_file_lookup_cached(struct svc_rqst *rqstp,
 					unsigned int may_flags,
 					struct nfsd_file **pnf);
 
-#if IS_ENABLED(CONFIG_KUNIT)
+/* After the lookup: NFSv3 from the file cache, NFSv4 from the stateid */
 __be32		nfsd_rtc_read_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				   struct nfsd_file *nf, loff_t offset,
 				   unsigned long *count, u32 *eof);
-void		nfsd_file_kunit_counts(unsigned long *hits,
-				       unsigned long *acquisitions);
 __be32		nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				    struct nfsd_file *nf, loff_t offset,
 				    const struct xdr_buf *payload,
 				    unsigned long *cnt, int iocb_flags,
 				    __be32 *verf);
+#if IS_ENABLED(CONFIG_KUNIT)
+void		nfsd_file_kunit_counts(unsigned long *hits,
+				       unsigned long *acquisitions);
 #endif
 
 /* nfs3proc.c: run-to-completion NFSv3 READ hook */
