@@ -1176,8 +1176,8 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
  *
  * Some filesystems or situations cannot use nfsd_splice_read. This
  * function is the slightly less-performant fallback for those cases.
- * File data lands in @rqstp->rq_res.pages at the offset .page_len
- * records. On return, @rqstp->rq_next_page points past the last page
+ * File data lands in @rqstp->rq_res.pages at offset .page_base +
+ * .page_len. On return, @rqstp->rq_next_page points past the last page
  * offered to the read.
  *
  * A direct read leaves its alignment pad at the front of the pages and
@@ -1193,8 +1193,9 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		      u32 *eof, bool dio_ok)
 {
 	struct xdr_buf *buf = &rqstp->rq_res;
-	struct page **page = buf->pages + (buf->page_len >> PAGE_SHIFT);
-	unsigned int base = buf->page_len & ~PAGE_MASK;
+	unsigned int next = buf->page_base + buf->page_len;
+	struct page **page = buf->pages + (next >> PAGE_SHIFT);
+	unsigned int base = next & ~PAGE_MASK;
 	struct file *file = nf->nf_file;
 	unsigned long v, total;
 	struct iov_iter iter;
