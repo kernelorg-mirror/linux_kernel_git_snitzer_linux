@@ -4315,15 +4315,17 @@ static void svc_rtc_unpark(struct svc_rtc_rqst *r)
 
 /*
  * The service-wide ceiling on parked calls, derived from the thread
- * count only: SVC_RTC_CONN_PARKED per nfsd thread (one connection's
- * worth while no thread is counted).  The pool's target is capped at it
- * too (svc_rtc_pool_size()), so the pool size does not depend on the
- * number of connections.
+ * ceiling only: SVC_RTC_CONN_PARKED per thread the service may run
+ * (svc_serv_maxthreads(); one connection's worth while it is 0).  Not
+ * the running count: READs served here wake no thread, so a dynamic
+ * service's running count stays at its floor under READ load.  The
+ * pool's target is capped at it too (svc_rtc_pool_size()), so the pool
+ * size does not depend on the number of connections.
  */
 static unsigned int svc_rtc_parked_max(const struct svc_serv *serv)
 {
 	return SVC_RTC_CONN_PARKED *
-	       max_t(unsigned int, READ_ONCE(serv->sv_nrthreads), 1);
+	       max_t(unsigned int, svc_serv_maxthreads(serv), 1);
 }
 
 /* Free rqsts go back to the releasing CPU's own list. */
@@ -4894,7 +4896,8 @@ static unsigned int svc_rtc_pool_headroom(unsigned int parked)
 }
 
 /*
- * The pool's floor: the headroom of one call per nfsd thread.  A free
+ * The pool's floor: the headroom of one call per thread of the service's
+ * ceiling (svc_serv_maxthreads()), not per running thread.  A free
  * rqst goes back to the list of the CPU that released it, and a CPU
  * whose list is empty takes one another CPU released, whose svc_rqst is
  * then cold in its cache.  With only one rqst per thread most of the
@@ -4904,7 +4907,7 @@ static unsigned int svc_rtc_pool_headroom(unsigned int parked)
  */
 static unsigned int svc_rtc_pool_floor(const struct svc_serv *serv)
 {
-	return svc_rtc_pool_headroom(READ_ONCE(serv->sv_nrthreads));
+	return svc_rtc_pool_headroom(svc_serv_maxthreads(serv));
 }
 
 static void svc_rtc_pool_decay_arm(struct svc_rtc_pool *pool)
@@ -4956,7 +4959,7 @@ static void svc_rtc_pool_size(struct svc_serv *serv)
 }
 
 /**
- * svc_rtc_pool_resize - Follow the service's thread count
+ * svc_rtc_pool_resize - Follow the service's thread ceiling
  * @serv: service
  *
  * An armed pool holds svc_rtc_pool_floor(), half again as many rqsts as

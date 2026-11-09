@@ -31,6 +31,10 @@
  * switched between variants with and without FOP_DONTCACHE; each I/O's
  * flags, position and length are logged.
  *
+ * The third suite, sunrpc-nfsd-threads, covers nfsd_nrthreads_range(): the
+ * thread range nfsd_set_nrthreads() gives a written count, self-sized for
+ * a single count below the pool count and as given otherwise.
+ *
  * The suites are named under "sunrpc" so that the one sunrpc* KUnit boot
  * that covers the transport half of the fast path runs them too.
  */
@@ -4420,7 +4424,191 @@ bool nfsd4_rtc_kunit_post_write_miss;
 bool nfsd4_rtc_kunit_encode_miss;
 unsigned int nfsd4_rtc_kunit_written_misses;
 
+/*
+ * Thread sizing: the range nfsd_nrthreads_range() gives
+ * svc_set_num_threads() for a write of @count.
+ */
+static void nfsd_threads_expect(struct kunit *test, int n, int count,
+				unsigned int min_threads,
+				unsigned int nrpools, unsigned int nrmin,
+				unsigned int nrmax)
+{
+	unsigned int lo = ~0U, hi = ~0U;
+
+	KUNIT_ASSERT_TRUE(test, nfsd_nrthreads_range(n, count, min_threads,
+						     nrpools, &lo, &hi));
+	KUNIT_EXPECT_EQ(test, lo, nrmin);
+	KUNIT_EXPECT_EQ(test, hi, nrmax);
+}
+
+/*
+ * nfs-utils' unset default, 16, on 192 pools: 1 to 4 threads per pool,
+ * 192 to 768 in all; the total stays within NFSD_MAXSERVS (8192).
+ */
+static void nfsd_threads_low_count(struct kunit *test)
+{
+	nfsd_threads_expect(test, 1, 16, 0, 192, 192, 768);
+	nfsd_threads_expect(test, 1, 191, 0, 192, 192, 768);
+	nfsd_threads_expect(test, 1, 16, 0, 4096, 4096, 8192);
+}
+
+/* A count of at least one per pool (the recipe's 768) runs fixed. */
+static void nfsd_threads_count_fixed(struct kunit *test)
+{
+	nfsd_threads_expect(test, 1, 768, 0, 192, 0, 768);
+	nfsd_threads_expect(test, 1, 192, 0, 192, 0, 192);
+}
+
+/* 0 stops the service. */
+static void nfsd_threads_zero_stops(struct kunit *test)
+{
+	nfsd_threads_expect(test, 1, 0, 0, 192, 0, 0);
+}
+
+/* At most 16 pools: the default 16 stays fixed at 16. */
+static void nfsd_threads_small_host(struct kunit *test)
+{
+	nfsd_threads_expect(test, 1, 16, 0, 8, 0, 16);
+	nfsd_threads_expect(test, 1, 16, 0, 16, 0, 16);
+	nfsd_threads_expect(test, 1, 16, 0, 1, 0, 16);
+}
+
+/* A min-threads setting is used as given, with the count as written. */
+static void nfsd_threads_min_set(struct kunit *test)
+{
+	nfsd_threads_expect(test, 1, 16, 4, 192, 4, 16);
+	nfsd_threads_expect(test, 1, 768, 192, 192, 192, 768);
+}
+
+/* A per-pool vector is the caller's to apply pool by pool. */
+static void nfsd_threads_vector(struct kunit *test)
+{
+	unsigned int lo = ~0U, hi = ~0U;
+
+	KUNIT_EXPECT_FALSE(test, nfsd_nrthreads_range(192, 4, 0, 192,
+						      &lo, &hi));
+	KUNIT_EXPECT_FALSE(test, nfsd_nrthreads_range(2, 1, 0, 192,
+						      &lo, &hi));
+	KUNIT_EXPECT_EQ(test, lo, ~0U);
+	KUNIT_EXPECT_EQ(test, hi, ~0U);
+}
+
+/*
+ * Idle-loop step: a head that loses nn->nfsd_mutex retries after
+ * NFSD_IDLE_RETRY, every other outcome waits NFSD_IDLE_TIMEO.  No
+ * kthreads or timers: the test stands in for the other exit by holding
+ * nn->nfsd_mutex itself.
+ */
+static void nfsd_idle_fixture(struct kunit *test, struct svc_pool **pool,
+			      struct svc_rqst **rqstp, unsigned int nr,
+			      unsigned int nrmin, unsigned int nrmax)
+{
+	*pool = kunit_kzalloc(test, sizeof(**pool), GFP_KERNEL);
+	*rqstp = kunit_kzalloc(test, sizeof(**rqstp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, *pool);
+	KUNIT_ASSERT_NOT_NULL(test, *rqstp);
+	(*rqstp)->rq_pool = *pool;
+	(*pool)->sp_nrthreads = nr;
+	(*pool)->sp_nrthrmin = nrmin;
+	(*pool)->sp_nrthrmax = nrmax;
+}
+
+static void nfsd_threads_idle_retry(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct svc_pool *pool;
+	struct svc_rqst *rqstp;
+	bool have = false;
+
+	nfsd_idle_fixture(test, &pool, &rqstp, 2, 1, 4);
+	mutex_lock(&nn->nfsd_mutex);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, -ETIMEDOUT,
+						  &have), (long)NFSD_IDLE_RETRY);
+	mutex_unlock(&nn->nfsd_mutex);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_VICTIM, &rqstp->rq_flags));
+	KUNIT_EXPECT_FALSE(test, have);
+}
+
+static void nfsd_threads_idle_exit(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct svc_pool *pool;
+	struct svc_rqst *rqstp;
+	bool have = false;
+
+	nfsd_idle_fixture(test, &pool, &rqstp, 2, 1, 4);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, -ETIMEDOUT,
+						  &have), (long)NFSD_IDLE_TIMEO);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_VICTIM, &rqstp->rq_flags));
+	KUNIT_EXPECT_TRUE(test, have);
+	if (have) {
+		KUNIT_EXPECT_TRUE(test, mutex_is_locked(&nn->nfsd_mutex));
+		mutex_unlock(&nn->nfsd_mutex);
+	}
+
+	/* A winner at min unlocks and does not retry */
+	nfsd_idle_fixture(test, &pool, &rqstp, 1, 1, 4);
+	have = false;
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, -ETIMEDOUT,
+						  &have), (long)NFSD_IDLE_TIMEO);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_VICTIM, &rqstp->rq_flags));
+	KUNIT_EXPECT_FALSE(test, have);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&nn->nfsd_mutex));
+}
+
+static void nfsd_threads_idle_work(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct svc_pool *pool;
+	struct svc_rqst *rqstp;
+	bool have = false;
+
+	nfsd_idle_fixture(test, &pool, &rqstp, 2, 1, 4);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, 0, &have),
+			(long)NFSD_IDLE_TIMEO);
+	mutex_lock(&nn->nfsd_mutex);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, 0, &have),
+			(long)NFSD_IDLE_TIMEO);
+	mutex_unlock(&nn->nfsd_mutex);
+
+	/* -EBUSY at the ceiling */
+	nfsd_idle_fixture(test, &pool, &rqstp, 4, 1, 4);
+	set_bit(SP_TASK_STARTING, &pool->sp_flags);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, -EBUSY,
+						  &have), (long)NFSD_IDLE_TIMEO);
+	KUNIT_EXPECT_FALSE(test, test_bit(SP_TASK_STARTING, &pool->sp_flags));
+
+	/* -EBUSY below the ceiling, spawn trylock lost: no retry (N2) */
+	nfsd_idle_fixture(test, &pool, &rqstp, 2, 1, 4);
+	set_bit(SP_TASK_STARTING, &pool->sp_flags);
+	mutex_lock(&nn->nfsd_mutex);
+	KUNIT_EXPECT_EQ(test, nfsd_dynthread_step(rqstp, &init_net, -EBUSY,
+						  &have), (long)NFSD_IDLE_TIMEO);
+	mutex_unlock(&nn->nfsd_mutex);
+	KUNIT_EXPECT_FALSE(test, test_bit(SP_TASK_STARTING, &pool->sp_flags));
+	KUNIT_EXPECT_EQ(test, pool->sp_nrthreads, 2U);
+	KUNIT_EXPECT_FALSE(test, have);
+}
+
+static struct kunit_case nfsd_threads_cases[] = {
+	KUNIT_CASE(nfsd_threads_low_count),
+	KUNIT_CASE(nfsd_threads_count_fixed),
+	KUNIT_CASE(nfsd_threads_zero_stops),
+	KUNIT_CASE(nfsd_threads_small_host),
+	KUNIT_CASE(nfsd_threads_min_set),
+	KUNIT_CASE(nfsd_threads_vector),
+	KUNIT_CASE(nfsd_threads_idle_retry),
+	KUNIT_CASE(nfsd_threads_idle_exit),
+	KUNIT_CASE(nfsd_threads_idle_work),
+	{}
+};
+
+static struct kunit_suite nfsd_threads_suite = {
+	.name		= "sunrpc-nfsd-threads",
+	.test_cases	= nfsd_threads_cases,
+};
+
 kunit_test_suites(&nfsd_rtc_suite, &nfsd_rtc_lru_suite, &nfsd_rtc_v4_suite,
-		  &nfsd_rtc_v4_slot_suite);
+		  &nfsd_rtc_v4_slot_suite, &nfsd_threads_suite);
 
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

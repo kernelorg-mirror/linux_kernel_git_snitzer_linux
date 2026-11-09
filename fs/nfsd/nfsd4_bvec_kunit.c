@@ -368,8 +368,15 @@ nfsd4_q35_session_owner_alloc(struct kunit *test)
 	 * service, so closing that is a connection lost, as it is to a server.
 	 */
 	KUNIT_ASSERT_NOT_NULL(test, nfsd4_kunit_serv(&init_net));
-	/* SEQUENCE grows a session's slots up to its service's thread limit. */
+	/*
+	 * SEQUENCE grows a session's slots up to its service's thread limit,
+	 * svc_serv_maxthreads().  No thread is started for it, so the one
+	 * pool's maximum and the cached sum are set together, as
+	 * svc_set_pool_threads() keeps them; teardown's svc_set_num_threads()
+	 * then brings both back to 0.
+	 */
 	env->serv->sv_pools[0].sp_nrthrmax = NFSD4_Q35_MAX_THREADS;
+	env->serv->sv_maxthreads = NFSD4_Q35_MAX_THREADS;
 	owner->cleanup_rqst = nfsd_kunit_rqst(test);
 	ret = kunit_add_action_or_reset(test, nfsd4_q35_session_cleanup,
 					owner);

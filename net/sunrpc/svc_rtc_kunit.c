@@ -1446,15 +1446,15 @@ static void rtc_e2e_pool_lazy(struct kunit *test)
 	struct svc_rtc_stats a, b;
 
 	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 0), 0);
-	/* No threads run: stand in their count until the fill has run. */
-	e->serv->sv_nrthreads = 2;
+	/* No threads run: stand in their ceiling until the fill has run. */
+	e->serv->sv_maxthreads = 2;
 	svc_rtc_pool_resize(e->serv);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 0);
 	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
 
 	rtc_e2e_kick(e, &a, &b);
 	flush_work(&pool->fill);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
 	/* The fill work alone sized the pool to its floor, 2 + max(1, 8). */
@@ -1530,7 +1530,7 @@ static void rtc_pool_decay_pass(struct svc_rtc_pool *pool)
 /*
  * A wanted call arms the empty pool with @nthreads threads counted (none
  * run): the fill work alone sizes it to its floor,
- * rtc_pool_floor(@nthreads).  Leaves sv_nrthreads at @nthreads.
+ * rtc_pool_floor(@nthreads).  Leaves sv_maxthreads at @nthreads.
  */
 static struct svc_rtc_pool *rtc_pool_armed_n(struct kunit *test,
 					     struct rtc_e2e *e,
@@ -1540,7 +1540,7 @@ static struct svc_rtc_pool *rtc_pool_armed_n(struct kunit *test,
 	struct svc_rtc_stats a, b;
 
 	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, 0), 0);
-	e->serv->sv_nrthreads = nthreads;
+	e->serv->sv_maxthreads = nthreads;
 	rtc_e2e_kick(e, &a, &b);
 	flush_work(&pool->fill);
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
@@ -1635,7 +1635,7 @@ static void rtc_e2e_pool_grow_inflight(struct kunit *test)
 	rtc_e2e_unpark(e, p, 19);
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 0);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
@@ -1685,7 +1685,7 @@ static void rtc_e2e_pool_handoff_no_grow(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
 	rtc_e2e_unpark(e, &p[3], 7);
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
@@ -1757,7 +1757,7 @@ static void rtc_e2e_pool_serv_ceiling(struct kunit *test)
 	rtc_e2e_unpark(e, pa, 15);
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&e2->xprt.xpt_rtc->parked), 0);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_done2(test, e, e2);
 }
 
@@ -1834,7 +1834,7 @@ static void rtc_e2e_pool_grow_fail(struct kunit *test)
 			10 + SVC_RTC_POOL_STEP);
 	rtc_e2e_park(test, e, &p[10], 1);
 	rtc_e2e_unpark(e, p, 11);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
@@ -1860,7 +1860,7 @@ static void rtc_e2e_pool_grow_decay(struct kunit *test)
 	rtc_pool_decay_pass(pool);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
 	KUNIT_EXPECT_EQ(test, pool->want, 0);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
@@ -1890,7 +1890,7 @@ static void rtc_e2e_pool_grow_teardown(struct kunit *test)
 	svc_rtc_xprt_stop(&e->xprt);
 	rtc_e2e_unpark(e, p, 10);
 	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 1);
-	e->serv->sv_nrthreads = 0;
+	e->serv->sv_maxthreads = 0;
 	rtc_e2e_rqst_frees = 0;
 	svc_rtc_unregister(e->serv);
 	KUNIT_EXPECT_EQ(test, rtc_active(e->serv), 0);
@@ -1899,6 +1899,324 @@ static void rtc_e2e_pool_grow_teardown(struct kunit *test)
 	svc_xprt_put(&e->xprt);
 	KUNIT_EXPECT_TRUE(test, e->freed);
 	svc_destroy(&e->serv);
+}
+
+/*
+ * The rtc pool sizes from the thread ceiling (svc_serv_maxthreads()), not
+ * from the threads running: a self-sized service runs one per pool while
+ * READ load never wakes a thread.  None runs in these cases.
+ */
+
+/*
+ * A resize with no thread running keeps the armed pool at the ceiling, not
+ * at the running count (0).  That is all this case adds: rtc_pool_armed_n()
+ * already checks the arm sizes the pool to the ceiling.
+ */
+static void rtc_e2e_pool_floor_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+
+	rtc_pool_armed_n(test, e, 4);
+	KUNIT_ASSERT_EQ(test, e->serv->sv_nrthreads, 0U);
+	svc_rtc_pool_resize(e->serv);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			rtc_pool_floor(4));
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/* The pool_rqsts key of the stats file, or UINT_MAX when it is absent. */
+static unsigned int rtc_pool_rqsts(struct kunit *test)
+{
+	struct seq_file m = { .size = PAGE_SIZE };
+	unsigned int v = UINT_MAX;
+	char *p;
+
+	m.buf = kunit_kzalloc(test, m.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m.buf);
+	svc_rtc_stats_show(&m);
+	p = strstr(m.buf, "pool_rqsts ");
+	if (p)
+		KUNIT_ASSERT_EQ(test, sscanf(p, "pool_rqsts %u", &v), 1);
+	return v;
+}
+
+/*
+ * pool_rqsts is the sum of sv_rtc_nr over the servers: it moves by the
+ * sized count and returns to its start at teardown.
+ */
+static void rtc_e2e_pool_rqsts_key(struct kunit *test)
+{
+	unsigned int base = rtc_pool_rqsts(test);
+	struct rtc_e2e *e;
+
+	KUNIT_ASSERT_NE(test, base, UINT_MAX);
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	rtc_pool_armed_n(test, e, 4);
+	svc_rtc_pool_resize(e->serv);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), rtc_pool_floor(4));
+	KUNIT_EXPECT_EQ(test, rtc_pool_rqsts(test) - base, rtc_pool_floor(4));
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done(test, e);
+	KUNIT_EXPECT_EQ(test, rtc_pool_rqsts(test), base);
+}
+
+/*
+ * The fill's grow test reads the ceiling: a pool below a raised ceiling
+ * (a per-pool write does not resize it) is brought up to the ceiling,
+ * with no parked-call target and no decay pass, though all of it is
+ * parked.
+ */
+static void rtc_e2e_pool_grow_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[10];
+
+	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED < 10);
+	pool = rtc_pool_armed(test, e);
+	e->serv->sv_maxthreads = 16;
+	/* The whole 2-thread floor, 2 + max(2 / 2, 8) = 10, is parked. */
+	rtc_e2e_park(test, e, p, rtc_pool_floor(2));
+	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
+	rtc_e2e_kick_empty(test, e);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), rtc_pool_floor(16));
+	KUNIT_EXPECT_EQ(test, pool->want, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&pool->decay));
+	rtc_e2e_unpark(e, p, rtc_pool_floor(2));
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * The parked ceiling (the per-call serv_full gate) is SVC_RTC_CONN_PARKED
+ * per thread of the ceiling: with a ceiling of 2 and no thread running,
+ * a second connection parks the 33rd call.
+ */
+static void rtc_e2e_pool_parked_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
+	struct svc_rtc_stats a, b;
+	struct svc_rqst **p;
+	struct rtc_e2e *e2;
+	unsigned int recvs;
+
+	p = kunit_kcalloc(test, SVC_RTC_CONN_PARKED, sizeof(*p), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv,
+					       SVC_RTC_CONN_PARKED + 4), 0);
+	e->serv->sv_maxthreads = 2;
+	e2 = rtc_e2e_conn2(test, e);
+	rtc_e2e_park(test, e, p, SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), SVC_RTC_CONN_PARKED);
+
+	rtc_e2e_cur = e2;
+	recvs = e2->recvs;
+	e2->mode = RTC_M_ASYNC;
+	e2->pending = NULL;
+	rtc_e2e_kick(e2, &a, &b);
+	e2->mode = RTC_M_SYNC;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_SERV_FULL), 0);
+	KUNIT_EXPECT_NOT_NULL(test, e2->pending);
+	if (e2->pending)
+		rtc_e2e_unpark(e2, &e2->pending, 1);
+	else
+		rtc_e2e_expect_thread_at(test, e2, recvs);
+	rtc_e2e_cur = e;
+	rtc_e2e_unpark(e, p, SVC_RTC_CONN_PARKED);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done2(test, e, e2);
+}
+
+/*
+ * The decay pass stops re-arming once the pool is at the ceiling, though
+ * no thread runs: else it would run for the life of an idle service.
+ */
+static void rtc_e2e_pool_decay_ceiling(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+
+	pool = rtc_pool_armed(test, e);
+	KUNIT_EXPECT_EQ(test, pool->want, 0);
+	rtc_pool_decay_pass(pool);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&pool->decay));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), rtc_pool_floor(2));
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * svc_set_pool_threads() keeps sv_maxthreads the sum of the pools'
+ * sp_nrthrmax through grow, shrink and stop.  Each pool's running count
+ * is set inside its new range, so no thread starts or stops.
+ */
+static void rtc_serv_maxthreads_tracks(struct kunit *test)
+{
+	struct svc_serv *serv = svc_create_pooled(&rtc_program, 1, NULL, &init_net,
+						  65536, NULL);
+	struct svc_pool *p0, *pn;
+	unsigned int nrpools;
+
+	KUNIT_ASSERT_NOT_NULL(test, serv);
+	nrpools = svc_serv_nrpools(serv);
+	p0 = &serv->sv_pools[0];
+	pn = &serv->sv_pools[nrpools - 1];
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 0U);
+
+	p0->sp_nrthreads = 1;
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, p0, 1, 4), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 4U);
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, p0, 1, 8), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 8U);
+	if (pn != p0) {
+		pn->sp_nrthreads = 1;
+		KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, pn, 1, 3), 0);
+		KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 11U);
+		KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, pn, 1, 1), 0);
+		KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 9U);
+		pn->sp_nrthreads = 0;
+		KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, pn, 0, 0), 0);
+	}
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 8U);
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, p0, 1, 2), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 2U);
+	p0->sp_nrthreads = 0;
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(serv, p0, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 0U);
+	svc_destroy(&serv);
+}
+
+/* A pooled service's thread: up until told to stop. */
+static int rtc_ceiling_thread(void *data)
+{
+	struct svc_rqst *rqstp = data;
+
+	svc_thread_init_status(rqstp, 0);
+	while (!svc_thread_should_stop(rqstp))
+		msleep(1);
+	svc_exit_thread(rqstp);
+	return 0;
+}
+
+struct rtc_ceiling_env {
+	struct svc_serv	*serv;
+	char		mode[16];
+};
+
+static void rtc_ceiling_free(void *data)
+{
+	struct rtc_ceiling_env *env = data;
+
+	svc_set_num_threads(env->serv, 0, 0);
+	svc_destroy(&env->serv);
+	sunrpc_set_pool_mode(env->mode);
+}
+
+/* A per-cpu pooled service with threads, of at least two pools. */
+static struct svc_serv *rtc_ceiling_serv(struct kunit *test)
+{
+	struct rtc_ceiling_env *env;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	sunrpc_get_pool_mode(env->mode, sizeof(env->mode));
+	if (sunrpc_set_pool_mode("percpu"))
+		kunit_skip(test, "the pool mode is held");
+	env->serv = svc_create_pooled(&rtc_program, 1, NULL, &init_net, 65536,
+				      rtc_ceiling_thread);
+	if (!env->serv) {
+		sunrpc_set_pool_mode(env->mode);
+		kunit_skip(test, "no pooled server");
+	}
+	if (kunit_add_action_or_reset(test, rtc_ceiling_free, env))
+		kunit_skip(test, "no cleanup");
+	if (svc_serv_nrpools(env->serv) < 2)
+		kunit_skip(test, "one pool: needs two cpus");
+	return env->serv;
+}
+
+static unsigned int rtc_ceiling_pool_sum(struct svc_serv *serv)
+{
+	unsigned int i, sum = 0;
+
+	for (i = 0; i < svc_serv_nrpools(serv); i++)
+		sum += serv->sv_pools[i].sp_nrthrmax;
+	return sum;
+}
+
+/*
+ * svc_set_num_threads() publishes every pool's maximum, so the ceiling is
+ * their sum after it: a fixed count, a self-sized range's split, a lower
+ * count, and stop.  A thread-count write never leaves it 0 or stale.
+ */
+static void rtc_serv_maxthreads_after_set_num_threads(struct kunit *test)
+{
+	struct svc_serv *serv = rtc_ceiling_serv(test);
+	unsigned int nrpools = svc_serv_nrpools(serv);
+
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 0U);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, 4 * nrpools), 0);
+	KUNIT_EXPECT_EQ(test, rtc_ceiling_pool_sum(serv), 4 * nrpools);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 4 * nrpools);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, nrpools, 2 * nrpools),
+			0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 2 * nrpools);
+	/* fewer threads than pools: some pools get none */
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, nrpools - 1), 0);
+	KUNIT_EXPECT_EQ(test, rtc_ceiling_pool_sum(serv), nrpools - 1);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), nrpools - 1);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 0U);
+}
+
+/*
+ * nfsd_set_nrthreads() with several counts publishes the vector, then sets
+ * each pool: the ceiling is the vector's sum once published and stays it
+ * as each pool is set, with the maxima unchanged by the delta update.
+ */
+static void rtc_serv_maxthreads_after_per_pool_publish(struct kunit *test)
+{
+	struct svc_serv *serv = rtc_ceiling_serv(test);
+	unsigned int nrpools = min_t(unsigned int, svc_serv_nrpools(serv), 8);
+	unsigned int i, total = 0, running = 0;
+	int counts[8];
+
+	/* above the 3 per pool that run, so the vector sum is never theirs */
+	for (i = 0; i < nrpools; i++) {
+		counts[i] = i + 4;
+		total += counts[i];
+	}
+	/* a stale prior ceiling: the publish replaces it */
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, 3 * nrpools), 0);
+	svc_pools_publish_threads(serv, 0, counts, nrpools, false);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), total);
+	/*
+	 * the thread-start-failure re-publish: the maxima are the vector and
+	 * the pools run a different sum, so only a re-publish sets the
+	 * ceiling to what runs
+	 */
+	for (i = 0; i < svc_serv_nrpools(serv); i++)
+		running += serv->sv_pools[i].sp_nrthreads;
+	KUNIT_ASSERT_NE(test, running, total);
+	svc_pools_publish_threads(serv, 0, NULL, 0, true);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), running);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv),
+			rtc_ceiling_pool_sum(serv));
+	/* the vector again, then each pool set in turn */
+	svc_pools_publish_threads(serv, 0, counts, nrpools, false);
+	for (i = 0; i < nrpools; i++) {
+		KUNIT_ASSERT_EQ(test, svc_set_pool_threads(serv,
+					&serv->sv_pools[i], 0, counts[i]), 0);
+		KUNIT_EXPECT_EQ_MSG(test, svc_serv_maxthreads(serv),
+				    rtc_ceiling_pool_sum(serv), "pool %u", i);
+	}
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), total);
+	/* a write of one count after the vector: the split's sum */
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, 2 * nrpools), 0);
+	KUNIT_EXPECT_EQ(test, svc_serv_maxthreads(serv), 2 * nrpools);
 }
 
 /* The receive finds no record: the pool rqst goes straight back. */
@@ -3139,6 +3457,11 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_pool_grow_fail),
 	KUNIT_CASE(rtc_e2e_pool_grow_decay),
 	KUNIT_CASE(rtc_e2e_pool_grow_teardown),
+	KUNIT_CASE(rtc_e2e_pool_floor_ceiling),
+	KUNIT_CASE(rtc_e2e_pool_rqsts_key),
+	KUNIT_CASE(rtc_e2e_pool_grow_ceiling),
+	KUNIT_CASE(rtc_e2e_pool_parked_ceiling),
+	KUNIT_CASE(rtc_e2e_pool_decay_ceiling),
 	KUNIT_CASE(rtc_e2e_recv_empty),
 	KUNIT_CASE(rtc_e2e_pass_takes_next),
 	KUNIT_CASE(rtc_e2e_miss_handoff),
@@ -3159,6 +3482,9 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_pc_serv_counts_independent),
 	KUNIT_CASE(rtc_pc_unregister_transfer),
 	KUNIT_CASE(rtc_pc_fast_after_kill_falls_back),
+	KUNIT_CASE(rtc_serv_maxthreads_tracks),
+	KUNIT_CASE(rtc_serv_maxthreads_after_set_num_threads),
+	KUNIT_CASE(rtc_serv_maxthreads_after_per_pool_publish),
 	{}
 };
 

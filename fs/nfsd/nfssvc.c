@@ -26,6 +26,7 @@
 #include <net/addrconf.h>
 #include <net/ipv6.h>
 #include <net/net_namespace.h>
+#include <kunit/visibility.h>
 
 #include "nfsd.h"
 #include "nfserr.h"
@@ -764,6 +765,49 @@ int nfsd_get_nrthreads(int n, int *nthreads, struct net *net)
 	return 0;
 }
 
+/* The ceiling of a self-sized service, per pool */
+#define NFSD_AUTO_THREADS_PER_POOL	4
+
+/**
+ * nfsd_nrthreads_range - the thread range for a one-count write
+ * @n: number of counts written
+ * @count: the first count written
+ * @min_threads: the namespace's min-threads setting (0 if never set)
+ * @nrpools: the service's pool count
+ * @nrmin: OUT: min_threads argument for svc_set_num_threads()
+ * @nrmax: OUT: nrservs argument for svc_set_num_threads()
+ *
+ * One count (@n 1) is spread over the pools.  nfs-utils writes one on
+ * every start, 16 when none is configured, and a count below the pool
+ * count leaves pools without threads.  So when min-threads is not set
+ * such a count makes the service size itself instead: at least one
+ * thread per pool, up to %NFSD_AUTO_THREADS_PER_POOL per pool (and
+ * %NFSD_MAXSERVS in all), the threads in between spawned and retired by
+ * load.  Any other count, 0, and a set min-threads are used as given.
+ *
+ * Return: true for one count, with @nrmin and @nrmax set; false for a
+ * per-pool vector (@n > 1), which is applied pool by pool as given.
+ */
+VISIBLE_IF_KUNIT bool nfsd_nrthreads_range(int n, int count,
+					    unsigned int min_threads,
+					    unsigned int nrpools,
+					    unsigned int *nrmin,
+					    unsigned int *nrmax)
+{
+	if (n != 1)
+		return false;
+	if (!min_threads && count > 0 && (unsigned int)count < nrpools) {
+		*nrmin = nrpools;
+		*nrmax = min_t(unsigned int,
+			       nrpools * NFSD_AUTO_THREADS_PER_POOL,
+			       NFSD_MAXSERVS);
+		return true;
+	}
+	*nrmin = min_threads;
+	*nrmax = count;
+	return true;
+}
+
 /**
  * nfsd_set_nrthreads - set the number of running threads in the net's service
  * @n: number of array members in @nthreads
@@ -782,6 +826,7 @@ int nfsd_set_nrthreads(int n, int *nthreads, struct net *net)
 	int i = 0;
 	int tot = 0;
 	int err = 0;
+	unsigned int nrmin, nrmax;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 
 	lockdep_assert_held(&nn->nfsd_mutex);
@@ -790,8 +835,10 @@ int nfsd_set_nrthreads(int n, int *nthreads, struct net *net)
 		return 0;
 
 	/* Special case: When n == 1, distribute threads equally among pools. */
-	if (n == 1)
-		return svc_set_num_threads(nn->nfsd_serv, nn->min_threads, nthreads[0]);
+	if (nfsd_nrthreads_range(n, nthreads[0], nn->min_threads,
+				 svc_serv_nrpools(nn->nfsd_serv),
+				 &nrmin, &nrmax))
+		return svc_set_num_threads(nn->nfsd_serv, nrmin, nrmax);
 
 	if (n > svc_serv_nrpools(nn->nfsd_serv))
 		n = svc_serv_nrpools(nn->nfsd_serv);
@@ -1003,17 +1050,70 @@ nfsd_init_request(struct svc_rqst *rqstp,
 }
 
 /*
+ * nfsd_dynthread_step - act on one svc_recv() result
+ * Returns the timeout for the next svc_recv().
+ */
+VISIBLE_IF_KUNIT long __must_check nfsd_dynthread_step(struct svc_rqst *rqstp, struct net *net,
+					  int ret, bool *have_mutex)
+{
+	struct svc_pool *pool = rqstp->rq_pool;
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	long timeo = NFSD_IDLE_TIMEO;
+
+	switch (ret) {
+	case -ETIMEDOUT:
+		/* No work arrived within the timeout window */
+		if (mutex_trylock(&nn->nfsd_mutex)) {
+			if (pool->sp_nrthreads > pool->sp_nrthrmin) {
+				trace_nfsd_dynthread_kill(net, pool);
+				set_bit(RQ_VICTIM, &rqstp->rq_flags);
+				*have_mutex = true;
+			} else {
+				mutex_unlock(&nn->nfsd_mutex);
+			}
+		} else {
+			trace_nfsd_dynthread_trylock_fail(net, pool);
+			timeo = NFSD_IDLE_RETRY;
+		}
+		break;
+	case -EBUSY:
+		/* No idle threads; consider spawning another */
+		if (pool->sp_nrthreads < pool->sp_nrthrmax) {
+			if (mutex_trylock(&nn->nfsd_mutex)) {
+				if (pool->sp_nrthreads < pool->sp_nrthrmax) {
+					int err;
+
+					trace_nfsd_dynthread_start(net, pool);
+					err = svc_new_thread(rqstp->rq_server, pool);
+					if (err)
+						pr_notice_ratelimited("%s: unable to spawn new thread: %d\n",
+								      __func__, err);
+				}
+				mutex_unlock(&nn->nfsd_mutex);
+			} else {
+				trace_nfsd_dynthread_trylock_fail(net, pool);
+			}
+		}
+		clear_bit(SP_TASK_STARTING, &pool->sp_flags);
+		break;
+	default:
+		break;
+	}
+	return timeo;
+}
+
+/*
  * This is the NFS server kernel thread
  */
 static int
 nfsd(void *vrqstp)
 {
 	struct svc_rqst *rqstp = (struct svc_rqst *) vrqstp;
-	struct svc_pool *pool = rqstp->rq_pool;
 	struct net *net = rqstp->rq_server->sv_net;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 	struct nfsd_thread_local_info ntli = { };
 	bool have_mutex = false;
+	long timeo = NFSD_IDLE_TIMEO;
 
 	/* At this point, the thread shares current->fs
 	 * with the init process. We need to create files with the
@@ -1036,44 +1136,7 @@ nfsd(void *vrqstp)
 	 * The main request loop
 	 */
 	while (!svc_thread_should_stop(rqstp)) {
-		switch (svc_recv(rqstp, 5 * HZ)) {
-		case -ETIMEDOUT:
-			/* No work arrived within the timeout window */
-			if (mutex_trylock(&nn->nfsd_mutex)) {
-				if (pool->sp_nrthreads > pool->sp_nrthrmin) {
-					trace_nfsd_dynthread_kill(net, pool);
-					set_bit(RQ_VICTIM, &rqstp->rq_flags);
-					have_mutex = true;
-				} else {
-					mutex_unlock(&nn->nfsd_mutex);
-				}
-			} else {
-				trace_nfsd_dynthread_trylock_fail(net, pool);
-			}
-			break;
-		case -EBUSY:
-			/* No idle threads; consider spawning another */
-			if (pool->sp_nrthreads < pool->sp_nrthrmax) {
-				if (mutex_trylock(&nn->nfsd_mutex)) {
-					if (pool->sp_nrthreads < pool->sp_nrthrmax) {
-						int ret;
-
-						trace_nfsd_dynthread_start(net, pool);
-						ret = svc_new_thread(rqstp->rq_server, pool);
-						if (ret)
-							pr_notice_ratelimited("%s: unable to spawn new thread: %d\n",
-									      __func__, ret);
-					}
-					mutex_unlock(&nn->nfsd_mutex);
-				} else {
-					trace_nfsd_dynthread_trylock_fail(net, pool);
-				}
-			}
-			clear_bit(SP_TASK_STARTING, &pool->sp_flags);
-			break;
-		default:
-			break;
-		}
+		timeo = nfsd_dynthread_step(rqstp, net, svc_recv(rqstp, timeo), &have_mutex);
 		nfsd_file_net_dispose(nn);
 		nfsd_fh_dispose(nn);
 	}

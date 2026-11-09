@@ -8824,7 +8824,7 @@ static struct svc_serv *svcsock_rx_dsr_serv(struct kunit *test,
 	if (sunrpc_set_pool_mode("percpu"))
 		kunit_skip(test, "the pool mode is held");
 	env->serv = svc_create_pooled(&svcsock_rx_test_program, 1,
-				      NULL, SZ_1M, svcsock_rx_dsr_thread);
+				      NULL, &init_net, SZ_1M, svcsock_rx_dsr_thread);
 	if (!env->serv) {
 		sunrpc_set_pool_mode(env->mode);
 		kunit_skip(test, "no pooled server");

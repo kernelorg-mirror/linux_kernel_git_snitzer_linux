@@ -194,6 +194,7 @@ struct svc_serv {
 	spinlock_t		sv_lock;
 	unsigned int		sv_nprogs;	/* Number of sv_programs */
 	unsigned int		sv_nrthreads;	/* # of running server threads */
+	unsigned int		sv_maxthreads;	/* sum of pools' sp_nrthrmax */
 	unsigned int		sv_max_payload;	/* datagram payload size */
 	unsigned int		sv_max_mesg;	/* max_payload + 1 page for overheads */
 	unsigned int		sv_xdrsize;	/* XDR buffer size */
@@ -242,6 +243,27 @@ struct svc_info {
 };
 
 void svc_destroy(struct svc_serv **svcp);
+
+/**
+ * svc_serv_maxthreads - report a service's configured thread ceiling
+ * @serv: RPC service to query
+ *
+ * A pooled service sizes its threads dynamically, so the number of
+ * threads running at any moment tracks recent load rather than the
+ * service's capacity.  The sum of the per-pool maxima is the stable
+ * figure a consumer should size against; svc_pools_publish_threads() and
+ * svc_set_pool_threads(), the two writers of a pool's maximum, keep it in
+ * @serv->sv_maxthreads, so this is one load on the per-call paths that
+ * read it.
+ *
+ * The caller must keep @serv valid for the duration of the call.
+ *
+ * Return: the sum of every pool's maximum thread count.
+ */
+static inline unsigned int svc_serv_maxthreads(const struct svc_serv *serv)
+{
+	return READ_ONCE(serv->sv_maxthreads);
+}
 
 /*
  * Maximum payload size supported by a kernel RPC server.
@@ -770,7 +792,6 @@ void		   svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threa
 					     bool running);
 int		   svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 				       unsigned int nrservs);
-unsigned int	   svc_serv_maxthreads(const struct svc_serv *serv);
 int		   svc_pool_stats_open(struct svc_info *si, struct file *file);
 void		   svc_process(struct svc_rqst *rqstp);
 void		   svc_rtc_process_resume(struct svc_rqst *rqstp, int rc);

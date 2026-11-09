@@ -1470,6 +1470,14 @@ svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 		min_threads = max_threads;
 
 	pool->sp_nrthrmin = min_threads;
+	/*
+	 * Keeps the ceiling in step with this pool's maximum, the delta
+	 * against the old one; svc_pools_publish_threads() sets it as the
+	 * sum of the maxima it publishes.  Callers are serialized, readers
+	 * are not.
+	 */
+	WRITE_ONCE(serv->sv_maxthreads,
+		   serv->sv_maxthreads - pool->sp_nrthrmax + max_threads);
 	pool->sp_nrthrmax = max_threads;
 	svc_pools_threads_published(serv);
 	return svc_pool_adjust_threads(serv, pool);
@@ -1558,7 +1566,8 @@ EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
  *	the pool alone: @min_threads, @nthreads and @n are not read.  A mode
  *	of its own, so no thread count can select it.
  *
- * Sets every pool's sp_nrthrmin and sp_nrthrmax, lays out the pools and
+ * Sets every pool's sp_nrthrmin and sp_nrthrmax, the service's thread
+ * ceiling (their sum, see svc_serv_maxthreads()), lays out the pools and
  * sets the receive region's floor, in one pass.  The callers of
  * svc_set_num_threads() and nfsd_set_nrthreads() publish before any thread
  * of their call starts, so a thread that accepts a connection carves the
@@ -1574,7 +1583,7 @@ void svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
 	unsigned int nrpools = svc_serv_nrpools(serv);
 	unsigned int served = min(n, nrpools);
 	struct svc_pool_split split;
-	unsigned int i, rank = 0;
+	unsigned int i, rank = 0, sum = 0;
 
 	if (!running && !nthreads)
 		svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, n);
@@ -1595,7 +1604,10 @@ void svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
 		}
 		WRITE_ONCE(pool->sp_nrthrmax, threads);
 		WRITE_ONCE(pool->sp_nrthrmin, min(pmin, threads));
+		sum += threads;
 	}
+	/* the ceiling svc_serv_maxthreads() reports: every maximum just set */
+	WRITE_ONCE(serv->sv_maxthreads, sum);
 	svc_pools_threads_published(serv);
 }
 EXPORT_SYMBOL_GPL(svc_pools_publish_threads);
@@ -1652,29 +1664,6 @@ svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 	return err;
 }
 EXPORT_SYMBOL_GPL(svc_set_num_threads);
-
-/**
- * svc_serv_maxthreads - report a service's configured thread ceiling
- * @serv: RPC service to query
- *
- * A pooled service sizes its threads dynamically, so the number of
- * threads running at any moment tracks recent load rather than the
- * service's capacity. The per-pool maximum is the stable figure a
- * consumer should size against.
- *
- * The caller must keep @serv valid for the duration of the call.
- *
- * Return: the sum of every pool's maximum thread count.
- */
-unsigned int svc_serv_maxthreads(const struct svc_serv *serv)
-{
-	unsigned int i, max = 0;
-
-	for (i = 0; i < svc_serv_nrpools(serv); i++)
-		max += data_race(serv->sv_pools[i].sp_nrthrmax);
-	return max;
-}
-EXPORT_SYMBOL_GPL(svc_serv_maxthreads);
 
 /**
  * svc_rqst_replace_page - Replace one page in rq_respages[]
