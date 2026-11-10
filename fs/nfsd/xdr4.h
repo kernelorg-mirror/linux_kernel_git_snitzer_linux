@@ -1011,6 +1011,13 @@ struct nfsd4_cb_recall_any {
 };
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct nfsd4_fs_locations;
+extern const u32 nfsd4_fs_locations_self_max;
+__be32 nfsd4_encode_fs_locations_at(struct xdr_stream *xdr,
+				    struct svc_serv *serv, u32 minorversion,
+				    int family, const struct path *root,
+				    const struct path *path,
+				    struct nfsd4_fs_locations *fslocs);
 struct svc_serv *nfsd4_kunit_serv(struct net *net);
 bool nfsd4_payload_shared(struct svc_rqst *rqstp);
 __be32 nfsd4_kunit_destroy_session(struct svc_rqst *rqstp,

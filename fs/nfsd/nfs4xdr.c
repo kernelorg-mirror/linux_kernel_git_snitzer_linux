@@ -45,6 +45,8 @@
 #include <linux/vmalloc.h>
 #include <linux/nfsacl.h>
 #include <uapi/linux/nfsacl.h>
+#include <linux/inetdevice.h>
+#include <net/addrconf.h>
 #include <kunit/visibility.h>
 
 #include <uapi/linux/xattr.h>
@@ -3114,25 +3116,211 @@ out_free:
 	return err;
 }
 
-static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
-					 struct svc_rqst *rqstp,
-					 struct svc_export *exp)
+/*
+ * fs/nfs: one-page fs_locations decode, keeps NFS4_FS_LOCATION_MAXSERVERS
+ * (10).  This many full-length IPv6 entries are under 800 bytes.
+ */
+VISIBLE_IF_KUNIT const u32 nfsd4_fs_locations_self_max = 16;
+
+/*
+ * Append @addr to the server<> list at @start, which is not full, unless it
+ * is a loopback or link-local address or the list already names it.
+ */
+static __be32 nfsd4_encode_server_addr(struct xdr_stream *xdr, int family,
+				       const void *addr, unsigned int start,
+				       u32 *count)
 {
-	struct nfsd4_fs_locations *fslocs = &exp->ex_fslocs;
-	struct svc_export *exp_ps;
+	char name[INET6_ADDRSTRLEN], seen[INET6_ADDRSTRLEN];
+	unsigned int offset = start + XDR_UNIT;
+	__be32 len;
+	u32 i;
+	int n;
+
+	if (family == AF_INET) {
+		__be32 a = *(const __be32 *)addr;
+
+		if (ipv4_is_loopback(a) || ipv4_is_linklocal_169(a))
+			return nfs_ok;
+		n = snprintf(name, sizeof(name), "%pI4", addr);
+	} else {
+		if (ipv6_addr_type(addr) &
+		    (IPV6_ADDR_LOOPBACK | IPV6_ADDR_LINKLOCAL))
+			return nfs_ok;
+		n = snprintf(name, sizeof(name), "%pI6c", addr);
+	}
+
+	/* The list is its own record of what it holds. */
+	xdr_commit_encode(xdr);
+	for (i = 0; i < *count; i++) {
+		if (read_bytes_from_xdr_buf(xdr->buf, offset, &len, XDR_UNIT))
+			return nfserr_resource;
+		if (be32_to_cpu(len) == n &&
+		    !read_bytes_from_xdr_buf(xdr->buf, offset + XDR_UNIT,
+					     seen, n) &&
+		    !memcmp(seen, name, n))
+			return nfs_ok;
+		offset += XDR_UNIT + xdr_align_size(be32_to_cpu(len));
+	}
+	if (xdr_stream_encode_opaque(xdr, name, n) < 0)
+		return nfserr_resource;
+	(*count)++;
+	return nfs_ok;
+}
+
+static int nfsd4_netdev_has_parent(struct net_device *dev,
+				   struct netdev_nested_priv *priv)
+{
+	return dev->dev.parent != NULL;
+}
+
+/*
+ * The addresses of @family on @net's up, non-loopback, non-virtual
+ * interfaces, until the list is full.  An interface is not virtual if it
+ * has a bus device, or sits on one that does: a bond, VLAN, macvlan or
+ * bridge over a NIC qualifies, a dummy, veth, tun or portless bridge does
+ * not.  An IPv6 address that is tentative or failed DAD is not reachable,
+ * so it is left out.
+ */
+static __be32 nfsd4_encode_netdev_addrs(struct xdr_stream *xdr,
+					struct net *net, int family,
+					unsigned int start, u32 *count)
+{
+	struct net_device *dev;
+	__be32 status = nfs_ok;
+
+	rcu_read_lock();
+	for_each_netdev_rcu(net, dev) {
+		if (!(dev->flags & IFF_UP) || (dev->flags & IFF_LOOPBACK))
+			continue;
+		if (!dev->dev.parent &&
+		    !netdev_walk_all_lower_dev_rcu(dev, nfsd4_netdev_has_parent,
+						   NULL))
+			continue;
+		if (family == AF_INET) {
+			struct in_device *in_dev = __in_dev_get_rcu(dev);
+			const struct in_ifaddr *ifa;
+
+			if (!in_dev)
+				continue;
+			in_dev_for_each_ifa_rcu(ifa, in_dev) {
+				status = nfsd4_encode_server_addr(xdr, family,
+						&ifa->ifa_local, start, count);
+				if (status != nfs_ok ||
+				    *count == nfsd4_fs_locations_self_max)
+					goto out;
+			}
+		} else if (IS_ENABLED(CONFIG_IPV6)) {
+			struct inet6_dev *idev = __in6_dev_get(dev);
+			const struct inet6_ifaddr *ifa;
+
+			if (!idev)
+				continue;
+			list_for_each_entry_rcu(ifa, &idev->addr_list, if_list) {
+				if (ifa->flags &
+				    (IFA_F_TENTATIVE | IFA_F_DADFAILED))
+					continue;
+				status = nfsd4_encode_server_addr(xdr, family,
+						&ifa->addr, start, count);
+				if (status != nfs_ok ||
+				    *count == nfsd4_fs_locations_self_max)
+					goto out;
+			}
+		}
+	}
+out:
+	rcu_read_unlock();
+	return status;
+}
+
+/*
+ * server<> for an export with no refer= or replicas=: this server's own
+ * addresses of @family, the request's, so that a client can find them for
+ * session trunking.  They are the addresses of @serv's TCP listeners, or
+ * for a wildcard listener the addresses of its net's interfaces, at most
+ * nfsd4_fs_locations_self_max.  *@count is how many were listed.
+ */
+static __be32 nfsd4_encode_self_servers(struct xdr_stream *xdr,
+					struct svc_serv *serv, int family,
+					u32 *count)
+{
+	unsigned int start = xdr->buf->len;
+	struct svc_xprt *xprt;
+	__be32 status = nfs_ok;
+	__be32 n;
+
+	if (!xdr_reserve_space(xdr, XDR_UNIT))
+		return nfserr_resource;
+	spin_lock_bh(&serv->sv_lock);
+	list_for_each_entry(xprt, &serv->sv_permsocks, xpt_list) {
+		const struct sockaddr *sa =
+			(const struct sockaddr *)&xprt->xpt_local;
+		const struct sockaddr_in *sin = (const void *)sa;
+		const struct sockaddr_in6 *sin6 = (const void *)sa;
+		const void *addr;
+		bool any;
+
+		if (xprt->xpt_class->xcl_ident != XPRT_TRANSPORT_TCP ||
+		    sa->sa_family != family)
+			continue;
+		if (family == AF_INET) {
+			addr = &sin->sin_addr;
+			any = sin->sin_addr.s_addr == htonl(INADDR_ANY);
+		} else {
+			addr = &sin6->sin6_addr;
+			any = ipv6_addr_any(&sin6->sin6_addr);
+		}
+		if (any)
+			status = nfsd4_encode_netdev_addrs(xdr, xprt->xpt_net,
+							   family, start,
+							   count);
+		else
+			status = nfsd4_encode_server_addr(xdr, family, addr,
+							  start, count);
+		if (status != nfs_ok || *count == nfsd4_fs_locations_self_max)
+			break;
+	}
+	spin_unlock_bh(&serv->sv_lock);
+	n = cpu_to_be32(*count);
+	write_bytes_to_xdr_buf(xdr->buf, start, &n, XDR_UNIT);
+	return status;
+}
+
+/*
+ * fs_locations4 for @path under the fsid=0 export @root.  With no refer=
+ * or replicas=, a v4.1+ reply names this server, by @serv's addresses of
+ * the request's @family, as the one location; a v4.0 reply, or one with no
+ * address to name, has no location, as it always had.
+ */
+VISIBLE_IF_KUNIT __be32
+nfsd4_encode_fs_locations_at(struct xdr_stream *xdr, struct svc_serv *serv,
+			     u32 minorversion, int family,
+			     const struct path *root,
+			     const struct path *path,
+			     struct nfsd4_fs_locations *fslocs)
+{
 	unsigned int i;
 	__be32 status;
 
 	/* fs_root */
-	exp_ps = rqst_find_fsidzero_export(rqstp);
-	if (IS_ERR(exp_ps))
-		return nfserrno(PTR_ERR(exp_ps));
-	status = nfsd4_encode_pathname4(xdr, &exp_ps->ex_path, &exp->ex_path);
-	exp_put(exp_ps);
+	status = nfsd4_encode_pathname4(xdr, root, path);
 	if (status != nfs_ok)
 		return status;
 
 	/* locations<> */
+	if (!fslocs->locations_count && minorversion) {
+		unsigned int locations = xdr->buf->len;
+		u32 count = 0;
+
+		/* one fs_location4: this server, at fs_root */
+		if (xdr_stream_encode_u32(xdr, 1) != XDR_UNIT)
+			return nfserr_resource;
+		status = nfsd4_encode_self_servers(xdr, serv, family, &count);
+		if (status != nfs_ok)
+			return status;
+		if (count)
+			return nfsd4_encode_pathname4(xdr, root, path);
+		xdr_truncate_encode(xdr, locations);
+	}
 	if (xdr_stream_encode_u32(xdr, fslocs->locations_count) != XDR_UNIT)
 		return nfserr_resource;
 	for (i = 0; i < fslocs->locations_count; i++) {
@@ -3142,6 +3330,34 @@ static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
 	}
 
 	return nfs_ok;
+}
+
+static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
+					 struct svc_rqst *rqstp,
+					 struct svc_export *exp)
+{
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	int family = svc_addr(rqstp)->sa_family;
+	struct svc_export *exp_ps;
+	__be32 status;
+
+	/*
+	 * nfsd's own IPv6 listeners are v6-only (svc_create_socket()), so
+	 * only a socket handed in through svc_addsock() can carry an IPv4
+	 * client as a v4-mapped address; that client reaches IPv4.
+	 */
+	if (family == AF_INET6 &&
+	    ipv6_addr_v4mapped(&svc_addr_in6(rqstp)->sin6_addr))
+		family = AF_INET;
+	exp_ps = rqst_find_fsidzero_export(rqstp);
+	if (IS_ERR(exp_ps))
+		return nfserrno(PTR_ERR(exp_ps));
+	status = nfsd4_encode_fs_locations_at(xdr, rqstp->rq_server,
+					      resp->cstate.minorversion, family,
+					      &exp_ps->ex_path, &exp->ex_path,
+					      &exp->ex_fslocs);
+	exp_put(exp_ps);
+	return status;
 }
 
 static __be32 nfsd4_encode_nfsace4(struct xdr_stream *xdr, struct svc_rqst *rqstp,
