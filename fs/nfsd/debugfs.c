@@ -18,6 +18,10 @@ static struct dentry *nfsd_top_dir __read_mostly;
  * The default value of this setting is zero (page splicing is
  * allowed). This setting takes immediate effect for all NFS
  * versions, all exports, and in all NFSD net namespaces.
+ *
+ * Splice is used only on exports whose effective read I/O mode is
+ * buffered, so this setting is independent of io_cache_read and
+ * read_io=.
  */
 
 static int nfsd_dsr_get(void *data, u64 *val)
@@ -40,13 +44,6 @@ static void nfsd_io_cache_write_demote(u64 io_mode)
 static int nfsd_dsr_set(void *data, u64 val)
 {
 	nfsd_disable_splice_read = (val > 0);
-	if (!nfsd_disable_splice_read) {
-		/*
-		 * Must use buffered I/O if splice_read is enabled.
-		 */
-		nfsd_io_cache_read = NFSD_IO_BUFFERED;
-		nfsd_io_cache_write_demote(NFSD_IO_BUFFERED);
-	}
 	return 0;
 }
 
@@ -63,7 +60,8 @@ DEFINE_DEBUGFS_ATTRIBUTE(nfsd_dsr_fops, nfsd_dsr_get, nfsd_dsr_set, "%llu\n");
  * The NFSv3 READ run-to-completion fast path serves only direct;
  * changing this turns it on or off for the next receive.
  * This setting takes immediate effect for all NFS versions,
- * all exports, and in all NFSD net namespaces.
+ * all exports without an explicit read_io= setting, and in all
+ * NFSD net namespaces.
  */
 
 static int nfsd_io_cache_read_get(void *data, u64 *val)
@@ -96,15 +94,6 @@ static int nfsd_io_cache_read_set(void *data, u64 val)
 		break;
 	}
 
-	if (ret == 0) {
-		/*
-		 * Must disable splice_read when enabling
-		 * NFSD_IO_DONTCACHE and NFSD_IO_DIRECT.
-		 */
-		if (nfsd_io_cache_read > NFSD_IO_BUFFERED)
-			nfsd_disable_splice_read = true;
-	}
-
 	return ret;
 }
 
@@ -119,7 +108,8 @@ DEFINE_DEBUGFS_ATTRIBUTE(nfsd_io_cache_read_fops, nfsd_io_cache_read_get,
  *   %1: NFS WRITE will use dontcache (buffered IO w/ dropbehind)
  *
  * This setting takes immediate effect for all NFS versions,
- * all exports, and in all NFSD net namespaces.
+ * all exports without an explicit write_io= setting, and in all
+ * NFSD net namespaces.
  */
 
 static int nfsd_io_cache_write_get(void *data, u64 *val)
@@ -151,15 +141,6 @@ static int nfsd_io_cache_write_set(void *data, u64 val)
 	default:
 		ret = -EINVAL;
 		break;
-	}
-
-	if (ret == 0) {
-		/*
-		 * Must disable splice_read when enabling
-		 * NFSD_IO_DONTCACHE and NFSD_IO_DIRECT.
-		 */
-		if (nfsd_io_cache_read > NFSD_IO_BUFFERED)
-			nfsd_disable_splice_read = true;
 	}
 
 	return ret;

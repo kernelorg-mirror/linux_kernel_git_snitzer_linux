@@ -40,7 +40,6 @@
 #ifdef CONFIG_NFSD_V4
 #include "acl.h"
 #include "idmap.h"
-#include "xdr4.h"
 #endif /* CONFIG_NFSD_V4 */
 
 #include "nfsd.h"
@@ -1055,15 +1054,17 @@ static u32 nfsd_eof_on_read(struct file *file, loff_t offset, ssize_t len,
 
 static __be32 nfsd_finish_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			       struct file *file, loff_t offset,
-			       unsigned long *count, u32 *eof, ssize_t host_err)
+			       unsigned long *count, u32 *eof, ssize_t host_err,
+			       u64 storage_start)
 {
+	nfsd_stats_io_read_storage_add(fhp->fh_export,
+				       nfsd_storage_read_bytes() - storage_start);
 	if (host_err >= 0) {
 		struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 
 		nfsd_stats_io_read_add(nn, fhp->fh_export, host_err);
 		*eof = nfsd_eof_on_read(file, offset, host_err, *count);
 		*count = host_err;
-		fsnotify_access(file);
 		trace_nfsd_read_io_done(rqstp, fhp, offset, *count);
 		return 0;
 	} else {
@@ -1097,20 +1098,14 @@ __be32 nfsd_splice_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			struct file *file, loff_t offset, unsigned long *count,
 			u32 *eof)
 {
-	struct splice_desc sd = {
-		.len		= 0,
-		.total_len	= *count,
-		.pos		= offset,
-		.u.data		= rqstp,
-	};
+	u64 storage_start = nfsd_storage_read_bytes();
 	ssize_t host_err;
 
 	trace_nfsd_read_splice(rqstp, fhp, offset, *count);
-	host_err = rw_verify_area(READ, file, &offset, *count);
-	if (!host_err)
-		host_err = splice_direct_to_actor(file, &sd,
-						  nfsd_direct_splice_actor);
-	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err);
+	host_err = vfs_splice_to_actor(file, offset, *count,
+				       nfsd_direct_splice_actor, rqstp);
+	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err,
+				storage_start);
 }
 
 /**
@@ -1209,7 +1204,8 @@ static u64 nfsd_direct_read_prep(struct svc_rqst *rqstp, struct svc_fh *fhp,
 static __be32 nfsd_direct_read_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				   struct nfsd_file *nf, loff_t offset,
 				   u64 dio_start, unsigned long *count,
-				   u32 *eof, ssize_t host_err)
+				   u32 *eof, ssize_t host_err,
+				   u64 storage_start)
 {
 	if (host_err >= 0) {
 		unsigned int pad = offset - dio_start;
@@ -1234,7 +1230,7 @@ static __be32 nfsd_direct_read_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	}
 
 	return nfsd_finish_read(rqstp, fhp, nf->nf_file, offset, count,
-				eof, host_err);
+				eof, host_err, storage_start);
 }
 
 /*
@@ -1255,7 +1251,7 @@ static void nfsd_dio_done_wq_init(struct file *file)
 static noinline_for_stack __be32
 nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		 struct nfsd_file *nf, loff_t offset, unsigned long *count,
-		 struct page **page, u32 *eof)
+		 struct page **page, u32 *eof, u64 storage_start)
 {
 	struct iov_iter iter;
 	struct kiocb kiocb;
@@ -1267,12 +1263,12 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					  &kiocb, &iter);
 	host_err = vfs_iocb_iter_read(nf->nf_file, &kiocb, &iter);
 	return nfsd_direct_read_end(rqstp, fhp, nf, offset, dio_start, count,
-				    eof, host_err);
+				    eof, host_err, storage_start);
 }
 
 static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				struct nfsd_file *nf, loff_t offset,
-				unsigned long count)
+				unsigned long count, bool dio_ok)
 {
 	u32 offset_align = nf->nf_dio_read_offset_align;
 
@@ -1299,17 +1295,8 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 						 offset_align);
 		return false;
 	}
-#ifdef CONFIG_NFSD_V4
-	/*
-	 * The xdr_stream encoder ignores rq_res.page_base, so an operation
-	 * encoded after a direct read would overwrite the payload's tail.
-	 */
-	if (rqstp->rq_vers == 4 && !nfsd4_last_compound_op(rqstp)) {
-		trace_nfsd_read_dio_not_last_op(rqstp, fhp, offset, count,
-						offset_align);
+	if (!dio_ok)
 		return false;
-	}
-#endif
 	return true;
 }
 
@@ -1339,6 +1326,38 @@ static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
 }
 
 /**
+ * nfsd_read_io_mode - effective NFS READ I/O mode for an export
+ * @exp: export being accessed
+ *
+ * An export without an explicit read_io= setting follows the global
+ * nfsd_io_cache_read knob.
+ *
+ * Returns one of NFSD_IO_BUFFERED, NFSD_IO_DONTCACHE, or NFSD_IO_DIRECT.
+ */
+int nfsd_read_io_mode(struct svc_export *exp)
+{
+	if (exp->ex_read_io == NFSD_IO_DEFAULT)
+		return nfsd_io_cache_read;
+	return exp->ex_read_io;
+}
+
+/**
+ * nfsd_write_io_mode - effective NFS WRITE I/O mode for an export
+ * @exp: export being accessed
+ *
+ * An export without an explicit write_io= setting follows the global
+ * nfsd_io_cache_write knob.
+ *
+ * Returns one of NFSD_IO_BUFFERED, NFSD_IO_DONTCACHE, or NFSD_IO_DIRECT.
+ */
+int nfsd_write_io_mode(struct svc_export *exp)
+{
+	if (exp->ex_write_io == NFSD_IO_DEFAULT)
+		return nfsd_io_cache_write;
+	return exp->ex_write_io;
+}
+
+/**
  * nfsd_iter_read - Perform a VFS read using an iterator
  * @rqstp: RPC transaction context
  * @fhp: file handle of file to be read
@@ -1346,6 +1365,8 @@ static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
  * @offset: starting byte offset
  * @count: IN: requested number of bytes; OUT: number of bytes read
  * @eof: OUT: set non-zero if operation reached the end of the file
+ * @dio_ok: false forces a buffered read even when the export selects
+ *	    direct I/O
  *
  * Some filesystems or situations cannot use nfsd_splice_read. This
  * function is the slightly less-performant fallback for those cases.
@@ -1353,17 +1374,23 @@ static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
  * records. On return, @rqstp->rq_next_page points past the last page
  * offered to the read.
  *
+ * A direct read leaves its alignment pad at the front of the pages and
+ * records the pad length in @rqstp->rq_res.page_base. The xdr_stream
+ * encoder does not account for page_base, so pass @dio_ok false when
+ * more XDR items follow the payload in the pages.
+ *
  * Returns nfs_ok on success, otherwise an nfserr stat value is
  * returned.
  */
 __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		      struct nfsd_file *nf, loff_t offset, unsigned long *count,
-		      u32 *eof)
+		      u32 *eof, bool dio_ok)
 {
 	struct xdr_buf *buf = &rqstp->rq_res;
 	struct page **page = buf->pages + (buf->page_len >> PAGE_SHIFT);
 	unsigned int base = buf->page_len & ~PAGE_MASK;
 	struct file *file = nf->nf_file;
+	u64 storage_start = nfsd_storage_read_bytes();
 	unsigned long v, total;
 	struct iov_iter iter;
 	struct kiocb kiocb;
@@ -1374,24 +1401,27 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	/*
 	 * A READ confined to region pages is served by direct I/O whatever
-	 * nfsd_io_cache_read says (D6), wherever nfsd_direct_read_ok() allows
-	 * it: not below the alignment (Q-F), not after earlier page data, and
-	 * for NFSv4 only as the COMPOUND's last op.
+	 * the export's read I/O mode says (D6), wherever nfsd_direct_read_ok()
+	 * allows it: not below the alignment (Q-F), not after earlier page data,
+	 * and for NFSv4 only as the COMPOUND's last op (@dio_ok).
 	 */
 	if (svc_rqst_rx_region_held(rqstp)) {
-		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
+		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, dio_ok))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
-						count, page, eof);
+						count, page, eof,
+						storage_start);
 		nfsd_rx_region_read_unconfined(rqstp, fhp, nf);
 	}
 
-	switch (nfsd_io_cache_read) {
+	switch (nfsd_read_io_mode(fhp->fh_export)) {
 	case NFSD_IO_BUFFERED:
 		break;
 	case NFSD_IO_DIRECT:
-		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count))
+		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
+					dio_ok))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
-						count, page, eof);
+						count, page, eof,
+						storage_start);
 		fallthrough;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
@@ -1420,7 +1450,8 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				  kiocb.ki_flags);
 	iov_iter_bvec(&iter, ITER_DEST, rqstp->rq_bvec, v, *count - total);
 	host_err = vfs_iocb_iter_read(file, &kiocb, &iter);
-	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err);
+	return nfsd_finish_read(rqstp, fhp, file, offset, count, eof, host_err,
+				storage_start);
 }
 
 /*
@@ -1823,7 +1854,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (verf)
 		nfsd_copy_write_verifier(verf, nn);
 
-	switch (nfsd_io_cache_write) {
+	switch (nfsd_write_io_mode(exp)) {
 	case NFSD_IO_DIRECT:
 		host_err = nfsd_direct_write(rqstp, fhp, nf, payload, nvecs,
 					     cnt, &kiocb,
@@ -1969,10 +2000,12 @@ __be32 nfsd_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	file = nf->nf_file;
 	if (file->f_op->splice_read && nfsd_read_splice_ok(rqstp) &&
+	    nfsd_read_io_mode(fhp->fh_export) == NFSD_IO_BUFFERED &&
 	    !svc_rqst_rx_region_held(rqstp))
 		err = nfsd_splice_read(rqstp, fhp, file, offset, count, eof);
 	else
-		err = nfsd_iter_read(rqstp, fhp, nf, offset, count, eof);
+		err = nfsd_iter_read(rqstp, fhp, nf, offset, count, eof,
+				     true);
 
 	nfsd_file_put(nf);
 	trace_nfsd_read_done(rqstp, fhp, offset, *count);
@@ -2814,6 +2847,33 @@ static bool nfsd_buffered_filldir(struct dir_context *ctx, const char *name,
 	return true;
 }
 
+/*
+ * Read the next batch of entries.  Returns false at end of directory
+ * (@iter->eof set) or on a filesystem error (@iter->host_err set).
+ */
+static bool nfsd_readdir_fill(struct nfsd_readdir_iter *iter)
+{
+	/* Between batches the resume cookie advances past the last. */
+	if (iter->batched)
+		iter->offset = vfs_llseek(iter->file, 0, SEEK_CUR);
+
+	iter->used = 0;
+	iter->full = 0;
+	iter->host_err = iterate_dir(iter->file, &iter->ctx);
+	if (iter->full)
+		iter->host_err = 0;
+	if (iter->host_err < 0)
+		return false;
+	if (!iter->used) {
+		iter->eof = true;
+		return false;
+	}
+	iter->batched = true;
+	iter->pos = iter->page;
+	iter->remaining = iter->used;
+	return true;
+}
+
 /**
  * nfsd_readdir_open - open a directory for streaming readdir
  * @rqstp: RPC transaction context
@@ -2821,13 +2881,15 @@ static bool nfsd_buffered_filldir(struct dir_context *ctx, const char *name,
  * @offsetp: seek offset at which to resume reading
  * @iter: OUT: directory reader to initialize
  *
- * On success the directory is open and positioned at @offsetp, and
- * @iter is ready for nfsd_readdir_next().  The caller must release
- * @iter with nfsd_readdir_close() once done, including on error paths
- * that follow a successful open.
+ * On success the directory is open and positioned at @offsetp, the
+ * first batch of entries has been read, and @iter is ready for
+ * nfsd_readdir_next().  The caller must release @iter with
+ * nfsd_readdir_close() once done, including on error paths that
+ * follow a successful open.
  *
- * Return: nfs_ok on success, otherwise an nfsstat code.  On error @iter
- * is left safe to pass to nfsd_readdir_close().
+ * Return: nfs_ok on success, otherwise an nfsstat code, including the
+ * error from reading the first batch.  On error @iter is left safe to
+ * pass to nfsd_readdir_close().
  */
 __be32 nfsd_readdir_open(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			 loff_t *offsetp, struct nfsd_readdir_iter *iter)
@@ -2863,6 +2925,17 @@ __be32 nfsd_readdir_open(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	iter->file = file;
 	iter->fhp = fhp;
 	iter->offset = offset;
+
+	/*
+	 * The first batch is read here so a filesystem error surfaces
+	 * in the reply status.  Once the encoder has committed nfs_ok,
+	 * an error can only be reported as a short list.
+	 */
+	if (!nfsd_readdir_fill(iter) && iter->host_err) {
+		err = nfserrno(iter->host_err);
+		nfsd_readdir_close(iter);
+		return err;
+	}
 	return nfs_ok;
 
 out_close:
@@ -2887,26 +2960,10 @@ struct buffered_dirent *nfsd_readdir_next(struct nfsd_readdir_iter *iter)
 	struct buffered_dirent *de;
 	unsigned int reclen;
 
-	while (iter->remaining <= 0) {
-		/* Between batches the resume cookie advances past the last. */
-		if (iter->batched)
-			iter->offset = vfs_llseek(iter->file, 0, SEEK_CUR);
-
-		iter->used = 0;
-		iter->full = 0;
-		iter->host_err = iterate_dir(iter->file, &iter->ctx);
-		if (iter->full)
-			iter->host_err = 0;
-		if (iter->host_err < 0)
-			return NULL;
-		if (!iter->used) {
-			iter->eof = true;
-			return NULL;
-		}
-		iter->batched = true;
-		iter->pos = iter->page;
-		iter->remaining = iter->used;
-	}
+	if (iter->eof || iter->host_err)
+		return NULL;
+	if (iter->remaining <= 0 && !nfsd_readdir_fill(iter))
+		return NULL;
 
 	de = (struct buffered_dirent *)iter->pos;
 	iter->offset = de->offset;
@@ -3539,10 +3596,19 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	ssize_t host_err;
 	__be32 err;
 
+	/*
+	 * The thread path splices a buffered-mode READ, and reads direct
+	 * only a confined READ or one whose export reads direct; an NFSv3
+	 * READ is never followed by another operation, so it is always the
+	 * last (dio_ok).
+	 */
 	if ((file->f_op->splice_read && nfsd_read_splice_ok(rqstp) &&
+	     nfsd_read_io_mode(fhp->fh_export) == NFSD_IO_BUFFERED &&
 	     !svc_rqst_rx_region_held(rqstp)) ||
+	    (!svc_rqst_rx_region_held(rqstp) &&
+	     nfsd_read_io_mode(fhp->fh_export) != NFSD_IO_DIRECT) ||
 	    !(file->f_mode & FMODE_NOWAIT) ||
-	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count)) {
+	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, true)) {
 		nfsd_file_put(nf);
 		svc_rtc_miss(rqstp, SVC_RTC_FB_UNALIGNED);
 		return nfs_ok;
@@ -3556,6 +3622,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 
 	c->nf = nf;
 	c->offset = offset;
+	c->storage_start = nfsd_storage_read_bytes();
 	c->dio_start = nfsd_direct_read_prep(rqstp, fhp, nf, offset, *count,
 					     rqstp->rq_res.pages +
 					     (rqstp->rq_res.page_len >> PAGE_SHIFT),
@@ -3586,7 +3653,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_direct_read_end(rqstp, fhp, nf, offset, c->dio_start,
-				   count, eof, host_err);
+				   count, eof, host_err, c->storage_start);
 	nfsd_file_put(nf);
 	trace_nfsd_read_done(rqstp, fhp, offset, *count);
 	return err;
@@ -3620,7 +3687,8 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	nfsd_file_count_cached(rqstp, nf, NFSD_MAY_READ);
 	trace_nfsd_read_start(rqstp, fhp, c->offset, *count);
 	*status = nfsd_direct_read_end(rqstp, fhp, nf, c->offset,
-				       c->dio_start, count, eof, c->res);
+				       c->dio_start, count, eof, c->res,
+				       c->storage_start);
 	nfsd_file_put(nf);
 	trace_nfsd_read_done(rqstp, fhp, c->offset, *count);
 	return 0;

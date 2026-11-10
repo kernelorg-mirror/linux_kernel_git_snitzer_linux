@@ -24,6 +24,26 @@ static DEFINE_SPINLOCK(nfs_uuids_lock);
  * that is protected by nfs_uuids_lock.
  */
 static LIST_HEAD(nfs_uuids);
+/* Namespace registration order, protected by nfs_uuids_lock. */
+static u64 nfs_uuid_seq;
+
+/* The owner waits for temporary users before freeing its nfs_client. */
+static void nfs_uuid_get(nfs_uuid_t *nfs_uuid)
+{
+	refcount_inc(&nfs_uuid->refs);
+}
+
+static void nfs_uuid_release(nfs_uuid_t *nfs_uuid)
+{
+	bool released;
+
+	spin_lock(&nfs_uuid->lock);
+	released = refcount_dec_and_test(&nfs_uuid->refs);
+	wake_up_var_locked(&nfs_uuid->refs, &nfs_uuid->lock);
+	spin_unlock(&nfs_uuid->lock);
+	if (released)
+		complete(&nfs_uuid->released);
+}
 
 /*
  * Lock ordering:
@@ -50,6 +70,8 @@ void nfs_uuid_init(nfs_uuid_t *nfs_uuid)
 	INIT_LIST_HEAD(&nfs_uuid->list);
 	INIT_LIST_HEAD(&nfs_uuid->files);
 	spin_lock_init(&nfs_uuid->lock);
+	refcount_set(&nfs_uuid->refs, 1);
+	init_completion(&nfs_uuid->released);
 	nfs_uuid->nfs3_localio_probe_count = 0;
 	nfs_uuid->draining = false;
 	nfs_uuid->probing = false;
@@ -64,9 +86,14 @@ EXPORT_SYMBOL_GPL(nfs_uuid_init);
 bool nfs_uuid_begin(nfs_uuid_t *nfs_uuid)
 {
 	spin_lock(&nfs_uuid->lock);
+	/* The caller retains the client while temporary UUID users drain. */
+	wait_var_event_spinlock(&nfs_uuid->refs,
+				refcount_read(&nfs_uuid->refs) <= 1,
+				&nfs_uuid->lock);
 	if (!nfs_uuid->io_ref_initialized || nfs_uuid->draining ||
 	    nfs_uuid->probing || nfs_uuid->list_lock ||
-	    rcu_access_pointer(nfs_uuid->net)) {
+	    rcu_access_pointer(nfs_uuid->net) ||
+	    refcount_read(&nfs_uuid->refs) != 1) {
 		/* This nfs_uuid is already in use */
 		spin_unlock(&nfs_uuid->lock);
 		return false;
@@ -126,16 +153,19 @@ void nfs_uuid_is_local(const uuid_t *uuid, struct list_head *list,
 {
 	nfs_uuid_t *nfs_uuid;
 
-	rcu_read_lock();
 	spin_lock(&nfs_uuids_lock);
 	nfs_uuid = nfs_uuid_lookup_locked(uuid);
+	if (!nfs_uuid) {
+		spin_unlock(&nfs_uuids_lock);
+		return;
+	}
+	/* Drop the lookup lock before taking nfs_uuid->lock. */
+	nfs_uuid_get(nfs_uuid);
 	spin_unlock(&nfs_uuids_lock);
-	if (!nfs_uuid)
-		goto out_rcu;
 
-	/* Drop global exclusion before taking the outer UUID lock. */
 	spin_lock(&nfs_uuid->lock);
 	spin_lock(&nfs_uuids_lock);
+	/* nfs_uuid_end() may have withdrawn the probe in the meantime. */
 	if (nfs_uuid_lookup_locked(uuid) != nfs_uuid ||
 	    !nfs_uuid->probing || nfs_uuid->draining || nfs_uuid->list_lock ||
 	    rcu_access_pointer(nfs_uuid->net))
@@ -158,15 +188,15 @@ void nfs_uuid_is_local(const uuid_t *uuid, struct list_head *list,
 	 * Membership, rather than a net reference, protects the idle session.
 	 */
 	spin_lock(list_lock); /* list_lock is nn->local_clients_lock */
-	list_move(&nfs_uuid->list, list);
+	nfs_uuid->seq = ++nfs_uuid_seq;
+	list_move_tail(&nfs_uuid->list, list);
 	rcu_assign_pointer(nfs_uuid->net, net);
 	spin_unlock(list_lock);
 
 out_unlock:
 	spin_unlock(&nfs_uuids_lock);
 	spin_unlock(&nfs_uuid->lock);
-out_rcu:
-	rcu_read_unlock();
+	nfs_uuid_release(nfs_uuid);
 }
 EXPORT_SYMBOL_GPL(nfs_uuid_is_local);
 
@@ -256,7 +286,6 @@ static void nfs_uuid_put(nfs_uuid_t *nfs_uuid)
 		spin_lock(nfs_uuid->list_lock);
 		BUG_ON(list_empty(&nfs_uuid->list));
 		list_del_init(&nfs_uuid->list);
-		wake_up_var_locked(nfs_uuid->list_lock, nfs_uuid->list_lock);
 		spin_unlock(nfs_uuid->list_lock);
 		nfs_uuid->list_lock = NULL;
 	}
@@ -275,7 +304,7 @@ void nfs_localio_disable_client(struct nfs_client *clp)
 }
 EXPORT_SYMBOL_GPL(nfs_localio_disable_client);
 
-void nfs_localio_destroy_client(struct nfs_client *clp)
+static void nfs_localio_destroy_client(struct nfs_client *clp)
 {
 	nfs_uuid_t *nfs_uuid = &clp->cl_uuid;
 
@@ -288,48 +317,51 @@ void nfs_localio_destroy_client(struct nfs_client *clp)
 		percpu_ref_exit(&nfs_uuid->io_ref);
 	}
 }
-EXPORT_SYMBOL_GPL(nfs_localio_destroy_client);
 
-/* Resolved only during invalidation to avoid a common -> NFS module cycle. */
-extern void nfs_put_client(struct nfs_client *clp);
+void nfs_localio_free_client(struct nfs_client *clp)
+{
+	nfs_uuid_t *nfs_uuid = &clp->cl_uuid;
+
+	nfs_localio_disable_client(clp);
+	/* Drop the owner reference, then drain all temporary users. */
+	nfs_uuid_release(nfs_uuid);
+	wait_for_completion(&nfs_uuid->released);
+	nfs_localio_destroy_client(clp);
+}
+EXPORT_SYMBOL_GPL(nfs_localio_free_client);
 
 void nfs_localio_invalidate_clients(struct list_head *nn_local_clients,
 				    spinlock_t *nn_local_clients_lock)
 {
-	LIST_HEAD(local_clients);
-	void (*put_client)(struct nfs_client *clp);
 	nfs_uuid_t *nfs_uuid;
 	struct nfs_client *clp;
+	u64 last_seq;
 
 	spin_lock(nn_local_clients_lock);
-	if (list_empty(nn_local_clients)) {
+	if (list_empty(nn_local_clients))
+		goto out_unlock;
+	/* New registrations go to the tail and belong to a later sweep. */
+	last_seq = list_last_entry(nn_local_clients, nfs_uuid_t, list)->seq;
+	for (;;) {
+		nfs_uuid = list_first_entry_or_null(nn_local_clients,
+						    nfs_uuid_t, list);
+		/* Use a signed difference to allow the sequence to wrap. */
+		if (!nfs_uuid || (s64)(nfs_uuid->seq - last_seq) > 0)
+			break;
+		if (WARN_ON_ONCE(nfs_uuid->list_lock != nn_local_clients_lock))
+			break;
+		/* Teardown unlinks under this lock before dropping its reference. */
+		nfs_uuid_get(nfs_uuid);
 		spin_unlock(nn_local_clients_lock);
-		return;
-	}
-	put_client = symbol_get(nfs_put_client);
-	BUG_ON(!put_client);
-	list_splice_init(nn_local_clients, &local_clients);
-	while (!list_empty(&local_clients)) {
-		struct list_head *first = local_clients.next;
 
-		nfs_uuid = list_entry(first, nfs_uuid_t, list);
-		BUG_ON(nfs_uuid->list_lock != nn_local_clients_lock);
 		clp = container_of(nfs_uuid, struct nfs_client, cl_uuid);
-		if (!refcount_inc_not_zero(&clp->cl_count)) {
-			/* The destructor owns this node; retain only its value. */
-			wait_var_event_spinlock(nn_local_clients_lock,
-						local_clients.next != first,
-						nn_local_clients_lock);
-			continue;
-		}
-		spin_unlock(nn_local_clients_lock);
 		nfs_localio_disable_client(clp);
-		put_client(clp);
-		/* Never retain an unreferenced next node across the drain. */
+		nfs_uuid_release(nfs_uuid);
+		cond_resched();
 		spin_lock(nn_local_clients_lock);
 	}
+out_unlock:
 	spin_unlock(nn_local_clients_lock);
-	symbol_put(nfs_put_client);
 }
 EXPORT_SYMBOL_GPL(nfs_localio_invalidate_clients);
 

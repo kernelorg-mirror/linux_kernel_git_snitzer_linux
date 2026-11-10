@@ -390,7 +390,7 @@ static void rtcn_thread_ref(struct rtcn *t, loff_t offset, u32 count)
 	struct nfsd3_readres *resp = rtcn_prep(t, 0, false, count);
 
 	resp->status = nfsd_iter_read(t->rq[0], &resp->fh, &t->nf, offset,
-				      &resp->count, &resp->eof);
+				      &resp->count, &resp->eof, true);
 	KUNIT_ASSERT_EQ(t->test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(t->test, t->calls, 1);
 	KUNIT_EXPECT_TRUE(t->test, t->flags & IOCB_DIRECT);

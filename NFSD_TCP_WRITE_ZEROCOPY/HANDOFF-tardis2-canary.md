@@ -3,6 +3,207 @@
 Written 2026-11-04.  Background and every port decision:
 `CANARY-SPLIT.md` beside this file.
 
+## Next boot: the canary from `3bdeea5a21cc` (9 November)
+
+**Where things stand.**  tardis2 ran the held-mark kernel's sixth boot
+(build 514's source, `ofp-rocky-held-514.conf`) from 7 November to 9
+November, both ports up throughout.  FLAMEGRAPH rounds 64 to 75 ran on it.
+Mike then built a kernel from `origin/kernel-7.3/canary` at `3bdeea5a21cc`
+(kernel-7.3.3-13.canary, the topics ported onto nfsd-next), and the local
+tree was reset to it before the reboot into it.  When this was written it
+was not yet installed in `/boot`.
+
+What the new kernel has of this work, in topic
+`NFSD_TCP_WRITE_ZEROCOPY-canary-part3` (hs-gitlab's `kernel-7.3/canary-WIP`):
+
+- "SUNRPC: Keep each of struct svc_pool's counters within one cache line"
+  (`ab52027534cb`): line 0 and line 1 as in B, `sp_flags` starting line 2
+  with `sp_sockets_queued`, `sp_threads_woken` on line 3, 256 bytes.
+- "SUNRPC: Hand an enqueued transport to the idle thread claimed for it"
+  (`07516fdd8d78`), "SUNRPC: Prefetch a pool's transport queue at the
+  start of svc_recv()" (`1f37c66a5694`), and "SUNRPC: Read a pool's flags
+  before clearing them on each wakeup" (`013b4fb22657`).
+- The KUnit fault hook's flag `__read_mostly` (`9ed98c94d6ef`, round 64)
+  and the held mark (`5404199464a2`).
+- The docs of rounds 64 to 75, with the dropped patches 0010 to 0012 in
+  `patches/dropped/`.
+
+On 514 this code (PL) ran at 70.64 GB/s and 248.0k nfsd cycles a WRITE
+on average, against B's 69.59 (rounds 74 and 75,
+`FLAMEGRAPH/74-b-vs-pf/README.md` and `FLAMEGRAPH/75-counter-lines/README.md`).
+The new kernel has another base and other topics, so set none of those
+figures beside its own before a baseline on it.  Rounds 66 to 73 are
+closed: what is left, if the queue is taken up again, is to queue fewer
+transports and hand more of them (`FLAMEGRAPH/73-handoff-ref/README.md`).
+
+**On the boot:**
+
+1. Ping both ports before anything else.  Six of seven boots into a test
+   kernel on 7 November lost a port (`PORT-DEAD-AFTER-BOOT.md`); record
+   this boot's outcome either way.
+2. Kdump armed: `xeu-rig/bringup.sh` copies the new kernel into
+   `/var/lib/kdump/boot/` (SELinux denies a symlink there) and stops
+   unless `/sys/kernel/kexec_crash_loaded` reads 1.
+3. `uname -r` is the new kernel, nothing in `updates/`, and
+   `rx_region_held_mark` is under `/sys/module/page_pool/parameters/`.
+   `pahole` on the new `sunrpc.ko`'s `struct svc_pool` should match
+   `FLAMEGRAPH/75-counter-lines/pahole-PL.txt` (unless nfsd-next changed
+   the struct).
+4. `xeu-rig/settled.sh apply` ends in "the settled setting".
+5. A two-port loan baseline as round 74's runs (`run311.sh`), three runs,
+   read with `read65.py` and `fsum.py` from round 75: rate, nfsd cycles a
+   WRITE, `svc_recv()`, enqueues and wakes a WRITE, far shares, and the
+   region's held peak.
+
+**The first boot (9 November, 04:30) lost port a.**  Pinged before
+`bringup.sh`, as the boot left the ports: `enp161s0f0` 0 of 5, the
+neighbour INCOMPLETE; `enp164s0f0` 5 of 5.  Port a had its carrier and
+address, sent 23 packets and received 143 (40 on ring 0, 61 on ring 3,
+a few on five others) with 207 dropped, and no ARP reply among them;
+`port_rx_fifo_tc0_packets` 0 on both ports.  The client
+(`plsm121c-06`, over 10.20.12.106) had `ens3np0` up at 400 Gb/s and
+pinged the server's port b but not port a, so the fault is at the
+server's receiver, as in `PORT-DEAD-AFTER-BOOT.md`.  Nothing was tried
+on the port.  What this boot did check: the kernel is the canary
+(`7.3.3-13.hs.519.canary.el10.aarch64+16k`, the default boot entry, so
+no one-shot to set again), kdump armed (1024 MiB), nothing in
+`updates/`, `rx_region_held_mark` present, and `pahole` on its
+`sunrpc.ko`'s `struct svc_pool` the same as
+`FLAMEGRAPH/75-counter-lines/pahole-PL.txt`.  Counters and dmesg are in
+`/var/tmp/zc-run-logs/t2-canary/port-dead/canary-boot1/`.  On the next
+boot steps 2 and 3 above need only `bringup.sh`'s own check.
+
+**The second boot (9 November, 04:55, after the power reset) has both
+ports.**  Pinged before `bringup.sh`: 5 of 5 on each, and 3 of 3 on each
+again after `bringup.sh 32768 256` and `settled.sh apply`.  kdump armed
+(1024 MiB), nothing in `updates/`, `rx_region_held_mark` present, the
+`struct svc_pool` of its `sunrpc.ko` the same as `pahole-PL.txt`, and
+`settled.sh apply` ends in "the settled setting".  The baseline of step
+5 is round 76, `FLAMEGRAPH/76-canary-baseline/`.
+
+**Round 76, the baseline (9 November, `t2-r323..r325`):** 70.00 GB/s
+against PL's 70.64 on 514, the same; 237.1k nfsd cycles a WRITE against
+248.0k, the fall spread over the whole profile; enqueues and wakes as
+PL; the region's median and 99th percentile as PL's, its sampled
+maximum higher (a lower bound, so an exact peak with the held mark is
+owed).  Suggested next: the loan's per-segment bookkeeping (28k cycles
+a WRITE), after a call-graph profile.
+`FLAMEGRAPH/76-canary-baseline/README.md`.
+
+**Round 77, before any code (9 November, `t2-r326`, `t2-r327`):** the
+held mark's exact peak is 8092 pages, under 514's 8949 and 9134, so no
+rise.  The call graph puts the loan's own code at about 22k cycles a
+WRITE at receive (three passes over each skb's frags: prefetch 2.9k,
+region count 2.7k, the borrowing walk 10.7k) and 14k at release.
+Suggested first change: take the region count in the prefetch's pass.
+`FLAMEGRAPH/77-loan-walk/README.md`.
+
+**Round 78, the region count in the prefetch's walk (9 November,
+`t2-r328..r333`, A B A B A B on swapped `sunrpc.ko`):** the fold costs
+2.4k cycles a WRITE more than it saves (the count now waits on the
+lines just prefetched, one fragment ahead being too short a lead); the
+rate 0.55 GB/s ahead within the far share's noise; the region the same.
+Suggested: drop.  The stock sunrpc was put back by hand after the
+script's put-back left B in `updates/`.
+`FLAMEGRAPH/78-prefetch-count/README.md`.
+
+Round 78's change is dropped (Mike, 9 November), kept as
+`patches/dropped/0013`.
+
+**Round 79, the annotation (9 November, `t2-r334`, `perf.data` kept):**
+about 2.9k cycles a WRITE of `__rx_loan_table_append_ref()` and
+`rx_loan_table_release()` (7.5k together) wait on the loan table's own
+lines, its bvec array and two bitmaps, not on the loaned pages.
+Suggested next: trace which CPUs a record's pieces and its release run
+on before any change.  `FLAMEGRAPH/79-append-release/README.md`.
+
+**Round 80, the CPUs (9 November, `t2-r335`, a bpftrace in the window):**
+a loaned record arrives in 5.9 pieces, 93% of them on another core than
+the piece before, and is released on its last piece's core (97%): its
+loan table is taken over from another core at every piece and at
+release.  Suggested next: prefetch the table's bvec lines ahead of the
+append and of release.  `FLAMEGRAPH/80-record-cpus/README.md`.
+
+**Round 81, the checks for one thread a record (9 November, `t2-r336`
+and `t2-r327`'s call graph):** Mike asked how a record's pieces would be
+kept on one thread.  The thread that read a piece keeps the record and
+sleeps until `svc_data_ready()` wakes it for the rest.  Two checks before
+any code.  A woken nfsd thread runs again on the CPU it slept on 99% of
+the time (98.6% after 10 us to 1 ms off), so keeping the thread keeps the
+core.  What the parked pieces cost today is at most about 23k cycles a
+WRITE, some 10% of nfsd's: the thread loop for 4.92 of the 5.92 pieces,
+their received, save and restore, and round 79's takeover misses.  That
+is many times what the prefetches could save.  No code is written.
+`FLAMEGRAPH/81-thread-core/README.md`.
+
+**Round 82, staying with the record (9 November, `t2-r337..r344`):** a
+thread that read a piece of a loaned record keeps it and sleeps until
+`svc_data_ready()` wakes it for the rest.  This is
+`svc_tcp_rx_stay_us`, on the local branch `kernel-7.3/canary.ST`
+(`02a9b93793f7`); the whole server stack is swapped in, since the new
+`svc_sock` field changes sunrpc's symbol versions.  It works: about 22
+million waits a run, nearly all ending with data, and 71% fewer threads
+woken.  But the rate is 2.3 GB/s lower (68.44 against 70.72, B under A in
+every pair) at the same cycles a WRITE (242.3k against 243.4k): the pool's
+costs and the table's takeover misses went away, and a sleep and wake on
+every piece came in their place.  Not kept as it is.  The stock stack is
+back.  `FLAMEGRAPH/82-thread-stay/README.md`.
+
+**Round 83, the wake latency (9 November, `t2-r345`, `t2-r346`):** with
+staying on, the time from a piece's release to its read falls from 7.79
+to 3.40 us, and waking a thread on an idle core costs 4.5 to 4.7 us
+either way.  So round 82's loss is not the wait for a piece.  Staying
+wakes nfsd 1.9 times as often a WRITE, and takes a record in 7% more
+pieces (6.29 against 5.88).  Where the 3% goes is still open.
+`FLAMEGRAPH/83-wake-latency/README.md`.
+
+**Round 84, a WRITE's time to its reply (9 November, `t2-r347`,
+`t2-r348`):** with staying on, a WRITE takes 16.8 us (2.3%) longer from
+its record's first read to its reply, and the client's RTT grows 2.0%.
+12.2 us of it is in `nfsd_vfs_write()`, all in writes over 2 ms (A
+1,515, B 2,572); the receive adds 3.2 us.  One run each, and the trace
+narrowed the rate gap to 1.1%.  `FLAMEGRAPH/84-reply-time/README.md`.
+
+**Round 85, three pairs (9 November, `t2-r349..r354`):** round 84's
+larger tail of slow writes does not repeat.  Each drive has its own
+slow phases (about 2,000 requests over 2 ms in a 5 s window, or none),
+changing from run to run and not with staying.  No tag waits, and the
+SGLs are the same (34.87 segments a request, about 133 entries a
+WRITE).  Staying is lower in all six pairs of rounds 82 and 85, by 0.1
+to 3.2 GB/s; its cause is not in the drives or the block layer.
+`FLAMEGRAPH/85-write-tail/README.md`.
+
+**Staying is dropped (Mike, 9 November):** the patch is
+`patches/dropped/0014`; `kernel-7.3/canary.ST` is kept, unpushed, and its
+stack `$L/svcstack-ST` is deleted.  Next is round 81's alternative, the
+prefetch of the loan table's lines (round 86).
+
+**Round 86, the table prefetch (9 November, `t2-r355..r362`,
+`kernel-7.3/canary.TP`, `44cc481e8746`, unpushed; its module is
+`$L/sunrpc-TP`):** `__rx_loan_table_append_ref()` takes 1.2k fewer
+cycles a WRITE in every pair and `rx_loan_table_release()` 0.27k fewer,
+for about 0.46k in the prefetches: about 1.0k net, not visible in the
+totals or the rate.  The region's exact peak is not raised (10,400 off,
+10,037 on).  Mike kept the appends' half, at the tip as `87ebdd82721b`
+(topic `NFSD_TCP_WRITE_ZEROCOPY-canary-part3` at the next rebuild; not
+yet run as committed), and dropped the release's.
+`FLAMEGRAPH/86-table-prefetch/README.md`.
+
+**Round 87, the appends' prefetch as committed (10 November, `t2-r363..r366`):**
+confirmed against the canary's own sunrpc built the same way:
+`__rx_loan_table_append_ref()` -1,078 cycles a WRITE for 331 in the
+prefetches, 71.03 against 71.29 GB/s, the region's exact peak 11,928
+against 9,843.  `FLAMEGRAPH/87-append-prefetch-confirm/README.md`.
+
+**State of the host before the reboot.**  Root has about 13 GB free after
+the cleanup of 9 November.  Every worktree but the main tree is gone.  In
+`/var/tmp/zc-run-logs` only the B, PF and PL stacks are left.  The perf
+`.data` files are deleted, and every `pmu.script` is now `.xz` (the
+readers open either).  `/root/nvme0-backup-2026-10-17` (13 GB) is not ours:
+leave it alone.  The local branches from before the reset are kept,
+`kernel-7.3/canary.pre-fold-pool-layout`, `.pre-drop-reverted` and the
+variant branches `kernel-7.3/canary.{PF,PL,…}-514`, none of them pushed.
+
 ## What to test
 
 `kernel-7.3/canary` as rebuilt after this commit, made by `hs/merge703_canary.sh v7.3-11`
@@ -1227,7 +1428,8 @@ round 56 (`FLAMEGRAPH/56-eight-sgl-two-ports/README.md`) reached 73.27 at
 rings of 256 with memory requests at about 140 GB/s, flat from 512 to
 640 KiB held.  `twoport.sh` now prints the busy figure without a verdict.
 
-**Stay on this boot (Mike, 7 November):** the held-mark kernel's sixth
+**Stay on this boot (Mike, 7 November; it ended 9 November with the
+reboot into the canary from `3bdeea5a21cc`, see the top):** the held-mark kernel's sixth
 boot has both ports, and a reboot risks losing one (six of seven boots
 into a test kernel did).  Use this kernel as long as possible: no reboot,
 nothing that could take the host down (no KUnit suite, which crashed
