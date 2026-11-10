@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <linux/sunrpc/svc_xprt.h>
 
 #include "nfsd.h"
 
@@ -28,6 +30,17 @@ static int nfsd_dsr_get(void *data, u64 *val)
 	return 0;
 }
 
+/*
+ * NFS READ is no longer using direct I/O: demote NFS WRITE from direct
+ * I/O to the same buffered mode, to avoid needless buffered vs direct
+ * contention.
+ */
+static void nfsd_io_cache_write_demote(u64 io_mode)
+{
+	if (nfsd_io_cache_write >= NFSD_IO_DIRECT)
+		nfsd_io_cache_write = io_mode;
+}
+
 static int nfsd_dsr_set(void *data, u64 val)
 {
 	nfsd_disable_splice_read = (val > 0);
@@ -44,6 +57,8 @@ DEFINE_DEBUGFS_ATTRIBUTE(nfsd_dsr_fops, nfsd_dsr_get, nfsd_dsr_set, "%llu\n");
  *   %1: NFS READ will use dontcache (buffered IO w/ dropbehind)
  *   %2: NFS READ will use direct IO
  *
+ * The NFSv3 READ run-to-completion fast path serves only direct;
+ * changing this turns it on or off for the next receive.
  * This setting takes immediate effect for all NFS versions,
  * all exports without an explicit read_io= setting, and in all
  * NFSD net namespaces.
@@ -62,8 +77,17 @@ static int nfsd_io_cache_read_set(void *data, u64 val)
 	switch (val) {
 	case NFSD_IO_BUFFERED:
 	case NFSD_IO_DONTCACHE:
+		nfsd_io_cache_read = val;
+		nfsd_io_cache_write_demote(val);
+		break;
 	case NFSD_IO_DIRECT:
 		nfsd_io_cache_read = val;
+		/*
+		 * Elevate nfsd_io_cache_write if not already
+		 * configured to use NFSD_IO_DIRECT.
+		 */
+		if (nfsd_io_cache_write < NFSD_IO_DIRECT)
+			nfsd_io_cache_write = NFSD_IO_DIRECT;
 		break;
 	default:
 		ret = -EINVAL;
@@ -103,6 +127,16 @@ static int nfsd_io_cache_write_set(void *data, u64 val)
 	case NFSD_IO_DONTCACHE:
 	case NFSD_IO_DIRECT:
 		nfsd_io_cache_write = val;
+		/*
+		 * Adjust nfsd_io_cache_{read,write} to avoid
+		 * needless buffered vs direct contention.
+		 */
+		if (nfsd_io_cache_write >= NFSD_IO_DIRECT &&
+		    nfsd_io_cache_read < NFSD_IO_DIRECT)
+			nfsd_io_cache_read = NFSD_IO_DIRECT;
+		else if (nfsd_io_cache_write < NFSD_IO_DIRECT &&
+			 nfsd_io_cache_read == NFSD_IO_DIRECT)
+			nfsd_io_cache_read = nfsd_io_cache_write;
 		break;
 	default:
 		ret = -EINVAL;
@@ -121,9 +155,20 @@ void nfsd_debugfs_exit(void)
 	nfsd_top_dir = NULL;
 }
 
+/* Run-to-completion hit and fallback counters, summed over CPUs. */
+static int nfsd_rtc_stats_show(struct seq_file *m, void *v)
+{
+	svc_rtc_stats_show(m);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nfsd_rtc_stats);
+
 void nfsd_debugfs_init(void)
 {
 	nfsd_top_dir = debugfs_create_dir("nfsd", NULL);
+
+	debugfs_create_file("rtc_stats", 0444, nfsd_top_dir, NULL,
+			    &nfsd_rtc_stats_fops);
 
 	debugfs_create_file("disable-splice-read", S_IWUSR | S_IRUGO,
 			    nfsd_top_dir, NULL, &nfsd_dsr_fops);
@@ -133,6 +178,21 @@ void nfsd_debugfs_init(void)
 
 	debugfs_create_file("io_cache_write", 0644, nfsd_top_dir, NULL,
 			    &nfsd_io_cache_write_fops);
+
+	/*
+	 * /sys/kernel/debug/nfsd/rtc_read
+	 * /sys/kernel/debug/nfsd/rtc_write
+	 *
+	 * Y: an NFSv3 READ (WRITE) whose io_cache_read (io_cache_write) mode
+	 * is direct runs to completion on a work item.  N: it runs on an nfsd
+	 * thread with its mode unchanged.  rtc_read defaults to Y and
+	 * rtc_write to N.  Each takes effect from the next receive and the
+	 * next op.
+	 */
+	debugfs_create_bool("rtc_read", 0644, nfsd_top_dir,
+			    &nfsd_rtc_read_on);
+	debugfs_create_bool("rtc_write", 0644, nfsd_top_dir,
+			    &nfsd_rtc_write_on);
 
 	debugfs_create_u32("direct_misaligned_min_bytes", 0644, nfsd_top_dir,
 			   &nfsd_direct_misaligned_min_bytes);

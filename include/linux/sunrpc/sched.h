@@ -129,6 +129,7 @@ struct rpc_task_setup {
 #define RPC_TASK_ASYNC		0x0001		/* is an async task */
 #define RPC_TASK_SWAPPER	0x0002		/* is swapping in/out */
 #define RPC_TASK_MOVEABLE	0x0004		/* nfs4.1+ rpc tasks */
+#define RPC_TASK_INLINE_OK	0x0008		/* may run first leg in caller */
 #define RPC_TASK_NULLCREDS	0x0010		/* Use AUTH_NULL credential */
 #define RPC_CALL_MAJORSEEN	0x0020		/* major timeout seen */
 #define RPC_TASK_NETUNREACH_FATAL 0x0040	/* ENETUNREACH is fatal */
@@ -202,6 +203,17 @@ struct rpc_wait_queue {
 	const char *		name;
 #endif
 };
+
+struct rpc_completion {
+	unsigned int		done;
+	struct rpc_wait_queue	queue;
+	struct rcu_head		rcu_head;
+};
+
+struct rpc_completion *rpc_completion_alloc(gfp_t flags);
+void rpc_completion_free_rcu(struct rpc_completion *rc);
+void rpc_completion_complete(struct rpc_completion *rc);
+bool rpc_completion_wait(struct rpc_completion *rc, struct rpc_task *task);
 
 /*
  * This is the # requests to send consecutively
