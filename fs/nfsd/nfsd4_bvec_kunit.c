@@ -1115,6 +1115,8 @@ static void nfsd4_bvec_savemem_lifetime_test(struct kunit *test)
 	memcpy(scratch, expected, sizeof(expected));
 	context->rqstp = nfsd_kunit_rqst(test);
 	context->args = context->rqstp->rq_argp;
+	/* As nfs4svc_decode_compoundargs() sets them before any decoder. */
+	context->args->rqstp = context->rqstp;
 	context->args->xdr = &context->xdr;
 	context->xdr.scratch.iov_base = scratch;
 	context->xdr.scratch.iov_len = sizeof(expected);
