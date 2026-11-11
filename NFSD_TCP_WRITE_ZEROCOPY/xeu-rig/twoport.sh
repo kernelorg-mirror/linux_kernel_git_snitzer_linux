@@ -82,7 +82,19 @@
 #                    NN Gbit/s a flow)
 #   PROFILE=1        mid-run: perf stat for the rings' CPUs and the rest, then where the
 #                    cycles and the fetches from memory go (needs RUNTIME=55 at least)
-#   PIN=1            each port's writers on the client CPUs of its NIC's NUMA node
+#   CLI_SCOPE=<s>    the client's workqueue default_affinity_scope for the run (numa,
+#                    since 7 November: its sunrpc kworkers start on the node of the CPU
+#                    that queues their work; t2-r215 to t2-r220), put back after it
+#   CLI_STRICT=0     run with the client's rpciod and xprtiod not held to a node (1,
+#                    the default since 10 November: affinity_strict 1 on both, which
+#                    its sunrpc.ko in updates/ (WQ_SYSFS) allows and a udev rule
+#                    sets; a client without them refuses to run: FLAMEGRAPH round 91,
+#                    CLIENT-SUNRPC.md)
+#   CLI_IRQB=keep    leave the client's irqbalance running (it is stopped for the run
+#                    and started again after it, so the NICs' interrupts stay put)
+#   PIN=0            leave the client's writers unpinned (PIN=1, the default since
+#                    7 November: each port's writers on the client CPUs of its NIC's
+#                    NUMA node, about 6% more on 514, t2-r209 to t2-r214)
 #   WARM=<s>         the writers run this long before fio starts counting (15)
 #   REST=<s>         wait this long first, for the drives (30)
 #   DRIVE_GB=<n>     mark the run if a drive wrote more than this in it (600)
@@ -121,6 +133,8 @@ declare -A CLI=([a]=${CLIP[a]} [b]=${CLIP[b]}) FS=([a]="${FS_A:-${PFS[a]}}" [b]=
 declare -A IRQ0=([a]=0 [b]=56) FSID=([a]=7701 [b]=7702) TXIRQ=([a]=${TXIRQ_A:-} [b]=${TXIRQ_B:-})
 declare -A NFS	# how many filesystems each port has
 declare -A CPUS=([a]=0-23 [b]=24-47)	# the client's CPUs on each port's NUMA node, for PIN=1
+PIN=${PIN:-1} CLI_SCOPE=${CLI_SCOPE:-numa} CLI_IRQB=${CLI_IRQB:-stop} CLI_STRICT=${CLI_STRICT:-1}
+WQS=/sys/module/workqueue/parameters/default_affinity_scope
 PORTS=$(sed 's/./& /g' <<< "$WHICH")
 SSHC="ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -i $KEY root@$CLIMGMT"	# not over a port under test
 cl() { $SSHC "$@" < /dev/null; }
@@ -194,6 +208,8 @@ cleanup() {
 	sleep 2
 	"$RIG/settled.sh" audit rest > $OUT/audit-end.txt 2>&1 || { echo "the host is not at the settled setting after the run:"; grep -E 'BAD|FAILED' $OUT/audit-end.txt; }
 	puppet_resume	# the client's puppet agent on again, if this run turned it off
+	[ -n "${SAVE[cscope]:-}" ] && cl "echo ${SAVE[cscope]} > $WQS"	# the client's workqueue scope back
+	[ "${SAVE[cirqb]:-}" = active ] && cl "systemctl start irqbalance"	# and its irqbalance
 }
 trap cleanup EXIT
 
@@ -227,7 +243,17 @@ fi
 for e in $WREV; do grep -q '^hist:' $T/events/nfsd/$e/trigger 2>/dev/null || echo 'hist:keys=common_type' > $T/events/nfsd/$e/trigger; done
 [ -n "${SPARE:-}" ] && { echo $SPARE > $SP/svc_tcp_spare_bytes_max || { echo "no svc_tcp_spare_bytes_max in this sunrpc"; exit 1; }; }
 [ -n "${QDISC:-}" ] && for p in $PORTS; do setq ${CDEV[$p]} $QDISC || { echo "qdisc not set"; exit 1; }; done
-echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read)" | tee -a geometry.txt
+# The client sends from its NICs' own nodes: its writers pinned (PIN), the
+# workqueue scope that places its sunrpc kworkers, and its irqbalance stopped.
+SAVE[cscope]=$(cl "cat $WQS"); SAVE[cirqb]=$(cl "systemctl is-active irqbalance")
+cl "echo $CLI_SCOPE > $WQS" && [ "$(cl "cat $WQS")" = $CLI_SCOPE ] || { echo "the client's workqueue scope not set to $CLI_SCOPE"; exit 1; }
+# rpciod and xprtiod held to the node of the CPU that queues their work
+# (affinity_strict): none of the client's sends leaves from the far node.
+cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
+	{ [ $CLI_STRICT = 0 ] || { echo "the client's rpciod and xprtiod not made strict: is its sunrpc.ko the one in updates/ (WQ_SYSFS)? CLI_STRICT=0 runs without"; exit 1; }; }
+[ $CLI_IRQB = stop ] && [ "${SAVE[cirqb]}" = active ] && { cl "systemctl stop irqbalance" || { echo "the client's irqbalance not stopped"; exit 1; }; }
+echo "client: writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "cat /sys/devices/virtual/workqueue/{rpciod,xprtiod}/affinity_strict 2>/dev/null | paste -sd/" || echo -) (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
+echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN" | tee -a geometry.txt
 
 for p in $PORTS; do
 	d=${DEV[$p]}
@@ -307,7 +333,7 @@ ioengine=libaio
 iodepth=$IODEPTH
 numjobs=$per
 group_reporting
-${PIN:+cpus_allowed=${CPUS[$1]}}
+$([ "$PIN" = 1 ] && echo "cpus_allowed=${CPUS[$1]}")
 J
 	for i in $(seq 1 $n); do
 		cat <<J
@@ -382,6 +408,16 @@ for p in $PORTS; do case "${QDISC:-}" in fq*) EXPENV="$EXPENV EXP_QDISC_$(tr a-z
 env $EXPENV "$RIG/settled.sh" audit $MODE_SET > audit.txt 2>&1 || { grep -E 'BAD|FAILED' audit.txt; exit 1; }
 tail -1 audit.txt | tee -a geometry.txt
 echo 1 > $RG	# the region's low-water mark starts again from here
+# A region of one free list (with free_unmapped) has a low-water mark of its
+# own, so pages - min_free is its peak exactly.  One of shards, CPU caches and
+# device slots does not: min_free sums the shards' marks only, counting a page
+# cached or free on a slot as held.  There the held pages are sampled.
+# With page_pool.rx_region_held_mark=Y the kernel counts the pages held and
+# their peak (max_held, restarted by the write above), exactly, and nothing
+# is sampled unless REGION_SAMPLE=1 asks for the sample beside it.
+REGION_EXACT=; grep -q '^free_unmapped ' $RG && REGION_EXACT=1
+grep -q '^max_held ' $RG && REGION_EXACT=held
+[ -z "$REGION_EXACT" ] || { [ $REGION_EXACT = held ] && [ "${REGION_SAMPLE:-}" = 1 ]; } && taskset -c ${REGION_CPU:-63} "$RIG/regionsample.py" region-sec.tsv $(( WARM + RUNTIME + 3 )) ${REGION_MS:-20} &
 WH0=$(wr_hits); declare -A BS0; for k in admitted denied paused overrun; do BS0[$k]=$(bstat $k); done
 DRIVES="$(data_drives)" "$RIG/drvsample.py" drives-sec.tsv $(( WARM + RUNTIME + 3 )) &	# every drive, each second of the load
 "$RIG/wiresample.py" wire-sec.tsv $(( WARM + RUNTIME + 3 )) $(for p in $PORTS; do echo ${DEV[$p]}; done) &	# the same seconds, row for row
@@ -435,7 +471,18 @@ if [ -n "${PROFILE:-}" ]; then
 	  [ -n "${KEEP_PERF:-}" ] || rm -f perf.data perf-lmiss.data ) &
 fi
 cl "mpstat -P ALL $W 1" > cli-mpstat.txt 2>&1 &
+# and by process: which commands the client's user and system time go to
+cl "LC_ALL=C pidstat -u $W 1" > cli-pidstat.txt 2>&1 &
+# fio's processes each second, with the CPU each ran on (the port from its
+# command line), the client's clocks a CPU, and its NICs' counters around
+# the window: where the client sends from and how fast its CPUs ran.
+cl "LC_ALL=C pidstat -u -l -C fio 1 $W" > cli-fio-cpu.txt 2>&1 &
+cl "turbostat -q -s CPU,Busy%,Bzy_MHz,Avg_MHz -i $W -n 1" > cli-turbostat.txt 2>&1 &
+for p in $PORTS; do cl "ethtool -S ${CDEV[$p]}" > cli-ethtool-$p.0 2>&1; done
+# each transmit queue's CPU, from the client's XPS map, for the far share
+for p in $PORTS; do cl "for q in /sys/class/net/${CDEV[$p]}/queues/tx-*; do echo \${q##*-} \$(cat \$q/xps_cpus); done" > cli-xps-$p.txt 2>&1; done
 sleep $W
+for p in $PORTS; do cl "ethtool -S ${CDEV[$p]}" > cli-ethtool-$p.1 2>&1; done
 N1=$(nfsdc); TN1=$(now)
 for p in $PORTS; do drives $p > drives-$p.1; done; TD1=$(now)
 for p in $PORTS; do
@@ -444,7 +491,7 @@ for p in $PORTS; do
 		 if (NR == 1 || g < gmin) gmin = g; if (g > gmax) gmax = g; if (NR == 1 || r < rmin) rmin = r; if (r > rmax) rmax = r; if (u > umax) umax = u}
 		END {printf "drives of %s (%s): %d, each writing %.1f to %.1f GB/s", p, fs, NR, gmin, gmax
 		     if (rmax > 0.05) printf " and reading %.1f to %.1f", rmin, rmax
-		     printf ", busiest %.0f%% busy%s\n", umax, (umax >= 90 ? " -- DRIVE-LIMITED" : "")}'
+		     printf ", busiest %.0f%% busy\n", umax}'
 done > drives.txt
 {
 	echo "port dev fio_GBps wire_GBps fifo_drops ring_drops ring_shares window_s"
@@ -531,13 +578,91 @@ def busy(path, cpus):
     return sum(v) / len(v) if v else float('nan')
 print("server CPUs busy: rings of a (0-7) %.0f%%, rings of b (56-63) %.0f%%, nfsd (8-55) %.0f%%" % (busy('srv-mpstat.txt', range(0, 8)), busy('srv-mpstat.txt', range(56, 64)), busy('srv-mpstat.txt', range(8, 56))))
 print("client CPUs busy: %.0f%%" % busy('cli-mpstat.txt', range(0, 48)))
+# pidstat's %usr and %system are of one CPU: summed by command (a kworker's
+# queue name dropped), in CPUs' worth.
+if os.path.exists('cli-pidstat.txt'):
+    t = {}
+    for l in open('cli-pidstat.txt'):
+        f = l.split()
+        if len(f) >= 10 and f[0] == 'Average:' and f[2].isdigit():
+            c = f[-1].split('/')[0].split('-')[0]
+            u, s = t.get(c, (0.0, 0.0)); t[c] = (u + float(f[3]) / 100, s + float(f[4]) / 100)
+    top = sorted(t.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:6]
+    print("client by command, CPUs of usr + sys: " + ", ".join("%s %.1f + %.1f" % (c, u, s) for c, (u, s) in top))
+# fio's CPU time on the NUMA node of its port's NIC (the client's a on node
+# 0, CPUs 0-23; b on node 1, 24-47), weighted by its %CPU each second.
+if os.path.exists('cli-fio-cpu.txt'):
+    loc = {'a': range(0, 24), 'b': range(24, 48)}
+    tot = {}; near = {}; secs = set()
+    for l in open('cli-fio-cpu.txt'):
+        f = l.split()
+        if len(f) < 10 or not f[1].isdigit() or f[0] == 'Average:':
+            continue
+        cmd = ' '.join(f[9:])
+        port = 'a' if 'twoport-a.fio' in cmd else 'b' if 'twoport-b.fio' in cmd else None
+        if not port or not f[8].isdigit():
+            continue
+        c = float(f[7]); tot[port] = tot.get(port, 0) + c; secs.add(f[0])
+        if int(f[8]) in loc[port]:
+            near[port] = near.get(port, 0) + c
+    if tot:
+        print("client's fio on its NIC's node: " + ", ".join("%s %.0f%% of %.1f CPUs" % (q, 100 * near.get(q, 0) / tot[q], tot[q] / 100 / max(1, len(secs))) for q in sorted(tot)))
+if os.path.exists('cli-turbostat.txt'):
+    mhz = {}; col = None
+    for l in open('cli-turbostat.txt'):
+        f = l.split()
+        if f[:1] == ['CPU']:
+            col = {k: i for i, k in enumerate(f)}
+        elif col and len(f) == len(col) and (f[0] == '-' or f[0].isdigit()):
+            mhz[f[0]] = (float(f[col['Busy%']]), float(f[col['Bzy_MHz']]))
+    if '-' in mhz:
+        node = lambda r: sum(mhz[str(c)][1] for c in r if str(c) in mhz) / max(1, sum(1 for c in r if str(c) in mhz))
+        print("client clocks: busy %.0f%%, %d MHz busy (node 0 %d, node 1 %d)" % (mhz['-'][0], mhz['-'][1], node(range(0, 24)), node(range(24, 48))))
+def eth(path):
+    d = {}
+    for l in open(path):
+        f = l.split(':')
+        if len(f) == 2 and f[1].strip().isdigit():
+            d[f[0].strip()] = int(f[1])
+    return d
+for q in sys.argv[1:]:
+    if os.path.exists('cli-ethtool-%s.0' % q) and os.path.exists('cli-ethtool-%s.1' % q):
+        e0, e1 = eth('cli-ethtool-%s.0' % q), eth('cli-ethtool-%s.1' % q)
+        dd = lambda k: e1.get(k, 0) - e0.get(k, 0)
+        print("client NIC of %s in the window: tx queue stopped %d, rx pause %d, tx pause %d, rx discards %d" % (q, dd('tx_queue_stopped'), dd('rx_pause_ctrl_phy'), dd('tx_pause_ctrl_phy'), dd('rx_discards_phy')))
+        if os.path.exists('cli-xps-%s.txt' % q):
+            near = range(0, 24) if q == 'a' else range(24, 48); qc = {}
+            for l in open('cli-xps-%s.txt' % q):
+                f = l.split()
+                if len(f) == 2 and f[0].isdigit():
+                    m = int(f[1].replace(',', ''), 16)
+                    if m and m & (m - 1) == 0:
+                        qc[int(f[0])] = m.bit_length() - 1
+            tx = {int(k[2:-8]): dd(k) for k in e1 if k.startswith('tx') and k.endswith('_packets') and k[2:-8].isdigit()}
+            t = sum(tx.values()); far = sum(v for k, v in tx.items() if k in qc and qc[k] not in near)
+            if t and qc:
+                print("client NIC of %s: %.1f%% of its packets sent from the far node's CPUs" % (q, 100 * far / t))
 EOF
-echo "region pages in use at most: $(( $(reg pages) - $(reg min_free) ))" | tee -a summary.txt
+region_sampled() {
+	echo "region pages in use, sampled every ${REGION_MS:-20} ms, the slots and caches free (a lower bound of the peak): $(awk 'NR > 1 {h[++n] = $2} END {asort(h); printf "median %d, 99th percentile %d, at most %d", h[int(n / 2) + 1], h[int(n * 0.99) + 1], h[n]}' region-sec.tsv)" | tee -a summary.txt
+}
+if [ "$REGION_EXACT" = held ]; then
+	REGION_PEAK=$(reg max_held)
+	[ -s region-sec.tsv ] && region_sampled
+	echo "region pages in use at most (the kernel's mark, exact): $REGION_PEAK" | tee -a summary.txt
+elif [ -n "$REGION_EXACT" ]; then
+	REGION_PEAK=$(( $(reg pages) - $(reg min_free) ))
+	echo "region pages in use at most: $REGION_PEAK" | tee -a summary.txt
+else	# from the same reset as min_free: the warm-up and the load
+	REGION_PEAK=$(awk 'NR > 1 && $2 > m {m = $2} END {print m + 0}' region-sec.tsv)
+	region_sampled
+	echo "region pages in use at most: $REGION_PEAK" | tee -a summary.txt
+fi
 if [ -n "${TSV:-}" ] && [ "$RW" = write ]; then
 	[ -s $TSV ] || echo "tag which total_GBps a_GBps b_GBps fifo_a fifo_b ringdrop_a ringdrop_b cli_retrans region_pages nfsd_busy ringcpu_a ringcpu_b rcvbuf linger threads entries qdisc nconn jobs drvbusy_a drvbusy_b warm lowat writes_ps woken_ps ctxsw_ps keep" > $TSV
 	g() { awk -v p=$1 -v c=$2 '$1 == p {print $c; f = 1} END {if (!f) print "-"}' window.txt; }	# "-" for a port not run, so the columns stay put
 	db() { awk -v p=$1 '$3 == p {for (i = 1; i <= NF; i++) if ($i == "busiest") {sub(/%/, "", $(i+1)); print $(i+1); f = 1}} END {if (!f) print "-"}' drives.txt; }
 	fb() { python3 -c "import json;print('%.2f' % (json.load(open('fio-$1.json'))['jobs'][0]['write']['bw_bytes']/1e9))" 2> /dev/null || echo -; }
 	cb=$(awk '$1 == "Average:" && $2 ~ /^[0-9]+$/ {b = 100 - $NF - $6; c = $2 + 0; if (c < 8) a += b; else if (c >= 56) z += b; else n += b} END {printf "%.0f %.0f %.0f", n / 48, a / 8, z / 8}' srv-mpstat.txt)
-	echo "${TAG:-$(basename $OUT)} $WHICH $(cat total.txt) $(fb a) $(fb b) $(g a 5) $(g b 5) $(g a 6) $(g b 6) $(awk '/^client retransmits/{print $NF}' window.txt) $(( $(reg pages) - $(reg min_free) )) $cb $(cat $SP/svc_tcp_rx_rcvbuf) $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) ${ENTRIES:-256} ${QDISC:-codel} $NCONN $JOBS $(db a) $(db b) $WARM $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) $(awk '/^nfsd in the window/{gsub(",", ""); print $8, $11, $14}' window.txt) $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -)" | sed 's/  */ /g' >> $TSV
+	echo "${TAG:-$(basename $OUT)} $WHICH $(cat total.txt) $(fb a) $(fb b) $(g a 5) $(g b 5) $(g a 6) $(g b 6) $(awk '/^client retransmits/{print $NF}' window.txt) $REGION_PEAK $cb $(cat $SP/svc_tcp_rx_rcvbuf) $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) ${ENTRIES:-256} ${QDISC:-codel} $NCONN $JOBS $(db a) $(db b) $WARM $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) $(awk '/^nfsd in the window/{gsub(",", ""); print $8, $11, $14}' window.txt) $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -)" | sed 's/  */ /g' >> $TSV
 fi

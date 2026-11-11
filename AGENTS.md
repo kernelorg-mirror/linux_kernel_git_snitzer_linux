@@ -166,6 +166,14 @@ writes it), never from a name written in a document or copied from
 another commit. Never `Co-Authored-By`, whatever a tool's default says,
 and never leave the Signed-off-by off.
 
+**Wrap every commit message at 72 columns (Mike, 2026-11-07), the
+subject included, which is one line of at most 72.** This is a mistake
+agents keep making: a body written as one long line per paragraph, or a
+`git commit -m` with a long paragraph. Write the message to a file or a
+heredoc already wrapped, and before committing check it:
+`git log -1 --format=%B | awk 'length > 72'` must print nothing. Amend
+(at the tip) or reword the commit when it does.
+
 A commit message says what the change is and why. It carries no
 disclaimer about the state of the work ("Not booted.", "untested",
 "compile-tested only"): this series is being polished, and such lines
@@ -364,6 +372,12 @@ reconfigured or `xeu` reloaded (192.168.0.105 has mounted over
 `enp164s0f0` before). The first section of `xeu-rig/README.md` has
 where that stands.
 
+**After every boot, ping both ports before any run: an E1 port can come
+up receiving nothing and only a hard power reset brings it back.** The
+cases, what does not fix it and what to record (every boot's outcome,
+good or not) are in
+[`NFSD_TCP_WRITE_ZEROCOPY/PORT-DEAD-AFTER-BOOT.md`](NFSD_TCP_WRITE_ZEROCOPY/PORT-DEAD-AFTER-BOOT.md).
+
 **Kdump is armed before anything else on a boot (Mike, 2026-11-02:
 "as part of preliminary bringup, please always ensure that kdump is
 armed").** `xeu-rig/bringup.sh` does it first and stops if it cannot:
@@ -376,6 +390,42 @@ A dump in `/var/crash` is named for the clock at boot, which on
 tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
+
+**The held mark's A/B ran on the held-mark kernel's sixth boot (7
+November, `t2-r198..r201`) and Mike kept the mark (`bb7fd3100c3b`):
+"The sixth boot into it" in `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-tardis2-canary.md`.
+The held-mark kernel is now tardis2's default (`ofp-rocky-held-514.conf`)
+and the A/B kernel is gone from `/boot`.  **Stay on that boot (Mike, 7 November): it has
+both ports, and a reboot risks losing one.  No reboot, no KUnit, no
+reload of `xeu`: "Stay on this boot" in the same handoff.**  The paragraph below is the boot
+plan it ran.**
+
+**After tardis2's next reboot (7 November) into the held-mark kernel (the
+one-shot entry `ofp-rocky-held-514.conf`: build 514's source with "page_pool:
+count the receive region's pages held and their peak", built on tardis2),
+start at "Next boot: the region's held mark" in
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-tardis2-canary.md`:** the boot's checks,
+`bringup.sh`, `settled.sh apply`, the mark checked at rest, then
+`/var/tmp/zc-run-logs/t2-514-canary/ab-held.sh`.  If
+`/sys/module/page_pool/parameters/rx_region_held_mark` is missing, the boot
+fell back to build 514: say so and stop.  On that kernel and every kernel
+since build 512, the rig's old "region pages in use at most" (`pages -
+min_free`) is not the peak and is not to be set beside 507's: read "What
+twoport reports of the region" at the top of
+`NFSD_TCP_WRITE_ZEROCOPY/xeu-rig/README.md` before any region figure.  The
+A/B of the bulk return, the boot before it, was dropped on its cycles.
+
+**After tardis2's reboot of 7 November into the A/B kernel (the one-shot
+entry `ofp-rocky-ab-bulk-514.conf`: build 514's source with the bulk return
+to the region's slot and its A/B switch, built on tardis2), start at "Next
+boot: the A/B of the bulk return to the region's slot" in
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-tardis2-canary.md`:** the boot's checks,
+`bringup.sh`, `settled.sh apply`, then
+`/var/tmp/zc-run-logs/t2-514-canary/ab-bulk.sh` and the keep or drop.  The
+kernel is installed and the one-shot set; nothing is left to install.  If
+`/sys/module/page_pool/parameters/rx_region_return_bulk_ab` is missing, the
+boot fell back to build 514: say so and stop.  The paragraphs below are the
+boots before it.
 
 **After tardis2's next reboot, into build 507 again with
 `irqchip.gicv3_pseudo_nmi=1` (4 November), start at "tardis2's next boot:

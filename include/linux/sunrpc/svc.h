@@ -49,12 +49,14 @@ struct svc_pool {
 	struct list_head	sp_all_threads;	/* all server threads */
 	struct llist_head	sp_idle_threads; /* idle server threads */
 
-	/* statistics on pool operation */
+	/*
+	 * Statistics on pool operation, each counter within one line:
+	 * sp_messages_arrived ends the second, sp_flags shares the third.
+	 */
 	struct percpu_counter	sp_messages_arrived;
+	unsigned long		sp_flags ____cacheline_aligned_in_smp;
 	struct percpu_counter	sp_sockets_queued;
-	struct percpu_counter	sp_threads_woken;
-
-	unsigned long		sp_flags;
+	struct percpu_counter	sp_threads_woken ____cacheline_aligned_in_smp;
 } ____cacheline_aligned_in_smp;
 
 /*
@@ -478,6 +480,7 @@ struct svc_rqst {
 	void			*rq_rtc_priv;	/* rtc: upper layer per-rqst state */
 	void			*rq_private;	/* For use by the service thread */
 	unsigned int		rq_spin_ns;	/* adaptive idle spin budget */
+	struct svc_xprt		*rq_handoff;	/* transport an enqueue gave this idle thread */
 };
 
 /* bits for rq_flags */
@@ -495,6 +498,7 @@ enum {
 	RQ_RTC_COUNT,		/* rtc attempt owes its vs_count bump */
 	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 	RQ_WAKING,		/* a wake of this idle thread is in flight */
+	RQ_HANDOFF,		/* the wake brings a transport in rq_handoff */
 };
 
 #define SVC_NET(rqst) (rqst->rq_xprt ? rqst->rq_xprt->xpt_net : rqst->rq_bc_net)
@@ -548,7 +552,11 @@ static inline struct sockaddr *svc_daddr(const struct svc_rqst *rqst)
  */
 static inline bool svc_thread_should_stop(struct svc_rqst *rqstp)
 {
-	if (test_and_clear_bit(SP_NEED_VICTIM, &rqstp->rq_pool->sp_flags))
+	struct svc_pool *pool = rqstp->rq_pool;
+
+	/* read first: a test_and_clear_bit() writes the line even when clear */
+	if (test_bit(SP_NEED_VICTIM, &pool->sp_flags) &&
+	    test_and_clear_bit(SP_NEED_VICTIM, &pool->sp_flags))
 		set_bit(RQ_VICTIM, &rqstp->rq_flags);
 
 	return test_bit(RQ_VICTIM, &rqstp->rq_flags);
@@ -745,6 +753,8 @@ int		   svc_register(struct svc_serv *serv, struct net *net,
 void		   svc_wake_up(struct svc_serv *);
 void		   svc_reserve(struct svc_rqst *rqstp, int space);
 bool		   svc_pool_wake_idle_thread(struct svc_pool *pool);
+bool		   svc_pool_hand_idle_thread(struct svc_pool *pool,
+					     struct svc_xprt *xprt);
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned int svc_pool_map_fill_percpu(unsigned int *to_pool,
 				      unsigned int *pool_to,
