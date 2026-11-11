@@ -3990,6 +3990,21 @@ static void nfsd_rtc_v4_special_stateid(struct kunit *test)
 }
 
 /*
+ * The written miss WARNs on this (the test's) task, and the two cases below
+ * expect it: suppress it, so it prints nothing, and count it.  report_bug()
+ * counts a suppressed WARN_ON_ONCE() before its once flag, so each case sees
+ * its WARN; the generic WARN_ON_ONCE() (no __WARN_FLAGS, as on UML) spends
+ * the flag first, so a site already fired is not seen again.
+ */
+#ifdef __WARN_FLAGS
+#define RTCS_EXPECT_WRITTEN_MISS_WARN(test) \
+	KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 1)
+#else
+#define RTCS_EXPECT_WRITTEN_MISS_WARN(test) \
+	KUNIT_EXPECT_LE(test, KUNIT_SUPPRESSED_WARNING_COUNT(), 1)
+#endif
+
+/*
  * A miss after the WRITE has written (a KUnit seam): no rerun, which would
  * write twice; the WRITE answers SERVERFAULT, the GETATTR does not run,
  * the reply is cached once and the miss is counted (and WARNs once).
@@ -4003,7 +4018,10 @@ static void nfsd_rtc_v4_written_miss(struct kunit *test)
 
 	nfsd4_rtc_kunit_written_misses = 0;
 	nfsd4_rtc_kunit_post_write_miss = true;
-	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+	kunit_warning_suppress(test) {
+		KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+		RTCS_EXPECT_WRITTEN_MISS_WARN(test);
+	}
 	nfsd4_rtc_kunit_post_write_miss = false;
 	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_written_misses, 1U);
 	KUNIT_EXPECT_EQ(test, res->opcnt, 3U);
@@ -4034,7 +4052,10 @@ static void nfsd_rtc_v4_written_encode_miss(struct kunit *test)
 
 	nfsd4_rtc_kunit_written_misses = 0;
 	nfsd4_rtc_kunit_encode_miss = true;
-	KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+	kunit_warning_suppress(test) {
+		KUNIT_EXPECT_FALSE(test, rtcs_run(s, len, true));
+		RTCS_EXPECT_WRITTEN_MISS_WARN(test);
+	}
 	nfsd4_rtc_kunit_encode_miss = false;
 	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_written_misses, 1U);
 	KUNIT_EXPECT_EQ(test, res->opcnt, 4U);
