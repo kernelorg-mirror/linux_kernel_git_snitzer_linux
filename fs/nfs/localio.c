@@ -86,7 +86,10 @@ static const struct kernel_param_ops localio_enabled_ops = {
 };
 module_param_cb(localio_enabled, &localio_enabled_ops, &localio_enabled, 0644);
 
-/* Seconds the LOCALIO probe waits for each reply; 0: the NFS client's own */
+/*
+ * Seconds the LOCALIO probe waits for each reply.  With 0, the probe uses
+ * the NFS client's timeouts instead.
+ */
 static unsigned int localio_timeout __read_mostly = 10;
 
 static int localio_timeout_set(const char *val, const struct kernel_param *kp)
