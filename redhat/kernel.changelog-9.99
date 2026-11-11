@@ -1,3 +1,37 @@
+* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [6.12.114-4]
+- nfsd-next takes Chuck Lever's rebased cel/nfsd-next: its thirteen
+  commits name their new upstream commit IDs, code unchanged, and "nfsd:
+  use direct I/O only for the last operation in a COMPOUND" moves to
+  nfsd-testing, where Chuck now carries it
+- nfsd-testing takes Chuck's rebased cel/nfsd-testing in its order, each
+  commit naming its new upstream commit ID: "NFSD: Use direct I/O only
+  for the last operation in a COMPOUND" as reworked there, where the
+  NFSv4 READ decides before nfsd_iter_read() runs, through its new
+  dio_ok argument, that only the last operation of a COMPOUND may read
+  direct; "NFSD: do not use direct I/O for a READ smaller than its
+  alignment" and "NFSD: add tracing for how direct-mode READ and WRITE
+  are serviced" as Chuck reworked them onto it, the tracing reporting a
+  READ refused direct I/O for not being the last operation from the
+  NFSv4 READ decoder, which tests 6.12's global io_cache_read, as 6.12
+  has no per-export I/O modes; the WRITE-side commits are unchanged
+- nfsd-testing-canary-dontcache is v11 of the series as posted
+  (https://lore.kernel.org/linux-nfs/20261111015607.46338-1-snitzer@kernel.org/),
+  with two fixes from the review of v10: iomap decides whether a unit is
+  an edge from what is left of the whole write, not of the current
+  extent, so with blocks smaller than the folio an extent boundary no
+  longer splits a unit the write covers in full into two edges that
+  nothing marks; and filemap_dontcache_edge_complete() leaves a clean
+  mapped folio unmarked, as filemap_end_dropbehind() leaves a mapped
+  folio, instead of marking it dropbehind for a writeback that never
+  comes; its commit messages, comments and nfsd-io-modes.rst say
+  DONTCACHE and dropbehind, and "the other WRITE that covers the rest of
+  the page"; the 6.12 adaptations are unchanged
+- nfsd-testing-canary-dontcache-LOCALIO is rebased on it and its
+  comments in nfs_dio.c, nfs_dio.h and the client's localio.c say "the
+  other write" the same way, code unchanged
+- nfsd-fixes-from-stable-baseline and nfsd-testing-canary are rebased on
+  the topics above, every commit unchanged
+
 * Fri Nov 06 2026 Mike Snitzer <snitzer@kernel.org> [6.12.114-3]
 - nfs-testing-canary adds "NFS/localio: don't run the release of a
   failed COMMIT in the submitter", the LOCALIO path to the same

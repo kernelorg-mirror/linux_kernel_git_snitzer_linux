@@ -7,9 +7,10 @@
  * of a misaligned write goes to the device as O_DIRECT and only the
  * misaligned start and end are buffered.  Those buffered pages may be marked
  * DONTCACHE so they are dropped once written back, but each is shared with
- * the neighbouring write and must not be dropped before both have written
- * it.  The page cache keeps it for the write that completes it; that write
- * marks it here once complete.  This is that logic, once, for both callers.
+ * the other write that covers the rest of it and must not be dropped before
+ * both have written it.  The page cache keeps it for the write that
+ * completes it; that write marks it here once complete.  This is that
+ * logic, once, for both callers.
  */
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -83,10 +84,10 @@ nfs_dio_iter_aligned(const struct iov_iter *iter, u32 mem_align, u32 len_align)
  * only once the whole write, its sync included, is complete
  * (nfs_dio_seg_release()).
  *
- * Ask whether the neighbour has written its part immediately before writing
- * the unit, not when the write is split: asking earlier would give the
- * neighbour the time a direct middle takes to write its part and find this
- * write's part missing.  Nothing is held across the write.
+ * Ask whether the other write has written its part immediately before
+ * writing the unit, not when the write is split: asking earlier would give
+ * the other write the time a direct middle takes to write its part and find
+ * this write's part missing.  Nothing is held across the write.
  */
 void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
 		      loff_t pos, size_t len, struct nfs_dio_seg_hold *hold)
@@ -132,9 +133,9 @@ EXPORT_SYMBOL_GPL(nfs_dio_seg_hold);
  *
  * Call once the whole write the segment belongs to is complete, including
  * its fsync if it has one: a unit marked while still dirty is counted as
- * DONTCACHE dirty and wakes the DONTCACHE writeback kick.  Units this write
- * was the second of the two partners to write are marked for dropping.  A
- * short write that stopped inside the segment's first unit has not written
+ * DONTCACHE dirty and wakes the DONTCACHE writeback kick.  Units whose other
+ * write wrote its part first are marked for dropping.  A short write that
+ * stopped inside the segment's first unit has not written
  * its part of that edge, and one that did not reach the last unit has not
  * written its part of that one; such an edge is left alone.
  */
@@ -263,9 +264,10 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 
 	/*
 	 * The prefix and suffix are buffered I/O by definition.  Each shares
-	 * its page with the neighbouring write; see nfs_dio_seg_hold(), which
-	 * the caller uses right before issuing each of them, for how the page
-	 * is held for the partner and dropped once both have written it.
+	 * its page with the other write that covers the rest of it; see
+	 * nfs_dio_seg_hold(), which the caller uses right before issuing each
+	 * of them, for how the page is held for the other write and dropped
+	 * once both have written it.
 	 * Without DONTCACHE both are plain cached I/Os and nothing is held or
 	 * dropped: the pages stay until reclaim.
 	 */
@@ -310,8 +312,8 @@ no_dio:
 	/*
 	 * No direct I/O possible: pack into a single buffered segment.  Where
 	 * it does not start or end on a page boundary, its first and last
-	 * pages are shared with the neighbouring writes like a prefix or
-	 * suffix and are held the same way (nfs_dio_seg_hold()).
+	 * pages are shared with other writes like a prefix or suffix and are
+	 * held the same way (nfs_dio_seg_hold()).
 	 */
 	nfs_dio_seg_init(&split->segs[0], direction, bvec, nvecs, total, 0,
 			 total, iocb_flags);

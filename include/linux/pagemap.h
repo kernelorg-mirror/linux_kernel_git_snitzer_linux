@@ -712,7 +712,8 @@ pgoff_t page_cache_prev_miss(struct address_space *mapping,
  * * %FGP_STABLE - Wait for the folio to be stable (finished writeback)
  * * %FGP_DONTCACHE - Uncached buffered IO
  * * %FGP_DONTCACHE_EDGE - With %FGP_DONTCACHE: the write covers the folio
- *   only partly.  A new folio is not marked dropbehind, one found uptodate is.
+ *   only partially.  A new folio is not marked dropbehind, one found
+ *   uptodate is.
  * * %FGP_DONTCACHE_DEFER - With %FGP_DONTCACHE_EDGE: a folio found uptodate is
  *   not marked either, the caller completes it.
  * * %FGP_WRITEBEGIN - The flags to use in a filesystem write_begin()
