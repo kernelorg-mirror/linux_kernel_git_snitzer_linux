@@ -1,3 +1,23 @@
+* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-5]
+- Rebase all branches on kernel-6.12.116-0, every topic commit unchanged:
+  no stable commit in v6.12.115 or v6.12.116 collides with a topic, so
+  baseline-reverts carries nothing new and nothing is reapplied at the
+  tip; in the files the topics change, the tree differs from v6.12.114-4
+  by exactly the four stable fixes that applied onto the topics' code,
+  "xfs: don't hold buffer locks across sync transaction commit in
+  xfs_sync_sb_buf", "xfs: fix capability check in xfs", "mm, madvise:
+  fix potential workingset node list_lru leaks" and "namei: test for a
+  negative dentry the way traverse_mounts() does"
+- Add nfs-next, on nfs-for-7.2-fixes: what anna-nfs/linux-next has staged
+  for the NFS client that 6.12 carries, each commit cherry-picked with
+  -xs: the LOCALIO reprobe series Anna Schumaker took, "NFS/localio: hold
+  the client across an asynchronous LOCALIO probe", "NFS/localio: probe
+  again for LOCALIO when localio_enabled is set to Y" and "NFS/localio:
+  give the LOCALIO probe a short timeout of its own"; nfs-testing-canary
+  is rebased on it, and nfsd-testing-canary-dontcache-LOCALIO on that
+- Drop nfs-testing-canary-localio-reprobe: its three commits are in
+  nfs-next as Anna applied them
+
 * Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-0]
 - Linux v6.12.116
 
