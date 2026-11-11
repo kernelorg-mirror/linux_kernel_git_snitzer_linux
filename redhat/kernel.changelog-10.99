@@ -1,4 +1,4 @@
-* Mon Nov 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-14.canary]
+* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-15.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.3-14: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.3-15: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -101,7 +101,7 @@
   within one cache line and the fault hook's flag for the KUnit suites
   off hot lines, and prefetches a loaned record's table lines ahead of
   its appends.  With them the project's notes and rig scripts
-- The topics are adapted to 7.3.3-14 where it changed under them, each
+- The topics are adapted to 7.3.3-15 where it changed under them, each
   such commit saying so: nfs-localio-performance-canary's per-CPU
   admission is rebuilt on "nfs/localio: pin UUIDs during global
   invalidation", whose temporary UUID references and sequence-bounded
@@ -120,6 +120,23 @@
   transports; the KUnit suites take nn->nfsd_mutex; and ->mkdir2(),
   nfs_mkdir2(), nfs_getattr(), __vfs_unlink() and vfs_unlink_shared()
   take a const struct mnt_idmap
+
+* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-15]
+- nfsd-testing-canary-dontcache is v11 of the series as posted
+  (https://lore.kernel.org/linux-nfs/20261111015607.46338-1-snitzer@kernel.org/),
+  with two fixes from the review of v10: iomap decides whether a unit is
+  an edge from what is left of the whole write, not of the current
+  extent, so with blocks smaller than the folio an extent boundary no
+  longer splits a unit the write covers in full into two edges that
+  nothing marks; and filemap_dontcache_edge_complete() leaves a clean
+  mapped folio unmarked, as filemap_end_dropbehind() leaves a mapped
+  folio, instead of marking it dropbehind for a writeback that never
+  comes; its commit messages, comments and nfsd-io-modes.rst say
+  DONTCACHE and dropbehind, and "the other WRITE that covers the rest of
+  the page"; nfsd-testing-canary-dontcache-LOCALIO is rebased on it and
+  its comments in nfs_dio.c, nfs_dio.h and the client's localio.c say
+  "the other write" the same way, code unchanged;
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO is rebased on it
 
 * Mon Nov 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-14]
 - baseline-reverts reverts four more v7.3.3 backports: "NFS: Fix stale

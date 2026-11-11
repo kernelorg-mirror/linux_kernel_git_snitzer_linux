@@ -1684,7 +1684,7 @@ static bool filemap_dontcache_edge_unit(struct address_space *mapping,
 }
 
 /**
- * folio_dontcache_edge_written - has the neighbouring write written its part?
+ * folio_dontcache_edge_written - has another write written the rest?
  * @folio: locked edge folio
  * @pos: file offset of the first byte this write covers in @folio
  * @len: bytes this write covers in @folio
@@ -1756,8 +1756,9 @@ EXPORT_SYMBOL_GPL(filemap_dontcache_edge_completes);
  * @mapping: the file's mapping
  * @pos: any byte offset within the folio
  *
- * Call once the write, and any sync of it, is done.  A clean folio is
- * dropped now, a dirty or mapped one by the writeback that cleans it.
+ * Call once the write, and any sync of it, is done.  A dirty folio is marked
+ * for the writeback that cleans it, and a clean unmapped folio is dropped now.
+ * A clean mapped folio stays cached, as filemap_end_dropbehind() leaves it.
  */
 void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 {
@@ -1775,9 +1776,7 @@ void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 	if (folio_test_dirty(folio)) {
 		folio_mark_dropbehind(folio);
 		kick = true;
-	} else if (folio_mapped(folio)) {
-		folio_mark_dropbehind(folio);
-	} else {
+	} else if (!folio_mapped(folio)) {
 		/*
 		 * Drop it now, unmarked: a mark cleared outside the i_pages
 		 * lock could miss a store that counts the folio.
@@ -2076,10 +2075,10 @@ out:
 }
 
 /*
- * Clear the uncached flag of a folio that a cached lookup found, and take the
- * folio off WB_DONTCACHE_DIRTY if it is counted there.  With the folio locked
- * and the i_pages lock held, the folio is counted if both PG_dirty and the
- * dirty tag are set.  A folio that another task has locked keeps the flag.
+ * Clear the dropbehind flag of a folio that a cached lookup found, and take
+ * the folio off WB_DONTCACHE_DIRTY if it is counted there.  With the folio
+ * locked and the i_pages lock held, the folio is counted if both PG_dirty and
+ * the dirty tag are set.  A folio that another task has locked keeps the flag.
  */
 static void filemap_clear_dropbehind(struct address_space *mapping,
 				     struct folio *folio, bool locked)
@@ -2167,7 +2166,7 @@ repeat:
 		folio_wait_stable(folio);
 
 	/*
-	 * An uptodate edge holds the neighbour's part, so this write
+	 * An uptodate edge holds the part of the other write, so this write
 	 * completes it.
 	 */
 	if ((fgp_flags & FGP_DONTCACHE) && (fgp_flags & FGP_DONTCACHE_EDGE) &&
@@ -2211,7 +2210,7 @@ no_page:
 			/* Init accessed so avoid atomic mark_page_accessed later */
 			if (fgp_flags & FGP_ACCESSED)
 				__folio_set_referenced(folio);
-			/* A new edge waits for the neighbouring write. */
+			/* A new edge waits for the write that completes it. */
 			if ((fgp_flags & FGP_DONTCACHE) &&
 			    !(fgp_flags & FGP_DONTCACHE_EDGE))
 				__folio_set_dropbehind(folio);

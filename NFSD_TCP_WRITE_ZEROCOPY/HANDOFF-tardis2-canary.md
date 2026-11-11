@@ -195,6 +195,117 @@ confirmed against the canary's own sunrpc built the same way:
 prefetches, 71.03 against 71.29 GB/s, the region's exact peak 11,928
 against 9,843.  `FLAMEGRAPH/87-append-prefetch-confirm/README.md`.
 
+**The first boot into build 522 (10 November, 00:45) lost port b.**  The
+kernel is `7.3.3-14.hs.522.canary.el10.aarch64+16k`, built from the
+rebased `kernel-7.3/canary` (`d87b7e7c664b`, round 87's prefetch in).
+Pinged before `bringup.sh`, as the boot left the ports: `enp161s0f0` 5 of
+5; `enp164s0f0` 0 of 5, the neighbour FAILED.  Port b had its carrier and
+address, received 34 packets (31 on ring 3) with 65 dropped, and
+`port_rx_fifo_tc0_packets` 0 on both ports.  The client had `ens3np0` up at
+400 Gb/s and pinged the server's port a but not port b: the server's
+receiver, as in `PORT-DEAD-AFTER-BOOT.md`.  Nothing was tried on the port,
+and kdump was not yet armed (`bringup.sh` not run).  Counters, dmesg and
+the client's view are in
+`/var/tmp/zc-run-logs/t2-canary/port-dead/canary-522-boot1/`.  The tip's
+sunrpc is built for this kernel by `build-sunrpc.sh` in
+`$L/sunrpc-522-tip` (srcversion `F99F549CC7AF44FA39DAE34`, every export's
+version unchanged; `include/trace/events/sunrpc_base.h` has moved since
+"trace: Relocate event helper files", so the script's copy of it fails,
+harmlessly).  At Mike's word it is installed as
+`/lib/modules/$(uname -r)/updates/sunrpc.ko` (depmod run) for the next boot
+to load, not swapped in on this one.  tardis2's initrd loaded the stock
+sunrpc at 10.4 s, before sysroot (dracut's `nfs` module, with rpc.statd),
+so `updates/` would never have been reached: as tardis1 on 22 October,
+`/etc/dracut.conf.d/zc-no-nfs.conf` now omits dracut's `nfs` module and the
+NFS stack's drivers, and `/boot/ofp-rocky/$K/initrd` was rebuilt
+(`$L/dracut-522-zc-no-nfs.log`); the one before is beside it as
+`initrd.pre-zc-no-nfs`.  **After the next boot** `cat
+/sys/module/sunrpc/srcversion` must read `F99F549CC7AF44FA39DAE34`; if the
+boot fails, rename `initrd.pre-zc-no-nfs` back.  The run scripts' check
+that `updates/` is empty (`run323.sh`, `run363.sh`) refuses this on purpose.
+
+**The second boot into build 522 (10 November, 01:21, after the power
+reset) has both ports.**  Pinged before `bringup.sh`: 5 of 5 on each.
+The tip's sunrpc loaded from `updates/` (`/sys/module/sunrpc/srcversion`
+reads `F99F549CC7AF44FA39DAE34`), so the initrd without the NFS stack
+works.  `bringup.sh 32768 256` armed kdump (`kexec_crash_loaded` 1), and
+`settled.sh apply` ends in "the settled setting".  The profile for the
+next round's focus is round 88, `FLAMEGRAPH/88-build522-baseline/`.
+
+**Round 88, the profile on build 522 (10 November, `t2-r367..r370`):**
+69.89 and 70.63 GB/s at 242.9k and 244.8k nfsd cycles a WRITE, as round
+76; round 87's prefetch shows (`__rx_loan_table_append_ref` 3.2k against
+4.3k); the region's exact peak 11,919.  By the call graph: sleeping,
+waking and interrupts hidden at IRQ enable about 33k, the loan's receive
+bookkeeping about 22k, block submit 21.7k, the loan's release 14.0k, the
+qdisc lock about 7k.  Suggested next: the release (`rx_loan_put_run()`
+8.8k, 2.0k of it with interrupts off under the region's lock), traced
+before any code.  `FLAMEGRAPH/88-build522-baseline/README.md`.
+
+**Round 89, the release traced (10 November, `t2-r371`, `t2-r372`):** a
+WRITE returns 70 pages, 59 of them as their pool's last reference.  15 of
+those (25%) find the pool's 64-entry stack full and go back to the region
+one at a time, each under the slot cache's irqsave lock: about 7k of the
+release's 14k cycles a WRITE.  The rings take 10.5 of them back from the
+slots.  Nothing escaped.  The bulk return of this overflow was dropped on
+7 November (no fewer cycles), so the suggested next is fewer pages over:
+`rx_region_stack` 64 against 96 and 128, a setting, measured with the
+region's held peak (at most 512 more pages held).
+`FLAMEGRAPH/89-release-trace/README.md`.
+
+**Round 90, the pool's stack (10 November, `t2-r373..r381`):** at 128
+nfsd takes 9.1k fewer cycles a WRITE than at 64 (237.3k against 246.4k,
+3.7k of it the overflow path), the rate level, but the exact held peak is
+12,632 against 11,036 and loans were denied in all three runs at 128 and
+none at 64.  96: -2.9k cycles, the peak +174, one run with denials.  128
+is not to be kept (the footprint).  Three more held-mark
+pairs at 64 and 96 (`t2-r382..r387`): the exact peak 10,453 at 64 and
+10,755 at 96 on average over four pairs, +302 against a spread of 4k
+between runs, so not shown either way; a run at 64 also denied loans
+(240).  **Mike kept 96 (10 November): `settled.sh` holds
+`RX_REGION_STACK=96`.**  `FLAMEGRAPH/90-stack-size/README.md`.
+
+**Round 91, the client's far sends (10 November, `t2-r388..r397`):**
+on the client 97% of the sends from the far node are `rpciod`'s.  A
+client `sunrpc.ko` with `WQ_SYSFS` on `rpciod` and `xprtiod`, run with
+`affinity_strict` 1, sends nothing from the far node and idles 3.6 points
+more at the same rate, with half again as many ring drops on tardis2.
+The change is `kernel-7.3/hs-469.sunrpc-wq-sysfs`, from the client's
+tag; this tree's client series picked onto it is
+`kernel-7.3/hs-469.client-sunrpc`.  The account and how to build and
+swap the client's modules: `CLIENT-SUNRPC.md`.  **Settled (Mike, 10
+November): the client runs the WQ_SYSFS `sunrpc.ko` from its
+`updates/` with both workqueues strict (a udev rule), and `twoport.sh`
+refuses a run without it (`CLI_STRICT=1`).**
+
+**Round 92, tardis2's ring drops (11 November, `t2-r433..r445`):** the
+refill path is not the drops (no allocation fails, no refill is short);
+the polls are on time and the card outruns them in bursts of the
+client's TSO sends, a full poll draining 64 frames in 34 us with no
+refill until its end.  Rings of 256 drop nothing but carry about 0.8
+GB/s less, at a region peak within the spread of 128's (the 1,200
+pages more of the first three runs did not hold over five), so they
+are not kept.  xeu's
+retry-check wrap is fixed (kernel-rpmtree `cd60c0b`, Release 14) and the
+mid-poll refill written (`2e18d74`, Release 15, `rx_refill_mid`, default
+0).  **On Mike's word (11 November) xeu was reloaded on this boot:
+Release 15's `xeu.ko` is in `updates/` (srcversion
+C3071685F0211EF8EBA2A7F; the rpm installed is still Release 13), and the
+host is back at the settled setting.**  `FLAMEGRAPH/92-rx-refill/README.md`.
+
+**`num_rings` 4 (Mike, 11 November), and xeu reloaded for it on his
+word.**  `/etc/modprobe.d/xeu.conf` loads xeu with `num_rings=4` (the
+copy before is `/root/xeu.conf.pre-num-rings-2026-11-11`; xeu is not in
+the initramfs), and `settled.sh` holds it at 4 on tardis2.  It is read
+only at load: `rmmod xeu; modprobe xeu`, `port-setup.sh enp161s0f0 0`
+and `enp164s0f0 56`, `settled.sh apply`, both ports pinged.  The same
+xeu (C3071685F0211EF8EBA2A7F), four rings a port at most and now; the
+apply ends in the settled setting, `alloc_fail` stayed at 13 (the Release
+15 reload's), no kernel warning.  Eight rings now take a reload.  xeu
+has moved: `/var/tmp/zc-run-logs/xeu-num-rings-4-reload/kallsyms-xeu.txt`
+is its kallsyms now, for a perf profile's `[unknown]` (round 92's
+`ringcost.py` reads the old one, right for its runs only).
+
 **State of the host before the reboot.**  Root has about 13 GB free after
 the cleanup of 9 November.  Every worktree but the main tree is gone.  In
 `/var/tmp/zc-run-logs` only the B, PF and PL stacks are left.  The perf

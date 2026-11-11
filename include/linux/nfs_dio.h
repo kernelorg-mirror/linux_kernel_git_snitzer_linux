@@ -2,7 +2,7 @@
 /*
  * Direct I/O helpers shared by NFSD and the NFS client's LOCALIO path:
  * splitting a misaligned write into direct and buffered segments, and
- * holding the page a buffered boundary segment shares with its neighbour.
+ * holding the page a buffered boundary segment shares with another write.
  */
 #ifndef _LINUX_NFS_DIO_H
 #define _LINUX_NFS_DIO_H
@@ -49,9 +49,9 @@ struct nfs_dio_policy {
 	unsigned int	min_middle_bytes;
 	/*
 	 * Buffered segments carry IOCB_DONTCACHE, when the file system
-	 * supports it, and hold the page each shares with the neighbouring
-	 * write; see nfs_dio_seg_hold().  Otherwise they are ordinary cached
-	 * writes and their pages stay until reclaim.
+	 * supports it, and hold the page each shares with the other write
+	 * that covers the rest of it; see nfs_dio_seg_hold().  Otherwise they
+	 * are ordinary cached writes and their pages stay until reclaim.
 	 */
 	bool		dontcache;
 };
@@ -109,8 +109,8 @@ struct nfs_dio_split {
 };
 
 /*
- * The units a segment holds for its neighbour across its write; filled in by
- * nfs_dio_seg_hold() before the write, consumed by nfs_dio_seg_release()
+ * The units a segment holds for the other write across its own; filled in
+ * by nfs_dio_seg_hold() before the write, consumed by nfs_dio_seg_release()
  * after it.
  */
 struct nfs_dio_seg_hold {
@@ -150,7 +150,7 @@ static inline int nfs_dio_sync_flags(const struct nfs_dio_split *split,
  * must complete before its ->write_iter() returns.  A file system keeps
  * buffered writes out for the length of a synchronous direct write, the
  * invalidation of the page cache after it included; it drops that
- * exclusion when it queues an asynchronous one, and a page a neighbour
+ * exclusion when it queues an asynchronous one, and a page another write
  * dirties before the I/O completes cannot be invalidated: the direct write
  * succeeds and the file's next fsync reports -EIO.
  *

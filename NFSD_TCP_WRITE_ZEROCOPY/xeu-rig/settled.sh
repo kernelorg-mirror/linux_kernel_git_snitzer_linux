@@ -179,8 +179,13 @@ REGION_PAGES=32768
 # WRITE, and held about 23% fewer of the region's pages on average, with a
 # lower peak.  It is read when a pool is made, so apply opens the ports again
 # when it changes it; set by hand, it waits for the next open.
+# 96 since 10 November (Mike), from FLAMEGRAPH round 90 on build 522 in
+# loan mode on two ports: 2.9k fewer nfsd cycles a WRITE than 64 (1.2%,
+# the overflow to the region's slot caches 5.1k to 3.7k), and a held peak
+# four pairs could not tell from 64's (+302 pages mean, 4k spread).  128
+# saved more but raised the peak 1,596 pages and denied loans in 3 of 3.
 # EXP_RX_REGION_STACK holds a run to another depth.
-RX_REGION_STACK=64
+RX_REGION_STACK=96
 # The data drives' filesystems are mounted lazytime: FLAMEGRAPH round 47 (31
 # October), nfsd 292.0k to 287.8k cycles a loaned WRITE (-1.5%), three runs a
 # side, the rate and the region's peak the same.  Each reply's post-op
@@ -286,9 +291,25 @@ RODATA=noalias
 # FLAMEGRAPH round 41 (Mike, 28 October): the rings 6.5k instructions a
 # loaned WRITE fewer, their cycles and nothing else moved.  A kmod without
 # it audits BAD.
-declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_indir_size]=128 [irq_msix_mask]=Y [rx_prefetch]=Y [rx_gro_frags]=Y)
+# rx_refill_mid (Release 15, FLAMEGRAPH round 92): a poll refills its
+# ring as soon as this many slots are empty, not only at its end (0).  16
+# on tardis2 since 11 November (Mike): the rings dropped 1,479 to 2,269
+# frames a two-port run at 0 and none in ten runs at 16, at the same rate,
+# cycles and region peak as 32; 48 drops a few.  On tardis2 an xeu without
+# it audits BAD; elsewhere (tardis1's Release 13) it is held at 0, and an
+# xeu without it is not held to it.
+declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_indir_size]=128 [irq_msix_mask]=Y [rx_prefetch]=Y [rx_gro_frags]=Y [rx_refill_mid]=0)
+[ $HOST = tardis2 ] && XEU[rx_refill_mid]=16
+# num_rings, the ring pairs a port can have (the driver's own, read only at
+# load; /etc/modprobe.d/xeu.conf): 4 on tardis2 since 11 November (Mike),
+# the four a port the setting uses.  At the driver's default of eight, each
+# load first opened eight rings a port before port-setup.sh cut them to
+# four, and at Release 15's reload they ran the region dry for about 30 s
+# (alloc_fail 13).  Eight rings now take a reload.  Not held elsewhere.
+[ $HOST = tardis2 ] && XEU[num_rings]=4
 XP=/sys/module/xeu/parameters/rx_prefetch
 XG=/sys/module/xeu/parameters/rx_gro_frags
+XR=/sys/module/xeu/parameters/rx_refill_mid
 declare -A NFSD_DBG=([io_cache_read]=2 [io_cache_write]=2)
 # Held only where the kernel has them (the canary from build 512 on; not
 # build 507 or tardis1's kernels).  rtc_read and rtc_write off: with either
@@ -636,6 +657,10 @@ audit() {
 	for k in $(printf '%s\n' "${!XEU[@]}" | sort); do
 		w=${XEU[$k]}; [ $k = rx_refill_thresh ] && w=${EXP_REFILL:-$w}
 		v=EXP_XEU_$k; w=${!v:-$w}
+		if [ $k = rx_refill_mid ] && [ "$w" = 0 ] && [ ! -e /sys/module/xeu/parameters/$k ]; then
+			printf '  --   %-34s %s\n' "xeu $k" "not in this xeu"
+			continue
+		fi
 		if [ "$w" = absent ]; then	# a kmod from before the parameter, held to not having it
 			want "xeu $k" "$(cat /sys/module/xeu/parameters/$k 2>/dev/null || echo absent)" absent
 			continue
@@ -782,6 +807,8 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 	[ -w $XP ] && [ "$(cat $XP)" != "$k" ] && echo "$k" > $XP
 	k=${EXP_XEU_rx_gro_frags:-${XEU[rx_gro_frags]}}
 	[ -w $XG ] && [ "$(cat $XG)" != "$k" ] && echo "$k" > $XG
+	k=${EXP_XEU_rx_refill_mid:-${XEU[rx_refill_mid]}}
+	[ -w $XR ] && [ "$(cat $XR)" != "$k" ] && echo "$k" > $XR
 	[ "$(containers)" = 0 ] && nft list table inet netavark > /dev/null 2>&1 && nft delete table inet netavark
 	if [ "$(conntrack_hooks)" != 0 ]; then
 		[ "$(nft list table inet zc_notrack 2> /dev/null | grep -c 'port 2049 notrack')" = 4 ] || nft -f "$NOTRACK"
