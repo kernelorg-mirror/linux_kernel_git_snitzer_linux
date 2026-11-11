@@ -809,8 +809,8 @@ struct folio *iomap_get_folio(struct iomap_iter *iter, loff_t pos, size_t len)
 		size_t off = pos & (unit - 1);
 
 		fgp |= FGP_DONTCACHE;
-		/* A partly covered unit is shared with the neighbour. */
-		if (off || len < unit) {
+		/* Another write may cover the rest of this unit. */
+		if (off || iter->len < unit) {
 			fgp |= FGP_DONTCACHE_EDGE;
 			if (iter->flags & IOMAP_DONTCACHE_DEFER)
 				fgp |= FGP_DONTCACHE_DEFER;

@@ -914,8 +914,8 @@ static void nfs_local_write_done(struct nfs_local_kiocb *iocb)
 }
 
 /*
- * Mark the pages this write shares with its neighbours for dropping, once
- * the write is complete, including its fsync if it has one: a page marked
+ * Mark the pages this write shares with other writes for dropping, once the
+ * write is complete, including its fsync if it has one: a page marked
  * while still dirty is counted as DONTCACHE dirty and wakes the DONTCACHE
  * writeback kick.  A restarted write claims its pages again.
  */
@@ -1015,10 +1015,11 @@ static void nfs_local_call_write(struct work_struct *work)
 		}
 
 		/*
-		 * A buffered segment shares its end page(s) with the
-		 * neighbouring write; hold them across this write so the
-		 * partner does not lose them, see nfs_dio_seg_hold().  Only a
-		 * direct segment completes through AIO, and it holds nothing.
+		 * A buffered segment shares its end page(s) with the other
+		 * write that covers the rest of each; hold them across this
+		 * write so the other write does not lose them, see
+		 * nfs_dio_seg_hold().  Only a direct segment completes through
+		 * AIO, and it holds nothing.
 		 */
 		nfs_dio_seg_hold(filp, seg, iocb->kiocb.ki_pos, expected, &hold);
 		scoped_with_creds(filp->f_cred)
