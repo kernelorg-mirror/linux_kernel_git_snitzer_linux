@@ -225,10 +225,31 @@ to interlock nfsd_shutdown_net() and nfsd_open_local_fh(), to ensure
 each net-ns is not destroyed while in use by nfsd_open_local_fh(), and
 warrants a more detailed explanation:
 
-    nfsd_open_local_fh() uses nfsd_net_try_get() before opening its
-    nfsd_file handle and then the caller (NFS client) must drop the
-    reference for the nfsd_file and associated net-ns using
-    nfsd_file_put_local() once it has completed its IO.
+    nfs_open_local_fh() admits the operation through the client's per-CPU
+    UUID reference and takes one nfsd_net_ref before calling NFSD. A
+    successful call borrows the cached nfsd_file; it does not increment
+    the shared file reference for each IO. The open context or flexfiles
+    layout retains the cache, whose installed file and net references
+    are released together on close or invalidation. The cache is linked
+    into the UUID's file list before its file pointer is published.
+
+    Each admitted operation holds its UUID and net references through
+    its last file use. Read and write completion also wait for submission
+    to finish, including write-freeze accounting, before releasing these
+    references. Commit's fsync worker owns them until its final release,
+    even when a synchronous caller has already been awakened.
+
+    Invalidation stops UUID admission and drains existing operations
+    before closing cached files. The module, domain and session remain
+    alive during the drain. After clearing the published net, an RCU
+    grace period excludes observers of the old session before admission
+    can be reinitialized. Concurrent probes, closes, export invalidation
+    and client destruction share the existing UUID and server-list
+    serialization. This also allows a later handshake after NFSD restarts.
+
+    The UUID reference is allocated when the NFS client is constructed
+    and freed by its final destructor. If that allocation fails, this
+    client uses ordinary RPC without enabling LOCALIO.
 
     This interlock working relies heavily on nfsd_open_local_fh() being
     afforded the ability to safely deal with the possibility that the
@@ -271,6 +292,15 @@ done by the nfs server). As such, for these operations, the NFS client
 is issuing IO to the underlying local filesystem that it is sharing with
 the NFS server. See: fs/nfs/localio.c:nfs_local_doio() and
 fs/nfs/localio.c:nfs_local_commit().
+
+LOCALIO establishes task-local reclaim scopes instead of changing an active
+server inode's mapping allocation mask. Read submission and process-context
+completion use memalloc_nofs_save()/memalloc_nofs_restore(); write submission
+and fsync retain their existing PF_MEMALLOC_NOIO scope. These scopes prevent
+synchronous page-cache allocation from recursing through filesystem reclaim
+into NFS. They include buffered fallback and terminal processing. Separate
+lower-filesystem workers retain responsibility for their own allocation
+context; a submitter's task flags are not inherited by arbitrary workers.
 
 With normal NFS that makes use of RPC to issue IO to the server, if an
 application uses O_DIRECT the NFS client will bypass the pagecache but
@@ -330,11 +360,138 @@ controls if O_DIRECT extends down to the underlying filesystem, defaults
 to N. Application IO must be logical blocksize aligned, otherwise
 O_DIRECT will fail.
 
+/sys/module/nfs/parameters/localio_direct_write_policy (uint, read-only)
+selects the stability policy for LOCALIO direct writes. Set it when loading
+``nfs``, for example ``modprobe nfs localio_direct_write_policy=2``, or use
+``nfs.localio_direct_write_policy=2`` on the kernel command line for a
+built-in client. The value cannot change while the module is loaded.
+
+- 0 (sync): preserves the existing conditional FILE_SYNC scheduling
+  and forces each DIO write segment to use full synchronous IO.
+- 1 (dsync, default): ordinary LOCALIO direct writes use NFS_DATA_SYNC and IOCB_DSYNC.
+  File data and metadata needed to retrieve it are stable at completion;
+  nonessential metadata such as timestamps can wait for a full fsync. Eligible
+  lower filesystems/devices can use FUA write-through without a full sync per
+  header. Application O_SYNC, swap, and recovery FILE_SYNC remain fully synced.
+- 2 (unstable): schedules ordinary LOCALIO direct writes as NFS_UNSTABLE and
+  honors each request's stability argument. The direct-write completion path
+  collects unstable headers after all of an application write's headers
+  finish. For ordinary writes through the metadata server, one existing
+  whole-file COMMIT performs a full fsync of the backing file before reporting
+  application completion. Existing pNFS COMMIT routing is unchanged.
+
+Other values are rejected. Buffered NFS writes, reads, and non-LOCALIO write
+scheduling are unchanged. Swap writes and
+recovery requiring FILE_SYNC continue to use full synchronous IO. Error
+handling and verifier-driven replay can require additional durability work.
+
+Under dsync, a successful full fsync issues a whole-file COMMIT even with no
+pending client pages. It uses the ordinary LOCALIO or RPC COMMIT path, so the
+metadata boundary survives close/reopen, inode eviction, disabling LOCALIO, or
+nfsd restart. Because the policy is global, this adds a COMMIT to full fsync
+on RPC-only mounts too. NFSv2 is excluded because all its writes are FILE_SYNC.
+The existing writeback-error reporting and killable COMMIT wait remain in use.
+Each successful full-fsync pass adds one COMMIT; existing writeback or protocol
+retries can add more. Synchronous O_SYNC direct writes may also call full fsync
+and incur this additional COMMIT. O_DSYNC and fdatasync do not request the extra
+metadata COMMIT. A crash after DATA_SYNC completion but before full fsync can
+lose timestamp changes, while completed data remains stable.
+
+All policies preserve data durability, including O_SYNC and O_DSYNC.
+The unstable policy does not provide the weaker durability of native unsynced
+O_DIRECT: an acknowledged write has already passed the full COMMIT. A crash
+before completion can lose uncommitted data; the client retains the requests
+until COMMIT or error recovery finishes. An explicit fsync after a successful
+unstable-policy write need not issue another device operation because the
+preceding COMMIT already made that write durable. One logical COMMIT can
+translate into multiple physical FLUSH or FUA commands in the filesystem.
+
 /sys/module/nfsv3/parameters/nfs3_localio_probe_throttle (uint)
 controls if NFSv3 read and write IOs will trigger (re)enabling of
 LOCALIO every N (nfs3_localio_probe_throttle) IOs, defaults to 0
 (disabled). Must be power-of-2, admin keeps all the pieces if they
 misconfigure (too low a value or non-power-of-2).
+
+Optimized completion policy
+===========================
+
+LOCALIO optimized completion is enabled by default.
+The NFS client boolean ``localio_optimized_completion`` selects completion
+execution and CPU placement. It is independent of ``localio_enabled`` and
+``localio_direct_write_policy``: it does not enable LOCALIO, change write
+durability, change inline submission or reclaim deferral, or detect unsafe
+filesystem compositions.
+
+For modular NFS, opt out when loading the client::
+
+    modprobe nfs localio_optimized_completion=0
+
+For persistent modprobe configuration, use::
+
+    options nfs localio_optimized_completion=0
+
+For built-in NFS, use ``nfs.localio_optimized_completion=0`` on the kernel
+command line. Omitting the option is equivalent to specifying ``1``.
+The standard kernel boolean parser is used; an invalid boolean is rejected.
+The effective value is readable as ``Y`` or ``N`` at
+``/sys/module/nfs/parameters/localio_optimized_completion``. Its permission
+is 0444: it cannot be changed after load. To select another value, fully drain
+I/O, unmount client users, and normally reload the complete matching client
+module set. Built-in NFS requires a reboot. Do not force module unload.
+When ``CONFIG_NFS_LOCALIO`` is disabled, this parameter is absent and the
+completion policy is disabled.
+
+With the option off, callback-owned LOCALIO finalization queues to the existing
+``nfsiod`` workqueue before considering a waiter or a backing completion CPU.
+Synchronous direct I/O uses the original killable completion wait, without
+registering or draining a completion task. The existing direct-write
+path still finishes stable terminal writes inline; COMMIT and resubmission
+continue on ``nfsiod``.
+
+With the option on, callback-owned finalization first tries a registered
+synchronous waiter. Otherwise, a non-RT request with a backing DIO queue uses
+the existing finite scan of its origin's NUMA node, restricted to online
+workqueue and domain housekeeping CPUs. Reads and writes start after the
+origin and try it last. With per-CPU block queues the origin is usually the
+submitter's CPU, and finishing there can preempt the submitter. Retained
+measurements rejected same-CPU placement for the large asynchronous write
+tail, and reads use the same rule. Missing or ineligible targets use
+``nfsiod``. Terminal direct writes finish directly only in a permitted task
+context with no COMMIT or resubmission remaining; other cases stay queued.
+This terminal direct-write gate also applies to ordinary NFS direct writes,
+with their existing result and durability semantics.
+
+Both settings retain submission references that prevent early completion from
+releasing a request before its VFS call and write tail return. A submitter that
+owns finalization after an early callback can therefore finish directly even
+with this option off. Both settings also retain final backing-file protection,
+client-context cleanup ordering, and module-exit synchronization. The option
+controls placement, not these lifetime fixes.
+
+Inherited LOCALIO/XFS/MM lock-order risk
+--------------------------------------
+
+Disabling optimized completion does **not** remove the inherited
+LOCALIO/XFS/MM lock-order risk. A native XFS operation using an NFS-mapped user
+buffer can fault while holding XFS IOLOCK and wait for a LOCALIO read that
+needs that same lock. A real recursive wait remains possible. There is no
+automatic detector or escape path. Queuing completion alone does not repair
+this dependency, and the option does not reject otherwise valid file-backed
+user buffers.
+
+With or without optimized completion, lockdep can record a dependency between
+NFS ``mapping.invalidate_lock#3``, XFS IOLOCK, ``mmap_lock`` and ``vm_lock``.
+Optimized completion, on by default, leaves this known inherited
+warning in place. It is neither a correctness repair nor a general lockdep
+exemption. New warnings, data errors, hangs, lifetime failures and invalid
+completion contexts remain failures. Once the known warning disables
+lockdep, later silence does not establish locking correctness.
+
+To avoid this LOCALIO path, disable LOCALIO itself with ``localio_enabled=N``
+(or ``nfs.localio_enabled=N`` for built-in NFS) and verify the intended RPC
+path. This is operational avoidance, not a repair of the inherited cycle.
+Optimized completion is on by default. Its performance improvements are
+not a guarantee for every workload.
 
 Testing
 =======
