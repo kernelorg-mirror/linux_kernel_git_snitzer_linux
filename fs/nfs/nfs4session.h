@@ -17,44 +17,69 @@
 
 #if IS_ENABLED(CONFIG_NFS_V4)
 
-/* Sessions slot seqid */
+/* Sessions slot seqid.  Owned by the holder of its used_slots bit. */
 struct nfs4_slot {
 	struct nfs4_slot_table	*table;
-	struct nfs4_slot	*next;
 	unsigned long		generation;
 	u32			slot_nr;
 	u32		 	seq_nr;
 	u32		 	seq_nr_last_acked;
 	u32		 	seq_nr_highest_sent;
+	u32			rr;		/* holder-written stripe cursor */
 	unsigned int		privileged : 1,
 				seq_done : 1;
-};
+} ____cacheline_aligned;
 
 /* Sessions */
 enum nfs4_slot_tbl_state {
 	NFS4_SLOT_TBL_DRAINING,
+	NFS4_SLOT_TBL_LOWERING,	/* R-lower: claims lock until the lowered limit is stored */
 };
+
+/* The stripe-count maximum; the waiters mask is one word.  Defined once. */
+#define NFS4_SLOT_NWS_MAX	BITS_PER_LONG
+
+/*
+ * Hand-off stripes: ws[NFS4_SLOT_WS_PRIV] is the privileged one, its waiters
+ * bit NFS4_SLOT_WS_PRIV_MASK; the by-CPU stripes start at NFS4_SLOT_WS_CPU0.
+ * Defined once.
+ */
+#define NFS4_SLOT_WS_PRIV	0U
+#define NFS4_SLOT_WS_PRIV_MASK	BIT(NFS4_SLOT_WS_PRIV)
+#define NFS4_SLOT_WS_CPU0	(NFS4_SLOT_WS_PRIV + 1U)
+
+/* One wait stripe: a plain FIFO whose waiters-mask bit tracks queue emptiness */
+struct nfs4_slot_ws {
+	spinlock_t		lock;
+	struct rpc_wait_queue	q;
+} ____cacheline_aligned;
 
 #define SLOT_TABLE_SZ DIV_ROUND_UP(NFS4_MAX_SLOT_TABLE, BITS_PER_LONG)
 struct nfs4_slot_table {
+	/* read-mostly */
 	struct nfs4_session *session;		/* Parent session */
-	struct nfs4_slot *slots;		/* seqid per slot */
-	unsigned long   used_slots[SLOT_TABLE_SZ]; /* used/unused bitmap */
-	spinlock_t	slot_tbl_lock;
-	struct rpc_wait_queue	slot_tbl_waitq;	/* allocators may wait here */
-	wait_queue_head_t	slot_waitq;	/* Completion wait on slot */
-	u32		max_slots;		/* # slots in table */
 	u32		max_slotid;		/* Max allowed slotid value */
-	u32		highest_used_slotid;	/* sent to server on each SEQ.
-						 * op for dynamic resizing */
 	u32		target_highest_slotid;	/* Server max_slot target */
 	u32		server_highest_slotid;	/* Server highest slotid */
 	s32		d_target_highest_slotid; /* Derivative */
 	s32		d2_target_highest_slotid; /* 2nd derivative */
 	unsigned long	generation;		/* Generation counter for
 						   target_highest_slotid */
-	struct completion complete;
-	unsigned long	slot_tbl_state;
+	unsigned long	slot_tbl_state;		/* DRAINING, LOWERING */
+	u32		nws;			/* stripe count, at most NFS4_SLOT_NWS_MAX */
+	struct nfs4_slot_ws *ws;		/* privileged, then by-CPU stripes (NFS4_SLOT_WS_*) */
+	/* chunk[w]: BITS_PER_LONG slots, the slots of used_slots word w */
+	struct nfs4_slot *chunk[SLOT_TABLE_SZ];
+	/* own line: written only when a stripe goes empty <-> non-empty */
+	unsigned long	waiters ____cacheline_aligned; /* bit i: ws[i] may have a sleeper */
+	wait_queue_head_t	slot_waitq;	/* drain and referring-call sleepers */
+	/* own lines: written per op only below a full table */
+	unsigned long   used_slots[SLOT_TABLE_SZ] ____cacheline_aligned; /* used/unused bitmap */
+	/* cold */
+	spinlock_t	slot_tbl_lock ____cacheline_aligned;
+	u32		nchunks;		/* populated chunks; under slot_tbl_lock */
+	u32		nlowering;		/* lowers waiting for or inside their grace period */
+	struct nfs4_slot_ws drain_ws;		/* non-privileged tasks parked by DRAINING */
 };
 
 /*
@@ -83,19 +108,68 @@ enum nfs4_session_state {
 extern int nfs4_setup_slot_table(struct nfs4_slot_table *tbl,
 		unsigned int max_reqs, const char *queue);
 extern void nfs4_shutdown_slot_table(struct nfs4_slot_table *tbl);
-extern struct nfs4_slot *nfs4_alloc_slot(struct nfs4_slot_table *tbl);
+extern int nfs4_slot_ws_init(struct nfs4_slot_table *tbl, u32 nws);
 extern struct nfs4_slot *nfs4_lookup_slot(struct nfs4_slot_table *tbl, u32 slotid);
 extern int nfs4_slot_wait_on_seqid(struct nfs4_slot_table *tbl,
 		u32 slotid, u32 seq_nr,
 		unsigned long timeout);
-extern bool nfs4_try_to_lock_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
-extern void nfs4_free_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
-extern void nfs4_slot_tbl_drain_complete(struct nfs4_slot_table *tbl);
-bool nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot);
-bool nfs41_wake_and_assign_slot_deferred(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot, struct rpc_task **start);
-void nfs41_wake_slot_table(struct nfs4_slot_table *tbl);
+extern int nfs4_slot_tbl_drain(struct nfs4_slot_table *tbl, bool quiesce_claimers);
+extern void nfs4_slot_tbl_end_drain(struct nfs4_slot_table *tbl);
+/*
+ * K16: KUnit test hook points. Compiles to nothing unless CONFIG_KUNIT; the
+ * hook is NULL outside a test.
+ */
+#if IS_ENABLED(CONFIG_KUNIT)
+enum nfs4_slot_hook_point {
+	NFS4_SLOT_HOOK_AFTER_SCAN,	/* nfs4_slot_claim: between the scan and the set */
+	NFS4_SLOT_HOOK_AFTER_LOWER_BEGIN,	/* C1c: after nfs4_slot_lower_begin */
+	/* K2 oracle points; @arg is the slot or the task named below */
+	NFS4_SLOT_HOOK_CLAIM_SCAN,	/* before a claim's scan (B4, B7): the selection snapshot */
+	NFS4_SLOT_HOOK_CLAIM_SET,	/* after a claim's bit set (B4, B7), @arg slot: take count, ghost mark, P-low check */
+	NFS4_SLOT_HOOK_PUBLISH,		/* nfs4_slot_sleep, under ws->lock before the waiter publishes, @arg task: the waiter's snapshot */
+	NFS4_SLOT_HOOK_ASSIGN,		/* nfs41_assign_slot success, under ws->lock, @arg task: P-low at the assign instant, ghost keep */
+	NFS4_SLOT_HOOK_SERVE_REFUSED,	/* nfs4_slot_serve: the claimed bit found no waiter, @arg slot: ghost give-up */
+	NFS4_SLOT_HOOK_BEFORE_FINISH,	/* K18: nfs4_slot_event_end, a woken task collected and not yet finished, @arg task */
+	NFS4_SLOT_HOOK_LOWERING_UNLOCKED,	/* K20: claim saw LOWERING, out of RCU, before the lock */
+	NFS4_SLOT_HOOK_AFTER_ELIGIBLE,	/* K14: offer, eligibility read, before the assign; @arg slot */
+};
+extern void (*nfs4_slot_kunit_hook)(struct nfs4_slot_table *tbl, unsigned int point,
+				    const void *arg);
+#define NFS4_SLOT_KUNIT_HOOK(tbl, point, arg) do {			\
+	void (*__h)(struct nfs4_slot_table *, unsigned int,		\
+		    const void *) = READ_ONCE(nfs4_slot_kunit_hook);	\
+	if (__h)							\
+		__h(tbl, point, arg);					\
+} while (0)
+#else
+#define NFS4_SLOT_KUNIT_HOOK(tbl, point, arg) do { } while (0)
+#endif
+
+extern struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl);
+extern struct nfs4_slot *nfs4_slot_claim_locked(struct nfs4_slot_table *tbl);
+extern struct nfs4_slot *nfs4_slot_claim_id_locked(struct nfs4_slot_table *tbl, u32 slotid);
+extern bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
+extern void nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
+extern bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
+		const struct nfs4_sequence_args *args);
+extern void nfs4_slot_event_begin(struct nfs4_slot_table *tbl);
+extern void nfs4_slot_event_end(struct nfs4_slot_table *tbl);
+extern void nfs4_slot_tbl_wake_all(struct nfs4_slot_table *tbl);
+/*
+ * The one waker for slot_waitq (drain and referring-call sleepers). Precondition: the
+ * caller has executed a full barrier after the change the waiter tests (used_slots or a
+ * seq_nr), so the plain waiter check cannot be ordered before that change; this pairs
+ * with the sleeper's queue-then-test in wait_event (SB pair). The barrier per caller:
+ * nfs4_slot_serve B8, nfs4_slot_event_end B13 then B8, nfs41_release_slot B26.
+ */
+static inline void nfs4_slot_waitq_wake(struct nfs4_slot_table *tbl)
+{
+	if (waitqueue_active(&tbl->slot_waitq))
+		wake_up_all(&tbl->slot_waitq);
+}
+/* C1c: lower/retire */
+extern void nfs4_slot_lower_begin(struct nfs4_slot_table *tbl);
+extern void nfs4_slot_lower_end(struct nfs4_slot_table *tbl);
 
 static inline bool nfs4_slot_tbl_draining(struct nfs4_slot_table *tbl)
 {
@@ -106,6 +180,57 @@ static inline bool nfs4_test_locked_slot(const struct nfs4_slot_table *tbl,
 		u32 slotid)
 {
 	return !!test_bit(slotid, tbl->used_slots);
+}
+
+/*
+ * The scans of used_slots. Lock-free claims and puts change these words with atomic
+ * RMWs while a scan runs, so each word is read once with READ_ONCE() (LKMM marked
+ * access; the litmus tests' READ_ONCE(*slot), the model's find_first_zero()/find_last()).
+ * The lowest bit in [@start, @nbits) that is @used, else @nbits: find_next_bit() and
+ * find_next_zero_bit(), same loop.
+ */
+static inline u32 nfs4_slot_find(const struct nfs4_slot_table *tbl, u32 start,
+		u32 nbits, bool used)
+{
+	unsigned long flip = used ? 0UL : ~0UL;
+	u32 w = start / BITS_PER_LONG;
+	unsigned long v;
+
+	if (start >= nbits)
+		return nbits;
+	v = (READ_ONCE(tbl->used_slots[w]) ^ flip) & BITMAP_FIRST_WORD_MASK(start);
+	while (!v) {
+		if (++w * BITS_PER_LONG >= nbits)
+			return nbits;
+		v = READ_ONCE(tbl->used_slots[w]) ^ flip;
+	}
+	return min_t(u32, w * BITS_PER_LONG + __ffs(v), nbits);
+}
+
+/* The lowest free slot in [0, @max], else a value above @max. */
+static inline u32 nfs4_slot_first_free(const struct nfs4_slot_table *tbl, u32 max)
+{
+	return nfs4_slot_find(tbl, 0, max + 1, false);
+}
+
+static inline bool nfs4_slot_tbl_empty(const struct nfs4_slot_table *tbl)
+{
+	return nfs4_slot_find(tbl, 0, NFS4_MAX_SLOT_TABLE, true) == NFS4_MAX_SLOT_TABLE;
+}
+
+/* The highest used slot (sa_highest_slotid), else NFS4_MAX_SLOT_TABLE: find_last_bit(). */
+static_assert(NFS4_MAX_SLOT_TABLE % BITS_PER_LONG == 0);	/* whole words, as find_last_bit() */
+static inline u32 nfs4_slot_last_used(const struct nfs4_slot_table *tbl)
+{
+	u32 w = SLOT_TABLE_SZ;
+
+	while (w-- > 0) {
+		unsigned long v = READ_ONCE(tbl->used_slots[w]);
+
+		if (v)
+			return w * BITS_PER_LONG + __fls(v);
+	}
+	return NFS4_MAX_SLOT_TABLE;
 }
 
 static inline struct nfs4_session *nfs4_get_session(const struct nfs_client *clp)

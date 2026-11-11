@@ -22,6 +22,7 @@
 #include <linux/freezer.h>
 #include <linux/sched/mm.h>
 
+#include <kunit/visibility.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/metrics.h>
 
@@ -218,7 +219,7 @@ static void __rpc_add_wait_queue(struct rpc_wait_queue *queue,
 	else
 		list_add_tail(&task->u.tk_wait.list, &queue->tasks[0]);
 	task->tk_waitqueue = queue;
-	queue->qlen++;
+	WRITE_ONCE(queue->qlen, queue->qlen + 1);	/* nfs4session.c reads it lock-free */
 	/* barrier matches the read in rpc_wake_up_task_queue_locked() */
 	smp_wmb();
 	rpc_set_queued(task);
@@ -243,7 +244,7 @@ static void __rpc_remove_wait_queue(struct rpc_wait_queue *queue, struct rpc_tas
 		__rpc_remove_wait_queue_priority(task);
 	else
 		list_del(&task->u.tk_wait.list);
-	queue->qlen--;
+	WRITE_ONCE(queue->qlen, queue->qlen - 1);
 }
 
 static void __rpc_init_priority_wait_queue(struct rpc_wait_queue *queue, const char *qname, unsigned char nr_queues)
@@ -981,6 +982,7 @@ void rpc_signal_task(struct rpc_task *task)
 	if (queue)
 		rpc_wake_up_queued_task(queue, task);
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_signal_task);
 
 void rpc_task_try_cancel(struct rpc_task *task, int error)
 {

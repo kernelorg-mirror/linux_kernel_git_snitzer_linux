@@ -172,7 +172,7 @@ static int filelayout_async_handle_error(struct rpc_task *task,
 		 * layout is destroyed and a new valid layout is obtained.
 		 */
 		pnfs_destroy_layout(NFS_I(inode));
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		goto reset;
 	/* RPC connection errors */
 	case -ECONNREFUSED:
@@ -189,7 +189,7 @@ static int filelayout_async_handle_error(struct rpc_task *task,
 		nfs4_mark_deviceid_unavailable(devid);
 		pnfs_error_mark_layout_for_return(inode, lseg, NULL);
 		pnfs_set_lo_fail(lseg);
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		fallthrough;
 	default:
 reset:

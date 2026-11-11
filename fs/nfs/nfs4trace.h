@@ -359,7 +359,7 @@ TRACE_EVENT(nfs4_setup_sequence,
 			__entry->slot_nr = sa_slot->slot_nr;
 			__entry->seq_nr = sa_slot->seq_nr;
 			__entry->highest_used_slotid =
-					sa_slot->table->highest_used_slotid;
+					nfs4_slot_last_used(sa_slot->table);
 		),
 		TP_printk(
 			"session=0x%08x slot_nr=%u seq_nr=%u "
@@ -368,6 +368,36 @@ TRACE_EVENT(nfs4_setup_sequence,
 			__entry->slot_nr,
 			__entry->seq_nr,
 			__entry->highest_used_slotid
+		)
+);
+
+TRACE_EVENT(nfs4_slot_lower,
+		TP_PROTO(
+			const struct nfs4_slot_table *tbl
+		),
+		TP_ARGS(tbl),
+
+		TP_STRUCT__entry(
+			__field(unsigned int, session)
+			__field(unsigned int, max_slotid)
+			__field(unsigned int, target_highest_slotid)
+			__field(unsigned int, server_highest_slotid)
+		),
+
+		TP_fast_assign(
+			__entry->session = tbl->session ?
+				nfs_session_id_hash(&tbl->session->sess_id) : 0;
+			__entry->max_slotid = READ_ONCE(tbl->max_slotid);
+			__entry->target_highest_slotid = tbl->target_highest_slotid;
+			__entry->server_highest_slotid = tbl->server_highest_slotid;
+		),
+		TP_printk(
+			"session=0x%08x max_slotid=%u target_highest_slotid=%u "
+			"server_highest_slotid=%u",
+			__entry->session,
+			__entry->max_slotid,
+			__entry->target_highest_slotid,
+			__entry->server_highest_slotid
 		)
 );
 

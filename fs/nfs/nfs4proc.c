@@ -810,44 +810,30 @@ void nfs4_init_sequence(struct nfs_client *clp,
 
 static void nfs41_release_slot(struct nfs4_slot *slot)
 {
-	struct nfs4_session *session;
 	struct nfs4_slot_table *tbl;
-	bool send_new_highest_used_slotid = false;
-	struct rpc_task *start = NULL;
+	bool notify;
 
 	if (!slot)
 		return;
 	tbl = slot->table;
-	session = tbl->session;
 
 	/* Bump the slot sequence number */
 	if (slot->seq_done)
-		slot->seq_nr++;
+		WRITE_ONCE(slot->seq_nr, slot->seq_nr + 1);	/* nfs4_slot_seqid_in_use reads it lock-free */
 	slot->seq_done = 0;
 
-	spin_lock(&tbl->slot_tbl_lock);
 	/* Be nice to the server: try to ensure that the last transmitted
-	 * value for highest_user_slotid <= target_highest_slotid
+	 * value for highest_used_slotid <= target_highest_slotid
 	 */
-	if (tbl->highest_used_slotid > tbl->target_highest_slotid)
-		send_new_highest_used_slotid = true;
-
-	if (nfs41_wake_and_assign_slot_deferred(tbl, slot, &start)) {
-		send_new_highest_used_slotid = false;
-		goto out_unlock;
+	notify = slot->slot_nr > READ_ONCE(tbl->target_highest_slotid);
+	if (nfs4_slot_offer(tbl, slot)) {
+		smp_mb();	/* B26: SB8; the seq_nr++ above before the waiter check */
+		nfs4_slot_waitq_wake(tbl);	/* seq_nr changed: referring-call waiters */
+		return;
 	}
-	nfs4_free_slot(tbl, slot);
-
-	if (tbl->highest_used_slotid != NFS4_NO_SLOT)
-		send_new_highest_used_slotid = false;
-out_unlock:
-	spin_unlock(&tbl->slot_tbl_lock);
-	if (start)
-		rpc_wake_up_finish_deferred(start);
-	if (send_new_highest_used_slotid)
-		nfs41_notify_server(session->clp);
-	if (waitqueue_active(&tbl->slot_waitq))
-		wake_up_all(&tbl->slot_waitq);
+	nfs4_slot_put(tbl, slot->slot_nr);
+	if (notify && nfs4_slot_tbl_empty(tbl))
+		nfs41_notify_server(tbl->session->clp);
 }
 
 static void nfs41_sequence_free_slot(struct nfs4_sequence_res *res)
@@ -945,7 +931,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 * The slot id we used was probably retired. Try again
 		 * using a different slot id.
 		 */
-		if (slot->slot_nr < slot->table->target_highest_slotid)
+		if (slot->slot_nr < READ_ONCE(slot->table->target_highest_slotid))
 			goto session_recover;
 		goto retry_nowait;
 	case -NFS4ERR_SEQ_MISORDERED:
@@ -960,7 +946,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 * to the server on the same slot.
 		 */
 		if ((s32)(slot->seq_nr - slot->seq_nr_last_acked) > 1) {
-			slot->seq_nr--;
+			WRITE_ONCE(slot->seq_nr, slot->seq_nr - 1);
 			if (task->tk_msg.rpc_proc != &nfs4_procedures[NFSPROC4_CLNT_SEQUENCE]) {
 				nfs4_probe_sequence(clp, task->tk_msg.rpc_cred, slot);
 				res->sr_slot = NULL;
@@ -977,7 +963,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 *
 		 * Restart the search after a delay.
 		 */
-		slot->seq_nr = slot->seq_nr_highest_sent;
+		WRITE_ONCE(slot->seq_nr, slot->seq_nr_highest_sent);
 		goto out_retry;
 	case -NFS4ERR_BADSESSION:
 	case -NFS4ERR_DEADSESSION:
@@ -999,7 +985,7 @@ session_recover:
 	nfs41_sequence_free_slot(res);
 	goto out;
 retry_new_seq:
-	++slot->seq_nr;
+	WRITE_ONCE(slot->seq_nr, slot->seq_nr + 1);
 retry_nowait:
 	if (rpc_restart_call_prepare(task)) {
 		nfs41_sequence_free_slot(res);
@@ -1106,18 +1092,15 @@ int nfs4_setup_sequence(struct nfs_client *client,
 	if (session)
 		tbl = &session->fc_slot_table;
 
-	spin_lock(&tbl->slot_tbl_lock);
-	/* The state manager will wait until the slot table is empty */
-	if (nfs4_slot_tbl_draining(tbl) && !args->sa_privileged)
-		goto out_sleep;
-
-	slot = nfs4_alloc_slot(tbl);
-	if (IS_ERR(slot)) {
-		if (slot == ERR_PTR(-ENOMEM))
-			goto out_sleep_timeout;
-		goto out_sleep;
+	for (;;) {
+		slot = args->sa_privileged ? nfs4_slot_claim_locked(tbl) :
+					     nfs4_slot_claim(tbl);
+		if (slot)
+			break;
+		/* DRAINING or a full table: park; false means retry the claim */
+		if (nfs4_slot_sleep(tbl, task, args))
+			return -EAGAIN;
 	}
-	spin_unlock(&tbl->slot_tbl_lock);
 
 	nfs4_sequence_attach_slot(args, res, slot);
 
@@ -1126,24 +1109,6 @@ out_start:
 	nfs41_sequence_res_init(res);
 	rpc_call_start(task);
 	return 0;
-out_sleep_timeout:
-	/* Try again in 1/4 second */
-	if (args->sa_privileged)
-		rpc_sleep_on_priority_timeout(&tbl->slot_tbl_waitq, task,
-				jiffies + (HZ >> 2), RPC_PRIORITY_PRIVILEGED);
-	else
-		rpc_sleep_on_timeout(&tbl->slot_tbl_waitq, task,
-				NULL, jiffies + (HZ >> 2));
-	spin_unlock(&tbl->slot_tbl_lock);
-	return -EAGAIN;
-out_sleep:
-	if (args->sa_privileged)
-		rpc_sleep_on_priority(&tbl->slot_tbl_waitq, task,
-				RPC_PRIORITY_PRIVILEGED);
-	else
-		rpc_sleep_on(&tbl->slot_tbl_waitq, task, NULL);
-	spin_unlock(&tbl->slot_tbl_lock);
-	return -EAGAIN;
 }
 EXPORT_SYMBOL_GPL(nfs4_setup_sequence);
 

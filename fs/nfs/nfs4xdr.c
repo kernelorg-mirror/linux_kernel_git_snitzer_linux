@@ -1985,6 +1985,7 @@ static void encode_sequence(struct xdr_stream *xdr,
 	struct nfs4_session *session;
 	struct nfs4_slot_table *tp;
 	struct nfs4_slot *slot = args->sa_slot;
+	unsigned int highest_used_slotid;
 	__be32 *p;
 
 	tp = slot->table;
@@ -1994,6 +1995,8 @@ static void encode_sequence(struct xdr_stream *xdr,
 
 	encode_op_hdr(xdr, OP_SEQUENCE, decode_sequence_maxsz, hdr);
 
+	/* The sender's own bit is set, so this is at least slot_nr */
+	highest_used_slotid = nfs4_slot_last_used(tp);
 	/*
 	 * Sessionid + seqid + slotid + max slotid + cache_this
 	 */
@@ -2005,12 +2008,12 @@ static void encode_sequence(struct xdr_stream *xdr,
 		((u32 *)session->sess_id.data)[2],
 		((u32 *)session->sess_id.data)[3],
 		slot->seq_nr, slot->slot_nr,
-		tp->highest_used_slotid, args->sa_cache_this);
+		highest_used_slotid, args->sa_cache_this);
 	p = reserve_space(xdr, NFS4_MAX_SESSIONID_LEN + 16);
 	p = xdr_encode_opaque_fixed(p, session->sess_id.data, NFS4_MAX_SESSIONID_LEN);
 	*p++ = cpu_to_be32(slot->seq_nr);
 	*p++ = cpu_to_be32(slot->slot_nr);
-	*p++ = cpu_to_be32(tp->highest_used_slotid);
+	*p++ = cpu_to_be32(highest_used_slotid);
 	*p = cpu_to_be32(args->sa_cache_this);
 }
 

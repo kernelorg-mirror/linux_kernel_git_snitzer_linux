@@ -22,181 +22,476 @@
 #include "internal.h"
 #include "nfs4session.h"
 #include "callback.h"
+#include "nfs4trace.h"
 
 #define NFSDBG_FACILITY		NFSDBG_STATE
 
-static void nfs4_init_slot_table(struct nfs4_slot_table *tbl, const char *queue)
+/* Name of every hand-off stripe's wait queue */
+#define NFS4_SLOT_WS_QUEUE "NFS4 slot hand-off"
+
+static void nfs4_slot_ws_one_init(struct nfs4_slot_ws *ws, const char *queue)
 {
-	tbl->highest_used_slotid = NFS4_NO_SLOT;
-	spin_lock_init(&tbl->slot_tbl_lock);
-	rpc_init_priority_wait_queue(&tbl->slot_tbl_waitq, queue);
-	/*
-	 * A full table queues thousands of tasks, and the per-owner walk
-	 * would run under slot_tbl_lock on nearly every sleep.  Waiters are
-	 * served in arrival order within a priority level.
-	 */
-	tbl->slot_tbl_waitq.fifo = 1;
-	init_waitqueue_head(&tbl->slot_waitq);
-	init_completion(&tbl->complete);
-}
-
-/*
- * nfs4_shrink_slot_table - free retired slots from the slot table
- */
-static void nfs4_shrink_slot_table(struct nfs4_slot_table  *tbl, u32 newsize)
-{
-	struct nfs4_slot **p;
-	if (newsize >= tbl->max_slots)
-		return;
-
-	p = &tbl->slots;
-	while (newsize--)
-		p = &(*p)->next;
-	while (*p) {
-		struct nfs4_slot *slot = *p;
-
-		*p = slot->next;
-		kfree(slot);
-		tbl->max_slots--;
-	}
+	spin_lock_init(&ws->lock);
+	rpc_init_wait_queue(&ws->q, queue);	/* plain FIFO: a stripe holds only tasks that found no free slot */
 }
 
 /**
- * nfs4_slot_tbl_drain_complete - wake waiters when drain is complete
- * @tbl: controlling slot table
+ * nfs4_slot_ws_init - allocate and initialise @nws hand-off stripes
+ * @tbl: slot table
+ * @nws: stripe count: ws[NFS4_SLOT_WS_PRIV] is privileged, from NFS4_SLOT_WS_CPU0 by CPU
  *
+ * Called by the table init with min(NFS4_SLOT_WS_CPU0 + nr_cpu_ids, NFS4_SLOT_NWS_MAX), and by
+ * KUnit K17 with NFS4_SLOT_NWS_MAX on any CPU count.
  */
-void nfs4_slot_tbl_drain_complete(struct nfs4_slot_table *tbl)
+int nfs4_slot_ws_init(struct nfs4_slot_table *tbl, u32 nws)
 {
-	if (nfs4_slot_tbl_draining(tbl))
-		complete(&tbl->complete);
+	u32 i;
+
+	if (WARN_ON_ONCE(nws <= NFS4_SLOT_WS_CPU0 || nws > NFS4_SLOT_NWS_MAX))
+		return -EINVAL;
+	tbl->ws = kcalloc(nws, sizeof(*tbl->ws), GFP_NOFS);
+	if (!tbl->ws)
+		return -ENOMEM;
+	for (i = 0; i < nws; i++)
+		nfs4_slot_ws_one_init(&tbl->ws[i], NFS4_SLOT_WS_QUEUE);
+	tbl->nws = nws;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_ws_init);
+
+static void nfs4_slot_ws_destroy(struct nfs4_slot_table *tbl)
+{
+	u32 i;
+
+	for (i = 0; i < tbl->nws; i++)
+		rpc_destroy_wait_queue(&tbl->ws[i].q);
+	kfree(tbl->ws);
+	tbl->ws = NULL;
+	tbl->nws = 0;
+}
+
+static int nfs4_init_slot_table(struct nfs4_slot_table *tbl, const char *queue)
+{
+	spin_lock_init(&tbl->slot_tbl_lock);
+	init_waitqueue_head(&tbl->slot_waitq);
+	nfs4_slot_ws_one_init(&tbl->drain_ws, queue);
+	return nfs4_slot_ws_init(tbl, min_t(u32, NFS4_SLOT_WS_CPU0 + nr_cpu_ids,
+					    NFS4_SLOT_NWS_MAX));
+}
+
+/* The slot with id @slotid; the caller has bounded @slotid by max_slotid (Invariant G) */
+static struct nfs4_slot *nfs4_slot_at(struct nfs4_slot_table *tbl, u32 slotid)
+{
+	return &tbl->chunk[slotid / BITS_PER_LONG][slotid % BITS_PER_LONG];
+}
+
+/* One chunk: the BITS_PER_LONG slots of one used_slots word. No slot struct is freed before shutdown. */
+static struct nfs4_slot *nfs4_slot_chunk_alloc(struct nfs4_slot_table *tbl,
+		u32 word, u32 seq_init, gfp_t gfp_mask)
+{
+	struct nfs4_slot *chunk;
+	u32 i;
+
+	chunk = kcalloc(BITS_PER_LONG, sizeof(*chunk), gfp_mask);
+	if (!chunk)
+		return NULL;
+	for (i = 0; i < BITS_PER_LONG; i++) {
+		chunk[i].table = tbl;
+		chunk[i].slot_nr = word * BITS_PER_LONG + i;
+		chunk[i].seq_nr = seq_init;
+		chunk[i].seq_nr_highest_sent = seq_init;
+		chunk[i].seq_nr_last_acked = seq_init - 1;
+	}
+	return chunk;
 }
 
 /*
- * nfs4_free_slot - free a slot and efficiently update slot table.
- *
- * freeing a slot is trivially done by clearing its respective bit
- * in the bitmap.
- * If the freed slotid equals highest_used_slotid we want to update it
- * so that the server would be able to size down the slot table if needed,
- * otherwise we know that the highest_used_slotid is still in use.
- * When updating highest_used_slotid there may be "holes" in the bitmap
- * so we need to scan down from highest_used_slotid to 0 looking for the now
- * highest slotid in use.
- * If none found, highest_used_slotid is set to NFS4_NO_SLOT.
- *
- * Must be called while holding tbl->slot_tbl_lock
+ * Chunks are installed in order. The store is plain: readers see the chunk
+ * only through a limit that was raised after it (Invariant G, B12 release
+ * store, B14 acquire load).
  */
-void nfs4_free_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+static void nfs4_slot_chunk_install_locked(struct nfs4_slot_table *tbl,
+		struct nfs4_slot *chunk)
 {
-	u32 slotid = slot->slot_nr;
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	WRITE_ONCE(tbl->chunk[tbl->nchunks], chunk);
+	tbl->nchunks++;
+}
 
-	/* clear used bit in bitmap */
-	__clear_bit(slotid, tbl->used_slots);
+/* A grown or retired slot restarts at this sequence id (upstream's nfs4_alloc_slot value). Defined once. */
+#define NFS4_SLOT_SEQ_INIT 1U
 
-	/* update highest_used_slotid when it is freed */
-	if (slotid == tbl->highest_used_slotid) {
-		u32 new_max = find_last_bit(tbl->used_slots, slotid);
-		if (new_max < slotid)
-			tbl->highest_used_slotid = new_max;
-		else {
-			tbl->highest_used_slotid = NFS4_NO_SLOT;
-			nfs4_slot_tbl_drain_complete(tbl);
+/*
+ * nfs4_slot_populate_locked - populate chunks without sleeping, for a live raise
+ * @last: highest slot id wanted
+ *
+ * Returns 0 when every id <= @last is populated, else -ENOMEM: the caller
+ * raises the limit only as far as BITS_PER_LONG * tbl->nchunks - 1.
+ */
+static int nfs4_slot_populate_locked(struct nfs4_slot_table *tbl, u32 last)
+{
+	struct nfs4_slot *chunk;
+
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	while (tbl->nchunks <= last / BITS_PER_LONG) {
+		chunk = nfs4_slot_chunk_alloc(tbl, tbl->nchunks,
+					      NFS4_SLOT_SEQ_INIT, GFP_NOWAIT);
+		if (!chunk)
+			return -ENOMEM;
+		nfs4_slot_chunk_install_locked(tbl, chunk);
+	}
+	return 0;
+}
+
+/* Setup: populate every chunk for ids <= @last before the limit is set (Invariant G). May sleep. */
+static int nfs4_slot_populate(struct nfs4_slot_table *tbl, u32 last, u32 seq_init)
+{
+	u32 w;
+
+	for (w = 0; w <= last / BITS_PER_LONG; w++) {
+		struct nfs4_slot *chunk;
+		bool present;
+
+		spin_lock(&tbl->slot_tbl_lock);
+		present = w < tbl->nchunks;
+		spin_unlock(&tbl->slot_tbl_lock);
+		if (present)
+			continue;
+		chunk = nfs4_slot_chunk_alloc(tbl, w, seq_init, GFP_NOFS);
+		if (!chunk)
+			return -ENOMEM;
+		spin_lock(&tbl->slot_tbl_lock);
+		if (w == tbl->nchunks) {
+			nfs4_slot_chunk_install_locked(tbl, chunk);
+			chunk = NULL;
 		}
+		spin_unlock(&tbl->slot_tbl_lock);
+		kfree(chunk);
 	}
-	dprintk("%s: slotid %u highest_used_slotid %u\n", __func__,
-		slotid, tbl->highest_used_slotid);
-}
-EXPORT_SYMBOL_IF_KUNIT(nfs4_free_slot);
-
-static struct nfs4_slot *nfs4_new_slot(struct nfs4_slot_table  *tbl,
-		u32 slotid, u32 seq_init, gfp_t gfp_mask)
-{
-	struct nfs4_slot *slot;
-
-	slot = kzalloc_obj(*slot, gfp_mask);
-	if (slot) {
-		slot->table = tbl;
-		slot->slot_nr = slotid;
-		slot->seq_nr = seq_init;
-		slot->seq_nr_highest_sent = seq_init;
-		slot->seq_nr_last_acked = seq_init - 1;
-	}
-	return slot;
+	return 0;
 }
 
-static struct nfs4_slot *nfs4_find_or_create_slot(struct nfs4_slot_table  *tbl,
-		u32 slotid, u32 seq_init, gfp_t gfp_mask)
+#if IS_ENABLED(CONFIG_KUNIT)
+void (*nfs4_slot_kunit_hook)(struct nfs4_slot_table *tbl, unsigned int point,
+			     const void *arg);
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_kunit_hook);
+#endif
+
+/* Stripes with a sleeper that a free slot may serve: all of them, or only the privileged one while DRAINING */
+static unsigned long nfs4_slot_eligible(struct nfs4_slot_table *tbl)
 {
-	struct nfs4_slot **p, *slot;
+	unsigned long m = READ_ONCE(tbl->waiters);
 
-	p = &tbl->slots;
-	for (;;) {
-		if (*p == NULL) {
-			*p = nfs4_new_slot(tbl, tbl->max_slots,
-					seq_init, gfp_mask);
-			if (*p == NULL)
-				break;
-			tbl->max_slots++;
-		}
-		slot = *p;
-		if (slot->slot_nr == slotid)
-			return slot;
-		p = &slot->next;
-	}
-	return ERR_PTR(-ENOMEM);
-}
-
-static void nfs4_lock_slot(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot)
-{
-	u32 slotid = slot->slot_nr;
-
-	__set_bit(slotid, tbl->used_slots);
-	if (slotid > tbl->highest_used_slotid ||
-	    tbl->highest_used_slotid == NFS4_NO_SLOT)
-		tbl->highest_used_slotid = slotid;
-	slot->generation = tbl->generation;
+	return nfs4_slot_tbl_draining(tbl) ? (m & NFS4_SLOT_WS_PRIV_MASK) : m;
 }
 
 /*
- * nfs4_try_to_lock_slot - Given a slot try to allocate it
- *
- * Note: must be called with the slot_tbl_lock held.
+ * R-hand. Under the stripe's queue lock. Refuses a slot above the limit, and a
+ * non-privileged waiter during a drain.
  */
-bool nfs4_try_to_lock_slot(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+static bool nfs41_assign_slot(struct rpc_task *task, void *pslot)
 {
-	if (nfs4_test_locked_slot(tbl, slot->slot_nr))
+	struct nfs4_sequence_args *args = task->tk_msg.rpc_argp;
+	struct nfs4_sequence_res *res = task->tk_msg.rpc_resp;
+	struct nfs4_slot *slot = pslot;
+	struct nfs4_slot_table *tbl = slot->table;
+
+	if (slot->slot_nr > READ_ONCE(tbl->max_slotid))
 		return false;
-	nfs4_lock_slot(tbl, slot);
+	if (!args->sa_privileged &&
+	    test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state))	/* B20: R-hand, LK2 */
+		return false;
+	slot->generation = READ_ONCE(tbl->generation);
+	args->sa_slot = slot;
+	res->sr_timestamp = jiffies;
+	res->sr_slot = slot;
+	res->sr_status_flags = 0;
+	res->sr_status = 1;
+	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_ASSIGN, task);	/* K2 */
 	return true;
 }
 
 /*
- * nfs4_lookup_slot - Find a slot but don't allocate it
+ * R-hand. The caller owns @slot's bit. True if a waiter now owns it.
+ * @held: the caller holds slot_tbl_lock and every stripe lock (R-event); the woken
+ * task is then collected on @woken (through its free tk_wait.list) for
+ * nfs4_slot_event_end, else it is started here.
+ */
+static __always_inline bool nfs41_offer_slot(struct nfs4_slot_table *tbl,
+		struct nfs4_slot *slot, bool held, struct list_head *woken)
+{
+	unsigned long m;
+
+	while ((m = nfs4_slot_eligible(tbl)) != 0) {
+		struct rpc_task *task, *start = NULL;
+		struct nfs4_slot_ws *ws;
+		bool refused;
+		u32 i;
+
+		if (m & NFS4_SLOT_WS_PRIV_MASK) {
+			i = NFS4_SLOT_WS_PRIV;
+		} else {
+			i = find_next_bit(&m, tbl->nws,
+					  NFS4_SLOT_WS_CPU0 + slot->rr++ % tbl->nws);
+			if (i >= tbl->nws)
+				i = find_first_bit(&m, tbl->nws);
+		}
+		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_ELIGIBLE, slot);	/* K14 */
+		ws = &tbl->ws[i];
+		if (!held)
+			spin_lock(&ws->lock);
+		task = rpc_wake_up_first_deferred(&ws->q, nfs41_assign_slot,
+						  slot, &start);
+		if (!READ_ONCE(ws->q.qlen))
+			clear_bit(i, &tbl->waiters);
+		refused = !task && READ_ONCE(ws->q.qlen);
+		if (!held)
+			spin_unlock(&ws->lock);
+		if (task) {
+			if (start && held)
+				list_add_tail(&start->u.tk_wait.list, woken);
+			else if (start)
+				rpc_wake_up_finish_deferred(start);
+			return true;
+		}
+		if (refused)
+			return false;
+	}
+	return false;
+}
+
+/* Hand @slot, whose bit the caller owns, to one waiter; false if none took it. */
+bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+{
+	return nfs41_offer_slot(tbl, slot, false, NULL);
+}
+
+static struct nfs4_slot *__nfs4_slot_claim_locked(struct nfs4_slot_table *tbl);
+
+/*
+ * R-claim. Lock-free unless LOWERING is set. Returns a slot or NULL.
+ * Non-privileged fore-channel requests and the unheld serve loop only.
+ * While LOWERING: the claim is made under slot_tbl_lock, and DRAINING is
+ * tested again in that hold (B25). The drain sets DRAINING before it takes
+ * the lock for its empty-bitmap check, and its grace period does not cover a
+ * claimer that has left the RCU section, so the lock orders the two.
+ */
+struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
+{
+	struct nfs4_slot *slot = NULL;
+	bool lowering = false;
+	unsigned long st;
+	u32 max, id;
+
+	rcu_read_lock();						/* B1: R-claim, Q, RCU1 */
+	st = smp_load_acquire(&tbl->slot_tbl_state);			/* B23 (r5, replaces B2): Q, RCU2, RCU3, MP3 */
+	if (st & BIT(NFS4_SLOT_TBL_DRAINING)) {
+		/* nothing: the caller sleeps on the drain queue */
+	} else if (st & BIT(NFS4_SLOT_TBL_LOWERING)) {
+		lowering = true;					/* R-lower: under slot_tbl_lock for the period */
+	} else {
+		for (;;) {
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SCAN, NULL);	/* K2 */
+			max = READ_ONCE(tbl->max_slotid);
+			id = nfs4_slot_first_free(tbl, max);
+			if (id > max)
+				break;
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_SCAN, NULL);	/* K16 */
+			RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+					 "slot bit set outside RCU");	/* B3: M4 */
+			if (test_and_set_bit(id, tbl->used_slots))	/* B4: lost the race, rescan */
+				continue;
+			slot = nfs4_slot_at(tbl, id);			/* R-touch: first touch after the set */
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SET, slot);	/* K2 */
+			slot->generation = READ_ONCE(tbl->generation);
+			break;						/* kept: Lemma S, id <= limit at the set */
+		}
+	}
+	rcu_read_unlock();						/* B6: the only unlock */
+	if (!lowering)
+		return slot;
+	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_LOWERING_UNLOCKED, NULL);	/* K20 */
+	spin_lock(&tbl->slot_tbl_lock);
+	if (!test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state))	/* B25: by lock */
+		slot = __nfs4_slot_claim_locked(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	return slot;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_claim);
+
+/* R-priv. The only other set; the caller holds slot_tbl_lock. */
+static struct nfs4_slot *__nfs4_slot_claim_locked(struct nfs4_slot_table *tbl)
+{
+	struct nfs4_slot *slot;
+	u32 max, id;
+
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SCAN, NULL);	/* K2 */
+	max = READ_ONCE(tbl->max_slotid);
+	do
+		id = nfs4_slot_first_free(tbl, max);
+	while (id <= max && test_and_set_bit(id, tbl->used_slots));	/* B7: by lock */
+	if (id > max)
+		return NULL;
+	slot = nfs4_slot_at(tbl, id);
+	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SET, slot);	/* K2 */
+	slot->generation = tbl->generation;
+	return slot;
+}
+
+/* R-bc. The back channel's set: the slot the server named; caller holds slot_tbl_lock. */
+struct nfs4_slot *nfs4_slot_claim_id_locked(struct nfs4_slot_table *tbl, u32 slotid)
+{
+	struct nfs4_slot *slot;
+
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	if (slotid > tbl->max_slotid || test_and_set_bit(slotid, tbl->used_slots))	/* B24 */
+		return NULL;
+	slot = nfs4_slot_at(tbl, slotid);
+	slot->generation = tbl->generation;
+	return slot;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_claim_id_locked);
+
+struct nfs4_slot *nfs4_slot_claim_locked(struct nfs4_slot_table *tbl)
+{
+	struct nfs4_slot *slot;
+
+	spin_lock(&tbl->slot_tbl_lock);
+	slot = __nfs4_slot_claim_locked(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	return slot;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_claim_locked);
+
+/*
+ * R-put, R-serve. The only clear of used_slots. @held: the caller holds
+ * slot_tbl_lock and every stripe lock (R-event) and @id is NFS4_NO_SLOT;
+ * @woken collects the tasks the held serve wakes. __always_inline into its two
+ * callers, so @held is a constant.
+ */
+static __always_inline void nfs4_slot_serve(struct nfs4_slot_table *tbl,
+		u32 id, bool held, struct list_head *woken)
+{
+	for (;;) {
+		struct nfs4_slot *slot;
+		unsigned long m;
+
+		if (id != NFS4_NO_SLOT) {
+			WARN_ON_ONCE(!test_and_clear_bit(id, tbl->used_slots));	/* B8: SB1, SB4-SB7 */
+			if (!held)
+				nfs4_slot_waitq_wake(tbl);	/* full barrier: B8 (SB4); held: after the stripe unlocks (m14) */
+		}
+		id = NFS4_NO_SLOT;
+		m = nfs4_slot_eligible(tbl);				/* B9: SB1, SB7 */
+		if (!m)
+			return;
+		if (held)
+			slot = __nfs4_slot_claim_locked(tbl);		/* r5: every waiter; the event holds the lock */
+		else
+			slot = (m & NFS4_SLOT_WS_PRIV_MASK) ? nfs4_slot_claim_locked(tbl) :
+					 nfs4_slot_claim(tbl);
+		if (!slot)
+			return;			/* every in-range bit read set, or draining */
+		if (!nfs41_offer_slot(tbl, slot, held, woken)) {
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_SERVE_REFUSED, slot);	/* K2 */
+			id = slot->slot_nr;	/* refused: cleared by the next pass */
+		}
+	}
+}
+
+/* R-put. Never entered with slot_tbl_lock held (R-lock). */
+void nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid)
+{
+	nfs4_slot_serve(tbl, slotid, false, NULL);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_put);
+
+/*
+ * R-event. The caller holds slot_tbl_lock and writes its change (the raised
+ * max_slotid, B12, or the cleared DRAINING, B16) between begin and end.
+ */
+void nfs4_slot_event_begin(struct nfs4_slot_table *tbl)
+{
+	u32 i;
+
+	for (i = 0; i < tbl->nws; i++)
+		spin_lock_nest_lock(&tbl->ws[i].lock, &tbl->slot_tbl_lock);	/* B19: R-lock, LK2 */
+}
+
+void nfs4_slot_event_end(struct nfs4_slot_table *tbl)
+{
+	struct rpc_task *task, *n;
+	LIST_HEAD(woken);
+	u32 i;
+
+	smp_mb();							/* B13: SB2, SB6 */
+	nfs4_slot_serve(tbl, NFS4_NO_SLOT, true, &woken);
+	for (i = tbl->nws; i-- > 0; )
+		spin_unlock(&tbl->ws[i].lock);
+	list_for_each_entry_safe(task, n, &woken, u.tk_wait.list) {	/* m14: after the stripe unlocks */
+		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_BEFORE_FINISH, task);	/* K18 */
+		list_del(&task->u.tk_wait.list);
+		rpc_wake_up_finish_deferred(task);
+	}
+	nfs4_slot_waitq_wake(tbl);	/* the event's change (barrier B13), the held serve's clears (B8) */
+}
+
+/*
+ * R-sleep. Park @task: on the drain queue when DRAINING parks it, else on this
+ * CPU's hand-off stripe. Returns true if queued, false if the caller must retry
+ * its claim.
+ */
+bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
+		const struct nfs4_sequence_args *args)
+{
+	bool priv = args->sa_privileged;
+	struct nfs4_slot_ws *ws;
+	u32 i, max;
+
+	if (!priv && nfs4_slot_tbl_draining(tbl)) {	/* parked by the drain, not by a full table */
+		bool queued;
+
+		spin_lock(&tbl->drain_ws.lock);			/* B18: LK1 */
+		queued = nfs4_slot_tbl_draining(tbl);
+		if (queued)
+			rpc_sleep_on(&tbl->drain_ws.q, task, NULL);
+		spin_unlock(&tbl->drain_ws.lock);
+		return queued;
+	}
+	i = priv ? NFS4_SLOT_WS_PRIV :
+		   NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() % (tbl->nws - NFS4_SLOT_WS_CPU0);
+	ws = &tbl->ws[i];
+	spin_lock(&ws->lock);
+	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_PUBLISH, task);	/* K2 */
+	if (!test_bit(i, &tbl->waiters))
+		set_bit(i, &tbl->waiters);	/* publish; no write when already set */
+	smp_mb();							/* B10: SB1, SB2 */
+	max = READ_ONCE(tbl->max_slotid);
+	if ((!priv && nfs4_slot_tbl_draining(tbl)) ||
+	    nfs4_slot_first_free(tbl, max) <= max) {
+		if (!READ_ONCE(ws->q.qlen))
+			clear_bit(i, &tbl->waiters);
+		spin_unlock(&ws->lock);
+		return false;
+	}
+	rpc_sleep_on(&ws->q, task, NULL);
+	spin_unlock(&ws->lock);
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_sleep);
+
+/*
+ * nfs4_lookup_slot - Find a slot; slots are never allocated here
  *
  * Note: must be called with the slot_tbl_lock held.
  */
 struct nfs4_slot *nfs4_lookup_slot(struct nfs4_slot_table *tbl, u32 slotid)
 {
+	lockdep_assert_held(&tbl->slot_tbl_lock);
 	if (slotid <= tbl->max_slotid)
-		return nfs4_find_or_create_slot(tbl, slotid, 0, GFP_NOWAIT);
+		return nfs4_slot_at(tbl, slotid);
 	return ERR_PTR(-E2BIG);
-}
-
-static int nfs4_slot_get_seqid(struct nfs4_slot_table  *tbl, u32 slotid,
-		u32 *seq_nr)
-	__must_hold(&tbl->slot_tbl_lock)
-{
-	struct nfs4_slot *slot;
-	int ret;
-
-	slot = nfs4_lookup_slot(tbl, slotid);
-	ret = PTR_ERR_OR_ZERO(slot);
-	if (!ret)
-		*seq_nr = slot->seq_nr;
-
-	return ret;
 }
 
 /*
@@ -204,20 +499,15 @@ static int nfs4_slot_get_seqid(struct nfs4_slot_table  *tbl, u32 slotid,
  *
  * Given a slot table, slot id and sequence number, determine if the
  * RPC call in question is still in flight. This function is mainly
- * intended for use by the callback channel.
+ * intended for use by the callback channel. Lock-free.
  */
 static bool nfs4_slot_seqid_in_use(struct nfs4_slot_table *tbl,
 		u32 slotid, u32 seq_nr)
 {
-	u32 cur_seq = 0;
-	bool ret = false;
-
-	spin_lock(&tbl->slot_tbl_lock);
-	if (nfs4_slot_get_seqid(tbl, slotid, &cur_seq) == 0 &&
-	    cur_seq == seq_nr && test_bit(slotid, tbl->used_slots))
-		ret = true;
-	spin_unlock(&tbl->slot_tbl_lock);
-	return ret;
+	if (slotid > smp_load_acquire(&tbl->max_slotid))	/* B14: G, MP2 */
+		return false;
+	return READ_ONCE(nfs4_slot_at(tbl, slotid)->seq_nr) == seq_nr &&
+	       test_bit(slotid, tbl->used_slots);
 }
 
 /*
@@ -239,60 +529,27 @@ int nfs4_slot_wait_on_seqid(struct nfs4_slot_table *tbl,
 }
 
 /*
- * nfs4_alloc_slot - efficiently look for a free slot
- *
- * nfs4_alloc_slot looks for an unset bit in the used_slots bitmap.
- * If found, we mark the slot as used, update the highest_used_slotid,
- * and respectively set up the sequence operation args.
- *
- * Note: must be called with under the slot_tbl_lock.
+ * Rule Q: the table is drained (or not yet published) and every bit is set
+ * only under slot_tbl_lock. Rewrites the sequence ids of every populated slot.
  */
-struct nfs4_slot *nfs4_alloc_slot(struct nfs4_slot_table *tbl)
-{
-	struct nfs4_slot *ret = ERR_PTR(-EBUSY);
-	u32 slotid;
-
-	dprintk("--> %s used_slots=%04lx highest_used=%u max_slots=%u\n",
-		__func__, tbl->used_slots[0], tbl->highest_used_slotid,
-		tbl->max_slotid + 1);
-	slotid = find_first_zero_bit(tbl->used_slots, tbl->max_slotid + 1);
-	if (slotid <= tbl->max_slotid) {
-		ret = nfs4_find_or_create_slot(tbl, slotid, 1, GFP_NOWAIT);
-		if (!IS_ERR(ret))
-			nfs4_lock_slot(tbl, ret);
-	}
-	dprintk("<-- %s used_slots=%04lx highest_used=%u slotid=%u\n",
-		__func__, tbl->used_slots[0], tbl->highest_used_slotid,
-		!IS_ERR(ret) ? ret->slot_nr : NFS4_NO_SLOT);
-	return ret;
-}
-EXPORT_SYMBOL_IF_KUNIT(nfs4_alloc_slot);
-
-static int nfs4_grow_slot_table(struct nfs4_slot_table *tbl,
-		 u32 max_reqs, u32 ivalue)
-{
-	if (max_reqs <= tbl->max_slots)
-		return 0;
-	if (!IS_ERR(nfs4_find_or_create_slot(tbl, max_reqs - 1, ivalue, GFP_NOFS)))
-		return 0;
-	return -ENOMEM;
-}
-
 static void nfs4_reset_slot_table(struct nfs4_slot_table *tbl,
 		u32 server_highest_slotid,
 		u32 ivalue)
 {
-	struct nfs4_slot **p;
+	u32 w, i;
 
-	nfs4_shrink_slot_table(tbl, server_highest_slotid + 1);
-	p = &tbl->slots;
-	while (*p) {
-		(*p)->seq_nr = ivalue;
-		(*p)->seq_nr_highest_sent = ivalue;
-		(*p)->seq_nr_last_acked = ivalue - 1;
-		p = &(*p)->next;
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	WARN_ON_ONCE(server_highest_slotid / BITS_PER_LONG >= tbl->nchunks);
+	WARN_ON_ONCE(!nfs4_slot_tbl_empty(tbl));
+	for (w = 0; w < tbl->nchunks; w++) {
+		for (i = 0; i < BITS_PER_LONG; i++) {
+			struct nfs4_slot *slot = &tbl->chunk[w][i];
+
+			WRITE_ONCE(slot->seq_nr, ivalue);	/* nfs4_slot_seqid_in_use reads it lock-free */
+			slot->seq_nr_highest_sent = ivalue;
+			slot->seq_nr_last_acked = ivalue - 1;
+		}
 	}
-	tbl->highest_used_slotid = NFS4_NO_SLOT;
 	WRITE_ONCE(tbl->target_highest_slotid, server_highest_slotid);
 	WRITE_ONCE(tbl->server_highest_slotid, server_highest_slotid);
 	WRITE_ONCE(tbl->d_target_highest_slotid, 0);
@@ -308,44 +565,111 @@ static int nfs4_realloc_slot_table(struct nfs4_slot_table *tbl,
 {
 	int ret;
 
-	dprintk("--> %s: max_reqs=%u, tbl->max_slots %u\n", __func__,
-		max_reqs, tbl->max_slots);
+	dprintk("--> %s: max_reqs=%u, tbl->nchunks %u\n", __func__,
+		max_reqs, tbl->nchunks);
 
+	if (WARN_ON_ONCE(!max_reqs))
+		return -EINVAL;
 	if (max_reqs > NFS4_MAX_SLOT_TABLE)
 		max_reqs = NFS4_MAX_SLOT_TABLE;
 
-	ret = nfs4_grow_slot_table(tbl, max_reqs, ivalue);
+	ret = nfs4_slot_populate(tbl, max_reqs - 1, ivalue);
 	if (ret)
 		goto out;
 
 	spin_lock(&tbl->slot_tbl_lock);
 	nfs4_reset_slot_table(tbl, max_reqs - 1, ivalue);
 	spin_unlock(&tbl->slot_tbl_lock);
-
-	dprintk("%s: tbl=%p slots=%p max_slots=%u\n", __func__,
-		tbl, tbl->slots, tbl->max_slots);
 out:
 	dprintk("<-- %s: return %d\n", __func__, ret);
 	return ret;
 }
 
-/*
- * nfs4_release_slot_table - release all slot table entries
- */
-static void nfs4_release_slot_table(struct nfs4_slot_table *tbl)
+static bool nfs4_slot_tbl_quiesced(struct nfs4_slot_table *tbl)
 {
-	nfs4_shrink_slot_table(tbl, 0);
+	bool empty;
+
+	spin_lock(&tbl->slot_tbl_lock);
+	empty = nfs4_slot_tbl_empty(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	return empty;
 }
+
+/**
+ * nfs4_slot_tbl_drain - quiesce a slot table; state manager, may sleep
+ * @tbl: slot table
+ * @quiesce_claimers: wait out lock-free claimers (fore channel, NFSv4.0); not the back channel, whose sets are all under the lock
+ *
+ * Returns 0 once the bitmap is empty, or -ERESTARTSYS.
+ */
+int nfs4_slot_tbl_drain(struct nfs4_slot_table *tbl, bool quiesce_claimers)
+{
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	if (quiesce_claimers)
+		synchronize_rcu();	/* B15: rule Q, RCU1 */
+	return wait_event_interruptible(tbl->slot_waitq,
+					nfs4_slot_tbl_quiesced(tbl));
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_tbl_drain);
+
+/**
+ * nfs4_slot_tbl_end_drain - clear DRAINING; the state manager is its only writer
+ * @tbl: slot table
+ */
+void nfs4_slot_tbl_end_drain(struct nfs4_slot_table *tbl)
+{
+	if (!test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state))
+		return;
+	spin_lock(&tbl->slot_tbl_lock);
+	nfs4_slot_event_begin(tbl);	/* R-event */
+	WARN_ON_ONCE(!test_and_clear_bit(NFS4_SLOT_TBL_DRAINING,
+					 &tbl->slot_tbl_state));	/* B16: MP3, LK1, SB7 */
+	nfs4_slot_event_end(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	spin_lock(&tbl->drain_ws.lock);		/* B17: LK1 */
+	rpc_wake_up(&tbl->drain_ws.q);
+	spin_unlock(&tbl->drain_ws.lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_tbl_end_drain);
+
+/*
+ * pNFS: an error path that wakes every queued task, each stripe under its own
+ * lock; the emptied stripe's waiters bit is cleared in the same hold (R-serve).
+ */
+void nfs4_slot_tbl_wake_all(struct nfs4_slot_table *tbl)
+{
+	u32 i;
+
+	for (i = 0; i < tbl->nws; i++) {
+		spin_lock(&tbl->ws[i].lock);
+		rpc_wake_up(&tbl->ws[i].q);
+		if (!READ_ONCE(tbl->ws[i].q.qlen))
+			clear_bit(i, &tbl->waiters);
+		spin_unlock(&tbl->ws[i].lock);
+	}
+	spin_lock(&tbl->drain_ws.lock);
+	rpc_wake_up(&tbl->drain_ws.q);
+	spin_unlock(&tbl->drain_ws.lock);
+}
+EXPORT_SYMBOL_GPL(nfs4_slot_tbl_wake_all);
 
 /**
  * nfs4_shutdown_slot_table - release resources attached to a slot table
  * @tbl: slot table to shut down
  *
+ * The only place slot structs are freed.
  */
 void nfs4_shutdown_slot_table(struct nfs4_slot_table *tbl)
 {
-	nfs4_release_slot_table(tbl);
-	rpc_destroy_wait_queue(&tbl->slot_tbl_waitq);
+	u32 w;
+
+	for (w = 0; w < tbl->nchunks; w++) {
+		kfree(tbl->chunk[w]);
+		tbl->chunk[w] = NULL;
+	}
+	tbl->nchunks = 0;
+	nfs4_slot_ws_destroy(tbl);
+	rpc_destroy_wait_queue(&tbl->drain_ws.q);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_shutdown_slot_table);
 
@@ -360,89 +684,66 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_shutdown_slot_table);
 int nfs4_setup_slot_table(struct nfs4_slot_table *tbl, unsigned int max_reqs,
 		const char *queue)
 {
-	nfs4_init_slot_table(tbl, queue);
+	int ret = nfs4_init_slot_table(tbl, queue);
+
+	if (ret)
+		return ret;
 	return nfs4_realloc_slot_table(tbl, max_reqs, 0);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_setup_slot_table);
 
-static bool nfs41_assign_slot(struct rpc_task *task, void *pslot)
+/*
+ * R-lower. The caller holds slot_tbl_lock; it is dropped across the grace
+ * period by the two lower-capable entry points.
+ */
+void nfs4_slot_lower_begin(struct nfs4_slot_table *tbl)
 {
-	struct nfs4_sequence_args *args = task->tk_msg.rpc_argp;
-	struct nfs4_sequence_res *res = task->tk_msg.rpc_resp;
-	struct nfs4_slot *slot = pslot;
-	struct nfs4_slot_table *tbl = slot->table;
-
-	if (nfs4_slot_tbl_draining(tbl) && !args->sa_privileged)
-		return false;
-	slot->generation = tbl->generation;
-	args->sa_slot = slot;
-	res->sr_timestamp = jiffies;
-	res->sr_slot = slot;
-	res->sr_status_flags = 0;
-	res->sr_status = 1;
-	return true;
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	tbl->nlowering++;
+	set_bit(NFS4_SLOT_TBL_LOWERING, &tbl->slot_tbl_state);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_lower_begin);
 
-static bool __nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot, struct rpc_task **start)
+void nfs4_slot_lower_end(struct nfs4_slot_table *tbl)
 {
-	return rpc_wake_up_first_deferred(&tbl->slot_tbl_waitq,
-			nfs41_assign_slot, slot, start) != NULL;
+	lockdep_assert_held(&tbl->slot_tbl_lock);
+	trace_nfs4_slot_lower(tbl);		/* the limit after the lower's apply */
+	if (!--tbl->nlowering)
+		clear_bit_unlock(NFS4_SLOT_TBL_LOWERING,
+				 &tbl->slot_tbl_state);		/* B22: R-lower, MP3 */
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_lower_end);
 
 /*
- * The slot is assigned here, under the caller's slot_tbl_lock.  If *@start
- * is set (the caller initialises it to NULL) the caller must pass it to
- * rpc_wake_up_finish_deferred() after dropping that lock.
+ * The limit: min(target, server highest, populated chunks, table maximum).
+ * A raise is one event hold with the release store (B12, G); a lower is a
+ * plain store, made only inside nfs4_slot_lower_begin/end (R-lower).
  */
-bool nfs41_wake_and_assign_slot_deferred(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot, struct rpc_task **start)
-{
-	if (slot->slot_nr > tbl->max_slotid)
-		return false;
-	return __nfs41_wake_and_assign_slot(tbl, slot, start);
-}
-EXPORT_SYMBOL_IF_KUNIT(nfs41_wake_and_assign_slot_deferred);
-
-bool nfs41_wake_and_assign_slot(struct nfs4_slot_table *tbl,
-		struct nfs4_slot *slot)
-{
-	return nfs41_wake_and_assign_slot_deferred(tbl, slot, NULL);
-}
-
-static bool nfs41_try_wake_next_slot_table_entry(struct nfs4_slot_table *tbl)
-{
-	struct nfs4_slot *slot = nfs4_alloc_slot(tbl);
-	if (!IS_ERR(slot)) {
-		bool ret = __nfs41_wake_and_assign_slot(tbl, slot, NULL);
-		if (ret)
-			return ret;
-		nfs4_free_slot(tbl, slot);
-	}
-	return false;
-}
-
-void nfs41_wake_slot_table(struct nfs4_slot_table *tbl)
-{
-	for (;;) {
-		if (!nfs41_try_wake_next_slot_table_entry(tbl))
-			break;
-	}
-}
-EXPORT_SYMBOL_IF_KUNIT(nfs41_wake_slot_table);
-
 static void nfs41_set_max_slotid_locked(struct nfs4_slot_table *tbl,
-		u32 target_highest_slotid)
+		u32 target_highest_slotid, u32 abort_bound)
 {
 	u32 max_slotid;
 
+	lockdep_assert_held(&tbl->slot_tbl_lock);
 	max_slotid = min(NFS4_MAX_SLOT_TABLE - 1, target_highest_slotid);
 	if (max_slotid > tbl->server_highest_slotid)
 		max_slotid = tbl->server_highest_slotid;
 	if (max_slotid > tbl->target_highest_slotid)
 		max_slotid = tbl->target_highest_slotid;
-	WRITE_ONCE(tbl->max_slotid, max_slotid);
-	nfs41_wake_slot_table(tbl);
+	max_slotid = min(max_slotid, abort_bound);
+	if (max_slotid > tbl->max_slotid) {
+		/* grow: GFP_NOWAIT; a shortfall raises the limit only as far as the populated chunks */
+		if (nfs4_slot_populate_locked(tbl, max_slotid))
+			max_slotid = min(max_slotid,
+					 (u32)(BITS_PER_LONG * tbl->nchunks - 1));
+	}
+	if (max_slotid > tbl->max_slotid) {
+		nfs4_slot_event_begin(tbl);
+		smp_store_release(&tbl->max_slotid, max_slotid);	/* B12: G, R-event, MP1, MP2, SB2, SB6 */
+		nfs4_slot_event_end(tbl);
+	} else {
+		WRITE_ONCE(tbl->max_slotid, max_slotid);	/* a lower: inside R-lower */
+	}
 }
 
 /* Update the client's idea of target_highest_slotid */
@@ -452,30 +753,73 @@ static void nfs41_set_target_slotid_locked(struct nfs4_slot_table *tbl,
 	if (tbl->target_highest_slotid == target_highest_slotid)
 		return;
 	WRITE_ONCE(tbl->target_highest_slotid, target_highest_slotid);
-	tbl->generation++;
+	/* WRITE_ONCE: nfs4_slot_claim and nfs41_assign_slot read the generation lock-free. */
+	WRITE_ONCE(tbl->generation, tbl->generation + 1);
 }
 
+/* CB_RECALL_SLOT. Process context, no lock held. */
 void nfs41_set_target_slotid(struct nfs4_slot_table *tbl,
 		u32 target_highest_slotid)
 {
+	bool lowering;
+
+	might_sleep();						/* m21 */
 	spin_lock(&tbl->slot_tbl_lock);
+	lowering = target_highest_slotid < tbl->max_slotid;
+	if (lowering) {
+		nfs4_slot_lower_begin(tbl);
+		spin_unlock(&tbl->slot_tbl_lock);
+		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_LOWER_BEGIN, NULL);	/* K16 */
+		synchronize_rcu();				/* B21: RCU2 */
+		spin_lock(&tbl->slot_tbl_lock);
+	}
 	nfs41_set_target_slotid_locked(tbl, target_highest_slotid);
 	WRITE_ONCE(tbl->d_target_highest_slotid, 0);
 	WRITE_ONCE(tbl->d2_target_highest_slotid, 0);
-	nfs41_set_max_slotid_locked(tbl, target_highest_slotid);
+	nfs41_set_max_slotid_locked(tbl, target_highest_slotid, NFS4_MAX_SLOTID);
+	if (lowering)
+		nfs4_slot_lower_end(tbl);
 	spin_unlock(&tbl->slot_tbl_lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs41_set_target_slotid);
 
-static void nfs41_set_server_slotid_locked(struct nfs4_slot_table *tbl,
+/*
+ * Retire: lower the limit, full barrier, read-only scan above @highest_slotid.
+ * A slot above it in use aborts: server_highest_slotid is unchanged and the
+ * limit stays at or below @highest_slotid for this invocation. Returns the
+ * bound the caller's limit recomputation must keep: @highest_slotid on abort,
+ * else NFS4_MAX_SLOTID.
+ */
+static u32 nfs41_set_server_slotid_locked(struct nfs4_slot_table *tbl,
 		u32 highest_slotid)
 {
+	u32 w, i;
+
+	lockdep_assert_held(&tbl->slot_tbl_lock);
 	if (tbl->server_highest_slotid == highest_slotid)
-		return;
-	if (tbl->highest_used_slotid > highest_slotid)
-		return;
-	/* Deallocate slots */
-	nfs4_shrink_slot_table(tbl, highest_slotid + 1);
+		return NFS4_MAX_SLOTID;
+	if (highest_slotid < tbl->server_highest_slotid) {
+		WRITE_ONCE(tbl->max_slotid,
+			   min(tbl->max_slotid, highest_slotid));	/* a lower: inside R-lower */
+		smp_mb();					/* B11: SB3 */
+		if (nfs4_slot_find(tbl, highest_slotid + 1, NFS4_MAX_SLOT_TABLE,
+				   true) < NFS4_MAX_SLOT_TABLE)
+			return highest_slotid;		/* abort: a slot above is in use */
+		/* retire: restart the sequence ids of the populated slots above */
+		for (w = (highest_slotid + 1) / BITS_PER_LONG; w < tbl->nchunks; w++) {
+			for (i = 0; i < BITS_PER_LONG; i++) {
+				struct nfs4_slot *slot = &tbl->chunk[w][i];
+
+				if (slot->slot_nr <= highest_slotid)
+					continue;
+				WRITE_ONCE(slot->seq_nr, NFS4_SLOT_SEQ_INIT);	/* lock-free reader: nfs4_slot_seqid_in_use */
+				slot->seq_nr_highest_sent = NFS4_SLOT_SEQ_INIT;
+				slot->seq_nr_last_acked = NFS4_SLOT_SEQ_INIT - 1;
+			}
+		}
+	}
 	WRITE_ONCE(tbl->server_highest_slotid, highest_slotid);
+	return NFS4_MAX_SLOTID;
 }
 
 static s32 nfs41_derivative_target_slotid(s32 s1, s32 s2)
@@ -536,16 +880,10 @@ static bool nfs41_is_outlier_target_slotid(struct nfs4_slot_table *tbl,
  * here rules out.  target_highest_slotid is clamped to NFS4_MAX_SLOTID, so
  * nfs41_set_max_slotid_locked() would set min(target, highest).
  *
- * max_slotid staying put means this reply makes no slot allocatable, so its
- * nfs41_wake_slot_table() has nothing to hand out: a task only sleeps here
- * with no free slot under max_slotid, a slot freed with waiters present went
- * through nfs41_wake_and_assign_slot() first, the only refusal is a drain
- * and ending one wakes the table, and -ENOMEM sleepers have their own timer.
- * One retry is lost: nfs41_wake_slot_table() stops at the first failed
- * allocation, so after a GFP_NOWAIT failure while growing, -EBUSY sleepers
- * can sit with free slots under max_slotid until the next release hands off,
- * a new caller allocates or max_slotid next moves.  Such a sleeper has a
- * slot holder ahead of it, so it is delayed and not stranded.
+ * max_slotid staying put means this reply makes no slot allocatable, so
+ * there is nothing to hand out: a task sleeps only with no free slot under
+ * max_slotid, a freed slot is offered to waiters first, and the only refusal
+ * is a drain, whose end serves the table.
  *
  * The max_slotid test cannot fail on its own today: every locked update that
  * leaves d and d2 at zero had the reply equal to the target, and set
@@ -574,25 +912,33 @@ void nfs41_update_target_slotid(struct nfs4_slot_table *tbl,
 					NFS4_MAX_SLOTID);
 	u32 highest_slotid = min(res->sr_highest_slotid, NFS4_MAX_SLOTID);
 
+	u32 abort_bound = NFS4_MAX_SLOTID;
+	bool lowering;
+
+	might_sleep();						/* m21 */
 	if (nfs41_slotid_update_is_noop(tbl, target_highest_slotid,
 					highest_slotid))
 		return;
 
 	spin_lock(&tbl->slot_tbl_lock);
+	lowering = min(target_highest_slotid, highest_slotid) < tbl->max_slotid;	/* may lower: conservative */
+	if (lowering) {
+		nfs4_slot_lower_begin(tbl);
+		spin_unlock(&tbl->slot_tbl_lock);
+		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_LOWER_BEGIN, NULL);	/* K16 */
+		synchronize_rcu();				/* B21: RCU2 */
+		spin_lock(&tbl->slot_tbl_lock);
+	}
 	if (!nfs41_is_outlier_target_slotid(tbl, target_highest_slotid))
 		nfs41_set_target_slotid_locked(tbl, target_highest_slotid);
 	if (tbl->generation == slot->generation)
-		nfs41_set_server_slotid_locked(tbl, highest_slotid);
-	nfs41_set_max_slotid_locked(tbl, target_highest_slotid);
+		abort_bound = nfs41_set_server_slotid_locked(tbl, highest_slotid);
+	nfs41_set_max_slotid_locked(tbl, target_highest_slotid, abort_bound);
+	if (lowering)
+		nfs4_slot_lower_end(tbl);
 	spin_unlock(&tbl->slot_tbl_lock);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs41_update_target_slotid);
-
-static void nfs4_release_session_slot_tables(struct nfs4_session *session)
-{
-	nfs4_release_slot_table(&session->fc_slot_table);
-	nfs4_release_slot_table(&session->bc_slot_table);
-}
 
 /*
  * Initialize or reset the forechannel and backchannel tables
@@ -606,19 +952,15 @@ int nfs4_setup_session_slot_tables(struct nfs4_session *ses)
 	/* Fore channel */
 	tbl = &ses->fc_slot_table;
 	tbl->session = ses;
-	status = nfs4_realloc_slot_table(tbl, ses->fc_attrs.max_reqs, 1);
+	status = nfs4_realloc_slot_table(tbl, ses->fc_attrs.max_reqs, NFS4_SLOT_SEQ_INIT);
 	if (status || !(ses->flags & SESSION4_BACK_CHAN)) /* -ENOMEM */
 		return status;
 	/* Back channel */
 	tbl = &ses->bc_slot_table;
 	tbl->session = ses;
-	status = nfs4_realloc_slot_table(tbl, ses->bc_attrs.max_reqs, 0);
-	if (status && tbl->slots == NULL)
-		/* Fore and back channel share a connection so get
-		 * both slot tables or neither */
-		nfs4_release_session_slot_tables(ses);
-	return status;
+	return nfs4_realloc_slot_table(tbl, ses->bc_attrs.max_reqs, 0);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_setup_session_slot_tables);
 
 struct nfs4_session *nfs4_alloc_session(struct nfs_client *clp)
 {
@@ -628,12 +970,19 @@ struct nfs4_session *nfs4_alloc_session(struct nfs_client *clp)
 	if (!session)
 		return NULL;
 
-	nfs4_init_slot_table(&session->fc_slot_table, "ForeChannel Slot table");
-	nfs4_init_slot_table(&session->bc_slot_table, "BackChannel Slot table");
+	if (nfs4_init_slot_table(&session->fc_slot_table, "ForeChannel Slot table"))
+		goto out_free;
+	if (nfs4_init_slot_table(&session->bc_slot_table, "BackChannel Slot table"))
+		goto out_fc;
 	session->session_state = 1<<NFS4_SESSION_INITING;
 
 	session->clp = clp;
 	return session;
+out_fc:
+	nfs4_shutdown_slot_table(&session->fc_slot_table);
+out_free:
+	kfree(session);
+	return NULL;
 }
 
 static void nfs4_destroy_session_slot_tables(struct nfs4_session *session)
