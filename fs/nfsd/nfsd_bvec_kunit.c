@@ -15,12 +15,15 @@
 #include <linux/pseudo_fs.h>
 #include <linux/sizes.h>
 #include <linux/bvec.h>
+#include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/nfs3.h>
 #include <linux/nfs_dio.h>
 #include <linux/pagemap.h>
+#include <linux/shmem_fs.h>
 #include <linux/sched/task.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
@@ -30,6 +33,7 @@
 
 #include "cache.h"
 #include "nfsd.h"
+#include "nfsd_kunit_svc.h"
 #include "vfs.h"
 #include "xdr3.h"
 #include "filecache.h"
@@ -49,11 +53,33 @@ struct nfsd_bvec_wire_fixture {
 };
 
 struct nfsd_bvec_decode_context {
-	struct svc_xprt_class	xprt_class;
-	struct svc_xprt	xprt;
-	struct svc_serv		serv;
-	struct svc_rqst		rqst;
+	struct svc_rqst		*rqstp;
+	struct nfsd3_writeargs	*args;
 	struct xdr_stream	stream;
+};
+
+#define NFSD_BVEC_TEST_PROGRAM	0x2000f4b3
+#define NFSD_BVEC_TEST_VERSION	3
+
+/* Its threads hold what nfsd's do; hidden, it never asks rpcbind. */
+static const struct svc_version nfsd_bvec_test_version = {
+	.vs_vers = NFSD_BVEC_TEST_VERSION,
+	.vs_xdrsize = NFS3_SVC_XDRSIZE,
+	.vs_hidden = true,
+};
+
+static const struct svc_version *nfsd_bvec_test_versions[] = {
+	[NFSD_BVEC_TEST_VERSION] = &nfsd_bvec_test_version,
+};
+
+static struct svc_program nfsd_bvec_test_program = {
+	.pg_prog = NFSD_BVEC_TEST_PROGRAM,
+	.pg_lovers = NFSD_BVEC_TEST_VERSION,
+	.pg_hivers = NFSD_BVEC_TEST_VERSION,
+	.pg_nvers = ARRAY_SIZE(nfsd_bvec_test_versions),
+	.pg_vers = nfsd_bvec_test_versions,
+	.pg_name = "nfsd-bvec-kunit",
+	.pg_rpcbind_set = svc_generic_rpcbind_set,
 };
 
 static void nfsd_bvec_free_page(void *data)
@@ -149,24 +175,20 @@ nfsd_bvec_wire_fixture_alloc(struct kunit *test, unsigned int odd_split)
 }
 
 static void
-nfsd_bvec_decode_context_init(struct nfsd_bvec_decode_context *context,
-			      struct xdr_buf *buf,
-			      struct nfsd3_writeargs *args)
+nfsd_bvec_decode_context_init(struct kunit *test,
+			      struct nfsd_bvec_decode_context *context,
+			      struct xdr_buf *buf)
 {
 	memset(context, 0, sizeof(*context));
-	context->xprt_class.xcl_max_payload = PAGE_SIZE;
-	context->xprt.xpt_class = &context->xprt_class;
-	context->serv.sv_max_payload = PAGE_SIZE;
-	context->rqst.rq_xprt = &context->xprt;
-	context->rqst.rq_server = &context->serv;
-	context->rqst.rq_argp = args;
+	context->rqstp = nfsd_kunit_rqst(test);
+	context->args = context->rqstp->rq_argp;
 	xdr_init_decode(&context->stream, buf, buf->head[0].iov_base, NULL);
 }
 
 static bool
 nfsd_bvec_decode_write(struct nfsd_bvec_decode_context *context)
 {
-	return nfs3svc_decode_writeargs(&context->rqst, &context->stream);
+	return nfs3svc_decode_writeargs(context->rqstp, &context->stream);
 }
 
 static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
@@ -175,6 +197,7 @@ static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
 	__be32 scratch[RC_CSUMLEN / sizeof(__be32)];
 	unsigned int case_index;
 
+	nfsd_kunit_env_init(test, &nfsd_bvec_test_program);
 	for (case_index = 0; case_index < ARRAY_SIZE(odd_splits);
 	     case_index++) {
 		struct nfsd_bvec_decode_context *authoritative_context;
@@ -200,9 +223,6 @@ static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
 		authoritative_context = kunit_kzalloc(test,
 						      sizeof(*authoritative_context),
 						      GFP_KERNEL);
-		legacy_args = kunit_kzalloc(test, sizeof(*legacy_args), GFP_KERNEL);
-		authoritative_args = kunit_kzalloc(test, sizeof(*authoritative_args),
-						   GFP_KERNEL);
 		legacy_payload = kunit_kmalloc(test, NFSD_BVEC_Q20_PAYLOAD_LEN, GFP_KERNEL);
 		authoritative_payload = kunit_kmalloc(test,
 						      NFSD_BVEC_Q20_PAYLOAD_LEN,
@@ -210,19 +230,18 @@ static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
 		checksum_prefix = kunit_kmalloc(test, RC_CSUMLEN, GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, legacy_context);
 		KUNIT_ASSERT_NOT_NULL(test, authoritative_context);
-		KUNIT_ASSERT_NOT_NULL(test, legacy_args);
-		KUNIT_ASSERT_NOT_NULL(test, authoritative_args);
 		KUNIT_ASSERT_NOT_NULL(test, legacy_payload);
 		KUNIT_ASSERT_NOT_NULL(test, authoritative_payload);
 		KUNIT_ASSERT_NOT_NULL(test, checksum_prefix);
 
-		nfsd_bvec_decode_context_init(legacy_context, &fixture->legacy,
-					      legacy_args);
+		nfsd_bvec_decode_context_init(test, legacy_context,
+					      &fixture->legacy);
+		legacy_args = legacy_context->args;
 		decoded = nfsd_bvec_decode_write(legacy_context);
 		KUNIT_ASSERT_TRUE(test, decoded);
-		nfsd_bvec_decode_context_init(authoritative_context,
-					      &fixture->authoritative,
-					      authoritative_args);
+		nfsd_bvec_decode_context_init(test, authoritative_context,
+					      &fixture->authoritative);
+		authoritative_args = authoritative_context->args;
 		decoded = nfsd_bvec_decode_write(authoritative_context);
 		KUNIT_ASSERT_TRUE(test, decoded);
 
@@ -272,43 +291,109 @@ static void nfsd_bvec_decode_error_test(struct kunit *test)
 {
 	struct nfsd_bvec_decode_context *context;
 	struct nfsd_bvec_wire_fixture *fixture;
-	struct nfsd3_writeargs *args;
 	struct xdr_buf short_buf;
 	bool decoded;
 
+	nfsd_kunit_env_init(test, &nfsd_bvec_test_program);
 	fixture = nfsd_bvec_wire_fixture_alloc(test, 3);
 	context = kunit_kzalloc(test, sizeof(*context), GFP_KERNEL);
-	args = kunit_kzalloc(test, sizeof(*args), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, context);
-	KUNIT_ASSERT_NOT_NULL(test, args);
 
 	/*
 	 * The selected public decoder rejects an out-of-range stable_how;
 	 * keep that provider behavior explicit while checking bvec errors.
 	 */
 	fixture->head[5] = cpu_to_be32(NFS_FILE_SYNC + 1);
-	nfsd_bvec_decode_context_init(context, &fixture->authoritative, args);
-	decoded = nfs3svc_decode_writeargs(&context->rqst, &context->stream);
+	nfsd_bvec_decode_context_init(test, context, &fixture->authoritative);
+	decoded = nfsd_bvec_decode_write(context);
 	KUNIT_EXPECT_FALSE(test, decoded);
 	fixture->head[5] = cpu_to_be32(NFS_UNSTABLE);
 
-	memset(args, 0, sizeof(*args));
 	fixture->head[4] = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN - 1);
-	nfsd_bvec_decode_context_init(context, &fixture->legacy, args);
-	decoded = nfs3svc_decode_writeargs(&context->rqst, &context->stream);
+	nfsd_bvec_decode_context_init(test, context, &fixture->legacy);
+	decoded = nfsd_bvec_decode_write(context);
 	KUNIT_EXPECT_FALSE(test, decoded);
 	fixture->head[4] = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN);
 
-	memset(args, 0, sizeof(*args));
 	short_buf = fixture->authoritative;
 	short_buf.page_len--;
 	short_buf.len--;
 	short_buf.buflen--;
-	nfsd_bvec_decode_context_init(context, &short_buf, args);
-	decoded = nfs3svc_decode_writeargs(&context->rqst, &context->stream);
+	nfsd_bvec_decode_context_init(test, context, &short_buf);
+	decoded = nfsd_bvec_decode_write(context);
 	KUNIT_EXPECT_FALSE(test, decoded);
 }
 
+
+static char *dontcache_dir = "/var/tmp";
+module_param(dontcache_dir, charp, 0444);
+MODULE_PARM_DESC(dontcache_dir,
+		 "directory on a file system with FOP_DONTCACHE, such as XFS");
+
+static struct file *nfsd_bvec_dontcache;
+
+/*
+ * An unnamed file on a file system that does DONTCACHE: the file a WRITE
+ * reaches nfs_dio_split() with, and nothing to clean up however the suite
+ * ends.  Opened here because this runs in the task that loaded the module: a
+ * test case runs in a kthread, which does not see the real root.
+ */
+static int nfsd_bvec_suite_init(struct kunit_suite *suite)
+{
+	nfsd_bvec_dontcache = filp_open(dontcache_dir, O_TMPFILE | O_RDWR, 0600);
+	return 0;
+}
+
+static void nfsd_bvec_suite_exit(struct kunit_suite *suite)
+{
+	if (!IS_ERR(nfsd_bvec_dontcache))
+		fput(nfsd_bvec_dontcache);
+}
+
+/*
+ * The expected splits are written in pages: a file whose smallest folio is
+ * larger would cut its ends elsewhere, which is a test of its own.
+ */
+static void nfsd_bvec_dio_file_check(struct kunit *test, struct file *file)
+{
+	if (mapping_min_folio_nrbytes(file->f_mapping) != PAGE_SIZE)
+		kunit_skip(test, "%s: smallest folio is not a page",
+			   file->f_inode->i_sb->s_id);
+}
+
+static struct file *nfsd_bvec_dontcache_file(struct kunit *test)
+{
+	struct file *file = nfsd_bvec_dontcache;
+
+	if (IS_ERR(file))
+		kunit_skip(test, "O_TMPFILE in %s: %ld", dontcache_dir,
+			   PTR_ERR(file));
+	nfsd_bvec_dio_file_check(test, file);
+	if (!(file->f_op->fop_flags & FOP_DONTCACHE))
+		kunit_skip(test, "%s (%s) does not do DONTCACHE", dontcache_dir,
+			   file->f_inode->i_sb->s_type->name);
+	return file;
+}
+
+static void nfsd_bvec_fput(void *data)
+{
+	fput(data);
+}
+
+/* A file on a file system that does not: tmpfs. */
+static struct file *nfsd_bvec_plain_file(struct kunit *test)
+{
+	struct file *file;
+
+	file = shmem_kernel_file_setup("nfsd_bvec_kunit", 0, EMPTY_VMA_FLAGS);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, nfsd_bvec_fput, file),
+			0);
+	nfsd_bvec_dio_file_check(test, file);
+	KUNIT_ASSERT_FALSE(test, file->f_op->fop_flags & FOP_DONTCACHE);
+	return file;
+}
 
 struct nfsd_bvec_dio_case {
 	const char	*name;
@@ -840,28 +925,17 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 			.expected_counts = { PAGE_SIZE - 3000, 2 * PAGE_SIZE },
 		},
 	};
+	struct file *dontcache_file = nfsd_bvec_dontcache_file(test);
+	struct file *plain_file = nfsd_bvec_plain_file(test);
 	unsigned int case_index;
 
 	for (case_index = 0; case_index < ARRAY_SIZE(cases); case_index++) {
 		const struct nfsd_bvec_dio_case *test_case = &cases[case_index];
+		struct file *file = test_case->fop_flags & FOP_DONTCACHE ?
+				    dontcache_file : plain_file;
 		struct nfs_dio_split split = {};
 		struct nfs_dio_seg *segments = split.segs;
 		struct bio_vec bvec[4] = {};
-		/*
-		 * The split consults file->f_op->fop_flags for FOP_DONTCACHE,
-		 * so the file must carry real file_operations.
-		 */
-		const struct file_operations fake_fops = {
-			.fop_flags = test_case->fop_flags,
-		};
-		/* Its size: no test write starts beyond EOF. */
-		static struct inode fake_inode = {
-			.i_size = MAX_LFS_FILESIZE,
-		};
-		struct file fake_file = {
-			.f_inode = &fake_inode,
-			.f_op = &fake_fops,
-		};
 		/*
 		 * The policy nfsd_write_dio_iters_init() hands the split for
 		 * this file with direct_misaligned_min_bytes at two pages, its
@@ -907,7 +981,7 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 		}
 		KUNIT_ASSERT_EQ(test, consumed, test_case->total);
 
-		nfs_dio_split(&fake_file, &policy, ITER_SOURCE, bvec, nvecs,
+		nfs_dio_split(file, &policy, ITER_SOURCE, bvec, nvecs,
 			      test_case->position, total, IOCB_DSYNC, &split);
 		nsegs = split.nsegs;
 		KUNIT_EXPECT_EQ(test, nsegs, test_case->expected_nsegs);
@@ -956,15 +1030,20 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, dontcache, expected_dontcache);
 			/*
 			 * A buffered segment that claims its shared pages
-			 * completes them itself (IOCB_DONTCACHE_DEFER); the
-			 * direct middle never does.
+			 * completes them itself (IOCB_DONTCACHE_DEFER), and
+			 * the buffered ends of a split write need no
+			 * serialisation beyond the folio lock
+			 * (IOCB_NOSERIAL); the direct middle has neither,
+			 * nor does a write issued as one buffered segment.
 			 */
 			base_flags = segments[segment_index].flags &
 				     ~(IOCB_DIRECT | IOCB_DONTCACHE);
 			KUNIT_EXPECT_EQ(test, base_flags,
 					IOCB_DSYNC |
 					(!direct && dontcache ?
-					 IOCB_DONTCACHE_DEFER : 0));
+					 IOCB_DONTCACHE_DEFER : 0) |
+					(!direct && nsegs > 1 ?
+					 IOCB_NOSERIAL : 0));
 			copied = copy_from_iter(actual, expected, &iter);
 			KUNIT_ASSERT_EQ(test, copied, expected);
 			KUNIT_EXPECT_MEMEQ(test, actual, source + consumed, expected);
@@ -1094,14 +1173,7 @@ static void nfsd_bvec_dio_disposition_test(struct kunit *test)
 		{ "gap-off-offset-align-no-boundary", NFS_DIO_SEG_BOUNDARY_NONE,
 		  3, { PAGE_SIZE, 512, PAGE_SIZE - 512 }, NFS_DIO_DIRECT },
 	};
-	static const struct file_operations fake_fops;
-	static struct inode fake_inode = {
-		.i_size = MAX_LFS_FILESIZE,
-	};
-	struct file fake_file = {
-		.f_inode = &fake_inode,
-		.f_op = &fake_fops,
-	};
+	struct file *file = nfsd_bvec_plain_file(test);
 	unsigned int case_index;
 
 	for (case_index = 0; case_index < ARRAY_SIZE(cases); case_index++) {
@@ -1125,7 +1197,7 @@ static void nfsd_bvec_dio_disposition_test(struct kunit *test)
 				      cases[case_index].lengths[vector_index], 0);
 		}
 
-		nfs_dio_split(&fake_file, &policy, ITER_SOURCE, bvec,
+		nfs_dio_split(file, &policy, ITER_SOURCE, bvec,
 			      cases[case_index].nvecs, 0, 2 * PAGE_SIZE, 0,
 			      &split);
 		KUNIT_EXPECT_EQ(test, split.disposition,
@@ -1174,7 +1246,14 @@ static void nfsd_bvec_proc_dispatch_parity_test(struct kunit *test)
 		{ &program, 4, 0, rpc_prog_mismatch, NULL },
 		{ &program, 3, 2, rpc_proc_unavail, NULL },
 	};
+	struct svc_rqst *rqst;
 	unsigned int case_index;
+	u32 *argument, *response;
+
+	nfsd_kunit_env_init(test, &nfsd_bvec_test_program);
+	rqst = nfsd_kunit_rqst(test);
+	argument = rqst->rq_argp;
+	response = rqst->rq_resp;
 
 	for (case_index = 0; case_index < ARRAY_SIZE(cases); case_index++) {
 		const struct svc_program *case_program = cases[case_index].program;
@@ -1182,25 +1261,16 @@ static void nfsd_bvec_proc_dispatch_parity_test(struct kunit *test)
 		const struct svc_version *found_version = ERR_PTR(-EUCLEAN);
 		const struct svc_procedure *sentinel = &procedures[0];
 		struct svc_process_info *process;
-		struct svc_rqst *rqst;
-		struct svc_serv *serv;
-		u32 argument = U32_MAX;
-		u32 response = U32_MAX;
 		__be32 lookup_status;
 		__be32 dispatch_status;
 
 		process = kunit_kzalloc(test, sizeof(*process), GFP_KERNEL);
-		rqst = kunit_kzalloc(test, sizeof(*rqst), GFP_KERNEL);
-		serv = kunit_kzalloc(test, sizeof(*serv), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, process);
-		KUNIT_ASSERT_NOT_NULL(test, rqst);
-		KUNIT_ASSERT_NOT_NULL(test, serv);
-		rqst->rq_server = serv;
 		rqst->rq_procinfo = sentinel;
 		rqst->rq_vers = cases[case_index].version;
 		rqst->rq_proc = cases[case_index].procedure;
-		rqst->rq_argp = &argument;
-		rqst->rq_resp = &response;
+		*argument = U32_MAX;
+		*response = U32_MAX;
 		lookup_status = svc_proc_lookup(case_program,
 						cases[case_index].version,
 						cases[case_index].procedure,
@@ -1218,8 +1288,8 @@ static void nfsd_bvec_proc_dispatch_parity_test(struct kunit *test)
 		KUNIT_EXPECT_PTR_EQ(test, rqst->rq_procinfo,
 				    cases[case_index].expected_procedure);
 		if (dispatch_status == rpc_success) {
-			KUNIT_EXPECT_EQ(test, argument, 0U);
-			KUNIT_EXPECT_EQ(test, response, 0U);
+			KUNIT_EXPECT_EQ(test, *argument, 0U);
+			KUNIT_EXPECT_EQ(test, *response, 0U);
 		}
 	}
 }
@@ -1520,14 +1590,20 @@ static void nfsd_dio_geometry_iomap_test(struct kunit *test)
 	unsigned int completions = 0;
 	unsigned int i, order;
 
-	KUNIT_EXPECT_EQ(test, IOCB_DIO_GEOMETRY, 1 << 25);
+	KUNIT_EXPECT_EQ(test, IOCB_DIO_GEOMETRY, 1 << 26);
 	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, -EDIOALIGN),
 			-EDIOALIGN);
 	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, LONG_MAX),
 			(ssize_t)LONG_MAX);
+	/*
+	 * NFSD issues a split write's direct middle as an async kiocb that it
+	 * waits on, so the flag alone, not a sync kiocb, lets the refusal
+	 * through, and the result is not completed here.
+	 */
 	iocb.ki_complete = nfsd_dio_normalizer_complete;
 	iocb.private = &completions;
-	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, -EDIOALIGN), -EINVAL);
+	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, -EDIOALIGN),
+			-EDIOALIGN);
 	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, LONG_MAX),
 			(ssize_t)LONG_MAX);
 	KUNIT_EXPECT_EQ(test, completions, 0U);
@@ -2421,6 +2497,8 @@ static struct kunit_case nfsd_bvec_test_cases[] = {
 
 static struct kunit_suite nfsd_bvec_test_suite = {
 	.name = "nfsd-receive-bvec",
+	.suite_init = nfsd_bvec_suite_init,
+	.suite_exit = nfsd_bvec_suite_exit,
 	.test_cases = nfsd_bvec_test_cases,
 };
 
