@@ -42,7 +42,8 @@ If you experiment with NFSD's IO modes on a recent kernel and have
 interesting results, please report them to linux-nfs@vger.kernel.org
 
 NFSD PER-EXPORT IO MODES
-========================
+=================
+
 
 In addition to the global debugfs knobs above, the IO mode may be set
 independently for each export via the ``read_io=`` and ``write_io=``
@@ -68,6 +69,50 @@ The per-export settings are reported in
 /proc/net/rpc/nfsd.export/content, e.g.::
 
   /srv/data  client(...,read_io=direct,write_io=dontcache)
+=======
+READ and WRITE IO mode interlock
+================================
+
+Although io_cache_read and io_cache_write are separate interfaces, NFSD
+keeps them from being configured such that one of READ or WRITE uses
+DIRECT IO while the other uses the page cache. Mixing DIRECT and
+buffered IO to the same file causes needless page cache invalidation and
+writeback (see the DIRECT IO discussion in the Linux open(2) manpage),
+so writing one interface may adjust the other:
+
+- Setting io_cache_read to NFSD_IO_DIRECT (2) elevates io_cache_write
+  to NFSD_IO_DIRECT (2) if it was BUFFERED or DONTCACHE. A WRITE mode
+  that is already DIRECT (2) is left unchanged.
+- Setting io_cache_write to NFSD_IO_DIRECT (2) elevates
+  io_cache_read to NFSD_IO_DIRECT (2) if it was BUFFERED or DONTCACHE.
+- Setting io_cache_read to NFSD_IO_BUFFERED (0) or NFSD_IO_DONTCACHE (1)
+  while io_cache_write is a DIRECT mode demotes io_cache_write to that
+  same value (0 or 1). A WRITE mode that is already BUFFERED or
+  DONTCACHE is left unchanged.
+- Setting io_cache_write to NFSD_IO_BUFFERED (0) or NFSD_IO_DONTCACHE
+  (1) while io_cache_read is NFSD_IO_DIRECT demotes io_cache_read to
+  that same value (0 or 1).
+
+The interlock applies to the global debugfs knobs only; an export's
+``read_io=`` and ``write_io=`` settings are not adjusted by it.
+
+Always read both interfaces back after writing either of them to
+confirm the resulting configuration.
+
+Run-to-completion switches
+==========================
+
+An NFSv3 READ or WRITE whose IO mode is DIRECT can be served to
+completion on the connection's work item instead of an nfsd thread.
+/sys/kernel/debug/nfsd/rtc_read and /sys/kernel/debug/nfsd/rtc_write
+switch that path on and off per direction. rtc_read defaults to Y and
+rtc_write to N. Set to N, that direction's READ (or WRITE) runs on an
+nfsd thread, still in its own io_cache_read (or io_cache_write) mode:
+neither switch changes a mode, and no mode changes a switch. With both
+N, or with each Y direction's mode not DIRECT, receives go straight to
+threads. A change takes effect at the next receive, and an op already
+received for the work item reads the switch again and runs on a thread
+if it is now N (counted as dir_off in /sys/kernel/debug/nfsd/rtc_stats).
 
 NFSD DONTCACHE
 ==============
@@ -192,6 +237,39 @@ Misaligned WRITE:
       to the block device's dma_alignment, so the middle cannot be
       issued as O_DIRECT.
 
+    The last case, and a WRITE whose payload has a gap the device must
+    split the I/O at, at an offset that is not a multiple of the offset
+    alignment (nfsd_write_dio_gap_misaligned below), have one exception.
+    When SUNRPC received the payload into loaned network buffers and
+    only their fragment layout is misaligned (a fragment's offset or
+    length, or a joint between fragments that is not on the device's
+    segment boundary), and the
+    device's memory alignment is no larger than its offset alignment and
+    than a page, and its segment boundary or its offset alignment is at
+    most a page,
+    NFSD has the transport copy the payload once into whole pages,
+    starting at the file position's offset within its page, and splits
+    the copy as above. The copy goes into pages of the fixed receive
+    region when the RPC holds region credit, which it converts rather
+    than taking more, and into the RPC's own receive pages otherwise,
+    there only when that layout meets the memory alignment or, when the
+    segment boundary is above a page, the offset alignment, at the copy's
+    start and at every page joint. Nothing
+    waits for credit or pages: when the copy cannot be made at once,
+    or a later operation in the same NFSv4 COMPOUND still reads the
+    payload, the WRITE is not split, as before.
+
+    DIO admission is decided by the device queue limits only: the
+    logical block size (the offset alignment), dma_alignment (the
+    memory alignment) and virt_boundary_mask (the segment boundary),
+    as the filesystem reports them through statx. A memory page joint
+    is never by itself a reason to copy or refuse a payload. A device
+    that takes scatter-gather lists has no segment boundary and takes a
+    loaned payload in place, a locked-head sliver copied beside its
+    loans included; only a device with a segment boundary, such as an
+    NVMe controller using PRPs (4 KiB), has a joint off that boundary
+    copied as described above.
+
     /sys/kernel/debug/nfsd/direct_misaligned_dontcache (default Y)
     controls the DONTCACHE marking of the buffered segments described
     above. Set it to N for a workload that reads back or rewrites what
@@ -252,7 +330,8 @@ Tracing:
       done
 
     In NFSD_IO_DIRECT mode, each WRITE emits one event, where NFSD
-    decides whether to split it, naming the outcome. Each records the
+    decides whether to split it, naming the outcome, and one more for
+    the copy of a payload copied as described above. Each records the
     alignments the filesystem advertised, the sizes of the start,
     middle and end segments (zero where not yet computed), and the
     offset within its page at which the middle segment starts, which is
