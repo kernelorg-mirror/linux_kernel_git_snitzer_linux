@@ -1907,6 +1907,7 @@ EXPORT_SYMBOL_GPL(xprt_alloc);
 
 void xprt_free(struct rpc_xprt *xprt)
 {
+	rpc_xprt_numa_release(xprt);
 	put_net_track(xprt->xprt_net, &xprt->ns_tracker);
 	xprt_free_all_slots(xprt);
 	xprt_free_id(xprt);
@@ -2082,6 +2083,8 @@ static void xprt_init(struct rpc_xprt *xprt, struct net *net)
 {
 	kref_init(&xprt->kref);
 	xprt->xprt_home_cpu = -1;
+	xprt->xprt_numa_node = NUMA_NO_NODE;
+	xprt->xprt_numa_home = -1;
 
 	spin_lock_init(&xprt->transport_lock);
 	spin_lock_init(&xprt->reserve_lock);

@@ -754,6 +754,8 @@ DEFINE_NFS_DIRECTORY_EVENT(nfs_remove_enter);
 DEFINE_NFS_DIRECTORY_EVENT_DONE(nfs_remove_exit);
 DEFINE_NFS_DIRECTORY_EVENT(nfs_unlink_enter);
 DEFINE_NFS_DIRECTORY_EVENT_DONE(nfs_unlink_exit);
+DEFINE_NFS_DIRECTORY_EVENT(nfs_unlink_shared_enter);
+DEFINE_NFS_DIRECTORY_EVENT(nfs_unlink_need_excl);
 DEFINE_NFS_DIRECTORY_EVENT(nfs_symlink_enter);
 DEFINE_NFS_DIRECTORY_EVENT_DONE(nfs_symlink_exit);
 
@@ -1735,6 +1737,8 @@ DECLARE_EVENT_CLASS(nfs_direct_req_class,
 			), \
 			TP_ARGS(dreq))
 
+DEFINE_NFS_DIRECT_REQ_EVENT(nfs_direct_read_complete);
+DEFINE_NFS_DIRECT_REQ_EVENT(nfs_direct_read_completion);
 DEFINE_NFS_DIRECT_REQ_EVENT(nfs_direct_commit_complete);
 DEFINE_NFS_DIRECT_REQ_EVENT(nfs_direct_resched_write);
 DEFINE_NFS_DIRECT_REQ_EVENT(nfs_direct_write_complete);
