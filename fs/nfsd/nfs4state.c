@@ -291,13 +291,25 @@ static void nfsd4_put_session_locked(struct nfsd4_session *ses)
 	put_client_renew_locked(clp);
 }
 
+/*
+ * Drop a session reference and the client reference it carries.  The dead
+ * test and free of a session, and the renewal of a client, happen only when
+ * their count reaches zero, so client_lock is taken only then
+ * (atomic_dec_and_lock()).  The client reference is dropped last and keeps
+ * @clp alive across the free.
+ */
 static void nfsd4_put_session(struct nfsd4_session *ses)
 {
 	struct nfs4_client *clp = ses->se_client;
 	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
 
-	spin_lock(&nn->client_lock);
-	nfsd4_put_session_locked(ses);
+	if (!atomic_dec_and_lock(&ses->se_ref, &nn->client_lock)) {
+		put_client_renew(clp);
+		return;
+	}
+	if (is_session_dead(ses))
+		free_session(ses);
+	put_client_renew_locked(clp);
 	spin_unlock(&nn->client_lock);
 }
 
@@ -11470,6 +11482,27 @@ __be32 nfsd4_kunit_destroy_clientid(struct svc_rqst *rqstp,
 	return nfsd4_destroy_clientid(rqstp, cstate, u);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_destroy_clientid);
+
+/* A reference on the session @sid names, as SEQUENCE takes it; NULL if none. */
+struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
+					      struct nfs4_sessionid *sid)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	struct nfsd4_session *ses;
+	__be32 status;
+
+	spin_lock(&nn->client_lock);
+	ses = find_in_sessionid_hashtbl(sid, net, &status);
+	spin_unlock(&nn->client_lock);
+	return ses;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_get_session);
+
+void nfsd4_kunit_put_session(struct nfsd4_session *ses)
+{
+	nfsd4_put_session(ses);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_put_session);
 
 /*
  * nfsd's NFSv4 client and session state in @net, for a built-in suite to

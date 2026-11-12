@@ -41,6 +41,7 @@
 #include <linux/fs/super.h>
 #include <linux/hash.h>
 #include <linux/in.h>
+#include <linux/kthread.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/highmem.h>
@@ -2957,20 +2958,29 @@ static void rtcs_free_cred(void *data)
 	free_svc_cred(data);
 }
 
+/* DESTROY_SESSION of @s's session, @cs naming the compound it runs in. */
+static noinline_for_stack __be32
+rtcs_destroy(struct rtcs *s, struct nfsd4_compound_state *cs)
+{
+	union nfsd4_op_u u = {};
+
+	u.destroy_session.sessionid = s->sessionid;
+	return nfsd4_kunit_destroy_session(s->r, cs, &u);
+}
+
 static void rtcs_cleanup(void *data)
 {
 	struct rtcs *s = data;
 	struct nfsd4_compound_state cs = {};
-	union nfsd4_op_u u = {};
+	union nfsd4_op_u u;
 
 	nfsd4_rtc_kunit_encode_miss = false;
 	clear_bit(RQ_RTC_TRY, &s->r->rq_flags);
 	clear_bit(RQ_RTC_MISS, &s->r->rq_flags);
 	/* Every session reference was dropped, else DESTROY_SESSION delays. */
 	if (s->session_live) {
-		u.destroy_session.sessionid = s->sessionid;
-		KUNIT_EXPECT_EQ(s->test, (__force u32)nfsd4_kunit_destroy_session(
-					s->r, &cs, &u), (__force u32)nfs_ok);
+		KUNIT_EXPECT_EQ(s->test, (__force u32)rtcs_destroy(s, &cs),
+				(__force u32)nfs_ok);
 	}
 	if (s->client_live) {
 		memset(&u, 0, sizeof(u));
@@ -4089,6 +4099,191 @@ static void nfsd_rtc_v4_written_encode_miss(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->t->calls, 1U);
 }
 
+/*
+ * The session put (nfsd4_sequence_done()'s) takes client_lock only when a
+ * count reaches zero.  rtcs_put_locked() puts from its own thread, so a put
+ * that wants the lock the caller holds blocks instead of deadlocking.
+ */
+struct rtcs_put {
+	struct nfsd4_session	*ses;
+	struct completion	done;
+};
+
+static int rtcs_put_task(void *data)
+{
+	struct rtcs_put *p = data;
+
+	nfsd4_kunit_put_session(p->ses);
+	complete(&p->done);
+	return 0;
+}
+
+/* Bound on every wait in the session-put cases; expiry fails the case. */
+#define RTCS_WAIT	(5 * HZ)
+
+/*
+ * Put @ses with client_lock held; whether the put finished within RTCS_WAIT.
+ * The thread is woken and awaited under the spinlock without sleeping.
+ */
+static bool rtcs_put_locked(struct nfsd_net *nn, struct nfsd4_session *ses)
+{
+	struct rtcs_put p = { .ses = ses };
+	struct task_struct *t;
+	unsigned long end = jiffies + RTCS_WAIT;
+
+	init_completion(&p.done);
+	t = kthread_create(rtcs_put_task, &p, "rtcs-put");
+	if (IS_ERR(t)) {
+		nfsd4_kunit_put_session(ses);
+		return false;
+	}
+	spin_lock(&nn->client_lock);
+	wake_up_process(t);
+	while (!completion_done(&p.done) && time_before(jiffies, end))
+		cpu_relax();
+	spin_unlock(&nn->client_lock);
+	if (completion_done(&p.done))
+		return true;
+	wait_for_completion(&p.done);
+	return false;
+}
+
+static struct nfsd4_session *rtcs_get(struct rtcs *s)
+{
+	return nfsd4_kunit_get_session(&init_net, &s->sessionid);
+}
+
+/* A put that leaves a count above zero needs no client_lock and no renewal. */
+static void nfsd_rtc_v4_slot_put_lockless(struct kunit *test)
+{
+	struct rtcs *s;
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct nfs4_client *clp;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs 2 CPUs");
+	s = rtcs_setup(test);
+	clp = s->ses->se_client;
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 2);
+	clp->cl_time = TIME64_MAX;
+
+	KUNIT_EXPECT_TRUE(test, rtcs_put_locked(nn, s->ses));
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 1);
+	KUNIT_EXPECT_EQ(test, clp->cl_time, TIME64_MAX);
+
+	/* The last put takes the lock and renews the client. */
+	nfsd4_kunit_put_session(s->ses);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 0);
+	KUNIT_EXPECT_LE(test, clp->cl_time, ktime_get_boottime_seconds());
+	KUNIT_EXPECT_TRUE(test, list_is_last(&clp->cl_lru, &nn->client_lru));
+	KUNIT_EXPECT_FALSE(test, s->ses->se_dead);
+}
+
+/*
+ * A dead session is freed by its last put, once: the destroy counts the
+ * SEQUENCE reference of its own compound, and the put that drops the other
+ * frees the session's slots.
+ */
+static void nfsd_rtc_v4_slot_put_dead(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compound_state cs = {};
+	struct nfs4_client *clp = s->ses->se_client;
+	bool slots_live, slots_gone;
+
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	cs.session = s->ses;
+	/* DESTROY_SESSION must be the compound's last op to count its reference */
+	((struct nfsd4_compoundres *)s->r->rq_resp)->opcnt =
+		((struct nfsd4_compoundargs *)s->r->rq_argp)->opcnt;
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_destroy(s, &cs),
+			(__force u32)nfs_ok);
+	s->session_live = false;
+	KUNIT_EXPECT_TRUE(test, s->ses->se_dead);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+	KUNIT_EXPECT_PTR_EQ(test, rtcs_get(s), NULL);
+	rcu_read_lock();	/* the free is an RCU free; look at it before it runs */
+	slots_live = !xa_empty(&s->ses->se_slots);
+	nfsd4_kunit_put_session(s->ses);
+	slots_gone = xa_empty(&s->ses->se_slots);
+	rcu_read_unlock();
+	KUNIT_EXPECT_TRUE(test, slots_live);
+	KUNIT_EXPECT_TRUE(test, slots_gone);
+	KUNIT_EXPECT_TRUE(test, list_empty(&clp->cl_sessions));
+	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 0);
+}
+
+/* DESTROY_SESSION with another reference held delays, session live. */
+static void nfsd_rtc_v4_slot_mark_dead_delay(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compound_state cs = {};
+
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_destroy(s, &cs),
+			(__force u32)nfserr_jukebox);
+	KUNIT_EXPECT_FALSE(test, s->ses->se_dead);
+	nfsd4_kunit_put_session(s->ses);
+}
+
+#define RTCS_PUT_WORKERS	2
+
+/* SEQUENCE's start and done on one session id, until stopped. */
+static int rtcs_seq_task(void *data)
+{
+	struct nfsd4_session *ses;
+
+	while (!kthread_should_stop()) {
+		ses = rtcs_get(data);
+		if (ses)
+			nfsd4_kunit_put_session(ses);
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * SEQUENCE loops against DESTROY_SESSION on one session: the destroy
+ * retries while a reference is held, then its put frees; no worker ever
+ * holds a session that was freed (KASAN is the oracle for that).  The
+ * workers are stopped before the test returns.
+ */
+static void nfsd_rtc_v4_slot_put_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfsd4_compound_state cs = {};
+	struct task_struct *w[RTCS_PUT_WORKERS];
+	unsigned long end = jiffies + RTCS_WAIT;
+	__be32 status;
+	unsigned int i;
+
+	for (i = 0; i < RTCS_PUT_WORKERS; i++) {
+		w[i] = kthread_create(rtcs_seq_task, s, "rtcs-seq");
+		if (IS_ERR(w[i])) {
+			while (i--)
+				kthread_stop(w[i]);
+			KUNIT_FAIL_AND_ABORT(test, "kthread_create failed");
+		}
+	}
+	for (i = 0; i < RTCS_PUT_WORKERS; i++)
+		wake_up_process(w[i]);
+	fsleep(10 * USEC_PER_MSEC);
+	while ((status = rtcs_destroy(s, &cs)) == nfserr_jukebox &&
+	       time_before(jiffies, end))
+		cond_resched();
+	if (status == nfs_ok)
+		s->session_live = false;
+	for (i = 0; i < RTCS_PUT_WORKERS; i++)
+		kthread_stop(w[i]);
+	KUNIT_EXPECT_EQ(test, (__force u32)status, (__force u32)nfs_ok);
+	KUNIT_EXPECT_PTR_EQ(test, rtcs_get(s), NULL);
+}
+
 static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_carry),
 	KUNIT_CASE(nfsd_rtc_v4_slot_release),
@@ -4102,6 +4297,10 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_special_stateid),
 	KUNIT_CASE(nfsd_rtc_v4_written_miss),
 	KUNIT_CASE(nfsd_rtc_v4_written_encode_miss),
+	KUNIT_CASE(nfsd_rtc_v4_slot_put_lockless),
+	KUNIT_CASE(nfsd_rtc_v4_slot_put_dead),
+	KUNIT_CASE(nfsd_rtc_v4_slot_mark_dead_delay),
+	KUNIT_CASE(nfsd_rtc_v4_slot_put_race),
 	{}
 };
 

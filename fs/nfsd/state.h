@@ -1097,5 +1097,8 @@ bool cl_id_in_use_locked(struct nfsd_net *nn, u32 id);
 __be32 nfsd4_assign_clid_locked(struct nfs4_client *clp, struct nfsd_net *nn,
 				struct nfs4_client *conf, nfs4_verifier *verf);
 time64_t nfsd4_next_boot_time(struct nfsd_net *nn);
+struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
+					      struct nfs4_sessionid *sid);
+void nfsd4_kunit_put_session(struct nfsd4_session *ses);
 #endif
 #endif   /* NFSD4_STATE_H */
