@@ -35,6 +35,7 @@
  * that covers the transport half of the fast path runs them too.
  */
 #include <kunit/test.h>
+#include <kunit/test-bug.h>
 
 #include <linux/file.h>
 #include <linux/fs/super.h>
@@ -2375,7 +2376,16 @@ struct rtcv4_call {
 	int		reason;		/* the attempt's miss reason */
 };
 
-#define RTCV4_WORDS	128
+/*
+ * rtcv4_wire() buffer, in words.  Fixed part: marker, xid..proc (6),
+ * AUTH_UNIX flavor and length (2), the cred, verifier (2), tag, minorversion
+ * and opcnt (3), the ops (at most SEQUENCE 9 + PUTFH 9 + WRITE 10 + GETATTR 4).
+ * RTCV4_MAX_CRED, the oversize credential case, is the largest cred a test
+ * encodes.
+ */
+#define RTCV4_MAX_CRED		(RPC_MAX_AUTH_SIZE + 4)
+#define RTCV4_FIXED_WORDS	(1 + 6 + 2 + 2 + 3 + (9 + 9 + 10 + 4))
+#define RTCV4_WORDS	(RTCV4_FIXED_WORDS + XDR_QUADLEN(RTCV4_MAX_CRED))
 
 static const struct rtcv4_call rtcv4_calls[] = {
 	{ "seq-putfh-getattr", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_GETATTR },
@@ -2437,9 +2447,13 @@ static unsigned int rtcv4_wire(__be32 *w, const struct rtcv4_call *c,
 {
 	static const u8 fh[28] = { 1, 0, 1, 0, 7, 7, 7, 7 };
 	static const u8 sessionid[16] = { 0x5e, 0x55 };
+	struct kunit *test = kunit_get_current_test();
 	__be32 *p = w + 1;
 	unsigned int i, len;
 
+	/* The only variable-size input; the ops are bounded by the fixed part. */
+	KUNIT_ASSERT_LE(test, RTCV4_FIXED_WORDS + XDR_QUADLEN(credlen),
+			(unsigned int)RTCV4_WORDS);
 	*p++ = cpu_to_be32(0x1234);		/* xid */
 	*p++ = rpc_call;
 	*p++ = cpu_to_be32(RPC_VERSION);
@@ -2490,6 +2504,8 @@ static unsigned int rtcv4_wire(__be32 *w, const struct rtcv4_call *c,
 			break;
 		}
 	}
+	/* Backstop: detects (after the stores) an op set past the fixed part. */
+	KUNIT_ASSERT_LE(test, (unsigned int)(p - w), (unsigned int)RTCV4_WORDS);
 	len = (p - w) * 4;
 	w[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | (len - 4));
 	return len;
@@ -2529,7 +2545,7 @@ static void nfsd_rtc_v4_peek_parse(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pk.opcnt, 0U);
 	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
 	/* A credential larger than RPC_MAX_AUTH_SIZE: no opnums. */
-	len = rtcv4_wire(w, &rtcv4_calls[0], RPC_MAX_AUTH_SIZE + 4, &args);
+	len = rtcv4_wire(w, &rtcv4_calls[0], RTCV4_MAX_CRED, &args);
 	KUNIT_ASSERT_EQ(test, svc_tcp_peek_parse(w, len, &pk), 0);
 	KUNIT_EXPECT_EQ(test, pk.ops[0], 0U);
 	/* A record shorter than the bytes read stops the parse at its end. */
@@ -4089,8 +4105,27 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	{}
 };
 
+/*
+ * nfsd marks a client expired by cl_time == 0 and stamps cl_time with
+ * ktime_get_boottime_seconds(): a client created in the first second after
+ * boot looks expired.  A fast UML boot reaches this suite that early.  The
+ * first boottime second is at most one second away; fail after two.
+ */
+static int rtcs_suite_init(struct kunit_suite *suite)
+{
+	unsigned long end = jiffies + 2 * HZ;
+
+	while (!ktime_get_boottime_seconds()) {
+		if (time_after(jiffies, end))
+			return -ETIMEDOUT;
+		msleep(10);
+	}
+	return 0;
+}
+
 static struct kunit_suite nfsd_rtc_v4_slot_suite = {
 	.name		= "sunrpc-nfsd-rtc-v4-slot",
+	.suite_init	= rtcs_suite_init,
 	.test_cases	= nfsd_rtc_v4_slot_cases,
 };
 
