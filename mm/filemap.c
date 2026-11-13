@@ -1654,7 +1654,8 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  * Mark @folio so that the writeback that cleans it drops it.  If the folio
  * is already counted as dirty, which with the i_pages lock held means both
  * PG_dirty and the dirty tag are set, add it to WB_DONTCACHE_DIRTY so that
- * the clean that subtracts it leaves the counter balanced.
+ * the clean that subtracts it leaves the counter balanced.  A mapped folio
+ * is left unmarked.
  */
 void folio_mark_dropbehind(struct folio *folio)
 {
@@ -1664,6 +1665,15 @@ void folio_mark_dropbehind(struct folio *folio)
 	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
 
 	if (folio_test_dropbehind(folio))
+		return;
+	/*
+	 * Through its page table, a mapped folio can be dirtied without the
+	 * folio lock, and PG_dirty set before the folio is counted: with a
+	 * stale dirty tag it would be counted twice.  The folio lock keeps
+	 * an unmapped folio unmapped.  filemap_end_dropbehind() does not drop
+	 * a mapped folio either.
+	 */
+	if (folio_mapped(folio))
 		return;
 	if (!mapping || !mapping_can_writeback(mapping)) {
 		folio_set_dropbehind(folio);
@@ -1760,8 +1770,8 @@ EXPORT_SYMBOL_GPL(filemap_dontcache_edge_completes);
  * @pos: any byte offset within the folio
  *
  * Call once the write, and any sync of it, is done.  A dirty folio is marked
- * for the writeback that cleans it, and a clean unmapped folio is dropped now.
- * A clean mapped folio stays cached, as filemap_end_dropbehind() leaves it.
+ * for the writeback that cleans it, and a clean folio is dropped now.  A
+ * mapped folio stays cached, as folio_mark_dropbehind() leaves it.
  */
 void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 {
@@ -1776,10 +1786,12 @@ void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
 		goto out;
 	/* Writeback in flight was submitted unmarked and would not drop it. */
 	folio_wait_writeback(folio);
+	if (folio_mapped(folio))
+		goto out;
 	if (folio_test_dirty(folio)) {
 		folio_mark_dropbehind(folio);
 		kick = true;
-	} else if (!folio_mapped(folio)) {
+	} else {
 		/*
 		 * Drop it now, unmarked: a mark cleared outside the i_pages
 		 * lock could miss a store that counts the folio.
