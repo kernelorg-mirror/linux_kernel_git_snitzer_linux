@@ -218,6 +218,9 @@ struct nfs_client *nfs4_alloc_client(const struct nfs_client_initdata *cl_init)
 	init_waitqueue_head(&clp->cl_lock_waitq);
 	INIT_LIST_HEAD(&clp->pending_cb_stateids);
 	INIT_LIST_HEAD(&clp->cl_deviceid_deletes);
+	INIT_WORK(&clp->cl_trunk_work, nfs4_trunk_work);
+	spin_lock_init(&clp->cl_trunk_lock);
+	INIT_LIST_HEAD(&clp->cl_trunk_addrs);
 
 	if (cl_init->minorversion != 0)
 		__set_bit(NFS_CS_INFINITE_SLOTS, &clp->cl_flags);

@@ -121,6 +121,10 @@ struct nfs_client {
 #define NFS_SP4_MACH_CRED_PNFS_CLEANUP  7 /* LAYOUTRETURN */
 	wait_queue_head_t	cl_lock_waitq;
 	bool			cl_may_notify_lock;
+	/* fs_locations addresses for session trunk discovery */
+	struct work_struct	cl_trunk_work;
+	spinlock_t		cl_trunk_lock;
+	struct list_head	cl_trunk_addrs;	/* under cl_trunk_lock */
 #endif /* CONFIG_NFS_V4 */
 
 	/* Our own IP address, as a null-terminated string.

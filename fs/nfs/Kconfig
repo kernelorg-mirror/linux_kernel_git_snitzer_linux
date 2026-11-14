@@ -242,3 +242,17 @@ config NFS_LOCALIO_KUNIT_TEST
 	  as the last choice.  These tests need no device or server.
 
 	  If unsure, say N.
+
+config NFS_V4_TRUNK_KUNIT_TEST
+	tristate "KUnit tests for NFSv4.1 asynchronous trunk discovery" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the queue that tests fs_locations addresses for
+	  session trunking after the mount has returned: the mount does not
+	  wait for a probe, an address is probed once while it is queued,
+	  the work holds one nfs_client reference, and queued addresses are
+	  dropped once that is the only reference.  These tests need no
+	  server: the probe is a stub.
+
+	  If unsure, say N.

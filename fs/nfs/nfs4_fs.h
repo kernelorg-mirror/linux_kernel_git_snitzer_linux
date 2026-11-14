@@ -340,6 +340,13 @@ extern int nfs4_proc_fs_locations(struct rpc_clnt *, struct inode *, const struc
 extern int nfs4_proc_get_locations(struct nfs_server *, struct nfs_fh *,
 				   struct nfs4_fs_locations *,
 				   struct page *page, const struct cred *);
+void nfs4_trunk_work(struct work_struct *work);
+#if IS_ENABLED(CONFIG_KUNIT)
+void nfs4_trunk_probe(struct nfs_client *clp, char *name, unsigned int len,
+		      unsigned short port);
+void nfs4_trunk_add_async(struct nfs_client *clp, const char *name,
+			  unsigned int len, unsigned short port);
+#endif
 extern int nfs4_proc_fsid_present(struct inode *, const struct cred *);
 extern struct rpc_clnt *nfs4_proc_lookup_mountpoint(struct inode *,
 						    struct dentry *,
