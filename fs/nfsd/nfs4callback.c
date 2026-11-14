@@ -1291,8 +1291,8 @@ static int setup_callback_client(struct nfs4_client *clp, struct nfs4_cb_conn *c
 
 static void nfsd4_mark_cb_state(struct nfs4_client *clp, int newstate)
 {
-	if (clp->cl_cb_state != newstate) {
-		clp->cl_cb_state = newstate;
+	if (READ_ONCE(clp->cl_cb_state) != newstate) {
+		WRITE_ONCE(clp->cl_cb_state, newstate);
 		trace_nfsd_cb_new_state(clp);
 	}
 }
@@ -1750,7 +1750,7 @@ static const struct rpc_call_ops nfsd4_cb_ops = {
 /* must be called under the state lock */
 void nfsd4_shutdown_callback(struct nfs4_client *clp)
 {
-	if (clp->cl_cb_state != NFSD4_CB_UNKNOWN)
+	if (READ_ONCE(clp->cl_cb_state) != NFSD4_CB_UNKNOWN)
 		trace_nfsd_cb_shutdown(clp);
 
 	set_bit(NFSD4_CLIENT_CB_KILL, &clp->cl_flags);

@@ -45,7 +45,10 @@
 #include <linux/fs/super.h>
 #include <linux/hash.h>
 #include <linux/in.h>
+#include <linux/debug_locks.h>
 #include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/random.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/highmem.h>
@@ -3773,6 +3776,7 @@ struct rtcs {
 	unsigned int		fhlen;
 	stateid_t		sid;		/* the OPEN's */
 	u32			seq;		/* slot 0's last seqid */
+	u32			cs_seq;		/* the next CREATE_SESSION's seqid */
 	struct page		*apage;		/* a WRITE's payload */
 	unsigned int		plen;
 	__be32			*tail;		/* what follows the payload */
@@ -3919,17 +3923,86 @@ static bool rtcs_run(struct rtcs *s, unsigned int len, bool try)
 	return miss;
 }
 
-/* channel_attrs4: one slot, calls and replies of a page of data */
-static __be32 *rtcs_channel(__be32 *p)
+/* channel_attrs4: @slots slots, calls and replies of a page of data */
+static __be32 *rtcs_channel(__be32 *p, u32 slots)
 {
 	*p++ = 0;
 	*p++ = cpu_to_be32(2 * PAGE_SIZE);
 	*p++ = cpu_to_be32(2 * PAGE_SIZE);
 	*p++ = cpu_to_be32(PAGE_SIZE);
 	*p++ = cpu_to_be32(8);
-	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(slots);
 	*p++ = 0;
 	return p;
+}
+
+/* CREATE_SESSION of @slots slots for s->clientid; s->sessionid names it */
+static __be32 rtcs_new_session(struct rtcs *s, u32 slots)
+{
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	__be32 *p = s->w;
+	__be32 status;
+
+	*p++ = 0;
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(OP_CREATE_SESSION);
+	p = xdr_encode_opaque_fixed(p, &s->clientid, sizeof(s->clientid));
+	*p++ = cpu_to_be32(s->cs_seq);
+	*p++ = 0;				/* flags: no back channel */
+	p = rtcs_channel(p, slots);
+	p = rtcs_channel(p, 1);
+	*p++ = 0;				/* cb_program */
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(RPC_AUTH_NULL);
+	rtcs_run(s, (p - s->w) * 4, false);
+	status = args->ops[0].status;
+	if (status != nfs_ok)
+		return status;
+	s->cs_seq++;
+	s->sessionid = args->ops[0].u.create_session.sessionid;
+	s->session_live = true;
+	s->seq = 0;
+	return nfs_ok;
+}
+
+/*
+ * EXCHANGE_ID for the suite's client name, verifier @verf (a new one
+ * replaces a confirmed client at its CREATE_SESSION): s->clientid.
+ */
+static __be32 rtcs_exchange_id(struct rtcs *s, u8 verf)
+{
+	static const char name[] = "nfsd-rtc-v4-slot";
+	u8 verifier[NFS4_VERIFIER_SIZE] = { 'r', 't', 'c', verf };
+	struct nfsd4_compoundargs *args = s->r->rq_argp;
+	__be32 *p = s->w;
+	__be32 status;
+
+	*p++ = 0;
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(1);
+	*p++ = cpu_to_be32(OP_EXCHANGE_ID);
+	p = xdr_encode_opaque_fixed(p, verifier, sizeof(verifier));
+	p = xdr_encode_opaque(p, name, sizeof(name) - 1);
+	*p++ = 0;				/* flags */
+	*p++ = cpu_to_be32(SP4_NONE);
+	*p++ = 0;				/* no impl id */
+	rtcs_run(s, (p - s->w) * 4, false);
+	status = args->ops[0].status;
+	if (status != nfs_ok)
+		return status;
+	s->clientid = args->ops[0].u.exchange_id.clientid;
+	s->cs_seq = args->ops[0].u.exchange_id.seqid;
+	s->client_live = true;
+	return nfs_ok;
+}
+
+/* A new client, rtcs_exchange_id(), and a session of @slots slots */
+static __be32 rtcs_new_client(struct rtcs *s, u8 verf, u32 slots)
+{
+	__be32 status = rtcs_exchange_id(s, verf);
+
+	return status != nfs_ok ? status : rtcs_new_session(s, slots);
 }
 
 /* SEQUENCE (slot 0, @seqid, cachethis), PUTFH, READ; returns its length */
@@ -3980,17 +4053,13 @@ static void rtcs_expect_free(struct kunit *test, struct rtcs *s, u32 seqid,
 static void rtcs_io_init(struct kunit *test, struct rtcs *s);
 static void rtcs_io_open(struct kunit *test, struct rtcs *s);
 
-static struct rtcs *__rtcs_setup(struct kunit *test, bool io)
+static struct rtcs *__rtcs_setup(struct kunit *test, bool io, u32 slots)
 {
-	static const u8 verifier[NFS4_VERIFIER_SIZE] = { 'r', 't', 'c' };
-	static const char name[] = "nfsd-rtc-v4-slot";
 	struct nfsd4_compoundres *res;
 	struct nfsd_kunit_env *env;
 	struct nfsd4_compoundargs *args;
 	struct nfsd_thread_local_info *ntli;
 	struct rtcs *s;
-	__be32 *p;
-	u32 seqid;
 
 	nfsd_kunit_env_init(test, &rtcs_program);
 	env = test->priv;
@@ -4024,42 +4093,8 @@ static struct rtcs *__rtcs_setup(struct kunit *test, bool io)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_cleanup, s),
 			0);
 	args = s->r->rq_argp;
-
-	p = s->w;
-	*p++ = 0;
-	*p++ = cpu_to_be32(1);
-	*p++ = cpu_to_be32(1);
-	*p++ = cpu_to_be32(OP_EXCHANGE_ID);
-	p = xdr_encode_opaque_fixed(p, verifier, sizeof(verifier));
-	p = xdr_encode_opaque(p, name, sizeof(name) - 1);
-	*p++ = 0;				/* flags */
-	*p++ = cpu_to_be32(SP4_NONE);
-	*p++ = 0;				/* no impl id */
-	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
-	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[0].status,
+	KUNIT_ASSERT_EQ(test, (__force u32)rtcs_new_client(s, 0, slots),
 			(__force u32)nfs_ok);
-	s->clientid = args->ops[0].u.exchange_id.clientid;
-	seqid = args->ops[0].u.exchange_id.seqid;
-	s->client_live = true;
-
-	p = s->w;
-	*p++ = 0;
-	*p++ = cpu_to_be32(1);
-	*p++ = cpu_to_be32(1);
-	*p++ = cpu_to_be32(OP_CREATE_SESSION);
-	p = xdr_encode_opaque_fixed(p, &s->clientid, sizeof(s->clientid));
-	*p++ = cpu_to_be32(seqid);
-	*p++ = 0;				/* flags: no back channel */
-	p = rtcs_channel(p);
-	p = rtcs_channel(p);
-	*p++ = 0;				/* cb_program */
-	*p++ = cpu_to_be32(1);
-	*p++ = cpu_to_be32(RPC_AUTH_NULL);
-	KUNIT_ASSERT_FALSE(test, rtcs_run(s, (p - s->w) * 4, false));
-	KUNIT_ASSERT_EQ(test, (__force u32)args->ops[0].status,
-			(__force u32)nfs_ok);
-	s->sessionid = args->ops[0].u.create_session.sessionid;
-	s->session_live = true;
 
 	/* A first call on slot 0 (seqid 1) caches a reply: the slot is set. */
 	nfsd4_rtc_kunit_slot_stores = 0;
@@ -4082,7 +4117,16 @@ static struct rtcs *__rtcs_setup(struct kunit *test, bool io)
 
 static struct rtcs *rtcs_setup(struct kunit *test)
 {
-	return __rtcs_setup(test, false);
+	return __rtcs_setup(test, false, 1);
+}
+
+/* A session of @slots slots, slot 0 set as rtcs_setup() leaves it */
+static struct rtcs *rtcs_setup_slots(struct kunit *test, u32 slots)
+{
+	struct rtcs *s = __rtcs_setup(test, false, slots);
+
+	KUNIT_ASSERT_EQ(test, s->ses->se_fchannel.maxreqs, slots);
+	return s;
 }
 
 /*
@@ -4637,7 +4681,7 @@ static void rtcs_io_open(struct kunit *test, struct rtcs *s)
 
 static struct rtcs *rtcs_io_setup(struct kunit *test)
 {
-	return __rtcs_setup(test, true);
+	return __rtcs_setup(test, true, 1);
 }
 
 /* WRITE of the payload page at @offset [+ GETATTR of the client's mask] */
@@ -4959,11 +5003,17 @@ static void nfsd_rtc_v4_written_encode_miss(struct kunit *test)
 
 /*
  * The session put (nfsd4_sequence_done()'s) takes client_lock only when a
- * count reaches zero.  rtcs_put_locked() puts from its own thread, so a put
- * that wants the lock the caller holds blocks instead of deadlocking.
+ * count reaches zero, and SEQUENCE looks its session up without it.  A
+ * kthread runs the put or the call while the test holds client_lock, so one
+ * that wants the lock blocks instead of deadlocking.
  */
 struct rtcs_put {
-	struct nfsd4_session	*ses;
+	struct rtcs		*s;
+	struct nfsd4_session	*ses;	/* put it; else run the call at s->w */
+	unsigned int		len;
+	bool			try;	/* the call is an rtc attempt */
+	bool			release; /* release s's carry instead */
+	struct task_struct	*task;
 	struct completion	done;
 };
 
@@ -4971,39 +5021,116 @@ static int rtcs_put_task(void *data)
 {
 	struct rtcs_put *p = data;
 
-	nfsd4_kunit_put_session(p->ses);
+	if (p->ses)
+		nfsd4_kunit_put_session(p->ses);
+	else if (p->release)
+		nfsd4_rtc_carry_release(p->s->r);
+	else
+		rtcs_run(p->s, p->len, p->try);
 	complete(&p->done);
 	return 0;
 }
 
 /* Bound on every wait in the session-put cases; expiry fails the case. */
 #define RTCS_WAIT	(5 * HZ)
+#define RTCS_HOLD	(HZ / 10)	/* gen_wrap: how long the reduce must stay blocked */
+#define RTCS_NO_KTHREAD	"kthread_create failed"
+
+/* The C1 cases race two CPUs; one CPU skips them. */
+static void rtcs_need_smp(struct kunit *test)
+{
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs 2 CPUs");
+}
 
 /*
- * Put @ses with client_lock held; whether the put finished within RTCS_WAIT.
- * The thread is woken and awaited under the spinlock without sleeping.
+ * @fn's kthread, not yet woken, running as part of @test: a KASAN report
+ * in it fails the case that made it.
  */
-static bool rtcs_put_locked(struct nfsd_net *nn, struct nfsd4_session *ses)
+static struct task_struct *rtcs_kthread(struct kunit *test,
+					int (*fn)(void *), void *data,
+					const char *name)
 {
-	struct rtcs_put p = { .ses = ses };
-	struct task_struct *t;
+	struct task_struct *task = kthread_create(fn, data, "%s", name);
+
+	if (!IS_ERR(task))
+		task->kunit_test = test;
+	return task;
+}
+
+/* Lockdep reported nothing: its first report turns debug_locks off. */
+static void rtcs_expect_lockdep_clean(struct kunit *test)
+{
+	if (IS_ENABLED(CONFIG_PROVE_LOCKING))
+		KUNIT_EXPECT_TRUE(test, debug_locks);
+}
+
+/*
+ * Make @p's thread, not yet woken, and take client_lock; false (lock not
+ * taken) if the thread could not be made.
+ */
+static bool rtcs_lock_start(struct nfsd_net *nn, struct rtcs_put *p)
+{
+	init_completion(&p->done);
+	p->task = rtcs_kthread(p->s->test, rtcs_put_task, p, "rtcs-put");
+	if (IS_ERR(p->task))
+		return false;
+	spin_lock(&nn->client_lock);
+	return true;
+}
+
+/*
+ * Whether @p's thread finished by @end, spinning with client_lock held:
+ * nothing sleeps under the spinlock.
+ */
+static bool rtcs_lock_wait(struct rtcs_put *p, unsigned long end)
+{
+	while (!completion_done(&p->done) && time_before(jiffies, end))
+		cpu_relax();
+	return completion_done(&p->done);
+}
+
+/*
+ * Whether @p's thread parked at the armed point before it finished.  Spins:
+ * the caller may hold client_lock (so each park sample has its end already
+ * reached).  A thread that does neither fails the case after RTCS_WAIT.
+ */
+static bool rtcs_parked(struct rtcs_put *p)
+{
 	unsigned long end = jiffies + RTCS_WAIT;
 
-	init_completion(&p.done);
-	t = kthread_create(rtcs_put_task, &p, "rtcs-put");
-	if (IS_ERR(t)) {
-		nfsd4_kunit_put_session(ses);
+	while (!nfsd4_kunit_park_wait(jiffies) && !completion_done(&p->done) &&
+	       time_before(jiffies, end))
+		cpu_relax();
+	return nfsd4_kunit_park_wait(jiffies);
+}
+
+/* Drop client_lock and wait for @p's thread. */
+static void rtcs_lock_end(struct nfsd_net *nn, struct rtcs_put *p)
+{
+	spin_unlock(&nn->client_lock);
+	wait_for_completion(&p->done);
+}
+
+/* Run @p with client_lock held; whether it finished within RTCS_WAIT. */
+static bool rtcs_put_locked(struct nfsd_net *nn, struct rtcs_put *p)
+{
+	bool done;
+
+	if (!rtcs_lock_start(nn, p)) {
+		rtcs_put_task(p);
 		return false;
 	}
-	spin_lock(&nn->client_lock);
-	wake_up_process(t);
-	while (!completion_done(&p.done) && time_before(jiffies, end))
-		cpu_relax();
-	spin_unlock(&nn->client_lock);
-	if (completion_done(&p.done))
-		return true;
-	wait_for_completion(&p.done);
-	return false;
+	wake_up_process(p->task);
+	done = rtcs_lock_wait(p, jiffies + RTCS_WAIT);
+	rtcs_lock_end(nn, p);
+	return done;
+}
+
+/* Status of the last call's first op (its SEQUENCE) */
+static __be32 rtcs_status(struct rtcs *s)
+{
+	return ((struct nfsd4_compoundargs *)s->r->rq_argp)->ops[0].status;
 }
 
 static struct nfsd4_session *rtcs_get(struct rtcs *s)
@@ -5014,28 +5141,30 @@ static struct nfsd4_session *rtcs_get(struct rtcs *s)
 /* A put that leaves a count above zero needs no client_lock and no renewal. */
 static void nfsd_rtc_v4_slot_put_lockless(struct kunit *test)
 {
+	struct rtcs_put p = {};
 	struct rtcs *s;
 	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
 	struct nfs4_client *clp;
 
-	if (num_online_cpus() < 2)
-		kunit_skip(test, "needs 2 CPUs");
+	rtcs_need_smp(test);
 	s = rtcs_setup(test);
+	p.s = s;
+	p.ses = s->ses;
 	clp = s->ses->se_client;
 	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
 	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 3);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 2);
 	clp->cl_time = TIME64_MAX;
 
-	KUNIT_EXPECT_TRUE(test, rtcs_put_locked(nn, s->ses));
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+	KUNIT_EXPECT_TRUE(test, rtcs_put_locked(nn, &p));
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 2);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 1);
 	KUNIT_EXPECT_EQ(test, clp->cl_time, TIME64_MAX);
 
-	/* The last put takes the lock and renews the client. */
+	/* The last op's put takes the lock and renews the client. */
 	nfsd4_kunit_put_session(s->ses);
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 0);
 	KUNIT_EXPECT_LE(test, clp->cl_time, ktime_get_boottime_seconds());
 	KUNIT_EXPECT_TRUE(test, list_is_last(&clp->cl_lru, &nn->client_lru));
@@ -5047,12 +5176,9 @@ static void nfsd_rtc_v4_slot_put_lockless(struct kunit *test)
  * SEQUENCE reference of its own compound, and the put that drops the other
  * frees the session's slots.
  */
-static void nfsd_rtc_v4_slot_put_dead(struct kunit *test)
+static void rtcs_destroy_to_last(struct kunit *test, struct rtcs *s)
 {
-	struct rtcs *s = rtcs_setup(test);
 	struct nfsd4_compound_state cs = {};
-	struct nfs4_client *clp = s->ses->se_client;
-	bool slots_live, slots_gone;
 
 	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
 	cs.session = s->ses;
@@ -5065,6 +5191,14 @@ static void nfsd_rtc_v4_slot_put_dead(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, s->ses->se_dead);
 	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
 	KUNIT_EXPECT_PTR_EQ(test, rtcs_get(s), NULL);
+}
+
+static void rtcs_destroy_last_put(struct kunit *test, struct rtcs *s)
+{
+	struct nfs4_client *clp = s->ses->se_client;
+	bool slots_live, slots_gone;
+
+	rtcs_destroy_to_last(test, s);
 	rcu_read_lock();	/* the free is an RCU free; look at it before it runs */
 	slots_live = !xa_empty(&s->ses->se_slots);
 	nfsd4_kunit_put_session(s->ses);
@@ -5074,6 +5208,11 @@ static void nfsd_rtc_v4_slot_put_dead(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, slots_gone);
 	KUNIT_EXPECT_TRUE(test, list_empty(&clp->cl_sessions));
 	KUNIT_EXPECT_EQ(test, atomic_read(&clp->cl_rpc_users), 0);
+}
+
+static void nfsd_rtc_v4_slot_put_dead(struct kunit *test)
+{
+	rtcs_destroy_last_put(test, rtcs_setup(test));
 }
 
 /* DESTROY_SESSION with another reference held delays, session live. */
@@ -5091,13 +5230,21 @@ static void nfsd_rtc_v4_slot_mark_dead_delay(struct kunit *test)
 
 #define RTCS_PUT_WORKERS	2
 
+/* SEQUENCE workers on one session id; each counts itself in once */
+struct rtcs_seq_w {
+	struct rtcs	*s;
+	atomic_t	started;
+};
+
 /* SEQUENCE's start and done on one session id, until stopped. */
 static int rtcs_seq_task(void *data)
 {
+	struct rtcs_seq_w *x = data;
 	struct nfsd4_session *ses;
 
+	atomic_inc(&x->started);
 	while (!kthread_should_stop()) {
-		ses = rtcs_get(data);
+		ses = rtcs_get(x->s);
 		if (ses)
 			nfsd4_kunit_put_session(ses);
 		cond_resched();
@@ -5116,21 +5263,26 @@ static void nfsd_rtc_v4_slot_put_race(struct kunit *test)
 	struct rtcs *s = rtcs_setup(test);
 	struct nfsd4_compound_state cs = {};
 	struct task_struct *w[RTCS_PUT_WORKERS];
+	struct rtcs_seq_w x = { .s = s, .started = ATOMIC_INIT(0) };
 	unsigned long end = jiffies + RTCS_WAIT;
 	__be32 status;
 	unsigned int i;
 
 	for (i = 0; i < RTCS_PUT_WORKERS; i++) {
-		w[i] = kthread_create(rtcs_seq_task, s, "rtcs-seq");
+		w[i] = rtcs_kthread(test, rtcs_seq_task, &x, "rtcs-seq");
 		if (IS_ERR(w[i])) {
 			while (i--)
 				kthread_stop(w[i]);
-			KUNIT_FAIL_AND_ABORT(test, "kthread_create failed");
+			KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
 		}
 	}
 	for (i = 0; i < RTCS_PUT_WORKERS; i++)
 		wake_up_process(w[i]);
-	fsleep(10 * USEC_PER_MSEC);
+	/* Every worker runs before the destroy starts. */
+	while (atomic_read(&x.started) < RTCS_PUT_WORKERS &&
+	       time_before(jiffies, end))
+		cond_resched();
+	KUNIT_EXPECT_EQ(test, atomic_read(&x.started), RTCS_PUT_WORKERS);
 	while ((status = rtcs_destroy(s, &cs)) == nfserr_jukebox &&
 	       time_before(jiffies, end))
 		cond_resched();
@@ -5140,6 +5292,2885 @@ static void nfsd_rtc_v4_slot_put_race(struct kunit *test)
 		kthread_stop(w[i]);
 	KUNIT_EXPECT_EQ(test, (__force u32)status, (__force u32)nfs_ok);
 	KUNIT_EXPECT_PTR_EQ(test, rtcs_get(s), NULL);
+}
+
+/*
+ * K2: SEQUENCE on an unknown session id answers BADSESSION from its RCU
+ * lookup alone, with client_lock held elsewhere.
+ */
+static void nfsd_rtc_v4_slot_miss_final(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct nfs4_sessionid sid;
+	struct rtcs_put p = {};
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	sid = s->sessionid;
+	sid.data[0] = ~sid.data[0];	/* same hash bucket, another client */
+	p.s = s;
+	p.len = rtcs_read(s, s->seq + 1, &sid);
+	KUNIT_EXPECT_TRUE(test, rtcs_put_locked(nn, &p));
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s),
+			(__force u32)nfserr_badsession);
+	rtcs_expect_free(test, s, s->seq, false);
+}
+
+/*
+ * K3: the session table holds one reference.  A SEQUENCE that finds a
+ * session whose count already reached zero (its last put racing the lookup)
+ * takes no reference: it waits for client_lock and the locked lookup, and
+ * the test, holding the lock, sees the count still at zero.  The last put
+ * after DESTROY_SESSION frees the session once.
+ */
+static void nfsd_rtc_v4_slot_table_ref(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_put p = { .s = s };
+	bool slow;
+	int seen;
+
+	KUNIT_ASSERT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 2);
+	nfsd4_kunit_put_session(s->ses);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+
+	if (num_online_cpus() >= 2) {
+		p.len = rtcs_read(s, s->seq + 1, &s->sessionid);
+		KUNIT_ASSERT_TRUE(test, rtcs_lock_start(nn, &p));
+		atomic_dec(&s->ses->se_ref);
+		nfsd4_kunit_park_arm(NFSD4_KUNIT_PARK_SLOW);
+		wake_up_process(p.task);
+		slow = rtcs_parked(&p);
+		seen = atomic_read(&s->ses->se_ref);
+		atomic_inc(&s->ses->se_ref);
+		nfsd4_kunit_park_release();
+		rtcs_lock_end(nn, &p);
+		KUNIT_EXPECT_TRUE(test, slow);
+		KUNIT_EXPECT_EQ(test, seen, 0);
+		KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s),
+				(__force u32)nfs_ok);
+		s->seq++;
+		KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+	}
+	rtcs_destroy_last_put(test, s);
+}
+
+/*
+ * K4: a session marked dead sends SEQUENCE to the locked lookup, which
+ * waits for client_lock and answers from the flag it then finds: OK once
+ * the mark was rolled back, BADSESSION while it stands.
+ */
+static void nfsd_rtc_v4_slot_dead_window_slow(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs_put p = {};
+	struct rtcs *s;
+	bool waited;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	p.s = s;
+	p.len = rtcs_read(s, s->seq + 1, &s->sessionid);
+	KUNIT_ASSERT_TRUE(test, rtcs_lock_start(nn, &p));
+	WRITE_ONCE(s->ses->se_dead, true);
+	nfsd4_kunit_park_arm(NFSD4_KUNIT_PARK_SLOW);
+	wake_up_process(p.task);
+	waited = rtcs_parked(&p);
+	WRITE_ONCE(s->ses->se_dead, false);
+	nfsd4_kunit_park_release();
+	rtcs_lock_end(nn, &p);
+	KUNIT_EXPECT_TRUE(test, waited);
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s), (__force u32)nfs_ok);
+	s->seq++;
+
+	WRITE_ONCE(s->ses->se_dead, true);
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, rtcs_read(s, s->seq + 1,
+							&s->sessionid), false));
+	WRITE_ONCE(s->ses->se_dead, false);
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s),
+			(__force u32)nfserr_badsession);
+	rtcs_expect_free(test, s, s->seq, false);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->ses->se_ref), 1);
+}
+
+/* The laundromat's pass must reach @clp: it walks client_lru from its head. */
+static void rtcs_lru_first(struct kunit *test, struct nfsd_net *nn,
+			   struct nfs4_client *clp)
+{
+	struct nfs4_client *first;
+
+	spin_lock(&nn->client_lock);
+	first = list_first_entry_or_null(&nn->client_lru, struct nfs4_client,
+					 cl_lru);
+	spin_unlock(&nn->client_lock);
+	KUNIT_ASSERT_PTR_EQ(test, first, clp);
+}
+
+/*
+ * K6: mark_client_expired_locked() on a client a SEQUENCE has pinned delays
+ * and leaves cl_time and cl_state as they were; with no pin it expires the
+ * client (cl_time 0, cl_state NFSD4_HANDOFF) and SEQUENCE answers
+ * BADSESSION.
+ */
+static void nfsd_rtc_v4_slot_expire_delay(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_client *clp = s->ses->se_client;
+	time64_t t;
+
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	spin_lock(&nn->client_lock);
+	t = clp->cl_time;
+	spin_unlock(&nn->client_lock);
+	KUNIT_EXPECT_EQ(test, (__force u32)nfsd4_kunit_mark_client_expired(clp),
+			(__force u32)nfserr_jukebox);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_time), t);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	nfsd4_kunit_put_session(s->ses);
+
+	KUNIT_EXPECT_EQ(test, (__force u32)nfsd4_kunit_mark_client_expired(clp),
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_time), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_HANDOFF);
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, rtcs_read(s, s->seq + 1,
+							&s->sessionid), false));
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s),
+			(__force u32)nfserr_badsession);
+	nfsd4_kunit_expire_client(clp);
+	s->session_live = false;
+	s->client_live = false;
+}
+
+/*
+ * K7: SEQUENCE revives a COURTESY client and balances the courtesy count;
+ * the laundromat's courtesy mark of a client a SEQUENCE has pinned leaves it
+ * ACTIVE and the count alone.
+ */
+static void nfsd_rtc_v4_slot_courtesy(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_client *clp = s->ses->se_client;
+	unsigned int i;
+	int courtesy;
+
+	spin_lock(&nn->client_lock);
+	courtesy = atomic_read(&nn->nfsd_courtesy_clients);
+	clp->cl_state = NFSD4_COURTESY;
+	atomic_inc(&nn->nfsd_courtesy_clients);
+	spin_unlock(&nn->client_lock);
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, rtcs_read(s, s->seq + 1,
+							&s->sessionid), false));
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s), (__force u32)nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+
+	rtcs_lru_first(test, nn, clp);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_reap_clients(&init_net,
+						      READ_ONCE(clp->cl_time) + 1), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+	nfsd4_kunit_put_session(s->ses);
+
+	/* No pin: COURTESY and one more courtesy client; again: no change */
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, nfsd4_kunit_reap_clients(&init_net,
+						READ_ONCE(clp->cl_time) + 1), 0U);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_COURTESY);
+		KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+				courtesy + 1);
+	}
+	KUNIT_EXPECT_FALSE(test, rtcs_run(s, rtcs_read(s, s->seq + 1,
+							&s->sessionid), false));
+	KUNIT_EXPECT_EQ(test, (__force u32)rtcs_status(s), (__force u32)nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+}
+
+/*
+ * K13a: with a SEQUENCE pin, the laundromat's courtesy mark and
+ * mark_client_expired_locked() leave the client ACTIVE; NFSD4_HANDOFF reads
+ * as ACTIVE to try_to_expire_client().
+ */
+static void nfsd_rtc_v4_slot_handoff_values(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_client *clp = s->ses->se_client;
+
+	rtcs_lru_first(test, nn, clp);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_reap_clients(&init_net,
+					READ_ONCE(clp->cl_time) + 1), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	KUNIT_EXPECT_EQ(test, (__force u32)nfsd4_kunit_mark_client_expired(clp),
+			(__force u32)nfserr_jukebox);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	spin_lock(&nn->client_lock);
+	WRITE_ONCE(clp->cl_state, NFSD4_HANDOFF);
+	spin_unlock(&nn->client_lock);
+	KUNIT_EXPECT_FALSE(test, try_to_expire_client(clp));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_HANDOFF);
+	spin_lock(&nn->client_lock);
+	WRITE_ONCE(clp->cl_state, NFSD4_ACTIVE);
+	spin_unlock(&nn->client_lock);
+	nfsd4_kunit_put_session(s->ses);
+}
+
+#define RTCS_HANDOFF_LOOPS	200000
+
+/* What a lockless observer of one client saw */
+struct rtcs_watch {
+	struct nfs4_client	*clp;
+	unsigned long		courtesy, expirable, zero, reads;
+};
+
+static int rtcs_watch_task(void *data)
+{
+	struct rtcs_watch *w = data;
+	unsigned int state;
+
+	while (!kthread_should_stop()) {
+		state = READ_ONCE(w->clp->cl_state);
+		if (state == NFSD4_COURTESY)
+			w->courtesy++;
+		else if (state == NFSD4_EXPIRABLE)
+			w->expirable++;
+		if (!READ_ONCE(w->clp->cl_time))
+			w->zero++;
+		if (!(++w->reads % 1024))
+			cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * K13b: a lockless observer of a client a SEQUENCE has pinned, its lease
+ * old, never sees it COURTESY, EXPIRABLE or with cl_time 0 while the
+ * laundromat walk and mark_client_expired_locked() run on it.
+ */
+static void nfsd_rtc_v4_slot_no_transient(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs_watch w = {};
+	unsigned int i, reaped = 0, ok = 0;
+	struct task_struct *task;
+	struct nfs4_client *clp;
+	time64_t cutoff;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	clp = s->ses->se_client;
+	rtcs_lru_first(test, nn, clp);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	w.clp = clp;
+	task = rtcs_kthread(test, rtcs_watch_task, &w, "rtcs-watch");
+	if (IS_ERR(task)) {
+		nfsd4_kunit_put_session(s->ses);
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	}
+	cutoff = READ_ONCE(clp->cl_time) + 1;
+	wake_up_process(task);
+	for (i = 0; i < RTCS_HANDOFF_LOOPS; i++) {
+		reaped += nfsd4_kunit_reap_clients(&init_net, cutoff);
+		if (nfsd4_kunit_mark_client_expired(clp) == nfserr_jukebox)
+			ok++;
+		if (!(i % 1024))
+			cond_resched();
+	}
+	kthread_stop(task);
+	nfsd4_kunit_put_session(s->ses);
+	KUNIT_EXPECT_EQ(test, reaped, 0U);
+	KUNIT_EXPECT_EQ(test, ok, RTCS_HANDOFF_LOOPS);
+	KUNIT_EXPECT_GT(test, w.reads, 0UL);
+	KUNIT_EXPECT_EQ(test, w.courtesy, 0UL);
+	KUNIT_EXPECT_EQ(test, w.expirable, 0UL);
+	KUNIT_EXPECT_EQ(test, w.zero, 0UL);
+}
+
+#define RTCS_RACE_LOOPS		20000
+#define RTCS_RACE_TIME		(30 * HZ)
+/* The laundromat's pause between passes, so its marks land anywhere */
+#define RTCS_RACE_DELAY_US	16
+
+/* A laundromat that also checks one client under client_lock */
+struct rtcs_laund {
+	struct nfsd_net		*nn;
+	struct nfs4_client	*clp;
+	struct nfsd4_session	*ses;
+	bool			expire;		/* also make COURTESY EXPIRABLE */
+	bool			expired;	/* it reaped the client */
+	unsigned long		held, bad;
+};
+
+static int rtcs_laund_task(void *data)
+{
+	struct rtcs_laund *l = data;
+	unsigned int state;
+
+	while (!kthread_should_stop()) {
+		udelay(get_random_u32_below(RTCS_RACE_DELAY_US));
+		if (READ_ONCE(l->expired)) {
+			cond_resched();
+			continue;
+		}
+		if (READ_ONCE(l->expire))
+			try_to_expire_client(l->clp);
+		if (nfsd4_kunit_reap_clients(&init_net,
+					     ktime_get_boottime_seconds() + 1)) {
+			WRITE_ONCE(l->expired, true);
+			continue;
+		}
+		/*
+		 * se_ref above the table's 1: a SEQUENCE holds the session,
+		 * and its client pin, which the done path drops after it.
+		 */
+		spin_lock(&l->nn->client_lock);
+		if (atomic_read(&l->ses->se_ref) > 1) {
+			l->held++;
+			state = l->clp->cl_state;
+			if (state == NFSD4_COURTESY || state == NFSD4_EXPIRABLE)
+				l->bad++;
+		}
+		spin_unlock(&l->nn->client_lock);
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * R2: SEQUENCE loops against the laundromat's courtesy marks, then also its
+ * expiry (try_to_expire_client() turning COURTESY into EXPIRABLE).  Only OK,
+ * then BADSESSION once the client is reaped; a client a SEQUENCE holds is
+ * never COURTESY or EXPIRABLE (KASAN is the oracle for the reaped client).
+ */
+static void nfsd_rtc_v4_slot_laundromat_race(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	unsigned long end = jiffies + RTCS_RACE_TIME;
+	struct rtcs_laund l = { .nn = nn };
+	struct task_struct *task;
+	unsigned int i, ok = 0;
+	__be32 status = nfs_ok;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	l.ses = s->ses;
+	l.clp = s->ses->se_client;
+	rtcs_lru_first(test, nn, l.clp);
+	task = rtcs_kthread(test, rtcs_laund_task, &l, "rtcs-laund");
+	if (IS_ERR(task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	wake_up_process(task);
+	for (i = 0; i < RTCS_RACE_LOOPS && time_before(jiffies, end); i++) {
+		if (i == RTCS_RACE_LOOPS / 2)
+			WRITE_ONCE(l.expire, true);
+		rtcs_run(s, rtcs_read(s, s->seq + 1, &s->sessionid), false);
+		status = rtcs_status(s);
+		if (status != nfs_ok)
+			break;
+		s->seq++;
+		ok++;
+	}
+	while (status != nfs_ok && !READ_ONCE(l.expired) &&
+	       time_before(jiffies, end + RTCS_WAIT))
+		cond_resched();
+	kthread_stop(task);
+	if (l.expired) {
+		s->session_live = false;
+		s->client_live = false;
+	}
+	kunit_info(test, "R2: %u OK, %lu held checks, expired %d\n", ok,
+		   l.held, l.expired);
+	KUNIT_EXPECT_GT(test, ok, 0U);
+	KUNIT_EXPECT_GT(test, l.held, 0UL);
+	KUNIT_EXPECT_EQ(test, l.bad, 0UL);
+	if (status != nfs_ok) {
+		KUNIT_EXPECT_EQ(test, (__force u32)status,
+				(__force u32)nfserr_badsession);
+		KUNIT_EXPECT_TRUE(test, l.expired);
+	}
+}
+
+/*
+ * Commit 2 (slots and done path off client_lock): K1, K8-K12, K14.
+ *
+ * A thread ceiling above the slot count, so the top slot can grow the
+ * table: the test service has no thread maximum (no growth) otherwise.
+ * svc_serv_maxthreads() returns sv_maxthreads, which only
+ * svc_set_pool_threads() publishes, so a case sets it with pool 0's maximum.
+ */
+#define RTCS_CEILING	8
+
+/* A deferred put of a case's session pin: an assert abort drops it too */
+static void rtcs_pin_put(void *ses)
+{
+	nfsd4_kunit_put_session(ses);
+}
+
+/* A solo SEQUENCE on @slotid at @seqid, highest slot @highest; its length */
+static unsigned int rtcs_seq(struct rtcs *s, u32 slotid, u32 seqid,
+			     u32 highest, bool cachethis)
+{
+	__be32 *p = s->w;
+
+	*p++ = 0;				/* tag */
+	*p++ = cpu_to_be32(1);			/* minor version */
+	*p++ = cpu_to_be32(1);			/* opcnt */
+	*p++ = cpu_to_be32(OP_SEQUENCE);
+	memcpy(p, &s->sessionid, NFS4_MAX_SESSIONID_LEN);
+	p += XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN);
+	*p++ = cpu_to_be32(seqid);
+	*p++ = cpu_to_be32(slotid);
+	*p++ = cpu_to_be32(highest);
+	*p++ = cpu_to_be32(cachethis);
+	return (p - s->w) * 4;
+}
+
+/* Run a solo SEQUENCE (cachethis) on this thread; its status */
+static __be32 rtcs_seq_run(struct rtcs *s, u32 slotid, u32 seqid,
+			   u32 highest)
+{
+	KUNIT_EXPECT_FALSE(s->test, rtcs_run(s, rtcs_seq(s, slotid, seqid,
+							 highest, true),
+					      false));
+	return rtcs_status(s);
+}
+
+/*
+ * Run the call of @len bytes at s->w (an rtc attempt if @try) on a thread
+ * while this one holds client_lock; whether it finished within RTCS_WAIT.
+ */
+static bool rtcs_run_locked(struct rtcs *s, unsigned int len, bool try)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs_put p = { .s = s, .len = len, .try = try };
+
+	return rtcs_put_locked(nn, &p);
+}
+
+/* The slot table's entry @i: a slot, or the value entry of a freed one */
+static void *rtcs_slot(struct rtcs *s, u32 i)
+{
+	return xa_load(&s->ses->se_slots, i);
+}
+
+#define RTCS_EXPECT_STATUS(test, got, want) \
+	KUNIT_EXPECT_EQ(test, (__force u32)(got), (__force u32)(want))
+
+/*
+ * K1: a SEQUENCE on a live session runs while client_lock is held: lookup,
+ * slot claim and done path take no client_lock.  The test's own reference
+ * keeps the done path's client put off its zero transition, which renews
+ * the client under client_lock (D2, kept).
+ */
+static void nfsd_rtc_v4_slot_entry_lockless(struct kunit *test)
+{
+	struct nfsd4_session *pin;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	pin = rtcs_get(s);
+	KUNIT_ASSERT_PTR_EQ(test, pin, s->ses);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_pin_put, pin),
+			0);
+	KUNIT_EXPECT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 0, s->seq + 1,
+							    0, true), false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	kunit_release_action(test, rtcs_pin_put, pin);
+	rtcs_expect_free(test, s, s->seq + 1, false);
+}
+
+/*
+ * K8: every slot outcome of the entry path with client_lock held: a new
+ * request, its replay, a false retry, a misordered seqid, a retry while in
+ * use, an rtc carry and its release, a carry and its rerun.  Then a stale
+ * slot bound (as a reader that loaded maxreqs before a shrink) meets the
+ * freed slot's value entry: NFS4ERR_BADSLOT.
+ */
+static void nfsd_rtc_v4_slot_slot_paths(struct kunit *test)
+{
+	struct nfsd4_session *pin;
+	struct rtcs_put rel = {};
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	unsigned int len;
+	struct rtcs *s;
+	u32 n;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	pin = rtcs_get(s);
+	KUNIT_ASSERT_PTR_EQ(test, pin, s->ses);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_pin_put, pin),
+			0);
+	n = s->seq + 1;
+
+	nfsd4_rtc_kunit_slot_stores = 0;
+	len = rtcs_seq(s, 0, n, 1, true);
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, len, false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+
+	/* Replay: the cached reply, no store */
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, len, false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+
+	/* Same seqid, cachethis differs: not the cached call */
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 0, n, 1, false),
+						false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfserr_seq_false_retry);
+
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 0, n + 2, 1,
+							    true), false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfserr_seq_misordered);
+
+	/* A retransmission while its request still holds the slot */
+	s->slot->sl_flags |= NFSD4_SLOT_INUSE;
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 0, n, 1, true),
+						false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfserr_jukebox);
+	s->slot->sl_flags &= ~NFSD4_SLOT_INUSE;
+	rtcs_expect_free(test, s, n, false);
+
+	/* An attempt carries its claim; the carry's release restores it. */
+	len = rtcs_read(s, n + 1, &s->sessionid);
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, len, true));
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, n + 1);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_INUSE, 0U);
+	rel.s = s;
+	rel.release = true;
+	KUNIT_ASSERT_TRUE(test, rtcs_put_locked(nn, &rel));
+	rtcs_expect_free(test, s, n, true);
+
+	/* An attempt carries its claim; the rerun takes it. */
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, len, true));
+	KUNIT_EXPECT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, len, false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	rtcs_expect_free(test, s, n + 1, false);
+	n += 1;
+
+	/* Shrink to one slot: a SEQUENCE sees the new target, the next acks. */
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_ASSERT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
+	KUNIT_ASSERT_TRUE(test, xa_is_value(rtcs_slot(s, 1)));
+
+	/* A bound loaded before the shrink: the value entry is BADSLOT. */
+	s->ses->se_fchannel.maxreqs = 2;
+	KUNIT_EXPECT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 1, 1, 1, true),
+						false));
+	s->ses->se_fchannel.maxreqs = 1;
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfserr_badslot);
+	kunit_release_action(test, rtcs_pin_put, pin);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+	rtcs_expect_lockdep_clean(test);
+}
+
+/*
+ * K9: the generation is loaded before the target (P5).  A shrink that runs
+ * between the two loads (a static stub on the response) leaves the slot
+ * stamped with the old generation and the reply carrying the new target,
+ * so the next SEQUENCE on the slot cannot take the reply as acknowledged.
+ */
+static void nfsd_rtc_v4_slot_gen_order(struct kunit *test)
+{
+	struct nfsd4_compoundargs *args;
+	struct rtcs *s = rtcs_setup_slots(test, 2);
+	u16 gen = s->ses->se_slot_gen;
+
+	args = s->r->rq_argp;
+	KUNIT_ASSERT_EQ(test, s->ses->se_target_maxslots, 2U);
+	nfsd4_kunit_reduce_in_response(test);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, s->seq + 1, 1), nfs_ok);
+	s->seq += 1;
+	KUNIT_EXPECT_EQ(test, s->ses->se_slot_gen, (u16)(gen + 1));
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, gen);
+	KUNIT_EXPECT_EQ(test, args->ops[0].u.sequence.target_maxslots, 1U);
+	/* The next SEQUENCE stamps the new generation and frees nothing yet. */
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++s->seq, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 2U);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, (u16)(gen + 1));
+}
+
+/*
+ * K10: the acknowledgement frees from the top down and stops at a slot in
+ * use; the table stays dense, the freed slot answers BADSLOT, and maxreqs
+ * is the stop point.  Once the slot is free a later acknowledgement frees
+ * the rest.
+ */
+static void nfsd_rtc_v4_slot_shrink_stop(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 4);
+	struct nfsd4_slot *busy = rtcs_slot(s, 2);
+	struct nfsd4_slot *one = rtcs_slot(s, 1);
+	u32 n = s->seq;
+
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 3), 3);
+	KUNIT_ASSERT_EQ(test, s->ses->se_target_maxslots, 1U);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 4U);
+
+	busy->sl_flags |= NFSD4_SLOT_INUSE;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 3U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, 3)));
+	KUNIT_EXPECT_PTR_EQ(test, rtcs_slot(s, 2), (void *)busy);
+	KUNIT_EXPECT_PTR_EQ(test, rtcs_slot(s, 1), (void *)one);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 3, 1, 0), nfserr_badslot);
+	busy->sl_flags &= ~NFSD4_SLOT_INUSE;
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, 2)));
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, 1)));
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 1, 1, 0), nfserr_badslot);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * K11: the slot table changes shape only under client_lock, taken by
+ * trylock from inside the slot lock.  With the lock held elsewhere, a
+ * SEQUENCE on the top slot below the thread ceiling and one acknowledging
+ * a shrink both complete and leave the table as it was; unlocked, the
+ * same requests grow and shrink it.
+ */
+static void nfsd_rtc_v4_slot_shape_trylock(struct kunit *test)
+{
+	struct nfsd4_session *pin;
+	struct rtcs *s;
+	u32 n;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
+	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	pin = rtcs_get(s);
+	KUNIT_ASSERT_PTR_EQ(test, pin, s->ses);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_pin_put, pin),
+			0);
+	n = s->seq;
+
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 1, 1, 1, true),
+						false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 2U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 2U);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 1, 2, 1), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 3U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 3U);
+
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 2), 2);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_ASSERT_TRUE(test, rtcs_run_locked(s, rtcs_seq(s, 0, ++n, 0, true),
+						false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 3U);
+	/* No ceiling: the acknowledging SEQUENCE, now on the top, grows nothing */
+	s->r->rq_server->sv_pools[0].sp_nrthrmax = 0;
+	s->r->rq_server->sv_maxthreads = 0;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
+	kunit_release_action(test, rtcs_pin_put, pin);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * K14 (r3): an acknowledgement that loaded its target and generation
+ * before a grow frees nothing the grow granted: under the trylocked
+ * client_lock the free runs only if both are still those it loaded.
+ */
+static void nfsd_rtc_v4_slot_ack_stale(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 2);
+	u32 n = s->seq;
+	void *entry;
+	u16 gen;
+
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	gen = s->ses->se_slot_gen;
+	/* Stamps @gen on slot 0; the ack after it frees slot 1. */
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, gen);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, 1)));
+
+	/* A grow on the top slot: same generation, larger target */
+	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
+	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_ASSERT_EQ(test, s->ses->se_fchannel.maxreqs, 2U);
+	KUNIT_ASSERT_EQ(test, s->ses->se_target_maxslots, 2U);
+	KUNIT_ASSERT_EQ(test, s->ses->se_slot_gen, gen);
+
+	/* The stale acknowledgement passes its pre-test, then backs out. */
+	nfsd4_kunit_ack_shrink(s->ses, 0, 0, 1, gen);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 2U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 2U);
+	entry = rtcs_slot(s, 1);
+	KUNIT_EXPECT_TRUE(test, entry && !xa_is_value(entry));
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 1, 1, 1), nfs_ok);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * K12: the done path stores the reply cache, a cred with principals
+ * included (copy_cred() allocates with GFP_KERNEL, so no spinlock may be
+ * held: DEBUG_ATOMIC_SLEEP reports one), before it clears INUSE; the
+ * replay after it matches that cred and op count and returns the cache.
+ */
+static void nfsd_rtc_v4_slot_done_cache_order(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	u32 n = s->seq + 1;
+	u32 datalen;
+
+	s->r->rq_cred.cr_principal = kstrdup("nfs@rtcs", GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->r->rq_cred.cr_principal);
+	nfsd4_rtc_kunit_slot_stores = 0;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_ASSERT_NOT_NULL(test, s->slot->sl_cred.cr_principal);
+	KUNIT_EXPECT_STREQ(test, s->slot->sl_cred.cr_principal, "nfs@rtcs");
+	KUNIT_EXPECT_EQ(test, s->slot->sl_opcnt, 1U);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_CACHED, 0U);
+	KUNIT_EXPECT_NE(test, s->slot->sl_flags & NFSD4_SLOT_INITIALIZED, 0U);
+	rtcs_expect_free(test, s, n, false);
+	datalen = s->slot->sl_datalen;
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_rtc_kunit_slot_stores, 1U);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_datalen, datalen);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * Races R1 and R3-R6 (r1 7.3; R2 is laundromat_race), each against a
+ * kthread running the other side, fixed budgets: RTCS_RACE_ROUNDS rounds
+ * or RTCS_RACE_LOOPS calls, under RTCS_RACE_TIME.  KASAN and lockdep are
+ * the lifetime and lock-order oracles; each case states its own.
+ */
+#define RTCS_RACE_ROUNDS	64
+/* OK SEQUENCEs, at most, before a round's adversary starts */
+#define RTCS_RACE_START		32
+
+static void rtcs_peer_cleanup(void *data)
+{
+	struct svc_rqst *r = data;
+
+	r->rq_rtc_priv = NULL;
+	r->rq_private = NULL;
+}
+
+/* A request of its own on @s's client and session, for another thread */
+static struct rtcs *rtcs_peer(struct kunit *test, struct rtcs *s)
+{
+	struct nfsd_thread_local_info *ntli;
+	struct rtcs *p;
+	__be32 *w;
+
+	p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	ntli = kunit_kzalloc(test, sizeof(*ntli), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, ntli);
+	p->rc = kunit_kzalloc(test, sizeof(*p->rc), GFP_KERNEL);
+	p->w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, p->rc);
+	KUNIT_ASSERT_NOT_NULL(test, p->w);
+	p->test = test;
+	p->ses = s->ses;
+	p->slot = s->slot;
+	p->clientid = s->clientid;
+	p->sessionid = s->sessionid;
+	p->r = nfsd_kunit_rqst(test);
+	p->rc->rqstp = p->r;
+	p->r->rq_rtc_priv = p->rc;
+	p->r->rq_private = ntli;
+	p->r->rq_prot = s->r->rq_prot;
+	p->r->rq_cred.cr_uid = s->r->rq_cred.cr_uid;
+	p->r->rq_cred.cr_gid = s->r->rq_cred.cr_gid;
+	p->r->rq_cred.cr_group_info = get_current_groups();
+	p->r->rq_cred.cr_flavor = s->r->rq_cred.cr_flavor;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_free_cred,
+							&p->r->rq_cred), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_peer_cleanup,
+							p->r), 0);
+	/* An empty compound on this thread sets up its reply pages. */
+	w = p->w;
+	*w++ = 0;				/* tag */
+	*w++ = cpu_to_be32(1);			/* minor version */
+	*w++ = 0;				/* opcnt */
+	KUNIT_ASSERT_FALSE(test, rtcs_run(p, (w - p->w) * 4, false));
+	return p;
+}
+
+/* A round's other side: it runs @fn once @start SEQUENCEs answered OK. */
+struct rtcs_adv {
+	struct rtcs		*s;
+	struct rtcs		*p;		/* @fn's request */
+	__be32			(*fn)(struct rtcs_adv *a);
+	struct nfs4_client	*clp;
+	u8			verf;
+	unsigned int		start;
+	unsigned int		ok;
+	bool			done;		/* @fn returned @status */
+	__be32			status;
+	struct completion	exit;
+};
+
+/* What the test thread's SEQUENCEs answered, over every round */
+struct rtcs_tally {
+	unsigned long	ok, delay, badsession, expired, other;
+	unsigned long	late_ok;	/* started after @fn returned OK */
+	unsigned long	ok_after_bad;	/* OK after a BADSESSION */
+	unsigned long	adv_failed;	/* @fn not OK */
+	unsigned int	rounds;
+	__be32		other_status;	/* the last of @other */
+};
+
+static int rtcs_adv_task(void *data)
+{
+	struct rtcs_adv *a = data;
+	unsigned long end = jiffies + RTCS_WAIT;
+
+	while (READ_ONCE(a->ok) < a->start && time_before(jiffies, end))
+		cpu_relax();
+	udelay(get_random_u32_below(RTCS_RACE_DELAY_US));
+	a->status = a->fn(a);
+	smp_store_release(&a->done, true);
+	complete(&a->exit);
+	return 0;
+}
+
+/*
+ * One round: SEQUENCEs on slot 0 of s's session while the adversary runs,
+ * until one that started after it returned OK.
+ */
+static void rtcs_race_round(struct kunit *test, struct rtcs_adv *a,
+			    struct rtcs_tally *t)
+{
+	struct rtcs *s = a->s;
+	struct task_struct *task;
+	bool after, bad = false;
+	unsigned int i;
+	__be32 status;
+
+	a->start = 1 + get_random_u32_below(RTCS_RACE_START);
+	a->ok = 0;
+	a->done = false;
+	init_completion(&a->exit);
+	task = rtcs_kthread(test, rtcs_adv_task, a, "rtcs-adv");
+	if (IS_ERR(task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	wake_up_process(task);
+	for (i = 0; i < RTCS_RACE_LOOPS; i++) {
+		after = smp_load_acquire(&a->done) && a->status == nfs_ok;
+		status = rtcs_seq_run(s, 0, s->seq + 1, 0);
+		if (status == nfs_ok) {
+			s->seq++;
+			WRITE_ONCE(a->ok, a->ok + 1);
+			t->ok++;
+			t->late_ok += after;
+			t->ok_after_bad += bad;
+		} else if (status == nfserr_jukebox) {
+			t->delay++;
+		} else if (status == nfserr_badsession) {
+			t->badsession++;
+			bad = true;
+		} else if (status == nfserr_expired) {
+			t->expired++;
+			bad = true;
+		} else {
+			t->other++;
+			t->other_status = status;
+		}
+		if (after)
+			break;
+	}
+	wait_for_completion(&a->exit);
+	t->adv_failed += a->status != nfs_ok;
+	t->rounds++;
+}
+
+/*
+ * Rounds of @a until the budget is spent; @next readies each round after
+ * the first, and after the last leaves state for the case's cleanup.
+ */
+static void rtcs_race(struct kunit *test, struct rtcs_adv *a,
+		      void (*next)(struct kunit *test, struct rtcs_adv *a),
+		      const char *name, bool may_expire)
+{
+	unsigned long end = jiffies + RTCS_RACE_TIME;
+	struct rtcs_tally t = {};
+
+	rtcs_need_smp(test);
+	while (t.rounds < RTCS_RACE_ROUNDS && time_before(jiffies, end)) {
+		next(test, a);
+		rtcs_race_round(test, a, &t);
+	}
+	next(test, a);
+	kunit_info(test,
+		   "%s: %u rounds, %lu OK, %lu DELAY, %lu BADSESSION, %lu EXPIRED, %lu other (last %u)\n",
+		   name, t.rounds, t.ok, t.delay, t.badsession, t.expired,
+		   t.other,
+		   be32_to_cpu(t.other_status));
+	KUNIT_EXPECT_GT(test, t.ok, 0UL);
+	KUNIT_EXPECT_GE(test, t.badsession + t.expired, (unsigned long)t.rounds);
+	if (!may_expire)
+		KUNIT_EXPECT_EQ(test, t.expired, 0UL);
+	KUNIT_EXPECT_EQ(test, t.other, 0UL);
+	KUNIT_EXPECT_EQ(test, t.late_ok, 0UL);
+	KUNIT_EXPECT_EQ(test, t.ok_after_bad, 0UL);
+	KUNIT_EXPECT_EQ(test, t.adv_failed, 0UL);
+}
+
+/* DESTROY_SESSION of s's session, retried while a SEQUENCE holds it */
+static __be32 rtcs_adv_destroy(struct rtcs_adv *a)
+{
+	struct nfsd4_compound_state cs = {};
+	unsigned long end = jiffies + RTCS_WAIT;
+	__be32 status;
+
+	while ((status = rtcs_destroy(a->p, &cs)) == nfserr_jukebox &&
+	       time_before(jiffies, end))
+		cond_resched();
+	return status;
+}
+
+static void rtcs_next_session(struct kunit *test, struct rtcs_adv *a)
+{
+	struct rtcs *s = a->s;
+
+	if (a->done) {
+		s->session_live = false;
+		KUNIT_ASSERT_EQ(test, (__force u32)rtcs_new_session(s, 1),
+				(__force u32)nfs_ok);
+	}
+	a->p->sessionid = s->sessionid;
+}
+
+/*
+ * R1: SEQUENCE against DESTROY_SESSION, a new session each round.  Only
+ * OK, DELAY and BADSESSION; once BADSESSION, never OK again; no OK for a
+ * SEQUENCE that started after the destroy returned OK; the destroy
+ * returns OK.
+ */
+static void nfsd_rtc_v4_slot_destroy_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_adv a = { .s = s, .fn = rtcs_adv_destroy };
+
+	a.p = rtcs_peer(test, s);
+	rtcs_race(test, &a, rtcs_next_session, "R1", false);
+}
+
+/* force_expire_client() of the round's client: waits out its users */
+static __be32 rtcs_adv_force_expire(struct rtcs_adv *a)
+{
+	nfsd4_kunit_force_expire_client(a->clp);
+	return nfs_ok;
+}
+
+static void rtcs_next_client(struct kunit *test, struct rtcs_adv *a)
+{
+	struct rtcs *s = a->s;
+	struct nfsd4_session *ses;
+
+	if (a->done) {
+		s->session_live = false;
+		s->client_live = false;
+		KUNIT_ASSERT_EQ(test, (__force u32)rtcs_new_client(s, 0, 1),
+				(__force u32)nfs_ok);
+	}
+	ses = rtcs_get(s);
+	KUNIT_ASSERT_NOT_NULL(test, ses);
+	a->clp = ses->se_client;
+	nfsd4_kunit_put_session(ses);
+}
+
+/*
+ * R3: SEQUENCE against force_expire_client(), a new client each round:
+ * the oracle of R1; the expiry completes.  NFS4ERR_EXPIRED is also legal
+ * here: base nfsd4_sequence() finds the session through
+ * nfsd4_get_session_locked() -> get_client_locked(), which returns
+ * nfserr_expired for an expired client.  Unchanged base behaviour.
+ */
+static void nfsd_rtc_v4_slot_force_expire_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_adv a = { .s = s, .fn = rtcs_adv_force_expire };
+
+	rtcs_race(test, &a, rtcs_next_client, "R3", true);
+}
+
+/*
+ * EXCHANGE_ID with a new verifier, then CREATE_SESSION: the new client
+ * replaces s's (mark_client_expired_locked(), DELAY while it is pinned).
+ */
+static __be32 rtcs_adv_replace(struct rtcs_adv *a)
+{
+	unsigned long end = jiffies + RTCS_WAIT;
+	__be32 status = rtcs_exchange_id(a->p, a->verf);
+
+	if (status != nfs_ok)
+		return status;
+	while ((status = rtcs_new_session(a->p, 1)) == nfserr_jukebox &&
+	       time_before(jiffies, end))
+		cond_resched();
+	return status;
+}
+
+static void rtcs_next_replace(struct kunit *test, struct rtcs_adv *a)
+{
+	struct rtcs *s = a->s;
+
+	if (a->done) {
+		s->clientid = a->p->clientid;
+		s->sessionid = a->p->sessionid;
+		s->cs_seq = a->p->cs_seq;
+		s->seq = 0;
+	}
+	a->verf++;
+}
+
+/*
+ * R4: SEQUENCE against CREATE_SESSION of a client that replaces s's (the
+ * old client's sessions unhashed by unhash_client_locked(), then freed by
+ * expire_client()); each round's new client is the next round's old one.
+ * The oracle of R1; the replacement completes.  DESTROY_CLIENTID refuses
+ * a client with sessions (client_has_state()), so a SEQUENCE cannot race
+ * its unhash; it runs at the case's cleanup, on the last new client.
+ */
+static void nfsd_rtc_v4_slot_replace_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_adv a = { .s = s, .fn = rtcs_adv_replace };
+
+	a.p = rtcs_peer(test, s);
+	rtcs_race(test, &a, rtcs_next_replace, "R4", false);
+}
+
+/*
+ * R5's client: slot 0 (the test thread) acknowledges shrinks, a kthread
+ * uses the top granted slot, another shrinks the target, and a rogue one
+ * sends on any slot.  @limit is the slots the client may use: a reply
+ * raises it, and an acknowledgement lowers it to the announced target,
+ * but only while no request is in flight above that target.  @gen is the
+ * client's table generation, as the Linux client keeps it (fs/nfs/
+ * nfs4session.c): nfs41_update_target_slotid() applies the target of
+ * every reply, and nfs41_set_target_slotid_locked() starts a new
+ * generation when that changes it; the reply's highest slot is applied
+ * only if its request was sent in the current generation.  Here an
+ * acknowledgement starts one too.  A reply to a request sent in an older
+ * generation, or that starts one, raises nothing: it may predate a
+ * shrink that a call carrying the client's limit retired (RFC 8881
+ * 2.10.6.1, "the requester may have active requests in flight reflecting
+ * prior values").
+ */
+#define RTCS_TOP_SLOTS	4
+
+struct rtcs_top {
+	struct rtcs	*s, *p, *q;
+	spinlock_t	lock;
+	u32		limit, target;
+	u32		top;		/* slot in flight on @p, 0 if none */
+	u32		seq[RTCS_CEILING];
+	unsigned long	gen;		/* see above; requests carry it */
+	unsigned long	ok, acks, badslot, resync, delay, other, broken;
+	unsigned long	shrinks, rogue, stale;
+};
+
+/* The server's seqid of @s's slot @i; 0 for a free slot */
+static u32 rtcs_slot_seqid(struct rtcs *s, u32 i)
+{
+	void *e;
+	u32 seqid = 0;
+
+	/* The server's sl_seqid: under the slot lock, as nfsd4_sequence() writes it */
+	rcu_read_lock();
+	e = rtcs_slot(s, i);
+	if (e && !xa_is_value(e)) {
+		struct nfsd4_slot *slot = e;
+
+		spin_lock(&slot->sl_lock);
+		seqid = slot->sl_seqid;
+		spin_unlock(&slot->sl_lock);
+	}
+	rcu_read_unlock();
+	return seqid;
+}
+
+/* @r's last SEQUENCE, with the reply fields the server filled in */
+static struct nfsd4_sequence *rtcs_top_seq(struct rtcs *r)
+{
+	return &((struct nfsd4_compoundargs *)r->r->rq_argp)->ops[0].u.sequence;
+}
+
+/*
+ * A reply on @r's request, sent in generation @sent: the target it
+ * announced, whatever its generation (a stale reply's target is still
+ * the server's word, and a change starts a generation), then its grant
+ * if the generation is still @sent.  @stale counts the dropped grants
+ * that would have raised the limit.
+ */
+static void rtcs_top_reply(struct rtcs_top *x, struct rtcs *r,
+			   unsigned long sent)
+{
+	struct nfsd4_sequence *seq = rtcs_top_seq(r);
+	u32 limit;
+
+	lockdep_assert_held(&x->lock);
+	if (seq->target_maxslots != x->target) {
+		x->target = seq->target_maxslots;
+		x->gen++;
+	}
+	limit = min_t(u32, max(x->limit, seq->maxslots_response),
+		      RTCS_CEILING);
+	if (x->gen != sent) {
+		x->stale += limit > x->limit;
+		return;
+	}
+	x->limit = limit;
+}
+
+/* Slot 0's next highest slot: the target, acknowledged when it can be */
+static u32 rtcs_top_ack(struct rtcs_top *x)
+{
+	lockdep_assert_held(&x->lock);
+	if (x->target < x->limit && x->top < x->target) {
+		x->limit = x->target;
+		x->acks++;
+		x->gen++;
+	}
+	return x->limit - 1;
+}
+
+/* Slot 0's next call: its highest slot, acknowledging when it can */
+static u32 rtcs_top_slot0_send(struct rtcs_top *x, unsigned long *sent)
+{
+	u32 h;
+
+	spin_lock(&x->lock);
+	h = rtcs_top_ack(x);
+	*sent = x->gen;
+	spin_unlock(&x->lock);
+	return h;
+}
+
+static __be32 rtcs_top_slot0_run(struct rtcs_top *x, u32 h)
+{
+	return rtcs_seq_run(x->s, 0, x->s->seq + 1, h);
+}
+
+/* Slot 0's reply, to the call sent in generation @sent, read */
+static void rtcs_top_slot0_reply(struct rtcs_top *x, __be32 status,
+				 unsigned long sent)
+{
+	spin_lock(&x->lock);
+	if (status == nfs_ok) {
+		x->s->seq++;
+		rtcs_top_reply(x, x->s, sent);
+	} else {
+		x->other++;
+	}
+	spin_unlock(&x->lock);
+}
+
+/* The top task's next slot, in flight from now; 0 if it has none */
+static u32 rtcs_top_send(struct rtcs_top *x, unsigned long *sent)
+{
+	u32 j;
+
+	spin_lock(&x->lock);
+	j = x->limit - 1;
+	x->top = j;
+	*sent = x->gen;
+	spin_unlock(&x->lock);
+	return j;
+}
+
+static __be32 rtcs_top_run(struct rtcs_top *x, u32 j)
+{
+	return rtcs_seq_run(x->p, j, x->seq[j] + 1, j);
+}
+
+/* The top task's call on @j answered @status, its reply read */
+static void rtcs_top_done(struct rtcs_top *x, u32 j, __be32 status,
+			  unsigned long sent)
+{
+	spin_lock(&x->lock);
+	x->top = 0;
+	if (status == nfs_ok) {
+		x->seq[j]++;
+		x->ok++;
+		rtcs_top_reply(x, x->p, sent);
+	} else if (status == nfserr_badslot) {
+		x->badslot++;	/* j was granted and never acknowledged */
+	} else if (status == nfserr_seq_misordered) {
+		/*
+		 * The rogue used j, or j is new.  The rogue's replies on j
+		 * went unread, and the next call on j acknowledges the
+		 * target the last of them announced: a new generation, so
+		 * no reply sent before now raises the limit.  One sent
+		 * after was built after that reply, so cannot carry an
+		 * older target.
+		 */
+		x->resync++;
+		x->seq[j] = rtcs_slot_seqid(x->s, j);
+		x->gen++;
+	} else if (status == nfserr_jukebox) {
+		x->delay++;	/* the rogue holds j */
+	} else {
+		x->other++;
+	}
+	spin_unlock(&x->lock);
+}
+
+/* One call of the top task, read when it is answered */
+static void rtcs_top_call(struct rtcs_top *x)
+{
+	unsigned long sent;
+	u32 j = rtcs_top_send(x, &sent);
+
+	if (j)
+		rtcs_top_done(x, j, rtcs_top_run(x, j), sent);
+}
+
+static int rtcs_top_task(void *data)
+{
+	struct rtcs_top *x = data;
+
+	while (!kthread_should_stop()) {
+		rtcs_top_call(x);
+		cond_resched();
+	}
+	return 0;
+}
+
+static int rtcs_shrink_task(void *data)
+{
+	struct rtcs_top *x = data;
+
+	while (!kthread_should_stop()) {
+		udelay(get_random_u32_below(4 * RTCS_RACE_DELAY_US));
+		x->shrinks += nfsd4_kunit_reduce_slots(x->s->ses, 1);
+		cond_resched();
+	}
+	return 0;
+}
+
+/* The rogue's call on @j, its next seqid; never an acknowledgement */
+static __be32 rtcs_rogue_call(struct rtcs_top *x, u32 j)
+{
+	return rtcs_seq_run(x->q, j, rtcs_slot_seqid(x->s, j) + 1,
+			    RTCS_CEILING - 1);
+}
+
+/* Any slot but 0 */
+static int rtcs_rogue_task(void *data)
+{
+	struct rtcs_top *x = data;
+
+	while (!kthread_should_stop()) {
+		rtcs_rogue_call(x, 1 + get_random_u32_below(RTCS_CEILING - 1));
+		x->rogue++;
+		udelay(get_random_u32_below(RTCS_RACE_DELAY_US));
+	}
+	return 0;
+}
+
+/* R5's client on a new session, growth up to RTCS_CEILING */
+static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
+{
+	struct rtcs *s = rtcs_setup_slots(test, RTCS_TOP_SLOTS);
+
+	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
+	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	spin_lock_init(&x->lock);
+	x->s = s;
+	x->p = rtcs_peer(test, s);
+	x->q = rtcs_peer(test, s);
+	x->limit = x->target = s->ses->se_fchannel.maxreqs;
+	return s;
+}
+
+/*
+ * R5: the top slot against the shrinker and the acknowledgement, with
+ * growth (thread ceiling RTCS_CEILING) and a rogue client thread on
+ * slots being freed (KASAN: a slot is used only while it is the table's).
+ * No BADSLOT on a slot the client was granted and did not give back (r3
+ * item 4), maxreqs >= target under client_lock throughout, slot 0 always
+ * OK.
+ */
+static void nfsd_rtc_v4_slot_shrink_race(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	unsigned long end = jiffies + RTCS_RACE_TIME;
+	struct task_struct *task[3];
+	int (*fn[3])(void *) = { rtcs_top_task, rtcs_shrink_task,
+				 rtcs_rogue_task };
+	struct rtcs_top x = {};
+	unsigned long sent;
+	struct rtcs *s;
+	unsigned int i, n;
+	u32 h;
+
+	rtcs_need_smp(test);
+	s = rtcs_top_init(test, &x);
+	for (i = 0; i < ARRAY_SIZE(task); i++) {
+		task[i] = rtcs_kthread(test, fn[i], &x, "rtcs-r5");
+		if (IS_ERR(task[i])) {
+			while (i--)
+				kthread_stop(task[i]);
+			KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+		}
+		wake_up_process(task[i]);
+	}
+	for (i = 0; i < RTCS_RACE_LOOPS && time_before(jiffies, end); i++) {
+		h = rtcs_top_slot0_send(&x, &sent);
+		rtcs_top_slot0_reply(&x, rtcs_top_slot0_run(&x, h), sent);
+		spin_lock(&nn->client_lock);
+		x.broken += s->ses->se_fchannel.maxreqs <
+			    s->ses->se_target_maxslots;
+		spin_unlock(&nn->client_lock);
+	}
+	n = i;
+	for (i = 0; i < ARRAY_SIZE(task); i++)
+		kthread_stop(task[i]);
+	kunit_info(test,
+		   "R5: %u slot-0 calls, %lu acks, %lu top OK, %lu stale, %lu resync, %lu delay, %lu shrinks, %lu rogue\n",
+		   n, x.acks, x.ok, x.stale, x.resync, x.delay, x.shrinks,
+		   x.rogue);
+	KUNIT_EXPECT_GT(test, x.ok, 0UL);
+	KUNIT_EXPECT_GT(test, x.acks, 0UL);
+	KUNIT_EXPECT_GT(test, x.shrinks, 0UL);
+	KUNIT_EXPECT_EQ(test, x.badslot, 0UL);
+	KUNIT_EXPECT_EQ(test, x.other, 0UL);
+	KUNIT_EXPECT_EQ(test, x.broken, 0UL);
+}
+
+/* Slot 0's next call, acknowledging when it can, and its reply read */
+static void rtcs_top_slot0(struct kunit *test, struct rtcs_top *x)
+{
+	unsigned long sent;
+	__be32 status;
+	u32 h;
+
+	h = rtcs_top_slot0_send(x, &sent);
+	status = rtcs_top_slot0_run(x, h);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+	rtcs_top_slot0_reply(x, status, sent);
+}
+
+/*
+ * R5d: R5's window, in order.  The top task's reply on a slot below the
+ * new target is built before a shrink and read after slot 0 acknowledged
+ * it: slot 0's call with the next seqid after a reply announcing the target
+ * lets the server retire the slots above it (RFC 8881 2.10.6.1), so the
+ * late reply's grant of the top slot is stale.  The retired slot answers
+ * BADSLOT, as it does at 20dc54157c27^, and R5's client must not count it
+ * as granted: its highest slot stays the table's.
+ */
+static void nfsd_rtc_v4_slot_shrink_stale(struct kunit *test)
+{
+	struct rtcs_top x = {};
+	unsigned long sent;
+	unsigned int i;
+	struct rtcs *s;
+	__be32 status;
+	u32 top, j;
+
+	s = rtcs_setup_slots(test, RTCS_TOP_SLOTS);
+	spin_lock_init(&x.lock);
+	x.s = s;
+	x.p = rtcs_peer(test, s);
+	x.limit = x.target = s->ses->se_fchannel.maxreqs;
+	top = x.limit - 1;
+
+	/* The top task's call below the coming target; its reply unread */
+	j = top - 1;
+	spin_lock(&x.lock);
+	sent = x.gen;
+	spin_unlock(&x.lock);
+	status = rtcs_seq_run(x.p, j, ++x.seq[j], j);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(x.p)->maxslots_response, top + 1);
+
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	/* Slot 0 reads the new target, then acknowledges it */
+	for (i = 0; i <= 1; i++)
+		rtcs_top_slot0(test, &x);
+	KUNIT_EXPECT_EQ(test, x.acks, 1UL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), top);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, top)));
+
+	/* The late reply: it granted the retired slot */
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(x.p)->maxslots_response, top + 1);
+	spin_lock(&x.lock);
+	rtcs_top_reply(&x, x.p, sent);
+	spin_unlock(&x.lock);
+	KUNIT_EXPECT_EQ(test, x.stale, 1UL);
+
+	/* Retired and BADSLOT together (RFC 8881 2.10.6.1) */
+	status = rtcs_seq_run(x.p, top, x.seq[top] + 1, top);
+	RTCS_EXPECT_STATUS(test, status, nfserr_badslot);
+	/* The client's highest slot is the table's */
+	j = x.limit - 1;
+	status = rtcs_seq_run(x.p, j, x.seq[j] + 1, j);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+}
+
+/*
+ * R5e: R5's window with no acknowledgement.  The rogue grows the table
+ * past the client's limit; the top task's reply, built at the grown
+ * target, grants the new slot; a shrink follows.  Slot 0's reply announces
+ * the target the client already holds, so its next call (highest slot
+ * below that target) retires the new slot.  The late reply announces the
+ * grown target: a new generation, whose grant the client drops, as the
+ * Linux client drops a highest_slotid from a reply that changes its target.
+ */
+static void nfsd_rtc_v4_slot_shrink_regrow(struct kunit *test)
+{
+	struct rtcs_top x = {};
+	unsigned long sent;
+	unsigned int i;
+	struct rtcs *s;
+	__be32 status;
+	u32 top, j;
+
+	s = rtcs_top_init(test, &x);
+	top = x.limit - 1;
+
+	/* The rogue's call on the table's top slot adds a slot */
+	status = rtcs_seq_run(x.q, top, rtcs_slot_seqid(s, top) + 1, top);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), top + 2);
+
+	/* The top task's call on its top slot; its reply unread */
+	spin_lock(&x.lock);
+	sent = x.gen;
+	spin_unlock(&x.lock);
+	x.seq[top] = rtcs_slot_seqid(s, top) + 1;
+	status = rtcs_seq_run(x.p, top, x.seq[top], top);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(x.p)->maxslots_response, top + 2);
+
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	/* Slot 0 reads the shrunk target, then its next call retires */
+	for (i = 0; i <= 1; i++)
+		rtcs_top_slot0(test, &x);
+	KUNIT_EXPECT_EQ(test, x.acks, 0UL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), top + 1);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, top + 1)));
+
+	/* The late reply: it granted the retired slot */
+	spin_lock(&x.lock);
+	rtcs_top_reply(&x, x.p, sent);
+	spin_unlock(&x.lock);
+	KUNIT_EXPECT_EQ(test, x.stale, 1UL);
+
+	/* Retired and BADSLOT together; the client's highest slot is OK */
+	status = rtcs_seq_run(x.p, top + 1, 1, top + 1);
+	RTCS_EXPECT_STATUS(test, status, nfserr_badslot);
+	j = x.limit - 1;
+	status = rtcs_seq_run(x.p, j, x.seq[j] + 1, j);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+}
+
+/*
+ * R5's top task grows the table on its own top slot (the reply carries
+ * the target loaded before the growth), then reads the grown target: a
+ * new generation, whose grant it drops.
+ */
+static void rtcs_top_grow(struct kunit *test, struct rtcs_top *x)
+{
+	u32 grown = x->limit + 1;
+
+	rtcs_top_call(x);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(x->s->ses->se_fchannel.maxreqs), grown);
+	rtcs_top_call(x);
+	KUNIT_ASSERT_EQ(test, x->target, grown);
+	KUNIT_ASSERT_EQ(test, x->stale, 1UL);
+}
+
+/*
+ * R5f: a reply's target counts whatever its generation.  Slot 0's call C
+ * is sent before the top task reads the grown target and answered after
+ * a shrink: its reply, sent in an older generation, announces the shrunk
+ * target, and slot 0's next call D retires the grown slot (RFC 8881
+ * 2.10.6.1).  The top task's reply R', granted the grown table before the
+ * shrink and read after D was sent, must raise nothing.
+ */
+static void nfsd_rtc_v4_slot_shrink_late_target(struct kunit *test)
+{
+	struct rtcs_top x = {};
+	unsigned long c, d, r;
+	struct rtcs *s;
+	__be32 status;
+	u32 h, j, top;
+
+	s = rtcs_top_init(test, &x);
+	top = x.limit - 1;
+	h = rtcs_top_slot0_send(&x, &c);
+	rtcs_top_grow(test, &x);
+	/* R': its reply unread */
+	j = rtcs_top_send(&x, &r);
+	status = rtcs_top_run(&x, j);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(x.p)->maxslots_response, top + 2);
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	/* C answered and read: the shrunk target */
+	rtcs_top_slot0_reply(&x, rtcs_top_slot0_run(&x, h), c);
+	/* D retires the grown slot; its reply unread */
+	h = rtcs_top_slot0_send(&x, &d);
+	RTCS_EXPECT_STATUS(test, rtcs_top_slot0_run(&x, h), nfs_ok);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, top + 1)));
+	/* R' read late, then the top task's next call */
+	rtcs_top_done(&x, j, status, r);
+	rtcs_top_call(&x);
+	KUNIT_EXPECT_EQ(test, x.stale, 2UL);
+	KUNIT_EXPECT_EQ(test, x.badslot, 0UL);
+	KUNIT_EXPECT_EQ(test, x.other, 0UL);
+}
+
+/*
+ * R5g: a resync starts a generation.  The rogue grows the table once more
+ * and the top task reads that target; slot 0's reply R', granted the
+ * table, is read late.  After a shrink the rogue calls twice on the top
+ * task's slot: its replies, unread, announce the shrunk target, and the
+ * top task's next call there is misordered.  Its call after the resync,
+ * D, retires the top slot (RFC 8881 2.10.6.1); R', read after D was sent,
+ * must raise nothing.  D's slot stays below the new top slot: a retire by
+ * the top slot's own call grows the table again in the same SEQUENCE.
+ */
+static void nfsd_rtc_v4_slot_shrink_resync(struct kunit *test)
+{
+	struct rtcs_top x = {};
+	unsigned long d, r;
+	__be32 status, sd;
+	struct rtcs *s;
+	unsigned int i;
+	u32 h, j, top;
+
+	s = rtcs_top_init(test, &x);
+	top = x.limit - 1;
+	rtcs_top_grow(test, &x);
+	RTCS_EXPECT_STATUS(test, rtcs_rogue_call(&x, top + 1), nfs_ok);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), top + 3);
+	rtcs_top_call(&x);
+	KUNIT_ASSERT_EQ(test, x.target, top + 3);
+	/* R': its reply unread */
+	h = rtcs_top_slot0_send(&x, &r);
+	status = rtcs_top_slot0_run(&x, h);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->maxslots_response, top + 3);
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	for (i = 0; i <= 1; i++)
+		RTCS_EXPECT_STATUS(test, rtcs_rogue_call(&x, top), nfs_ok);
+	rtcs_top_call(&x);
+	KUNIT_EXPECT_EQ(test, x.resync, 1UL);
+	/* D retires the top slot; its reply unread */
+	j = rtcs_top_send(&x, &d);
+	sd = rtcs_top_run(&x, j);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), top + 2);
+	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, top + 2)));
+	/* R' read late, then D's reply, then the top task's next call */
+	rtcs_top_slot0_reply(&x, status, r);
+	rtcs_top_done(&x, j, sd, d);
+	rtcs_top_call(&x);
+	KUNIT_EXPECT_EQ(test, x.stale, 4UL);
+	KUNIT_EXPECT_EQ(test, x.badslot, 0UL);
+	KUNIT_EXPECT_EQ(test, x.other, 0UL);
+}
+
+/* R6's original: the peer runs each round's call when the round opens. */
+struct rtcs_retx {
+	struct rtcs	*p;
+	u32		seqid;
+	unsigned int	round;		/* opened by the test thread */
+	unsigned int	done;		/* the round the peer answered */
+	__be32		status;
+};
+
+static int rtcs_retx_task(void *data)
+{
+	struct rtcs_retx *x = data;
+	unsigned int seen = 0, r;
+
+	while (!kthread_should_stop()) {
+		r = smp_load_acquire(&x->round);
+		if (r == seen) {
+			cond_resched();
+			continue;
+		}
+		seen = r;
+		x->status = rtcs_seq_run(x->p, 0, x->seqid, 0);
+		smp_store_release(&x->done, r);
+	}
+	return 0;
+}
+
+/* The reply @s's last call encoded */
+static const void *rtcs_reply(struct rtcs *s)
+{
+	return s->r->rq_res.head[0].iov_base;
+}
+
+/*
+ * R6: a request on slot 0 and its retransmission, sent together.  One of
+ * them runs; the other waits it out (DELAY, the slot in use) or replays
+ * its reply, byte for byte (P6: the done path stores the reply before it
+ * clears INUSE).  The slot's seqid moves by one a round.
+ */
+static void nfsd_rtc_v4_slot_retransmit_race(struct kunit *test)
+{
+	unsigned long end = jiffies + RTCS_RACE_TIME;
+	unsigned long replay = 0, delay = 0, other = 0, differ = 0;
+	struct rtcs_retx x = {};
+	struct task_struct *task;
+	unsigned long wait;
+	struct rtcs *s;
+	unsigned int i;
+	__be32 st;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	x.p = rtcs_peer(test, s);
+	task = rtcs_kthread(test, rtcs_retx_task, &x, "rtcs-retx");
+	if (IS_ERR(task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	wake_up_process(task);
+	for (i = 1; i <= RTCS_RACE_LOOPS && time_before(jiffies, end); i++) {
+		x.seqid = s->seq + 1;
+		smp_store_release(&x.round, i);
+		udelay(get_random_u32_below(RTCS_RACE_DELAY_US));
+		st = rtcs_seq_run(s, 0, x.seqid, 0);
+		wait = jiffies + RTCS_WAIT;
+		while (smp_load_acquire(&x.done) != i &&
+		       time_before(jiffies, wait))
+			cond_resched();
+		if (smp_load_acquire(&x.done) != i) {
+			other++;
+			break;
+		}
+		s->seq++;
+		if (st == nfs_ok && x.status == nfs_ok) {
+			replay++;
+			differ += s->r->rq_res.len != x.p->r->rq_res.len ||
+				  memcmp(rtcs_reply(s), rtcs_reply(x.p),
+					 s->r->rq_res.head[0].iov_len);
+		} else if ((st == nfs_ok && x.status == nfserr_jukebox) ||
+			   (st == nfserr_jukebox && x.status == nfs_ok)) {
+			delay++;
+		} else {
+			other++;
+		}
+	}
+	kthread_stop(task);
+	kunit_info(test, "R6: %u rounds, %lu replays, %lu DELAY\n", i - 1,
+		   replay, delay);
+	KUNIT_EXPECT_GT(test, replay, 0UL);
+	KUNIT_EXPECT_EQ(test, other, 0UL);
+	KUNIT_EXPECT_EQ(test, differ, 0UL);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, s->seq);
+}
+
+/*
+ * Deterministic killers (c2): a SEQUENCE on a peer's thread parks at a
+ * nfsd4_kunit_park() point while the test changes the state under it.
+ */
+
+/* Run @p's call on a thread that parks at @at; whether it parked in time */
+static bool rtcs_park(struct kunit *test, struct rtcs_put *p,
+		      enum nfsd4_kunit_park_at at)
+{
+	init_completion(&p->done);
+	p->task = rtcs_kthread(test, rtcs_put_task, p, "rtcs-park");
+	if (IS_ERR(p->task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	nfsd4_kunit_park_arm(at);
+	wake_up_process(p->task);
+	return nfsd4_kunit_park_wait(jiffies + RTCS_WAIT);
+}
+
+/* Resume @p's thread, parked or not, and wait for its call. */
+static void rtcs_unpark(struct rtcs_put *p)
+{
+	nfsd4_kunit_park_release();
+	wait_for_completion(&p->done);
+}
+
+/* @s's last reply is @p's, sr_status_flags masked as in rtcs_expect_same() */
+static void rtcs_expect_reply_of(struct kunit *test, struct rtcs *s,
+				 struct rtcs *p)
+{
+	struct xdr_buf *a = &s->r->rq_res, *b = &p->r->rq_res;
+	u8 *x = kunit_kzalloc(test, RTCS_REPLY, GFP_KERNEL);
+	u8 *y = kunit_kzalloc(test, RTCS_REPLY, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, y);
+	KUNIT_ASSERT_EQ(test, a->len, b->len);
+	KUNIT_ASSERT_LE(test, a->len, RTCS_REPLY);
+	KUNIT_ASSERT_GE(test, a->len, RTCS_SEQ_FLAGS + 4);
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(a, 0, x, a->len), 0);
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(b, 0, y, b->len), 0);
+	memset(x + RTCS_SEQ_FLAGS, 0, 4);
+	memset(y + RTCS_SEQ_FLAGS, 0, 4);
+	KUNIT_EXPECT_EQ(test, memcmp(x, y, a->len), 0);
+}
+
+/*
+ * K15 (M11, M12s): a slot freed between a SEQUENCE's lockless load of it
+ * and its slot lock is not used: the load is checked again under the lock,
+ * and the SEQUENCE answers BADSLOT.  The slot itself must outlive the
+ * load's RCU read side: with kfree() for kfree_rcu() (M12s), the parked
+ * SEQUENCE locks freed memory and KASAN reports it: the park, not
+ * timing, holds the SEQUENCE across the free.
+ */
+static void nfsd_rtc_v4_slot_lock_recheck(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct rtcs *s;
+	bool parked, freed;
+	u32 n;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	n = s->seq;
+	p.s = rtcs_peer(test, s);
+	KUNIT_ASSERT_EQ(test, nfsd4_kunit_reduce_slots(s->ses, 1), 1);
+	/* Stamps the new generation on slot 0; the ack after it frees slot 1. */
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_SLOT);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	freed = xa_is_value(rtcs_slot(s, 1));
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_TRUE(test, freed);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfserr_badslot);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * K16 (M12c): a client expired and destroyed while a lockless SEQUENCE
+ * holds its pointer, not yet pinned, stays readable to the end of that
+ * RCU section (KASAN is the oracle); the SEQUENCE answers BADSESSION.
+ */
+static void nfsd_rtc_v4_slot_client_rcu(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct nfs4_client *clp;
+	struct rtcs *s;
+	__be32 status;
+	bool parked;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	clp = s->ses->se_client;
+	p.s = rtcs_peer(test, s);
+	p.len = rtcs_seq(p.s, 0, s->seq + 1, 0, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CLIENT);
+	status = nfsd4_kunit_mark_client_expired(clp);
+	if (status == nfs_ok) {
+		nfsd4_kunit_expire_client(clp);
+		s->session_live = false;
+		s->client_live = false;
+	}
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	RTCS_EXPECT_STATUS(test, status, nfs_ok);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfserr_badsession);
+}
+
+/*
+ * K17 (M16): the done path stores the reply cache before it clears INUSE.
+ * A retransmission while the owner is parked before the stores answers
+ * DELAY; after them it replays the reply the owner sent.
+ */
+static void nfsd_rtc_v4_slot_store_order(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct rtcs *s;
+	__be32 during = nfserr_serverfault;
+	bool parked, held;
+	u32 n;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	n = s->seq + 1;
+	p.s = rtcs_peer(test, s);
+	p.len = rtcs_seq(p.s, 0, n, 0, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_STORE);
+	/* The cache stores run outside the slot lock, so a retry can't spin. */
+	held = spin_is_locked(&s->slot->sl_lock);
+	if (!held)
+		during = rtcs_seq_run(s, 0, n, 0);
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_FALSE(test, held);
+	RTCS_EXPECT_STATUS(test, during, nfserr_jukebox);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, n, 0), nfs_ok);
+	rtcs_expect_reply_of(test, s, p.s);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * A thread's reduce of @ses by one slot, its laundromat client pass with
+ * lease cutoff @cutoff, or its force expiry of @clp
+ */
+struct rtcs_side {
+	struct nfsd4_session	*ses;
+	struct nfs4_client	*clp;
+	time64_t		cutoff;
+	int			ret;
+	struct completion	done;
+};
+
+static int rtcs_side_task(void *data)
+{
+	struct rtcs_side *x = data;
+
+	if (x->ses)
+		x->ret = nfsd4_kunit_reduce_slots(x->ses, 1);
+	else if (x->cutoff)
+		x->ret = nfsd4_kunit_reap_clients(&init_net, x->cutoff);
+	else
+		nfsd4_kunit_force_expire_client(x->clp);
+	complete(&x->done);
+	return 0;
+}
+
+/* Make @x's thread, not yet woken */
+static struct task_struct *rtcs_side(struct kunit *test, struct rtcs_side *x)
+{
+	struct task_struct *task;
+
+	init_completion(&x->done);
+	task = rtcs_kthread(test, rtcs_side_task, x, "rtcs-side");
+	if (IS_ERR(task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	return task;
+}
+
+/*
+ * K18 (M10a, M10b, M13): at the generation wrap a reduce publishes
+ * generation 1, then zeroes each slot's stamp under its slot lock.  With
+ * slot 0's lock held, as a SEQUENCE holds it from its generation load to
+ * its stamp, the reduce has published 1 and waits, and the stamp stays.
+ * The sweep takes a slot lock under client_lock, so the error exit after
+ * it (misordered, its client reference the last) shows under lockdep that
+ * the client put runs after the slot lock is dropped: a lockdep report
+ * fails the case.
+ */
+static void nfsd_rtc_v4_slot_gen_wrap(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs_side x = {};
+	struct task_struct *task;
+	unsigned long end, since;
+	bool published, waited, seen = false, queued = false;
+	struct rtcs *s;
+	u16 stamp;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	spin_lock(&nn->client_lock);
+	smp_store_release(&s->ses->se_slot_gen, U16_MAX);
+	spin_unlock(&nn->client_lock);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++s->seq, 0), nfs_ok);
+	KUNIT_ASSERT_EQ(test, s->slot->sl_generation, U16_MAX);
+
+	x.ses = s->ses;
+	task = rtcs_side(test, &x);
+	spin_lock(&s->slot->sl_lock);
+	wake_up_process(task);
+	since = jiffies;
+	end = since + RTCS_WAIT;
+	/*
+	 * Acquire pairs with the reduce's release.  The reduce publishes 1
+	 * with client_lock held and cannot pass slot 0's lock, which the
+	 * test holds, so generation 1 published, client_lock held and the
+	 * reduce not done for RTCS_HOLD means it is at that lock.  A queued
+	 * waiter ends the wait early through spin_is_contended(); an x86
+	 * guest's test-and-set virt_spin_lock() never sets the queue bits
+	 * it reads, while spin_is_locked() reads the lock word on every lock.
+	 */
+	while (!completion_done(&x.done) && time_before(jiffies, end)) {
+		bool in_sweep = smp_load_acquire(&s->ses->se_slot_gen) == 1 &&
+				spin_is_locked(&nn->client_lock);
+
+		if (!in_sweep) {
+			since = jiffies;	/* RTCS_HOLD counts from here */
+		} else if (spin_is_contended(&s->slot->sl_lock) ||
+			   time_after(jiffies, since + RTCS_HOLD)) {
+			queued = spin_is_contended(&s->slot->sl_lock);
+			seen = true;
+			break;
+		}
+		cpu_relax();
+	}
+	published = smp_load_acquire(&s->ses->se_slot_gen) == 1;
+	stamp = s->slot->sl_generation;
+	waited = seen && spin_is_locked(&nn->client_lock) &&
+		 !completion_done(&x.done);
+	kunit_info(test, "K18: waiter %s\n",
+		   !seen ? "not seen" : queued ? "queued" : "held");
+	spin_unlock(&s->slot->sl_lock);
+	wait_for_completion(&x.done);
+	KUNIT_EXPECT_TRUE(test, published);
+	KUNIT_EXPECT_TRUE(test, waited);
+	KUNIT_EXPECT_EQ(test, stamp, U16_MAX);
+	KUNIT_EXPECT_EQ(test, x.ret, 1);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, 0);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, s->seq + 2, 0),
+			   nfserr_seq_misordered);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++s->seq, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_generation, 1);
+	rtcs_expect_free(test, s, s->seq, false);
+	rtcs_expect_lockdep_clean(test);
+}
+
+/*
+ * K19 (M21f): force_expire_client() marks the client NFSD4_HANDOFF with
+ * cl_time 0 before it waits out the client's users.  A SEQUENCE in that
+ * wait (the test's pin holds it) backs out of the lockless lookup and
+ * answers EXPIRED from the locked one, never OK.
+ */
+static void nfsd_rtc_v4_slot_force_handoff(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_side x = { .clp = s->ses->se_client };
+	struct task_struct *task;
+	unsigned int state;
+	unsigned long end;
+	__be32 status;
+
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	task = rtcs_side(test, &x);
+	wake_up_process(task);
+	end = jiffies + RTCS_WAIT;
+	while (READ_ONCE(x.clp->cl_time) && time_before(jiffies, end))
+		cond_resched();
+	/* The mark's client_lock section is over. */
+	spin_lock(&nn->client_lock);
+	state = x.clp->cl_state;
+	spin_unlock(&nn->client_lock);
+	status = rtcs_seq_run(s, 0, s->seq + 1, 0);
+	nfsd4_kunit_put_session(s->ses);
+	wait_for_completion(&x.done);
+	s->session_live = false;
+	s->client_live = false;
+	KUNIT_EXPECT_EQ(test, state, NFSD4_HANDOFF);
+	RTCS_EXPECT_STATUS(test, status, nfserr_expired);
+}
+
+/*
+ * K20 (M8): the laundromat stores NFSD4_HANDOFF before it reads
+ * cl_rpc_users (P2), so a SEQUENCE that pins the client after that read
+ * and before the NFSD4_COURTESY store reads a state other than ACTIVE and
+ * backs out of the lockless lookup.  The pass parks between the two,
+ * holding client_lock, so the test pins and reads cl_state as
+ * nfsd4_sequence() does: a whole SEQUENCE would then wait on client_lock.
+ * The pin keeps the client; a session reference replaces it.
+ */
+static void nfsd_rtc_v4_slot_courtesy_handoff(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs_side x = {};
+	struct task_struct *task;
+	struct nfs4_client *clp;
+	unsigned int state;
+	int courtesy;
+	struct rtcs *s;
+	bool parked;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	clp = s->ses->se_client;
+	courtesy = atomic_read(&nn->nfsd_courtesy_clients);
+	rtcs_lru_first(test, nn, clp);
+	x.cutoff = READ_ONCE(clp->cl_time) + 1;
+	task = rtcs_side(test, &x);
+	nfsd4_kunit_park_arm(NFSD4_KUNIT_PARK_COURTESY);
+	wake_up_process(task);
+	parked = nfsd4_kunit_park_wait(jiffies + RTCS_WAIT);
+	atomic_inc(&clp->cl_rpc_users);
+	state = READ_ONCE(clp->cl_state);
+	nfsd4_kunit_park_release();
+	wait_for_completion(&x.done);
+	KUNIT_ASSERT_PTR_EQ(test, rtcs_get(s), s->ses);
+	atomic_dec(&clp->cl_rpc_users);
+	nfsd4_kunit_put_session(s->ses);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_EQ(test, state, NFSD4_HANDOFF);
+	KUNIT_EXPECT_EQ(test, x.ret, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_ACTIVE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+}
+
+static void rtcs_courtesy_put(void *data)
+{
+	struct nfsd_net *nn = data;
+
+	atomic_add_unless(&nn->nfsd_courtesy_clients, -1, 0);
+}
+
+/*
+ * One more courtesy client, standing in for the others a server holds:
+ * nfsd_courtesy_clients stops at 0, which would hide an under-count.
+ * Returns the count with it.
+ */
+static int rtcs_courtesy_elsewhere(struct kunit *test, struct nfsd_net *nn)
+{
+	atomic_inc(&nn->nfsd_courtesy_clients);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_courtesy_put,
+							nn), 0);
+	return atomic_read(&nn->nfsd_courtesy_clients);
+}
+
+/* The laundromat's client pass with a cutoff past @clp's lease */
+static unsigned int rtcs_reap_past(struct nfs4_client *clp)
+{
+	return nfsd4_kunit_reap_clients(&init_net, READ_ONCE(clp->cl_time) + 1);
+}
+
+/*
+ * A new client and session in @s, its previous client gone, which the
+ * laundromat makes COURTESY: the count goes to @courtesy + 1.
+ */
+static struct nfs4_client *rtcs_courtesy_client(struct kunit *test,
+						struct nfsd_net *nn,
+						struct rtcs *s, int courtesy)
+{
+	struct nfsd4_session *ses;
+	struct nfs4_client *clp;
+
+	s->session_live = false;
+	s->client_live = false;
+	KUNIT_ASSERT_EQ(test, (__force u32)rtcs_new_client(s, 0, 1),
+			(__force u32)nfs_ok);
+	ses = rtcs_get(s);
+	KUNIT_ASSERT_NOT_NULL(test, ses);
+	clp = ses->se_client;
+	nfsd4_kunit_put_session(ses);
+	rtcs_lru_first(test, nn, clp);
+	KUNIT_EXPECT_EQ(test, rtcs_reap_past(clp), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_COURTESY);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy + 1);
+	return clp;
+}
+
+/*
+ * K21: mark_client_expired_locked() leaves an ACTIVE client NFSD4_HANDOFF,
+ * which was never counted, so destroying it leaves nfsd_courtesy_clients
+ * alone.  A COURTESY client the laundromat expires takes exactly one off.
+ */
+static void nfsd_rtc_v4_slot_courtesy_count_mark(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_client *clp = s->ses->se_client;
+	int courtesy = rtcs_courtesy_elsewhere(test, nn);
+
+	KUNIT_EXPECT_EQ(test, (__force u32)nfsd4_kunit_mark_client_expired(clp),
+			(__force u32)nfs_ok);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_state), NFSD4_HANDOFF);
+	nfsd4_kunit_expire_client(clp);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+
+	clp = rtcs_courtesy_client(test, nn, s, courtesy);
+	KUNIT_EXPECT_TRUE(test, try_to_expire_client(clp));
+	KUNIT_EXPECT_EQ(test, rtcs_reap_past(clp), 1U);
+	s->session_live = false;
+	s->client_live = false;
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+}
+
+/*
+ * K22: force_expire_client() moves an ACTIVE client to NFSD4_HANDOFF (I2),
+ * so destroying it leaves nfsd_courtesy_clients alone.  A COURTESY client
+ * it expires stays COURTESY and takes exactly one off.
+ */
+static void nfsd_rtc_v4_slot_courtesy_count_force(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup(test);
+	int courtesy = rtcs_courtesy_elsewhere(test, nn);
+
+	nfsd4_kunit_force_expire_client(s->ses->se_client);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+
+	nfsd4_kunit_force_expire_client(rtcs_courtesy_client(test, nn, s,
+							     courtesy));
+	s->session_live = false;
+	s->client_live = false;
+	KUNIT_EXPECT_EQ(test, atomic_read(&nn->nfsd_courtesy_clients),
+			courtesy);
+}
+
+/*
+ * C1 site 1: the connection check of SEQUENCE.  A bound connection is
+ * decided under RCU, with no cl_lock, no allocation and no transport
+ * reference; a connection's first SEQUENCE binds it under cl_lock.  The
+ * cases use real transports of the test's service; losing one closes it, as
+ * a closing connection does (its xpt_users run, the last reference frees it).
+ */
+struct rtcs_xp {
+	struct svc_xprt	*xprt;		/* NULL once lost */
+	struct svc_xprt	*held;		/* a request's reference, taken by the test */
+	struct socket	*client;
+	struct svc_rqst	*user;		/* its rq_xprt is @home again at cleanup */
+	struct svc_xprt	*home;
+};
+
+/* Close @x's transport; the conns bound to it are lost. */
+static void rtcs_xp_lose(struct rtcs_xp *x)
+{
+	struct svc_xprt *xprt = x->xprt;
+
+	if (!xprt)
+		return;
+	x->xprt = NULL;
+	/* A new transport is busy; svc_xprt_close() deletes an idle one. */
+	clear_bit(XPT_BUSY, &xprt->xpt_flags);
+	svc_xprt_close(xprt);
+}
+
+static void rtcs_xp_free(void *data)
+{
+	struct rtcs_xp *x = data;
+
+	if (x->user)
+		x->user->rq_xprt = x->home;
+	rtcs_xp_lose(x);
+	if (x->held)
+		svc_xprt_put(x->held);
+	x->held = NULL;
+	if (x->client)
+		sock_release(x->client);
+	x->client = NULL;
+}
+
+/* A connected transport of the service, as nfsd_kunit_env_init() makes one */
+static struct rtcs_xp *rtcs_xp_new(struct kunit *test)
+{
+	struct nfsd_kunit_env *env = test->priv;
+	struct sockaddr_in addr = {};
+	struct module *owner;
+	struct rtcs_xp *x;
+	int ret;
+
+	x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	x->home = env->xprt;
+	ret = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP,
+			       &x->client);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_xp_free, x),
+			0);
+	memcpy(&addr, &env->listener->xpt_local, sizeof(addr));
+	ret = kernel_connect(x->client, (struct sockaddr_unsized *)&addr,
+			     sizeof(addr), 0);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	owner = env->listener->xpt_class->xcl_owner;
+	__module_get(owner);
+	x->xprt = env->listener->xpt_ops->xpo_accept(env->listener);
+	if (!x->xprt)
+		module_put(owner);
+	KUNIT_ASSERT_NOT_NULL(test, x->xprt);
+	x->xprt->xpt_cred = get_cred(env->listener->xpt_cred);
+	clear_bit(XPT_DATA, &x->xprt->xpt_flags);
+	return x;
+}
+
+/* @r's calls come in on @x's transport until @x is freed or @x goes home */
+static void rtcs_xp_use(struct rtcs_xp *x, struct svc_rqst *r)
+{
+	x->user = r;
+	r->rq_xprt = x->xprt;
+}
+
+static void rtcs_xp_home(struct rtcs_xp *x)
+{
+	x->user->rq_xprt = x->home;
+	x->user = NULL;
+}
+
+/* rtcs_seq_run() with @s's call on @xprt (NULL: where it is) */
+static __be32 rtcs_seq_on(struct rtcs *s, struct svc_xprt *xprt, u32 slotid,
+			  u32 seqid, u32 highest)
+{
+	struct svc_xprt *old = s->r->rq_xprt;
+	__be32 status;
+
+	if (xprt)
+		s->r->rq_xprt = xprt;
+	status = rtcs_seq_run(s, slotid, seqid, highest);
+	s->r->rq_xprt = old;
+	return status;
+}
+
+/* BIND_CONN_TO_SESSION (fore) of @p's session, @p's call on @xprt */
+static __be32 rtcs_bind(struct rtcs *p, struct svc_xprt *xprt)
+{
+	struct nfsd4_compoundargs *args = p->r->rq_argp;
+	struct svc_xprt *old = p->r->rq_xprt;
+	__be32 *w = p->w;
+
+	*w++ = 0;				/* tag */
+	*w++ = cpu_to_be32(1);			/* minor version */
+	*w++ = cpu_to_be32(1);			/* opcnt */
+	*w++ = cpu_to_be32(OP_BIND_CONN_TO_SESSION);
+	memcpy(w, &p->sessionid, NFS4_MAX_SESSIONID_LEN);
+	w += XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN);
+	*w++ = cpu_to_be32(NFS4_CDFC4_FORE);
+	*w++ = 0;				/* not in RDMA mode */
+	p->r->rq_xprt = xprt;
+	rtcs_run(p, (w - p->w) * 4, false);
+	p->r->rq_xprt = old;
+	return args->ops[0].status;
+}
+
+/* Conns of @s's session on @xprt (NULL: all) */
+static unsigned int rtcs_conns(struct rtcs *s, struct svc_xprt *xprt)
+{
+	struct nfs4_client *clp = s->ses->se_client;
+	struct nfsd4_conn *c;
+	unsigned int n = 0;
+
+	spin_lock(&clp->cl_lock);
+	list_for_each_entry(c, &s->ses->se_conns, cn_persession)
+		n += !xprt || c->cn_xprt == xprt;
+	spin_unlock(&clp->cl_lock);
+	return n;
+}
+
+/* Users (conns) registered on @xprt */
+static unsigned int rtcs_users(struct svc_xprt *xprt)
+{
+	struct svc_xpt_user *u;
+	unsigned int n = 0;
+
+	spin_lock(&xprt->xpt_lock);
+	list_for_each_entry(u, &xprt->xpt_users, list)
+		n++;
+	spin_unlock(&xprt->xpt_lock);
+	return n;
+}
+
+/*
+ * The call of @len bytes at s->w (an rtc attempt if @try) on a thread
+ * while this one holds the client's cl_lock; whether it finished within
+ * RTCS_WAIT.
+ */
+static bool rtcs_run_cl_locked(struct rtcs *s, unsigned int len, bool try)
+{
+	struct nfs4_client *clp = s->ses->se_client;
+	struct rtcs_put p = { .s = s, .len = len, .try = try };
+	bool done;
+
+	init_completion(&p.done);
+	p.task = rtcs_kthread(s->test, rtcs_put_task, &p, "rtcs-cl");
+	if (IS_ERR(p.task))
+		KUNIT_FAIL_AND_ABORT(s->test, RTCS_NO_KTHREAD);
+	spin_lock(&clp->cl_lock);
+	wake_up_process(p.task);
+	done = rtcs_lock_wait(&p, jiffies + RTCS_WAIT);
+	spin_unlock(&clp->cl_lock);
+	wait_for_completion(&p.done);
+	return done;
+}
+
+/*
+ * KC1 (MC1): a SEQUENCE on a bound connection, and an rtc attempt of one,
+ * run while cl_lock is held.
+ */
+static void nfsd_rtc_v4_slot_conn_lockless(struct kunit *test)
+{
+	struct rtcs *s;
+	unsigned int len;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	KUNIT_EXPECT_TRUE(test, rtcs_run_cl_locked(s, rtcs_seq(s, 0, s->seq + 1,
+							       0, true),
+						   false));
+	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
+	s->seq++;
+	rtcs_expect_free(test, s, s->seq, false);
+
+	len = rtcs_read(s, s->seq + 1, &s->sessionid);
+	KUNIT_EXPECT_TRUE(test, rtcs_run_cl_locked(s, len, true));
+	/* The attempt got past SEQUENCE and carries the slot; give it back. */
+	KUNIT_ASSERT_PTR_EQ(test, s->rc->v4_slot, s->slot);
+	nfsd4_rtc_carry_release(s->r);
+	rtcs_expect_free(test, s, s->seq, true);
+}
+
+/*
+ * KC2 (MC2): a SEQUENCE on a bound connection takes no reference on its
+ * transport and allocates nothing (a spare conn holds one).
+ */
+static void nfsd_rtc_v4_slot_conn_no_alloc(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct svc_xprt *xprt;
+	struct rtcs *s;
+	bool parked;
+	int rest, held;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	xprt = s->r->rq_xprt;
+	p.s = rtcs_peer(test, s);
+	rest = kref_read(&xprt->xpt_ref);
+	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_SLOT);
+	held = kref_read(&xprt->xpt_ref);
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_EQ(test, held, rest);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, kref_read(&xprt->xpt_ref), rest);
+}
+
+/*
+ * KC3 (MC3): the first SEQUENCE on a connection binds it, once; with
+ * SP4_MACH_CRED in force it does not, and says so.  The key is the
+ * transport: another connection's conn is not this one's.
+ */
+static void nfsd_rtc_v4_slot_conn_first_binds(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct nfs4_client *clp = s->ses->se_client;
+	struct svc_xprt *home = s->r->rq_xprt;
+	struct rtcs_xp *z = rtcs_xp_new(test);
+	struct rtcs_xp *w = rtcs_xp_new(test);
+	unsigned int all;
+
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 0U);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 1U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 1U);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 1U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 1U);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, home), 1U);
+
+	/* An unbound connection under SP4_MACH_CRED: refused, nothing bound */
+	all = rtcs_conns(s, NULL);
+	clp->cl_mach_cred = true;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, w->xprt, 0, s->seq + 1, 0),
+			   nfserr_conn_not_bound_to_session);
+	KUNIT_EXPECT_EQ(test, s->slot->sl_seqid, s->seq);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	clp->cl_mach_cred = false;
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, NULL), all);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, w->xprt), 0U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(w->xprt), 0U);
+}
+
+/*
+ * KC4 (MC5, MC6, MC7, MC8): the session's conns are B (transport Y, whose
+ * last reference is B's) and A (the home transport).  A SEQUENCE on A is
+ * parked on B.  Y is lost: B leaves the list with its next pointer intact,
+ * and its memory and Y's are not read as freed.  The SEQUENCE goes on to A.
+ */
+static void nfsd_rtc_v4_slot_conn_lost_reader(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct nfsd4_conn *a, *b;
+	struct nfs4_client *clp;
+	struct rtcs_xp *y, *y2;
+	bool parked, linked = false;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	clp = s->ses->se_client;
+	y = rtcs_xp_new(test);
+	p.s = rtcs_peer(test, s);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, y->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	spin_lock(&clp->cl_lock);
+	b = list_first_entry(&s->ses->se_conns, struct nfsd4_conn,
+			     cn_persession);
+	a = list_next_entry(b, cn_persession);
+	spin_unlock(&clp->cl_lock);
+	KUNIT_ASSERT_PTR_EQ(test, b->cn_xprt, y->xprt);
+	KUNIT_ASSERT_PTR_EQ(test, a->cn_xprt, p.s->r->rq_xprt);
+
+	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CONN);
+	rtcs_xp_lose(y);
+	if (parked) {
+		linked = READ_ONCE(b->cn_persession.next) == &a->cn_persession;
+		/* So that a mutant's run ends: the reader follows it. */
+		if (!linked)
+			WRITE_ONCE(b->cn_persession.next, &a->cn_persession);
+	}
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_TRUE(test, linked);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, NULL), 1U);
+
+	y2 = rtcs_xp_new(test);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, y2->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, y2->xprt), 1U);
+}
+
+/*
+ * KC5 (MC7): the SEQUENCE's own connection is lost while it is parked on
+ * it: it answers as the check before the loss would (OK), from a conn that
+ * is unlinked but not freed.  The next SEQUENCE on that transport (the
+ * request's reference keeps it) finds no conn, binds, fails to register on
+ * the closed transport and unbinds again.
+ */
+static void nfsd_rtc_v4_slot_conn_lost_own(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct rtcs_xp *x;
+	bool parked;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	x = rtcs_xp_new(test);
+	p.s = rtcs_peer(test, s);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, x->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_ASSERT_EQ(test, rtcs_conns(s, x->xprt), 1U);
+	x->held = x->xprt;
+	svc_xprt_get(x->held);
+	rtcs_xp_use(x, p.s->r);
+
+	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CONN);
+	rtcs_xp_lose(x);
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, x->held), 0U);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(p.s, x->held, 1, 2, 1), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, x->held), 0U);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, NULL), 1U);
+	rtcs_xp_home(x);
+}
+
+/*
+ * KC6 (MC4): a first SEQUENCE parked in its check on a connection that
+ * another SEQUENCE binds meanwhile finds that conn under cl_lock and binds
+ * nothing: one conn.
+ */
+static void nfsd_rtc_v4_slot_conn_bind_race(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct rtcs_xp *z;
+	bool parked;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	z = rtcs_xp_new(test);
+	p.s = rtcs_peer(test, s);
+	rtcs_xp_use(z, p.s->r);
+	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CONN);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 1U);
+	rtcs_unpark(&p);
+	KUNIT_EXPECT_TRUE(test, parked);
+	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 1U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 1U);
+	rtcs_xp_home(z);
+}
+
+/*
+ * KC7: the last put of a destroyed session with two conns unregisters both
+ * users, queues both conns for kfree_rcu(), and does not warn (no reader
+ * exists at the zero transition).
+ */
+static void nfsd_rtc_v4_slot_conn_session_free(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct svc_xprt *home = s->r->rq_xprt;
+	struct rtcs_xp *z = rtcs_xp_new(test);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_ASSERT_EQ(test, rtcs_conns(s, NULL), 2U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 1U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(home), 1U);
+	kunit_warning_suppress(test) {
+		rtcs_destroy_last_put(test, s);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 0);
+	}
+	KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 0U);
+	KUNIT_EXPECT_EQ(test, rtcs_users(home), 0U);
+}
+
+/*
+ * KC8 (MC9): the teardown mark.  The last put of a destroyed session
+ * unlinks a conn with list_del_init() and drops cl_lock before it
+ * unregisters the conn's user; the user's transport closes in that gap and
+ * nfsd4_conn_lost() runs on the conn.  It must see the conn unlinked and do
+ * nothing; a poisoned entry (list_del_rcu() there) would be unlinked and
+ * freed a second time.  The test holds the transport's xpt_lock to hold the
+ * put in the gap, then does what call_xpt_users() does.
+ */
+static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
+{
+	struct rtcs_put p = {};
+	struct nfsd4_conn *c = NULL;
+	struct svc_xpt_user *u;
+	struct nfs4_client *clp;
+	struct svc_xprt *zx;
+	struct rtcs_xp *z;
+	bool gap = false, unlinked = false;
+	unsigned long end;
+	struct rtcs *s;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup(test);
+	clp = s->ses->se_client;
+	z = rtcs_xp_new(test);
+	zx = z->xprt;
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, zx, 0, s->seq + 1, 0), nfs_ok);
+	s->seq++;
+	KUNIT_ASSERT_EQ(test, rtcs_users(zx), 1U);
+	rtcs_destroy_to_last(test, s);
+
+	p.s = s;
+	p.ses = s->ses;
+	init_completion(&p.done);
+	p.task = rtcs_kthread(test, rtcs_put_task, &p, "rtcs-del");
+	if (IS_ERR(p.task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+	spin_lock(&zx->xpt_lock);
+	wake_up_process(p.task);
+	/* The put (newest conn first: z's) has unlinked the conn and waits here. */
+	end = jiffies + RTCS_WAIT;
+	while (!(gap = rtcs_conns(s, zx) == 0) && time_before(jiffies, end))
+		cpu_relax();
+	if (gap && !list_empty(&zx->xpt_users)) {
+		u = list_first_entry(&zx->xpt_users, struct svc_xpt_user, list);
+		c = container_of(u, struct nfsd4_conn, cn_xpt_user);
+		unlinked = list_empty(&c->cn_persession);
+		list_del_init(&u->list);
+		/* A mutant's callback would oops: only a conn as it must be is lost. */
+		if (unlinked)
+			u->callback(u);
+	}
+	spin_unlock(&zx->xpt_lock);
+	wait_for_completion(&p.done);
+	s->session_live = false;
+	KUNIT_EXPECT_TRUE(test, gap);
+	KUNIT_EXPECT_NOT_NULL(test, c);
+	KUNIT_EXPECT_TRUE(test, unlinked);
+	KUNIT_EXPECT_EQ(test, rtcs_users(zx), 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&clp->cl_sessions));
+}
+
+/* One round's other side: @a's own fields, then the round's transport */
+struct rtcs_cr {
+	struct rtcs_adv		a;
+	struct rtcs_xp		*xp;
+	struct svc_xprt		*sx;	/* the test thread's transport; NULL: home */
+	unsigned int		round;
+};
+
+/*
+ * Rounds of SEQUENCEs on slot 0 against one step of @a's adversary: it runs
+ * once some SEQUENCEs answered OK, and one SEQUENCE starts after it
+ * returned.  Every SEQUENCE answers OK: a conn check never fails a
+ * connection of a client without SP4_MACH_CRED.  @next readies a round,
+ * @end checks the quiescent state after it.
+ */
+static void rtcs_conn_race(struct kunit *test, struct rtcs_cr *c,
+			   void (*next)(struct kunit *test, struct rtcs_cr *c),
+			   void (*end)(struct kunit *test, struct rtcs_cr *c),
+			   const char *name)
+{
+	unsigned long limit = jiffies + RTCS_RACE_TIME;
+	struct rtcs_adv *a = &c->a;
+	unsigned long ok = 0, bad = 0, adv_failed = 0;
+	unsigned int rounds = 0, i;
+	struct task_struct *task;
+	__be32 status, last = nfs_ok;
+	bool after;
+
+	rtcs_need_smp(test);
+	while (rounds < RTCS_RACE_ROUNDS && time_before(jiffies, limit)) {
+		c->round = rounds;
+		next(test, c);
+		a->start = 1 + get_random_u32_below(RTCS_RACE_START);
+		a->ok = 0;
+		a->done = false;
+		init_completion(&a->exit);
+		task = rtcs_kthread(test, rtcs_adv_task, a, "rtcs-cadv");
+		if (IS_ERR(task))
+			KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+		wake_up_process(task);
+		for (i = 0; i < RTCS_RACE_LOOPS; i++) {
+			after = smp_load_acquire(&a->done);
+			status = rtcs_seq_on(a->s, c->sx, 0, a->s->seq + 1, 0);
+			if (status == nfs_ok) {
+				a->s->seq++;
+				WRITE_ONCE(a->ok, a->ok + 1);
+				ok++;
+			} else {
+				bad++;
+				last = status;
+			}
+			if (after)
+				break;
+		}
+		wait_for_completion(&a->exit);
+		adv_failed += a->status != nfs_ok;
+		end(test, c);
+		rounds++;
+	}
+	kunit_info(test, "%s: %u rounds, %lu OK, %lu other (last %u)\n", name,
+		   rounds, ok, bad, be32_to_cpu(last));
+	KUNIT_EXPECT_GT(test, ok, 0UL);
+	KUNIT_EXPECT_EQ(test, bad, 0UL);
+	KUNIT_EXPECT_EQ(test, adv_failed, 0UL);
+	rtcs_expect_lockdep_clean(test);
+}
+
+/* RC1a: the adversary binds a second transport with a SEQUENCE, then loses it */
+static __be32 rtcs_adv_churn(struct rtcs_adv *a)
+{
+	struct rtcs_cr *c = container_of(a, struct rtcs_cr, a);
+	__be32 status = rtcs_seq_on(a->p, c->xp->xprt, 1, ++a->p->seq, 1);
+
+	rtcs_xp_lose(c->xp);
+	return status;
+}
+
+static void rtcs_next_churn(struct kunit *test, struct rtcs_cr *c)
+{
+	c->xp = rtcs_xp_new(test);
+}
+
+static void rtcs_end_churn(struct kunit *test, struct rtcs_cr *c)
+{
+	KUNIT_EXPECT_EQ(test, rtcs_conns(c->a.s, NULL), 1U);
+}
+
+static void nfsd_rtc_v4_slot_conn_churn_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 2);
+	struct rtcs_cr c = { .a = { .s = s, .fn = rtcs_adv_churn } };
+
+	c.a.p = rtcs_peer(test, s);
+	rtcs_conn_race(test, &c, rtcs_next_churn, rtcs_end_churn, "RC1a");
+}
+
+/* RC1b: the adversary loses the test thread's own transport */
+static __be32 rtcs_adv_lose(struct rtcs_adv *a)
+{
+	struct rtcs_cr *c = container_of(a, struct rtcs_cr, a);
+
+	rtcs_xp_lose(c->xp);
+	return nfs_ok;
+}
+
+static void rtcs_next_own(struct kunit *test, struct rtcs_cr *c)
+{
+	c->xp = rtcs_xp_new(test);
+	c->sx = c->xp->xprt;
+	c->xp->held = c->xp->xprt;
+	svc_xprt_get(c->xp->held);
+}
+
+static void rtcs_end_own(struct kunit *test, struct rtcs_cr *c)
+{
+	KUNIT_EXPECT_EQ(test, rtcs_conns(c->a.s, c->sx), 0U);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(c->a.s, NULL), 1U);
+	svc_xprt_put(c->xp->held);
+	c->xp->held = NULL;
+	c->sx = NULL;
+}
+
+static void nfsd_rtc_v4_slot_conn_own_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_cr c = { .a = { .s = s, .fn = rtcs_adv_lose } };
+
+	rtcs_conn_race(test, &c, rtcs_next_own, rtcs_end_own, "RC1b");
+}
+
+/*
+ * RC2: BIND_CONN_TO_SESSION on a second transport (odd rounds) and on the
+ * home one, already bound (even rounds).
+ */
+static __be32 rtcs_adv_bind(struct rtcs_adv *a)
+{
+	struct rtcs_cr *c = container_of(a, struct rtcs_cr, a);
+
+	return rtcs_bind(a->p, (c->round & 1) ? c->xp->xprt : c->xp->home);
+}
+
+static void rtcs_end_bind(struct kunit *test, struct rtcs_cr *c)
+{
+	KUNIT_EXPECT_EQ(test, rtcs_conns(c->a.s, c->xp->xprt), c->round & 1);
+	KUNIT_EXPECT_EQ(test, rtcs_conns(c->a.s, c->xp->home), 1U);
+	rtcs_xp_lose(c->xp);
+}
+
+static void nfsd_rtc_v4_slot_conn_bind_conn_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_cr c = { .a = { .s = s, .fn = rtcs_adv_bind } };
+
+	c.a.p = rtcs_peer(test, s);
+	rtcs_conn_race(test, &c, rtcs_next_churn, rtcs_end_bind, "RC2");
+}
+
+/*
+ * RC3: R1 with a second transport bound to the session; the adversary
+ * destroys the session, then loses that transport while the SEQUENCEs'
+ * last put frees the conns.
+ */
+static __be32 rtcs_adv_destroy_lose(struct rtcs_adv *a)
+{
+	struct rtcs_cr *c = container_of(a, struct rtcs_cr, a);
+	__be32 status = rtcs_adv_destroy(a);
+
+	rtcs_xp_lose(c->xp);
+	return status;
+}
+
+static void rtcs_next_conn_session(struct kunit *test, struct rtcs_adv *a)
+{
+	struct rtcs_cr *c = container_of(a, struct rtcs_cr, a);
+
+	rtcs_next_session(test, a);
+	c->xp = rtcs_xp_new(test);
+	RTCS_EXPECT_STATUS(test, rtcs_bind(a->p, c->xp->xprt), nfs_ok);
+}
+
+static void nfsd_rtc_v4_slot_conn_destroy_race(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup(test);
+	struct rtcs_cr c = { .a = { .s = s, .fn = rtcs_adv_destroy_lose } };
+
+	c.a.p = rtcs_peer(test, s);
+	rtcs_race(test, &c.a, rtcs_next_conn_session, "RC3", false);
+}
+
+/*
+ * RC5 (smoke): two first SEQUENCEs on one new transport, on two slots, bind
+ * it once.  The spin on @go does not reach the window between the peek and
+ * the bind; KC6 holds that window and is MC4's killer, this only exercises
+ * the two paths together under KASAN and lockdep.
+ */
+struct rtcs_two {
+	struct rtcs	*p;
+	struct svc_xprt	*xprt;
+	atomic_t	go;
+	__be32		status;
+	struct completion done;
+};
+
+static int rtcs_two_task(void *data)
+{
+	struct rtcs_two *t = data;
+
+	while (!atomic_read_acquire(&t->go))
+		cpu_relax();
+	t->status = rtcs_seq_on(t->p, t->xprt, 1, ++t->p->seq, 1);
+	complete(&t->done);
+	return 0;
+}
+
+static void nfsd_rtc_v4_slot_conn_first_race(struct kunit *test)
+{
+	unsigned long limit = jiffies + RTCS_RACE_TIME;
+	struct rtcs *s;
+	struct rtcs *p;
+	unsigned int rounds = 0;
+
+	rtcs_need_smp(test);
+	s = rtcs_setup_slots(test, 2);
+	p = rtcs_peer(test, s);
+	while (rounds < RTCS_RACE_ROUNDS && time_before(jiffies, limit)) {
+		struct rtcs_xp *z = rtcs_xp_new(test);
+		struct rtcs_two t = { .p = p, .xprt = z->xprt };
+		struct task_struct *task;
+
+		init_completion(&t.done);
+		task = rtcs_kthread(test, rtcs_two_task, &t, "rtcs-two");
+		if (IS_ERR(task))
+			KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+		wake_up_process(task);
+		atomic_set_release(&t.go, 1);
+		RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, z->xprt, 0, s->seq + 1,
+						     1), nfs_ok);
+		s->seq++;
+		wait_for_completion(&t.done);
+		RTCS_EXPECT_STATUS(test, t.status, nfs_ok);
+		KUNIT_EXPECT_EQ(test, rtcs_conns(s, z->xprt), 1U);
+		KUNIT_EXPECT_EQ(test, rtcs_users(z->xprt), 1U);
+		rtcs_xp_lose(z);
+		rounds++;
+	}
+	kunit_info(test, "RC5: %u rounds\n", rounds);
+	KUNIT_EXPECT_GT(test, rounds, 0U);
+	rtcs_expect_lockdep_clean(test);
 }
 
 static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
@@ -5159,6 +8190,51 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_put_dead),
 	KUNIT_CASE(nfsd_rtc_v4_slot_mark_dead_delay),
 	KUNIT_CASE(nfsd_rtc_v4_slot_put_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_miss_final),
+	KUNIT_CASE(nfsd_rtc_v4_slot_table_ref),
+	KUNIT_CASE(nfsd_rtc_v4_slot_dead_window_slow),
+	KUNIT_CASE(nfsd_rtc_v4_slot_expire_delay),
+	KUNIT_CASE(nfsd_rtc_v4_slot_courtesy),
+	KUNIT_CASE(nfsd_rtc_v4_slot_handoff_values),
+	KUNIT_CASE(nfsd_rtc_v4_slot_no_transient),
+	KUNIT_CASE(nfsd_rtc_v4_slot_laundromat_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_entry_lockless),
+	KUNIT_CASE(nfsd_rtc_v4_slot_slot_paths),
+	KUNIT_CASE(nfsd_rtc_v4_slot_gen_order),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stop),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shape_trylock),
+	KUNIT_CASE(nfsd_rtc_v4_slot_done_cache_order),
+	KUNIT_CASE(nfsd_rtc_v4_slot_ack_stale),
+	KUNIT_CASE(nfsd_rtc_v4_slot_destroy_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_force_expire_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_replace_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stale),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_regrow),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_late_target),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_resync),
+	KUNIT_CASE(nfsd_rtc_v4_slot_retransmit_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_lock_recheck),
+	KUNIT_CASE(nfsd_rtc_v4_slot_client_rcu),
+	KUNIT_CASE(nfsd_rtc_v4_slot_store_order),
+	KUNIT_CASE(nfsd_rtc_v4_slot_gen_wrap),
+	KUNIT_CASE(nfsd_rtc_v4_slot_force_handoff),
+	KUNIT_CASE(nfsd_rtc_v4_slot_courtesy_handoff),
+	KUNIT_CASE(nfsd_rtc_v4_slot_courtesy_count_mark),
+	KUNIT_CASE(nfsd_rtc_v4_slot_courtesy_count_force),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_lockless),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_no_alloc),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_first_binds),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_lost_reader),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_lost_own),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_bind_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_session_free),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_del_lost),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_churn_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_own_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_bind_conn_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_destroy_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_first_race),
 	{}
 };
 

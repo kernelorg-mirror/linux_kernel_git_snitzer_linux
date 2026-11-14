@@ -63,6 +63,8 @@
 #include "nfs4xdr_gen.h"
 #include "trace.h"
 
+#include <kunit/static_stub.h>
+
 #define NFSDDBG_FACILITY                NFSDDBG_PROC
 
 #define all_ones {{ ~0, ~0}, ~0}
@@ -157,11 +159,20 @@ static bool is_session_dead(struct nfsd4_session *ses)
 	return ses->se_dead;
 }
 
+/*
+ * Mark @ses dead unless it holds more than @ref_held_by_me references.  The
+ * flag is stored before the count is read and rolled back within this
+ * client_lock hold: a lockless SEQUENCE takes its reference before it reads
+ * the flag, so one of the two sees the other (P1).
+ */
 static __be32 mark_session_dead_locked(struct nfsd4_session *ses, int ref_held_by_me)
 {
-	if (atomic_read(&ses->se_ref) > ref_held_by_me)
+	WRITE_ONCE(ses->se_dead, true);
+	smp_mb();	/* P1: se_dead before se_ref */
+	if (atomic_read(&ses->se_ref) > ref_held_by_me) {
+		WRITE_ONCE(ses->se_dead, false);
 		return nfserr_jukebox;
-	ses->se_dead = true;
+	}
 	return nfs_ok;
 }
 
@@ -173,7 +184,10 @@ static bool is_client_expired(struct nfs4_client *clp)
 static void nfsd4_dec_courtesy_client_count(struct nfsd_net *nn,
 					struct nfs4_client *clp)
 {
-	if (clp->cl_state != NFSD4_ACTIVE)
+	unsigned int state = READ_ONCE(clp->cl_state);
+
+	/* NFSD4_HANDOFF is entered only from NFSD4_ACTIVE: never counted */
+	if (state == NFSD4_COURTESY || state == NFSD4_EXPIRABLE)
 		atomic_add_unless(&nn->nfsd_courtesy_clients, -1, 0);
 }
 
@@ -187,7 +201,7 @@ static __be32 get_client_locked(struct nfs4_client *clp)
 		return nfserr_expired;
 	atomic_inc(&clp->cl_rpc_users);
 	nfsd4_dec_courtesy_client_count(nn, clp);
-	clp->cl_state = NFSD4_ACTIVE;
+	WRITE_ONCE(clp->cl_state, NFSD4_ACTIVE);
 	return nfs_ok;
 }
 
@@ -209,7 +223,7 @@ renew_client_locked(struct nfs4_client *clp)
 	list_move_tail(&clp->cl_lru, &nn->client_lru);
 	clp->cl_time = ktime_get_boottime_seconds();
 	nfsd4_dec_courtesy_client_count(nn, clp);
-	clp->cl_state = NFSD4_ACTIVE;
+	WRITE_ONCE(clp->cl_state, NFSD4_ACTIVE);
 }
 
 /*
@@ -286,31 +300,25 @@ static void nfsd4_put_session_locked(struct nfsd4_session *ses)
 
 	lockdep_assert_held(&nn->client_lock);
 
-	if (atomic_dec_and_test(&ses->se_ref) && is_session_dead(ses))
+	if (atomic_dec_and_test(&ses->se_ref))
 		free_session(ses);
 	put_client_renew_locked(clp);
 }
 
 /*
- * Drop a session reference and the client reference it carries.  The dead
- * test and free of a session, and the renewal of a client, happen only when
- * their count reaches zero, so client_lock is taken only then
- * (atomic_dec_and_lock()).  The client reference is dropped last and keeps
- * @clp alive across the free.
+ * Drop a session reference and the client reference it carries.  The last
+ * reference (the table's is dropped at unhash) frees the session; the
+ * renewal of a client happens only when its count reaches zero, so
+ * client_lock is taken only then (atomic_dec_and_lock()).  The client
+ * reference is dropped last and keeps @clp alive across the free.
  */
 static void nfsd4_put_session(struct nfsd4_session *ses)
 {
 	struct nfs4_client *clp = ses->se_client;
-	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
 
-	if (!atomic_dec_and_lock(&ses->se_ref, &nn->client_lock)) {
-		put_client_renew(clp);
-		return;
-	}
-	if (is_session_dead(ses))
+	if (atomic_dec_and_test(&ses->se_ref))
 		free_session(ses);
-	put_client_renew_locked(clp);
-	spin_unlock(&nn->client_lock);
+	put_client_renew(clp);
 }
 
 static struct nfsd4_blocked_lock *
@@ -2349,33 +2357,45 @@ static atomic_t nfsd_total_target_slots = ATOMIC_INIT(0);
 /* Session count, subtracted from the sum to exclude slot 0. */
 static atomic_t nfsd_total_sessions = ATOMIC_INIT(0);
 
+/*
+ * Free the slots at and above @from, from the top down, stopping at a slot
+ * in use: the table stays dense below maxreqs, which is stored once at the
+ * stop.  Runs under client_lock (an acknowledged shrink, whose request
+ * holds the lock of a slot below @from), or from the last session put.
+ */
 static void
 free_session_slots(struct nfsd4_session *ses, int from)
 {
-	int i;
+	int i = ses->se_fchannel.maxreqs;
 
-	if (from >= ses->se_fchannel.maxreqs)
-		return;
+	while (i > from) {
+		struct nfsd4_slot *slot = xa_load(&ses->se_slots, i - 1);
 
-	for (i = from; i < ses->se_fchannel.maxreqs; i++) {
-		struct nfsd4_slot *slot = xa_load(&ses->se_slots, i);
-
+		spin_lock_nested(&slot->sl_lock, SINGLE_DEPTH_NESTING);
+		if (slot->sl_flags & NFSD4_SLOT_INUSE) {
+			spin_unlock(&slot->sl_lock);
+			break;
+		}
 		/*
 		 * Save the seqid in case we reactivate this slot.
 		 * This will never require a memory allocation so GFP
 		 * flag is irrelevant
 		 */
-		xa_store(&ses->se_slots, i, xa_mk_value(slot->sl_seqid), 0);
+		xa_store(&ses->se_slots, i - 1, xa_mk_value(slot->sl_seqid), 0);
+		spin_unlock(&slot->sl_lock);
 		free_svc_cred(&slot->sl_cred);
-		kfree(slot);
+		kfree_rcu(slot, sl_rcu);
+		i--;
 	}
-	ses->se_fchannel.maxreqs = from;
-	if (ses->se_target_maxslots > from) {
-		int delta = ses->se_target_maxslots - from;
+	if (i == ses->se_fchannel.maxreqs)
+		return;
+	WRITE_ONCE(ses->se_fchannel.maxreqs, i);
+	if (ses->se_target_maxslots > i) {
+		int delta = ses->se_target_maxslots - i;
 
 		atomic_sub(delta, &nfsd_total_target_slots);
 		/* Retain one slot so the session can make forward progress. */
-		ses->se_target_maxslots = from ?: 1;
+		WRITE_ONCE(ses->se_target_maxslots, i ?: 1);
 	}
 }
 
@@ -2393,22 +2413,40 @@ reduce_session_slots(struct nfsd4_session *ses, int dec)
 	struct nfsd_net *nn = net_generic(ses->se_client->net,
 					  nfsd_net_id);
 	int ret = 0;
+	u16 gen;
 
-	if (ses->se_target_maxslots <= 1)
+	/*
+	 * Unlocked early-out: every target store holds client_lock, and the
+	 * target is re-read under it below, so a stale value only skips this
+	 * best-effort pass or takes the lock for nothing.
+	 */
+	if (READ_ONCE(ses->se_target_maxslots) <= 1)
 		return ret;
 	if (!spin_trylock(&nn->client_lock))
 		return ret;
-	ret = min(dec, ses->se_target_maxslots-1);
-	ses->se_target_maxslots -= ret;
+	ret = min_t(int, dec, ses->se_target_maxslots - 1);
+	WRITE_ONCE(ses->se_target_maxslots, ses->se_target_maxslots - ret);
 	atomic_sub(ret, &nfsd_total_target_slots);
-	ses->se_slot_gen += 1;
-	if (ses->se_slot_gen == 0) {
+	/* P5: the target, then the generation, published once */
+	gen = ses->se_slot_gen + 1;
+	if (gen == 0) {
 		int i;
-		ses->se_slot_gen = 1;
+
+		/*
+		 * A SEQUENCE holds its slot lock across its generation load
+		 * and its stamp, so every stamp of the old generation is
+		 * zeroed here, after generation 1 is out.
+		 */
+		smp_store_release(&ses->se_slot_gen, 1);
 		for (i = 0; i < ses->se_fchannel.maxreqs; i++) {
 			struct nfsd4_slot *slot = xa_load(&ses->se_slots, i);
+
+			spin_lock(&slot->sl_lock);
 			slot->sl_generation = 0;
+			spin_unlock(&slot->sl_lock);
 		}
+	} else {
+		smp_store_release(&ses->se_slot_gen, gen);
 	}
 	spin_unlock(&nn->client_lock);
 	return ret;
@@ -2431,6 +2469,7 @@ static struct nfsd4_slot *nfsd4_alloc_slot(struct nfsd4_channel_attrs *fattrs,
 	if (!slot)
 		return NULL;
 	slot->sl_index = index;
+	spin_lock_init(&slot->sl_lock);
 	return slot;
 }
 
@@ -2480,7 +2519,7 @@ out_free:
 static void free_conn(struct nfsd4_conn *c)
 {
 	svc_xprt_put(c->cn_xprt);
-	kfree(c);
+	kfree_rcu(c, cn_rcu);	/* nfsd4_conn_bound() may still read it */
 }
 
 static void nfsd4_conn_lost(struct svc_xpt_user *u)
@@ -2492,7 +2531,7 @@ static void nfsd4_conn_lost(struct svc_xpt_user *u)
 
 	spin_lock(&clp->cl_lock);
 	if (!list_empty(&c->cn_persession)) {
-		list_del(&c->cn_persession);
+		list_del_rcu(&c->cn_persession);
 		free_conn(c);
 	}
 	nfsd4_probe_callback(clp);
@@ -2516,7 +2555,7 @@ static struct nfsd4_conn *alloc_conn(struct svc_rqst *rqstp, u32 flags)
 static void __nfsd4_hash_conn(struct nfsd4_conn *conn, struct nfsd4_session *ses)
 {
 	conn->cn_session = ses;
-	list_add(&conn->cn_persession, &ses->se_conns);
+	list_add_rcu(&conn->cn_persession, &ses->se_conns);
 }
 
 static void nfsd4_hash_conn(struct nfsd4_conn *conn, struct nfsd4_session *ses)
@@ -2556,12 +2595,17 @@ static struct nfsd4_conn *alloc_conn_from_crses(struct svc_rqst *rqstp, struct n
 	return alloc_conn(rqstp, dir);
 }
 
-/* must be called under client_lock */
 static void nfsd4_del_conns(struct nfsd4_session *s)
 {
 	struct nfs4_client *clp = s->se_client;
 	struct nfsd4_conn *c;
 
+	/*
+	 * Only the last session put gets here, so no nfsd4_conn_bound() reader
+	 * (it holds a session reference) can be walking se_conns; list_del_init
+	 * suffices.  nfsd4_conn_lost() can still unlink, with list_del_rcu().
+	 */
+	WARN_ON_ONCE(atomic_read(&s->se_ref));
 	spin_lock(&clp->cl_lock);
 	while (!list_empty(&s->se_conns)) {
 		c = list_first_entry(&s->se_conns, struct nfsd4_conn, cn_persession);
@@ -2579,6 +2623,8 @@ static void nfsd4_del_conns(struct nfsd4_session *s)
 static void __free_session(struct nfsd4_session *ses)
 {
 	free_session_slots(ses, 0);
+	/* The last put: no request or carry holds a slot. */
+	WARN_ON_ONCE(ses->se_fchannel.maxreqs);
 	xa_destroy(&ses->se_slots);
 	kfree_rcu(ses, rcu_head);
 }
@@ -2661,7 +2707,7 @@ static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
 
 	INIT_LIST_HEAD(&new->se_conns);
 
-	atomic_set(&new->se_ref, 0);
+	atomic_set(&new->se_ref, 1);	/* the table reference */
 	new->se_dead = false;
 	new->se_cb_prog = cses->callback_prog;
 	new->se_cb_sec = cses->cb_sec;
@@ -2670,7 +2716,7 @@ static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
 		new->se_cb_seq_nr[idx] = 1;
 
 	idx = hash_sessionid(&new->se_sessionid);
-	list_add(&new->se_hash, &nn->sessionid_hashtbl[idx]);
+	hlist_add_head_rcu(&new->se_hash, &nn->sessionid_hashtbl[idx]);
 	spin_lock(&clp->cl_lock);
 	list_add(&new->se_perclnt, &clp->cl_sessions);
 	spin_unlock(&clp->cl_lock);
@@ -2694,7 +2740,7 @@ static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
 	}
 }
 
-/* caller must hold client_lock */
+/* caller holds client_lock or rcu_read_lock() */
 static struct nfsd4_session *
 __find_in_sessionid_hashtbl(struct nfs4_sessionid *sessionid, struct net *net)
 {
@@ -2702,12 +2748,11 @@ __find_in_sessionid_hashtbl(struct nfs4_sessionid *sessionid, struct net *net)
 	int idx;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 
-	lockdep_assert_held(&nn->client_lock);
-
 	dump_sessionid(__func__, sessionid);
 	idx = hash_sessionid(sessionid);
 	/* Search in the appropriate list */
-	list_for_each_entry(elem, &nn->sessionid_hashtbl[idx], se_hash) {
+	hlist_for_each_entry_rcu(elem, &nn->sessionid_hashtbl[idx], se_hash,
+				 lockdep_is_held(&nn->client_lock)) {
 		if (!memcmp(elem->se_sessionid.data, sessionid->data,
 			    NFS4_MAX_SESSIONID_LEN)) {
 			return elem;
@@ -2761,7 +2806,7 @@ out:
 	return session;
 }
 
-/* caller must hold client_lock */
+/* caller must hold client_lock, and a reference besides the table's */
 static void
 unhash_session(struct nfsd4_session *ses)
 {
@@ -2770,7 +2815,7 @@ unhash_session(struct nfsd4_session *ses)
 
 	lockdep_assert_held(&nn->client_lock);
 
-	list_del(&ses->se_hash);
+	hlist_del_init_rcu(&ses->se_hash);
 	spin_lock(&ses->se_client->cl_lock);
 	list_del(&ses->se_perclnt);
 	spin_unlock(&ses->se_client->cl_lock);
@@ -2778,6 +2823,7 @@ unhash_session(struct nfsd4_session *ses)
 	list_del(&ses->se_all_sessions);
 	atomic_dec(&nfsd_total_sessions);
 	spin_unlock(&nfsd_session_list_lock);
+	atomic_dec(&ses->se_ref);	/* the table reference */
 }
 
 /* SETCLIENTID and SETCLIENTID_CONFIRM Helper functions */
@@ -2867,7 +2913,7 @@ static void __free_client(struct kref *k)
 	kfree(clp->cl_nii_name.data);
 	idr_destroy(&clp->cl_stateids);
 	kfree(clp->cl_ra);
-	kmem_cache_free(client_slab, clp);
+	kfree_rcu(clp, cl_rcu);	/* a lockless SEQUENCE may still read it */
 }
 
 /**
@@ -2904,8 +2950,9 @@ free_client(struct nfs4_client *clp)
 		ses = list_entry(reaplist.next, struct nfsd4_session,
 				 se_perclnt);
 		list_del(&ses->se_perclnt);
-		WARN_ON_ONCE(atomic_read(&ses->se_ref));
-		free_session(ses);
+		/* only the table reference is left; a later put would free */
+		if (!WARN_ON_ONCE(!atomic_dec_and_test(&ses->se_ref)))
+			free_session(ses);
 	}
 	rpc_destroy_wait_queue(&clp->cl_cb_waitq);
 	if (clp->cl_nfsd_dentry) {
@@ -2927,6 +2974,14 @@ unhash_client_locked(struct nfs4_client *clp)
 
 	/* Mark the client as expired! */
 	clp->cl_time = 0;
+	/*
+	 * I2.  No reader observes this store (M21 is equivalent: unconfirmed
+	 * clients hash no session, teardown runs no SEQUENCE, every other
+	 * caller set NFSD4_HANDOFF first; notes-c3-c6/r5-m21-c5.md).  Kept so
+	 * that an unhashed client is never NFSD4_ACTIVE.
+	 */
+	if (clp->cl_state == NFSD4_ACTIVE)
+		WRITE_ONCE(clp->cl_state, NFSD4_HANDOFF);
 	/* Make it invisible */
 	if (!list_empty(&clp->cl_idhash)) {
 		list_del_init(&clp->cl_idhash);
@@ -2939,7 +2994,7 @@ unhash_client_locked(struct nfs4_client *clp)
 	spin_lock(&clp->cl_lock);
 	spin_lock(&nfsd_session_list_lock);
 	list_for_each_entry(ses, &clp->cl_sessions, se_perclnt) {
-		list_del_init(&ses->se_hash);
+		hlist_del_init_rcu(&ses->se_hash);
 		/*
 		 * unhash_client_locked() can run more than once for a
 		 * client; the session stays on cl_sessions across calls.
@@ -2966,9 +3021,32 @@ unhash_client(struct nfs4_client *clp)
 	spin_unlock(&nn->client_lock);
 }
 
+/*
+ * Hand @clp off from lockless SEQUENCE before deciding on it; client_lock
+ * held.  Returns cl_rpc_users.  0: no request pins @clp, cl_state is left
+ * != NFSD4_ACTIVE, and a lockless SEQUENCE cannot pin @clp without taking
+ * client_lock.  Non-zero: cl_state and cl_time are unchanged.  The lockless
+ * SEQUENCE pins the client before it reads cl_state, so one of the two sees
+ * the other (P2, P4).
+ */
+static int nfsd4_client_handoff_locked(struct nfs4_client *clp)
+{
+	bool active = clp->cl_state == NFSD4_ACTIVE;
+	int users;
+
+	if (active) {
+		WRITE_ONCE(clp->cl_state, NFSD4_HANDOFF);
+		smp_mb();	/* P2/P4: cl_state before cl_rpc_users */
+	}
+	users = atomic_read(&clp->cl_rpc_users);
+	if (users && active)
+		WRITE_ONCE(clp->cl_state, NFSD4_ACTIVE);
+	return users;
+}
+
 static __be32 mark_client_expired_locked(struct nfs4_client *clp)
 {
-	int users = atomic_read(&clp->cl_rpc_users);
+	int users = nfsd4_client_handoff_locked(clp);
 
 	trace_nfsd_mark_client_expired(clp, users);
 
@@ -3404,17 +3482,18 @@ static int client_info_show(struct seq_file *m, void *v)
 		seq_printf(m, "\nImplementation time: [%lld, %ld]\n",
 			clp->cl_nii_time.tv_sec, clp->cl_nii_time.tv_nsec);
 	}
-	seq_printf(m, "callback state: %s\n", cb_state2str(clp->cl_cb_state));
+	seq_printf(m, "callback state: %s\n",
+		   cb_state2str(READ_ONCE(clp->cl_cb_state)));
 	seq_printf(m, "callback address: \"%pISpc\"\n", &clp->cl_cb_conn.cb_addr);
 	seq_printf(m, "admin-revoked states: %d\n",
 		   atomic_read(&clp->cl_admin_revoked));
 	spin_lock(&clp->cl_lock);
 	seq_printf(m, "session slots:");
 	list_for_each_entry(ses, &clp->cl_sessions, se_perclnt)
-		seq_printf(m, " %u", ses->se_fchannel.maxreqs);
+		seq_printf(m, " %u", READ_ONCE(ses->se_fchannel.maxreqs));
 	seq_printf(m, "\nsession target slots:");
 	list_for_each_entry(ses, &clp->cl_sessions, se_perclnt)
-		seq_printf(m, " %u", ses->se_target_maxslots);
+		seq_printf(m, " %u", READ_ONCE(ses->se_target_maxslots));
 	spin_unlock(&clp->cl_lock);
 	seq_puts(m, "\n");
 
@@ -3734,7 +3813,10 @@ static bool force_expire_client(struct nfs4_client *clp)
 		return false;
 	}
 	clp->cl_time = 0;
+	if (clp->cl_state == NFSD4_ACTIVE)
+		WRITE_ONCE(clp->cl_state, NFSD4_HANDOFF);	/* I2 */
 	spin_unlock(&nn->client_lock);
+	smp_mb();	/* P3: cl_state before the wait's cl_rpc_users reads */
 
 	wait_event(expiry_wq, atomic_read(&clp->cl_rpc_users) == 0);
 
@@ -4370,14 +4452,19 @@ out_err:
 
 /*
  * Cache a reply. nfsd4_check_resp_size() has bounded the cache size.
+ * The fields stored here are the owner's while NFSD4_SLOT_INUSE is set;
+ * returns the slot's flags with the reply's INITIALIZED and CACHED bits,
+ * for the caller to store under the slot lock (P6).
  */
-static void
+static u8
 nfsd4_store_cache_entry(struct nfsd4_compoundres *resp)
 {
 	struct xdr_buf *buf = resp->xdr->buf;
 	struct nfsd4_slot *slot = resp->cstate.slot;
+	u8 flags = slot->sl_flags;
 	unsigned int base;
 
+	nfsd4_kunit_park(NFSD4_KUNIT_PARK_STORE);
 	/*
 	 * RFC 5661 Section 2.10.6.1.2:
 	 *
@@ -4391,29 +4478,31 @@ nfsd4_store_cache_entry(struct nfsd4_compoundres *resp)
 	 * nfs41_check_op_ordering() ensures SEQUENCE is the first op.
 	 */
 	if (resp->opcnt == 1 && resp->cstate.status != nfs_ok)
-		return;
+		return flags;
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
-	nfsd4_rtc_kunit_slot_stores++;
+	/*
+	 * Slot owners on different slots store concurrently.  Only the
+	 * cases that run one SEQUENCE at a time read the count.
+	 */
+	data_race(nfsd4_rtc_kunit_slot_stores++);
 #endif
-	slot->sl_flags |= NFSD4_SLOT_INITIALIZED;
+	flags |= NFSD4_SLOT_INITIALIZED;
 	slot->sl_opcnt = resp->opcnt;
 	slot->sl_status = resp->cstate.status;
 	free_svc_cred(&slot->sl_cred);
 	copy_cred(&slot->sl_cred, &resp->rqstp->rq_cred);
 
-	if (!(resp->cstate.slot->sl_flags & NFSD4_SLOT_CACHETHIS)) {
-		slot->sl_flags &= ~NFSD4_SLOT_CACHED;
-		return;
-	}
-	slot->sl_flags |= NFSD4_SLOT_CACHED;
+	if (!(flags & NFSD4_SLOT_CACHETHIS))
+		return flags & ~NFSD4_SLOT_CACHED;
+	flags |= NFSD4_SLOT_CACHED;
 
 	base = resp->cstate.data_offset;
 	slot->sl_datalen = buf->len - base;
 	if (read_bytes_from_xdr_buf(buf, base, slot->sl_data, slot->sl_datalen))
 		WARN(1, "%s: sessions DRC could not cache compound\n",
 		     __func__);
-	return;
+	return flags;
 }
 
 /*
@@ -5064,6 +5153,33 @@ static struct nfsd4_conn *__nfsd4_find_conn(struct svc_xprt *xpt, struct nfsd4_s
 	return NULL;
 }
 
+/*
+ * Whether @xpt has a conn on @s's session, by pointer value only: @xpt is
+ * not dereferenced, so no reference on it is needed.  The caller holds a
+ * session reference, so nfsd4_del_conns() cannot run; nfsd4_conn_lost()
+ * unlinks with list_del_rcu() and free_conn() frees after a grace period.
+ * A hit is final: a conn lost meanwhile is a connection that was bound when
+ * this check began.  A miss is only a hint for the thread path, which
+ * nfsd4_sequence_check_conn() then decides under cl_lock; for the rtc
+ * attempt a miss is the answer (it retries on a thread).
+ */
+static bool nfsd4_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *s)
+{
+	struct nfsd4_conn *c;
+	bool bound = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(c, &s->se_conns, cn_persession) {
+		nfsd4_kunit_park(NFSD4_KUNIT_PARK_CONN);
+		if (c->cn_xprt == xpt) {
+			bound = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return bound;
+}
+
 static __be32 nfsd4_match_existing_connection(struct svc_rqst *rqst,
 		struct nfsd4_session *session, u32 req)
 {
@@ -5169,7 +5285,8 @@ nfsd4_destroy_session(struct svc_rqst *r, struct nfsd4_compound_state *cstate,
 	status = nfserr_wrong_cred;
 	if (!nfsd4_mach_creds_match(ses->se_client, r))
 		goto out_put_session;
-	status = mark_session_dead_locked(ses, 1 + ref_held_by_me);
+	/* the table's reference, this lookup's and the compound's own */
+	status = mark_session_dead_locked(ses, 2 + ref_held_by_me);
 	if (status)
 		goto out_put_session;
 	unhash_session(ses);
@@ -5267,16 +5384,21 @@ static bool replay_matches_cache(struct svc_rqst *rqstp,
  * of a new SEQUENCE request and for a replayed SEQUENCE request.
  * We do not cache SEQUENCE responses as SEQUENCE is idempotent.
  */
-static void nfsd4_construct_sequence_response(struct nfsd4_session *session,
-					      struct nfsd4_sequence *seq)
+static u32 nfsd4_construct_sequence_response(struct nfsd4_session *session,
+					     struct nfsd4_sequence *seq)
 {
 	struct nfs4_client *clp = session->se_client;
+	u32 target;
 
-	seq->maxslots_response = max(session->se_target_maxslots,
-				     seq->maxslots);
-	seq->target_maxslots = session->se_target_maxslots;
+	KUNIT_STATIC_STUB_REDIRECT(nfsd4_construct_sequence_response, session,
+				   seq);
 
-	switch (clp->cl_cb_state) {
+	/* One load for both fields, after the caller's generation load (P5) */
+	target = READ_ONCE(session->se_target_maxslots);
+	seq->maxslots_response = max(target, seq->maxslots);
+	seq->target_maxslots = target;
+
+	switch (READ_ONCE(clp->cl_cb_state)) {
 	case NFSD4_CB_DOWN:
 		seq->status_flags = SEQ4_STATUS_CB_PATH_DOWN;
 		break;
@@ -5290,22 +5412,71 @@ static void nfsd4_construct_sequence_response(struct nfsd4_session *session,
 		seq->status_flags |= SEQ4_STATUS_RECALLABLE_STATE_REVOKED;
 	if (atomic_read(&clp->cl_admin_revoked))
 		seq->status_flags |= SEQ4_STATUS_ADMIN_STATE_REVOKED;
+	return target;
 }
 
-static bool nfsd4_slots_inuse(struct nfsd4_session *ses, int from)
+/*
+ * @ses's slot @slotid, locked; NULL if the table holds no slot there.  The
+ * slot is the table's while its lock is held: a free takes that lock to
+ * replace it with a value entry, and frees it after a grace period.
+ */
+static struct nfsd4_slot *nfsd4_lock_slot(struct nfsd4_session *ses,
+					  u32 slotid)
 {
-	int i;
+	struct nfsd4_slot *slot;
 
-	for (i = from; i < ses->se_fchannel.maxreqs; i++) {
-		struct nfsd4_slot *slot = xa_load(&ses->se_slots, i);
-
-		if (slot->sl_flags & NFSD4_SLOT_INUSE)
-			return true;
+	rcu_read_lock();
+	slot = xa_load(&ses->se_slots, slotid);
+	if (slot && !xa_is_value(slot)) {
+		nfsd4_kunit_park(NFSD4_KUNIT_PARK_SLOT);
+		spin_lock(&slot->sl_lock);
+		if (xa_load(&ses->se_slots, slotid) != slot) {
+			spin_unlock(&slot->sl_lock);
+			slot = NULL;
+		}
+	} else {
+		slot = NULL;
 	}
-	return false;
+	rcu_read_unlock();
+	return slot;
 }
 
-static void nfsd4_rtc_carry_drop_locked(struct nfsd_rtc_ctx *rc, bool release);
+/*
+ * A SEQUENCE on @slot (locked) acknowledges a shrink when the table is
+ * larger than @target, the target it loaded with @gen (generation first,
+ * P5), and its slot carries @gen: the slot's previous reply announced that
+ * target.  The slots above it are freed under client_lock, by trylock (a
+ * failure leaves the shrink to a later SEQUENCE).  Under the lock the free
+ * runs only if the target and generation are still those loaded: a grow
+ * raises the target, a reduce always publishes a new generation, so equal
+ * values mean neither ran since, and no slot granted since is freed.
+ * True when it freed: the caller then does not regrow the table
+ * (canary 5024b845ec63).
+ */
+static bool nfsd4_sequence_ack_shrink(struct nfsd4_session *ses,
+				      struct nfsd4_slot *slot,
+				      const struct nfsd4_sequence *seq,
+				      u32 target, u16 gen)
+{
+	struct nfsd_net *nn = net_generic(ses->se_client->net, nfsd_net_id);
+	bool retired = false;
+
+	lockdep_assert_held(&slot->sl_lock);
+	if (target >= READ_ONCE(ses->se_fchannel.maxreqs) ||
+	    slot->sl_generation != gen ||
+	    seq->maxslots > target || seq->slotid >= target)
+		return false;
+	if (!spin_trylock(&nn->client_lock))
+		return false;
+	if (ses->se_target_maxslots == target && ses->se_slot_gen == gen) {
+		free_session_slots(ses, target);
+		retired = true;
+	}
+	spin_unlock(&nn->client_lock);
+	return retired;
+}
+
+static void nfsd4_rtc_carry_drop(struct nfsd_rtc_ctx *rc, bool release);
 
 __be32
 nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
@@ -5329,26 +5500,75 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	bool rtc_try = test_bit(RQ_RTC_TRY, &rqstp->rq_flags);
 	/* The rerun of an rtc attempt that claimed this call's slot */
 	bool carried = rc && rc->v4_slot;
+	bool live;
+	u32 target;
+	u16 gen;
 
 	if (resp->opcnt != 1)
 		return nfserr_sequence_pos;
 
 	/*
-	 * Will be either used or freed by nfsd4_sequence_check_conn
-	 * below.  The attempt of a carried call has checked its conn; an
-	 * rtc attempt allocates none (it only looks its conn up).
+	 * Lockless lookup.  A miss is final: sessions never move between
+	 * buckets or come back once unhashed.  The client is pinned before its
+	 * cl_state is read (only NFSD4_ACTIVE goes on), and the session
+	 * reference taken before its dead mark is read; each writer stores
+	 * NFSD4_HANDOFF or se_dead before it reads the count (P1, P2, P3,
+	 * P4).  A client or session in any other state backs out, inside the
+	 * RCU section (the client may be freed after it), and takes the
+	 * locked lookup for the true answer.
 	 */
-	if (!carried && !rtc_try) {
-		conn = alloc_conn(rqstp, NFS4_CDFC4_FORE);
-		if (!conn)
-			return nfserr_jukebox;
+	rcu_read_lock();
+	session = __find_in_sessionid_hashtbl(&seq->sessionid, net);
+	if (!session) {
+		rcu_read_unlock();
+		status = nfserr_badsession;
+		goto out_no_session;
+	}
+	clp = session->se_client;
+	nfsd4_kunit_park(NFSD4_KUNIT_PARK_CLIENT);
+	atomic_inc(&clp->cl_rpc_users);
+	/*
+	 * P2/P3/P4: cl_rpc_users before cl_state.  The void atomic_inc() is
+	 * unordered; this pairs with the writers' smp_mb() after their
+	 * NFSD4_HANDOFF store.
+	 */
+	smp_mb__after_atomic();
+	live = false;
+	if (READ_ONCE(clp->cl_state) == NFSD4_ACTIVE &&
+	    atomic_inc_not_zero(&session->se_ref)) {
+		live = !READ_ONCE(session->se_dead);
+		if (!live && atomic_dec_and_test(&session->se_ref))
+			free_session(session);
+	}
+	if (!live) {
+		nfsd4_kunit_park(NFSD4_KUNIT_PARK_SLOW);
+		put_client_no_renew(clp);
+	}
+	rcu_read_unlock();
+
+	if (!live) {
+		spin_lock(&nn->client_lock);
+		session = find_in_sessionid_hashtbl(&seq->sessionid, net,
+						    &status);
+		spin_unlock(&nn->client_lock);
+		if (!session)
+			goto out_no_session;
+		clp = session->se_client;
 	}
 
-	spin_lock(&nn->client_lock);
-	session = find_in_sessionid_hashtbl(&seq->sessionid, net, &status);
-	if (!session)
-		goto out_no_session;
-	clp = session->se_client;
+	/*
+	 * A bound connection is the common case and needs no cl_lock, no
+	 * allocation and no reference.  Only a miss allocates the conn that
+	 * nfsd4_sequence_check_conn() below uses or frees.  The attempt of a
+	 * carried call has checked its conn; an rtc attempt allocates none.
+	 */
+	if (!carried && !rtc_try &&
+	    !nfsd4_conn_bound(rqstp->rq_xprt, session)) {
+		status = nfserr_jukebox;
+		conn = alloc_conn(rqstp, NFS4_CDFC4_FORE);
+		if (!conn)
+			goto out_put_session;
+	}
 
 	status = nfserr_too_many_ops;
 	if (nfsd4_session_too_many_ops(rqstp, session))
@@ -5358,18 +5578,27 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	if (nfsd4_request_too_big(rqstp, session))
 		goto out_put_session;
 
+	/*
+	 * A bound or table entry read before a grow or a shrink answers
+	 * BADSLOT for a slot the client was not yet granted, or was told to
+	 * stop using.  Every exit below that drops a reference runs after the
+	 * slot lock is released: the client put can take client_lock.
+	 */
 	status = nfserr_badslot;
-	if (seq->slotid >= session->se_fchannel.maxreqs)
+	if (seq->slotid >= READ_ONCE(session->se_fchannel.maxreqs))
 		goto out_put_session;
-
-	slot = xa_load(&session->se_slots, seq->slotid);
+	slot = nfsd4_lock_slot(session, seq->slotid);
+	if (!slot)
+		goto out_put_session;
 	dprintk("%s: slotid %d\n", __func__, seq->slotid);
 
 	/* An attempt's SEQUENCE traces fire on its hit (nfsd4_compound_ops()). */
 	if (!rtc_try)
 		trace_nfsd_slot_seqid_sequence(clp, seq, slot);
 
-	nfsd4_construct_sequence_response(session, seq);
+	/* P5: the generation stamped below is no newer than the target sent. */
+	gen = smp_load_acquire(&session->se_slot_gen);
+	target = nfsd4_construct_sequence_response(session, seq);
 
 	if (carried) {
 		/*
@@ -5380,17 +5609,17 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		if (WARN_ON_ONCE(slot != rc->v4_slot ||
 				 seq->seqid != slot->sl_seqid ||
 				 !(slot->sl_flags & NFSD4_SLOT_INUSE)))
-			goto out_put_session;
+			goto out_unlock_put;
 		goto claim;
 	}
 	status = check_slot_seqid(seq->seqid, slot->sl_seqid, slot->sl_flags);
 	if (status == nfserr_replay_cache) {
 		status = nfserr_seq_misordered;
 		if (!(slot->sl_flags & NFSD4_SLOT_INITIALIZED))
-			goto out_put_session;
+			goto out_unlock_put;
 		status = nfserr_seq_false_retry;
 		if (!replay_matches_cache(rqstp, seq, slot))
-			goto out_put_session;
+			goto out_unlock_put;
 		cstate->slot = slot;
 		cstate->session = session;
 		cstate->clp = clp;
@@ -5398,36 +5627,27 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		 * for nfsd4_proc_compound processing */
 		status = nfsd4_replay_cache_entry(resp, seq);
 		cstate->status = nfserr_replay_cache;
+		spin_unlock(&slot->sl_lock);
 		goto out;
 	}
 	if (status)
-		goto out_put_session;
+		goto out_unlock_put;
 
 	if (rtc_try) {
 		/*
 		 * A connection not yet bound to the session (its first
 		 * SEQUENCE) misses, v4_seq; the thread rerun binds it.
 		 */
-		spin_lock(&clp->cl_lock);
-		status = __nfsd4_find_conn(rqstp->rq_xprt, session) ?
+		status = nfsd4_conn_bound(rqstp->rq_xprt, session) ?
 			 nfs_ok : nfserr_jukebox;
-		spin_unlock(&clp->cl_lock);
-	} else {
+	} else if (conn) {
 		status = nfsd4_sequence_check_conn(conn, session);
 		conn = NULL;
 	}
 	if (status)
-		goto out_put_session;
+		goto out_unlock_put;
 
-	if (session->se_target_maxslots < session->se_fchannel.maxreqs &&
-	    slot->sl_generation == session->se_slot_gen &&
-	    seq->maxslots <= session->se_target_maxslots &&
-	    seq->slotid < session->se_target_maxslots &&
-	    !nfsd4_slots_inuse(session, session->se_target_maxslots)) {
-		/* Client acknowledged our reduce maxreqs */
-		free_session_slots(session, session->se_target_maxslots);
-		retired = true;
-	}
+	retired = nfsd4_sequence_ack_shrink(session, slot, seq, target, gen);
 
 claim:
 	buflen = (seq->cachethis) ?
@@ -5436,7 +5656,7 @@ claim:
 	status = (seq->cachethis) ? nfserr_rep_too_big_to_cache :
 				    nfserr_rep_too_big;
 	if (buflen < rqstp->rq_auth_slack)
-		goto out_put_session;
+		goto out_unlock_put;
 	maxlen = round_down(buflen - rqstp->rq_auth_slack, XDR_UNIT);
 
 	/*
@@ -5448,14 +5668,14 @@ claim:
 	if (!nfsd4_last_compound_op(rqstp))
 		respsize += COMPOUND_ERR_SLACK_SPACE;
 	if (xdr->buf->len + respsize > maxlen)
-		goto out_put_session;
+		goto out_unlock_put;
 
 	if (xdr_restrict_buflen(xdr, maxlen))
-		goto out_put_session;
+		goto out_unlock_put;
 	svc_reserve_auth(rqstp, buflen);
 
 	status = nfs_ok;
-	/* What a released carry restores (nfsd4_rtc_carry_drop_locked()) */
+	/* What a released carry restores (nfsd4_rtc_carry_drop()) */
 	if (rtc_try) {
 		rc->v4_pre_seqid = slot->sl_seqid;
 		rc->v4_pre_generation = slot->sl_generation;
@@ -5465,7 +5685,7 @@ claim:
 	slot->sl_seqid = seq->seqid;
 	slot->sl_flags &= ~NFSD4_SLOT_REUSED;
 	slot->sl_flags |= NFSD4_SLOT_INUSE;
-	slot->sl_generation = session->se_slot_gen;
+	slot->sl_generation = gen;
 	if (seq->cachethis)
 		slot->sl_flags |= NFSD4_SLOT_CACHETHIS;
 	else
@@ -5497,44 +5717,58 @@ claim:
 	 * is executed again or fails with SEQ_MISORDERED.  Left
 	 * retired, the slot returns BADSLOT, which the client
 	 * recovers from.
+	 *
+	 * The table changes shape only under client_lock, taken by
+	 * trylock from inside this slot's lock, and only when there is
+	 * growth to make; a failed trylock leaves it to a later
+	 * SEQUENCE on the top slot.  This slot, in use, is the top, so
+	 * no acknowledgement frees below it; a shrink since the target
+	 * load (target below maxreqs) stops the growth, as before.
 	 */
 	if (!retired && !carried &&
-	    seq->slotid == session->se_fchannel.maxreqs - 1 &&
-	    session->se_target_maxslots >= session->se_fchannel.maxreqs) {
-		int s = session->se_fchannel.maxreqs;
+	    seq->slotid == READ_ONCE(session->se_fchannel.maxreqs) - 1 &&
+	    target > seq->slotid) {
+		int s = seq->slotid + 1;
 		int ceiling = min_t(int, NFSD_MAX_SLOTS_PER_SESSION,
 				    svc_serv_maxthreads(rqstp->rq_server));
 		int cnt = min(DIV_ROUND_UP(s, 5), ceiling - s);
+		struct nfsd4_slot *new;
 		void *prev_slot;
+		bool locked = cnt > 0 && spin_trylock(&nn->client_lock);
 
+		if (!locked || session->se_target_maxslots < s)
+			cnt = 0;
 		while (cnt-- > 0) {
 			/*
 			 * GFP_NOWAIT both allows allocation under a
 			 * spinlock, and only succeeds if there is
 			 * plenty of memory.
 			 */
-			slot = nfsd4_alloc_slot(&session->se_fchannel, s,
-						GFP_NOWAIT);
-			if (!slot)
+			new = nfsd4_alloc_slot(&session->se_fchannel, s,
+					       GFP_NOWAIT);
+			if (!new)
 				break;
 			prev_slot = xa_load(&session->se_slots, s);
 			if (xa_is_value(prev_slot)) {
-				slot->sl_seqid = xa_to_value(prev_slot);
-				slot->sl_flags |= NFSD4_SLOT_REUSED;
+				new->sl_seqid = xa_to_value(prev_slot);
+				new->sl_flags |= NFSD4_SLOT_REUSED;
 			}
-			if (!xa_is_err(xa_store(&session->se_slots, s, slot,
+			if (!xa_is_err(xa_store(&session->se_slots, s, new,
 						GFP_NOWAIT))) {
 				s += 1;
-				session->se_fchannel.maxreqs = s;
+				WRITE_ONCE(session->se_fchannel.maxreqs, s);
 				atomic_add(s - session->se_target_maxslots,
 					   &nfsd_total_target_slots);
-				session->se_target_maxslots = s;
+				WRITE_ONCE(session->se_target_maxslots, s);
 			} else {
-				kfree(slot);
+				kfree(new);
 				break;
 			}
 		}
+		if (locked)
+			spin_unlock(&nn->client_lock);
 	}
+	spin_unlock(&slot->sl_lock);
 
 out:
 	if (!rtc_try)
@@ -5544,11 +5778,12 @@ out_no_session:
 		free_conn(conn);
 	/* The carried slot is now this cstate's, or released uncached. */
 	if (carried)
-		nfsd4_rtc_carry_drop_locked(rc, status != nfs_ok);
-	spin_unlock(&nn->client_lock);
+		nfsd4_rtc_carry_drop(rc, status != nfs_ok);
 	return status;
+out_unlock_put:
+	spin_unlock(&slot->sl_lock);
 out_put_session:
-	nfsd4_put_session_locked(session);
+	nfsd4_put_session(session);
 	goto out_no_session;
 }
 
@@ -5560,16 +5795,18 @@ out_put_session:
  * revisit, then runs as a new request on the thread path, and the cached
  * reply of the request before it is still the slot's.
  */
-static void nfsd4_rtc_carry_drop_locked(struct nfsd_rtc_ctx *rc, bool release)
+static void nfsd4_rtc_carry_drop(struct nfsd_rtc_ctx *rc, bool release)
 {
 	if (release) {
 		struct nfsd4_slot *slot = rc->v4_slot;
 
+		spin_lock(&slot->sl_lock);
 		slot->sl_seqid = rc->v4_pre_seqid;
 		slot->sl_generation = rc->v4_pre_generation;
 		slot->sl_flags = rc->v4_pre_flags;
+		spin_unlock(&slot->sl_lock);
 	}
-	nfsd4_put_session_locked(rc->v4_ses);
+	nfsd4_put_session(rc->v4_ses);
 	rc->v4_ses = NULL;
 	rc->v4_slot = NULL;
 }
@@ -5609,13 +5846,7 @@ EXPORT_SYMBOL_IF_KUNIT(nfsd4_rtc_carry);
  */
 void nfsd4_rtc_carry_release(struct svc_rqst *rqstp)
 {
-	struct nfsd_rtc_ctx *rc = rqstp->rq_rtc_priv;
-	struct nfsd_net *nn = net_generic(rc->v4_ses->se_client->net,
-					  nfsd_net_id);
-
-	spin_lock(&nn->client_lock);
-	nfsd4_rtc_carry_drop_locked(rc, true);
-	spin_unlock(&nn->client_lock);
+	nfsd4_rtc_carry_drop(rqstp->rq_rtc_priv, true);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_rtc_carry_release);
 
@@ -5630,8 +5861,13 @@ nfsd4_sequence_done(struct nfsd4_compoundres *resp)
 		 * cached reply and clear NFSD4_SLOT_INUSE.
 		 */
 		if (cs->slot_owned) {
-			nfsd4_store_cache_entry(resp);
-			cs->slot->sl_flags &= ~NFSD4_SLOT_INUSE;
+			struct nfsd4_slot *slot = cs->slot;
+			u8 flags = nfsd4_store_cache_entry(resp);
+
+			/* P6: the cache fields above, then the flags */
+			spin_lock(&slot->sl_lock);
+			slot->sl_flags = flags & ~NFSD4_SLOT_INUSE;
+			spin_unlock(&slot->sl_lock);
 		}
 		/* Drop session reference that was taken in nfsd4_sequence() */
 		nfsd4_put_session(cs->session);
@@ -6666,9 +6902,11 @@ static bool nfsd4_recall_grant_slot_retired(struct nfs4_delegation *dp)
 		 * revoking: a rebuilt slot restarting at seqid 1 matches
 		 * an old grant.
 		 */
+		spin_lock(&slot->sl_lock);
 		retired = (slot->sl_flags & NFSD4_SLOT_REUSED) ||
 			  ((slot->sl_flags & NFSD4_SLOT_INITIALIZED) &&
 			   slot->sl_seqid != dp->dl_recall_grant.seqid);
+		spin_unlock(&slot->sl_lock);
 	}
 	spin_unlock(&nn->client_lock);
 	return retired;
@@ -7223,14 +7461,16 @@ nfs4_upgrade_open(struct svc_rqst *rqstp, struct nfs4_file *fp,
 /* Should we give out recallable state?: */
 static bool nfsd4_cb_channel_good(struct nfs4_client *clp)
 {
-	if (clp->cl_cb_state == NFSD4_CB_UP)
+	int state = READ_ONCE(clp->cl_cb_state);
+
+	if (state == NFSD4_CB_UP)
 		return true;
 	/*
 	 * In the sessions case, since we don't have to establish a
 	 * separate connection for callbacks, we assume it's OK
 	 * until we hear otherwise:
 	 */
-	return clp->cl_minorversion && clp->cl_cb_state == NFSD4_CB_UNKNOWN;
+	return clp->cl_minorversion && state == NFSD4_CB_UNKNOWN;
 }
 
 static unsigned int
@@ -7965,7 +8205,7 @@ nfsd4_renew(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		return status;
 	clp = cstate->clp;
 	if (!list_empty(&clp->cl_delegations)
-			&& clp->cl_cb_state != NFSD4_CB_UP)
+			&& READ_ONCE(clp->cl_cb_state) != NFSD4_CB_UP)
 		return nfserr_cb_path_down;
 	return nfs_ok;
 }
@@ -8217,10 +8457,12 @@ nfs4_get_client_reaplist(struct nfsd_net *nn, struct list_head *reaplist,
 			goto exp_client;
 		if (!state_expired(lt, clp->cl_time))
 			break;
-		if (!atomic_read(&clp->cl_rpc_users)) {
-			if (clp->cl_state == NFSD4_ACTIVE)
-				atomic_inc(&nn->nfsd_courtesy_clients);
-			clp->cl_state = NFSD4_COURTESY;
+		/* A client a request pins is never COURTESY, not even briefly */
+		if (clp->cl_state == NFSD4_ACTIVE &&
+		    !nfsd4_client_handoff_locked(clp)) {
+			nfsd4_kunit_park(NFSD4_KUNIT_PARK_COURTESY);
+			atomic_inc(&nn->nfsd_courtesy_clients);
+			WRITE_ONCE(clp->cl_state, NFSD4_COURTESY);
 		}
 		if (!client_has_state(clp))
 			goto exp_client;
@@ -8506,7 +8748,7 @@ deleg_reaper_eligible(const struct nfs4_client *clp, time64_t now)
 		return false;
 	if (now - clp->cl_ra_time < NFSD_RECALL_ANY_COOLDOWN_SECS)
 		return false;
-	if (clp->cl_cb_state != NFSD4_CB_UP)
+	if (READ_ONCE(clp->cl_cb_state) != NFSD4_CB_UP)
 		return false;
 	return true;
 }
@@ -10605,7 +10847,7 @@ static int nfs4_state_create_net(struct net *net)
 	nn->unconf_id_hashtbl = kmalloc_objs(struct list_head, CLIENT_HASH_SIZE);
 	if (!nn->unconf_id_hashtbl)
 		goto err_unconf_id;
-	nn->sessionid_hashtbl = kmalloc_objs(struct list_head,
+	nn->sessionid_hashtbl = kmalloc_objs(struct hlist_head,
 					     SESSION_HASH_SIZE);
 	if (!nn->sessionid_hashtbl)
 		goto err_sessionid;
@@ -10615,7 +10857,7 @@ static int nfs4_state_create_net(struct net *net)
 		INIT_LIST_HEAD(&nn->unconf_id_hashtbl[i]);
 	}
 	for (i = 0; i < SESSION_HASH_SIZE; i++)
-		INIT_LIST_HEAD(&nn->sessionid_hashtbl[i]);
+		INIT_HLIST_HEAD(&nn->sessionid_hashtbl[i]);
 	nn->conf_name_tree = RB_ROOT;
 	nn->unconf_name_tree = RB_ROOT;
 	nn->boot_time = nfsd4_next_boot_time(nn);
@@ -11503,6 +11745,141 @@ void nfsd4_kunit_put_session(struct nfsd4_session *ses)
 	nfsd4_put_session(ses);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_put_session);
+
+/* reduce_session_slots() as the slot shrinker runs it; the slots it took */
+int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec)
+{
+	return reduce_session_slots(ses, dec);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reduce_slots);
+
+/* Once: shrink by one slot, then build the response (K9). */
+static u32 nfsd4_kunit_reduce_stub(struct nfsd4_session *session,
+				   struct nfsd4_sequence *seq)
+{
+	kunit_deactivate_static_stub(kunit_get_current_test(),
+				     nfsd4_construct_sequence_response);
+	reduce_session_slots(session, 1);
+	return nfsd4_construct_sequence_response(session, seq);
+}
+
+/* The test thread's next SEQUENCE shrinks its session inside its response. */
+void nfsd4_kunit_reduce_in_response(struct kunit *test)
+{
+	kunit_activate_static_stub(test, nfsd4_construct_sequence_response,
+				   nfsd4_kunit_reduce_stub);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reduce_in_response);
+
+/* The acknowledgement of a SEQUENCE on @slotid that loaded @target, @gen */
+void nfsd4_kunit_ack_shrink(struct nfsd4_session *ses, u32 slotid, u32 highest,
+			    u32 target, u16 gen)
+{
+	struct nfsd4_sequence seq = { .slotid = slotid, .maxslots = highest };
+	struct nfsd4_slot *slot = nfsd4_lock_slot(ses, slotid);
+
+	if (WARN_ON_ONCE(!slot))
+		return;
+	nfsd4_sequence_ack_shrink(ses, slot, &seq, target, gen);
+	spin_unlock(&slot->sl_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_ack_shrink);
+
+/* mark_client_expired_locked() on @clp, under client_lock */
+__be32 nfsd4_kunit_mark_client_expired(struct nfs4_client *clp)
+{
+	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
+	__be32 status;
+
+	spin_lock(&nn->client_lock);
+	status = mark_client_expired_locked(clp);
+	spin_unlock(&nn->client_lock);
+	return status;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_mark_client_expired);
+
+/* The laundromat's expire_client() of @clp, which it marked expired */
+void nfsd4_kunit_expire_client(struct nfs4_client *clp)
+{
+	expire_client(clp);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_expire_client);
+
+/* force_expire_client() of @clp, as a write of "expire" to its ctl file */
+void nfsd4_kunit_force_expire_client(struct nfs4_client *clp)
+{
+	force_expire_client(clp);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_force_expire_client);
+
+/*
+ * The laundromat's client pass with lease cutoff @cutoff: clients it marks
+ * expired are destroyed.  Returns how many it destroyed.
+ */
+unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	struct laundry_time lt = {
+		.cutoff = cutoff,
+		.new_timeo = nn->nfsd4_lease,
+	};
+	LIST_HEAD(reaplist);
+	unsigned int n;
+
+	nfs4_get_client_reaplist(nn, &reaplist, &lt);
+	n = list_count_nodes(&reaplist);
+	nfs4_process_client_reaplist(&reaplist);
+	return n;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reap_clients);
+
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/*
+ * One thread parks at the armed point until the case releases it.  It
+ * spins: at NFSD4_KUNIT_PARK_SLOT, NFSD4_KUNIT_PARK_CLIENT,
+ * NFSD4_KUNIT_PARK_SLOW and NFSD4_KUNIT_PARK_CONN a SEQUENCE is inside an RCU
+ * read-side section; at NFSD4_KUNIT_PARK_COURTESY the laundromat holds
+ * client_lock.
+ */
+static atomic_t nfsd4_kunit_park_point = ATOMIC_INIT(NFSD4_KUNIT_PARK_NONE);
+static atomic_t nfsd4_kunit_parked;
+
+void nfsd4_kunit_park(enum nfsd4_kunit_park_at at)
+{
+	if (atomic_cmpxchg(&nfsd4_kunit_park_point, at,
+			   NFSD4_KUNIT_PARK_NONE) != at)
+		return;
+	atomic_set_release(&nfsd4_kunit_parked, 1);
+	while (atomic_read_acquire(&nfsd4_kunit_parked))
+		cpu_relax();
+}
+
+/* The next thread to reach @at parks there. */
+void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at)
+{
+	atomic_set(&nfsd4_kunit_parked, 0);
+	atomic_set_release(&nfsd4_kunit_park_point, at);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_park_arm);
+
+/* Whether a thread parked by @end */
+bool nfsd4_kunit_park_wait(unsigned long end)
+{
+	while (!atomic_read_acquire(&nfsd4_kunit_parked) &&
+	       time_before(jiffies, end))
+		cond_resched();
+	return atomic_read_acquire(&nfsd4_kunit_parked);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_park_wait);
+
+/* Disarm, and resume the parked thread if there is one. */
+void nfsd4_kunit_park_release(void)
+{
+	atomic_set(&nfsd4_kunit_park_point, NFSD4_KUNIT_PARK_NONE);
+	atomic_set_release(&nfsd4_kunit_parked, 0);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_park_release);
+#endif
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
 /*

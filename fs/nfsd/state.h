@@ -406,6 +406,14 @@ struct nfsd4_slot {
 #define NFSD4_SLOT_CACHED	(1 << 3)
 #define NFSD4_SLOT_REUSED	(1 << 4)
 	u8	sl_flags;
+	/*
+	 * Serialises the SEQUENCE entry path, the done path's flag store and
+	 * a free against each other on this slot.  Order: client_lock ->
+	 * sl_lock -> cl_lock; sl_lock -> client_lock is spin_trylock() only.
+	 * Freed slots go after an RCU grace period (lookup is under RCU).
+	 */
+	spinlock_t	sl_lock;
+	struct rcu_head	sl_rcu;
 	char	sl_data[];
 };
 
@@ -459,6 +467,7 @@ struct nfsd4_conn {
 	struct svc_xprt *cn_xprt;
 	struct svc_xpt_user cn_xpt_user;
 	struct nfsd4_session *cn_session;
+	struct rcu_head cn_rcu;
 /* CDFC4_FORE, CDFC4_BACK: */
 	unsigned char cn_flags;
 };
@@ -468,8 +477,10 @@ struct nfsd4_conn {
 
 /*
  * Representation of a v4.1+ session. These are refcounted in a similar fashion
- * to the nfs4_client. References are only taken when the server is actively
- * working on the object (primarily during the processing of compounds).
+ * to the nfs4_client. While the session is on its client's cl_sessions list,
+ * the list holds one reference (the table reference); every other reference
+ * is taken when the server is actively working on the object (primarily
+ * during the processing of compounds). se_hash is walked under RCU.
  */
 struct nfsd4_session {
 	atomic_t		se_ref;
@@ -477,7 +488,7 @@ struct nfsd4_session {
 	u32			se_cb_slot_avail; /* bitmap of available slots */
 	u32			se_cb_highest_slot;	/* highest slot client wants */
 	u32			se_cb_prog;
-	struct list_head	se_hash;	/* hash by sessionid */
+	struct hlist_node	se_hash;	/* hash by sessionid, RCU */
 	struct list_head	se_perclnt;
 	struct list_head	se_all_sessions;/* global list of sessions */
 	struct nfs4_client	*se_client;
@@ -529,10 +540,18 @@ static inline u64 nfsd4_sessionid_rand(const struct nfsd4_sessionid *sid)
  * |                   | due to conflict      |                             |
  * |------------------------------------------------------------------------|
  */
+/*
+ * NFSD4_HANDOFF: a writer is deciding on the client under client_lock, or
+ * the client is expired.  Only SEQUENCE's lockless lookup tests
+ * cl_state != NFSD4_ACTIVE (it then takes client_lock); every other lockless
+ * test compares against NFSD4_COURTESY or NFSD4_EXPIRABLE, so it reads
+ * NFSD4_HANDOFF as NFSD4_ACTIVE.
+ */
 enum {
 	NFSD4_ACTIVE = 0,
 	NFSD4_COURTESY,
 	NFSD4_EXPIRABLE,
+	NFSD4_HANDOFF,
 };
 
 /*
@@ -652,6 +671,7 @@ struct nfs4_client {
 	struct xarray		cl_dev_fences;
 	struct mutex		cl_fence_mutex;
 #endif
+	struct rcu_head		cl_rcu;	/* lockless SEQUENCE lookup */
 };
 
 /* struct nfs4_client_reset
@@ -1100,5 +1120,33 @@ time64_t nfsd4_next_boot_time(struct nfsd_net *nn);
 struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
 					      struct nfs4_sessionid *sid);
 void nfsd4_kunit_put_session(struct nfsd4_session *ses);
+int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec);
+struct kunit;
+void nfsd4_kunit_reduce_in_response(struct kunit *test);
+void nfsd4_kunit_ack_shrink(struct nfsd4_session *ses, u32 slotid, u32 highest,
+			    u32 target, u16 gen);
+__be32 nfsd4_kunit_mark_client_expired(struct nfs4_client *clp);
+void nfsd4_kunit_expire_client(struct nfs4_client *clp);
+void nfsd4_kunit_force_expire_client(struct nfs4_client *clp);
+unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff);
+#endif
+
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/* Where a SEQUENCE or the laundromat parks for a KUnit case */
+enum nfsd4_kunit_park_at {
+	NFSD4_KUNIT_PARK_NONE,
+	NFSD4_KUNIT_PARK_SLOT,		/* slot loaded, not yet locked */
+	NFSD4_KUNIT_PARK_CLIENT,	/* client read, not yet pinned */
+	NFSD4_KUNIT_PARK_SLOW,		/* backed out, before its client put */
+	NFSD4_KUNIT_PARK_STORE,		/* done path, before the cache stores */
+	NFSD4_KUNIT_PARK_COURTESY,	/* laundromat: COURTESY decided, not stored */
+	NFSD4_KUNIT_PARK_CONN,		/* connection check, on a conn of the walk */
+};
+void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
+void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at);
+bool nfsd4_kunit_park_wait(unsigned long end);
+void nfsd4_kunit_park_release(void);
+#else
+#define nfsd4_kunit_park(at)	do { } while (0)
 #endif
 #endif   /* NFSD4_STATE_H */
