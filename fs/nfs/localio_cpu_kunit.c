@@ -11,15 +11,18 @@
  * makes, from how nfs_dio_split() splits it.
  */
 #include <kunit/test.h>
+#include <kunit/test-bug.h>
 #include <linux/cpumask.h>
 #include <linux/bvec.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_context.h>
 #include <linux/module.h>
 #include <linux/nfs_dio.h>
 #include <linux/nfs_fs.h>
 #include <linux/nfs_page.h>
 #include <linux/shmem_fs.h>
+#include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/uio.h>
 #include <net/net_namespace.h>
@@ -939,6 +942,25 @@ static struct nfs_subversion nfs_grow_test_mod = {
 	.rpc_ops = &nfs_grow_test_ops,
 };
 
+/* The v4 twin of nfs_grow_test_ops (F1); discover_trunking counts case 12. */
+static unsigned int nfs_grow_disc_calls;
+
+static int nfs_grow_disc_stub(struct nfs_server *server, struct nfs_fh *fh)
+{
+	nfs_grow_disc_calls++;
+	return -EIO;
+}
+
+static const struct nfs_rpc_ops nfs_grow_test_ops4 = {
+	.version = 4,
+	.discover_trunking = nfs_grow_disc_stub,
+};
+
+static struct nfs_subversion nfs_grow_test_mod4 = {
+	.owner = THIS_MODULE,
+	.rpc_ops = &nfs_grow_test_ops4,
+};
+
 static const struct rpc_procinfo nfs_grow_test_procs[1];
 static unsigned int nfs_grow_test_counts[ARRAY_SIZE(nfs_grow_test_procs)];
 
@@ -949,8 +971,16 @@ static const struct rpc_version nfs_grow_test_version = {
 	.counts = nfs_grow_test_counts,
 };
 
+static const struct rpc_version nfs_grow_test_version4 = {
+	.number = 4,
+	.nrprocs = ARRAY_SIZE(nfs_grow_test_procs),
+	.procs = nfs_grow_test_procs,
+	.counts = nfs_grow_test_counts,
+};
+
 static const struct rpc_version *nfs_grow_test_versions[] = {
 	[3] = &nfs_grow_test_version,
+	[4] = &nfs_grow_test_version4,
 };
 
 static const struct rpc_program nfs_grow_test_program;
@@ -970,9 +1000,11 @@ static const struct rpc_program nfs_grow_test_program = {
  * An NFSv3 TCP nfs_client, created as a mount with @nconnect would be, whose
  * rpc_clnt starts on @nxprts transports.
  */
-static struct nfs_client *nfs_grow_client(struct kunit *test,
-					  unsigned int nconnect,
-					  unsigned int nxprts)
+static struct nfs_client *nfs_grow_client_v(struct kunit *test,
+					    unsigned int nconnect,
+					    unsigned int nxprts,
+					    unsigned int version,
+					    unsigned int minor)
 {
 	struct sockaddr_storage addr = { };
 	struct sockaddr_in *sin = (struct sockaddr_in *)&addr;
@@ -980,7 +1012,8 @@ static struct nfs_client *nfs_grow_client(struct kunit *test,
 		.hostname = "kunit-grow",
 		.addr = &addr,
 		.addrlen = sizeof(*sin),
-		.nfs_mod = &nfs_grow_test_mod,
+		.nfs_mod = version == 4 ? &nfs_grow_test_mod4 : &nfs_grow_test_mod,
+		.minorversion = minor,
 		.proto = XPRT_TRANSPORT_TCP,
 		.nconnect = nconnect,
 		.net = &init_net,
@@ -994,7 +1027,7 @@ static struct nfs_client *nfs_grow_client(struct kunit *test,
 		.addrsize = sizeof(*sin),
 		.servername = "kunit-grow",
 		.program = &nfs_grow_test_program,
-		.version = 3,
+		.version = version,
 		.authflavor = RPC_AUTH_NULL,
 		.cred = current_cred(),
 		.flags = RPC_CLNT_CREATE_NOPING | RPC_CLNT_CREATE_NONPRIVPORT,
@@ -1013,6 +1046,13 @@ static struct nfs_client *nfs_grow_client(struct kunit *test,
 	KUNIT_ASSERT_FALSE(test, IS_ERR(clnt));
 	clp->cl_rpcclient = clnt;
 	return clp;
+}
+
+static struct nfs_client *nfs_grow_client(struct kunit *test,
+					  unsigned int nconnect,
+					  unsigned int nxprts)
+{
+	return nfs_grow_client_v(test, nconnect, nxprts, 3, 0);
 }
 
 static unsigned int nfs_grow_nxprts(struct rpc_clnt *clnt)
@@ -1173,9 +1213,10 @@ static void nfs_grow_disconnected_test(struct kunit *test)
  * added after nfs_free_client() returns.  The test keeps the rpc_clnt to
  * count its transports.
  */
-static void nfs_grow_free_while_adding_test(struct kunit *test)
+static void nfs_grow_free_while_adding(struct kunit *test, unsigned int version,
+				       unsigned int minor)
 {
-	struct nfs_client *clp = nfs_grow_client(test, 0, 1);
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, version, minor);
 	struct rpc_clnt *clnt = clp->cl_rpcclient;
 	unsigned int n;
 
@@ -1193,11 +1234,537 @@ static void nfs_grow_free_while_adding_test(struct kunit *test)
 	rpc_release_client(clnt);
 }
 
+static void nfs_grow_free_while_adding_test(struct kunit *test)
+{
+	nfs_grow_free_while_adding(test, 3, 0);
+}
+
+/* The v4.1 row: fails when the guard's version test is NFSv3 only. */
+static void nfs_grow_free_while_adding_v41_test(struct kunit *test)
+{
+	nfs_grow_free_while_adding(test, 4, 1);
+}
+
+/* Transports to 127.0.0.@last (port ignored). */
+struct nfs_grow_cnt {
+	struct sockaddr_in	sin;
+	unsigned int		n;
+};
+
+static int nfs_grow_cnt_one(struct rpc_clnt *clnt, struct rpc_xprt *xprt, void *data)
+{
+	struct nfs_grow_cnt *c = data;
+
+	if (rpc_cmp_addr((struct sockaddr *)&c->sin, (struct sockaddr *)&xprt->addr))
+		c->n++;
+	return 0;
+}
+
+static unsigned int nfs_grow_at(struct rpc_clnt *clnt, unsigned int last)
+{
+	struct nfs_grow_cnt c = { };
+
+	c.sin.sin_family = AF_INET;
+	c.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK + last - 1);
+	rpc_clnt_iterate_for_each_xprt(clnt, nfs_grow_cnt_one, &c);
+	return c.n;
+}
+
+/* Add a transport to 127.0.0.@last, @port, without a connection. */
+static void nfs_grow_add_at(struct rpc_clnt *clnt, unsigned int last, unsigned short port)
+{
+	struct sockaddr_in sin = {
+		.sin_family = AF_INET,
+		.sin_port = htons(port),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK + last - 1),
+	};
+	struct xprt_create args = {
+		.ident = XPRT_TRANSPORT_TCP, .net = &init_net,
+		.dstaddr = (struct sockaddr *)&sin, .addrlen = sizeof(sin),
+		.servername = "kunit-grow-b",
+	};
+
+	rpc_clnt_add_xprt(clnt, &args, NULL, NULL);
+}
+
+/* 12: the discovery gate. */
+static void nfs_grow_discover_gate_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs_server *server = kunit_kzalloc(test, sizeof(*server), GFP_KERNEL);
+	struct nfs_fh fh = { };
+
+	KUNIT_ASSERT_NOT_NULL(test, server);
+	server->nfs_client = clp;
+	nfs_grow_disc_calls = 0;
+	server->caps = NFS_CAP_FS_LOCATIONS;
+	server->flags = NFS_MOUNT_TRUNK_DISCOVERY;
+	nfs_server_discover_trunking(server, &fh);
+	KUNIT_EXPECT_EQ(test, nfs_grow_disc_calls, 1);
+	server->caps = 0;
+	nfs_server_discover_trunking(server, &fh);
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_disc_calls, 1, "no caps");
+	server->caps = NFS_CAP_FS_LOCATIONS;
+	server->flags = 0;
+	nfs_server_discover_trunking(server, &fh);
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_disc_calls, 1, "no flag");
+	nfs_free_client(clp);
+}
+
+/* 13: option parse through nfs_fs_type. */
+static void nfs_grow_trunkdiscovery_parse_test(struct kunit *test)
+{
+	struct fs_context *fc = fs_context_for_mount(&nfs_fs_type, 0);
+	struct nfs_fs_context *ctx;
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(fc));
+	ctx = nfs_fc2context(fc);
+	KUNIT_EXPECT_EQ_MSG(test, ctx->flags & NFS_MOUNT_TRUNK_DISCOVERY,
+			    NFS_MOUNT_TRUNK_DISCOVERY, "fresh TRUNK_DISCOVERY");
+	KUNIT_EXPECT_EQ_MSG(test, ctx->flags & NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT,
+			    NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT, "fresh DEFAULT");
+	KUNIT_EXPECT_EQ(test, vfs_parse_fs_string(fc, "trunkdiscovery", NULL), 0);
+	KUNIT_EXPECT_NE_MSG(test, ctx->flags & NFS_MOUNT_TRUNK_DISCOVERY, 0, "trunkdiscovery");
+	KUNIT_EXPECT_EQ_MSG(test, ctx->flags & NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT, 0,
+			    "trunkdiscovery clears DEFAULT");
+	KUNIT_EXPECT_EQ(test, vfs_parse_fs_string(fc, "notrunkdiscovery", NULL), 0);
+	KUNIT_EXPECT_EQ_MSG(test, ctx->flags & (NFS_MOUNT_TRUNK_DISCOVERY |
+						NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT), 0,
+			    "notrunkdiscovery");
+	put_fs_context(fc);
+}
+
+/* 14: growth armed for v4.1. */
+static void nfs_grow_v41_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs_client *one = nfs_grow_client_v(test, 1, 1, 4, 1);
+	struct nfs_client *ds = nfs_grow_client(test, 0, 1);
+
+	nfs_grow_set(clp->cl_rpcclient, 1, 1);
+	nfs_client_start_grow(clp);
+	nfs_client_start_grow(one);
+	set_bit(NFS_CS_DS, &ds->cl_flags);
+	nfs_client_start_grow(ds);
+	KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&one->cl_grow_work), "nconnect=1");
+	KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&ds->cl_grow_work), "v3 DS");
+	KUNIT_EXPECT_TRUE_MSG(test, nfs_grow_run(clp, 2), "v4.1 armed");
+	KUNIT_EXPECT_EQ(test, nfs_grow_nxprts(clp->cl_rpcclient), 2);
+	nfs_grow_set(clp->cl_rpcclient, 0, 0);
+	nfs_free_client(clp);
+	nfs_free_client(one);
+	nfs_free_client(ds);
+}
+
+#if IS_REACHABLE(CONFIG_NFS_V4)
+/* 15: v4.0 never arms. */
+static void nfs_grow_v40_test(struct kunit *test)
+{
+	struct nfs_client *v40 = nfs_grow_client_v(test, 0, 1, 4, 0);
+	struct nfs_client *v41 = nfs_grow_client_v(test, 0, 1, 4, 1);
+
+	nfs4_client_arm_grow(v40);
+	nfs4_client_arm_grow(v41);
+	KUNIT_EXPECT_FALSE_MSG(test, delayed_work_pending(&v40->cl_grow_work), "v4.0");
+	KUNIT_EXPECT_TRUE_MSG(test, delayed_work_pending(&v41->cl_grow_work), "v4.1");
+	nfs_free_client(v40);
+	nfs_free_client(v41);
+}
+#endif
+
+#if IS_REACHABLE(CONFIG_NFS_V4)
+struct nfs_grow_pend {
+	unsigned int	i;
+	unsigned int	n;
+};
+
+static int nfs_grow_pend_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt,
+			      void *data)
+{
+	struct nfs_grow_pend *p = data;
+
+	WRITE_ONCE(xprt->pending.qlen, p->i++ < p->n);
+	return 0;
+}
+
+/* Give @clnt's first @n transports a reply outstanding, the rest none. */
+static void nfs_grow_pending(struct rpc_clnt *clnt, unsigned int n)
+{
+	struct nfs_grow_pend p = { .n = n };
+
+	rpc_clnt_iterate_for_each_xprt(clnt, nfs_grow_pend_xprt, &p);
+}
+
+static struct nfs4_session *nfs_grow_session(struct nfs_client *clp)
+{
+	struct nfs4_session *s = kzalloc(sizeof(*s), GFP_KERNEL);
+
+	if (s && nfs4_setup_slot_table(&s->fc_slot_table, 1, "grow test slots")) {
+		/* setup does not undo its stripe allocation on a late failure */
+		nfs4_shutdown_slot_table(&s->fc_slot_table);
+		kfree(s);
+		s = NULL;
+	}
+	if (s)
+		clp->cl_session = s;
+	return s;
+}
+
+/* A client with @s attached, restored for nfs_free_client() */
+static void nfs_grow_v41_done(struct nfs_client *clp)
+{
+	struct nfs4_session *s = clp->cl_session;
+
+	nfs_grow_pending(clp->cl_rpcclient, 0);
+	nfs_grow_set(clp->cl_rpcclient, 0, 0);
+	clp->cl_session = NULL;
+	if (s) {
+		nfs4_shutdown_slot_table(&s->fc_slot_table);
+		kfree(s);
+	}
+	nfs_free_client(clp);
+}
+
+/* Run @periods periods: armed, and @nxprts transports afterwards. */
+static void nfs_grow_expect(struct kunit *test, struct nfs_client *clp,
+			    unsigned int periods, unsigned int nxprts,
+			    const char *what)
+{
+	KUNIT_EXPECT_TRUE_MSG(test, nfs_grow_run(clp, periods), "%s: not armed", what);
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_nxprts(clp->cl_rpcclient), nxprts, "%s", what);
+}
+
+static void nfs_grow_waiters(struct nfs4_session *s, unsigned short n)
+{
+	WRITE_ONCE(s->fc_slot_table.waiters, n ? BIT(NFS4_SLOT_WS_CPU0) : 0);
+}
+
+/*
+ * 14b: a v4.1 client whose slot table has waiters grows with no task waiting
+ * to send while its transport has a reply outstanding.  It does not with no
+ * slot waiter, while the table drains, or with no reply outstanding.
+ * Without the fix the last step never grows.
+ */
+static void nfs_grow_v41_slot_wait_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(clp);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct nfs4_slot_table *tbl;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	tbl = &s->fc_slot_table;
+	nfs_grow_set(clnt, 1, 0);		/* connected, no sender */
+	nfs_grow_pending(clnt, 1);
+	nfs_client_start_grow(clp);
+	nfs_grow_expect(test, clp, 3, 1, "no slot waiter");
+	nfs_grow_waiters(s, 1);
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	nfs_grow_expect(test, clp, 3, 1, "draining");
+	clear_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	nfs_grow_pending(clnt, 0);
+	nfs_grow_expect(test, clp, 3, 1, "no reply outstanding");
+	nfs_grow_pending(clnt, 1);
+	nfs_grow_expect(test, clp, 2, 2, "slot waiters + pending");
+	nfs_grow_v41_done(clp);
+}
+
+/*
+ * 14c: three connected transports, slot waiters throughout.  One busy and two
+ * idle (no reply outstanding): the idle ones are not waiting, no growth.  Two
+ * busy and one idle: 2 of 3 wait, it grows, so the idle one is counted in the
+ * denominator only.  Without the fix the second step never grows.
+ */
+static void nfs_grow_v41_idle_xprt_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 3, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(clp);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_EQ(test, nfs_grow_nxprts(clnt), 3);
+	nfs_grow_set(clnt, 3, 0);
+	nfs_grow_waiters(s, 1);
+	nfs_grow_pending(clnt, 1);
+	nfs_client_start_grow(clp);
+	nfs_grow_expect(test, clp, 4, 3, "one busy, two idle");
+	nfs_grow_pending(clnt, 2);
+	nfs_grow_expect(test, clp, 2, 6, "two busy, one idle");
+	nfs_grow_v41_done(clp);
+}
+
+/*
+ * 14d: a disconnected transport with a reply outstanding is not waiting.  Of
+ * two transports, one connected and busy, one disconnected with pending.qlen
+ * set: 1 of 2, no growth; connected, 2 of 2, it grows.  Without the fix the
+ * second step never grows.
+ */
+static void nfs_grow_v41_disconnected_pending_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 2, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(clp);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	nfs_grow_set(clnt, 1, 0);
+	nfs_grow_waiters(s, 1);
+	nfs_grow_pending(clnt, 2);
+	nfs_client_start_grow(clp);
+	nfs_grow_expect(test, clp, 4, 2, "disconnected with pending");
+	nfs_grow_set(clnt, 2, 0);
+	nfs_grow_expect(test, clp, 2, 4, "connected");
+	nfs_grow_v41_done(clp);
+}
+
+/*
+ * 14e: v3 and v4.0 clients (cl_session NULL) keep the landed rule: a reply
+ * outstanding does not count, a task queued to send does.  The v4.1 control
+ * in the same state grows, so the case fails without the fix.
+ */
+static void nfs_grow_no_session_test(struct kunit *test)
+{
+	struct nfs_client *c[] = {
+		nfs_grow_client(test, 0, 1),		/* v3 */
+		nfs_grow_client_v(test, 0, 1, 4, 0),	/* v4.0, armed directly */
+	};
+	struct nfs_client *v41 = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(v41);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	nfs_grow_waiters(s, 1);
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		KUNIT_EXPECT_NULL(test, c[i]->cl_session);
+		nfs_grow_set(c[i]->cl_rpcclient, 1, 0);
+		nfs_grow_pending(c[i]->cl_rpcclient, 1);
+		nfs_client_start_grow(c[i]);
+		nfs_grow_expect(test, c[i], 3, 1, "pending alone");
+	}
+	nfs_grow_set(v41->cl_rpcclient, 1, 0);
+	nfs_grow_pending(v41->cl_rpcclient, 1);
+	nfs_client_start_grow(v41);
+	nfs_grow_expect(test, v41, 2, 2, "v4.1 control");
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		nfs_grow_set(c[i]->cl_rpcclient, 1, 1);	/* a queued sender */
+		nfs_grow_expect(test, c[i], 2, 2, "queued sender");
+		nfs_grow_pending(c[i]->cl_rpcclient, 0);
+		nfs_grow_set(c[i]->cl_rpcclient, 0, 0);
+		nfs_free_client(c[i]);
+	}
+	nfs_grow_v41_done(v41);
+}
+
+/*
+ * 14f: after the table drains, counting restarts: a period counted before the
+ * drain does not carry over.  Waiters + pending arm the first period, the
+ * drain period clears it, and the first period after the drain only arms.
+ * Without the fix the first period never arms.
+ */
+static void nfs_grow_v41_drain_restart_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(clp);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct nfs4_slot_table *tbl;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	tbl = &s->fc_slot_table;
+	nfs_grow_set(clnt, 1, 0);
+	nfs_grow_pending(clnt, 1);
+	nfs_grow_waiters(s, 1);
+	nfs_client_start_grow(clp);
+	nfs_grow_expect(test, clp, 1, 1, "period 1 arms");
+	KUNIT_EXPECT_TRUE_MSG(test, clp->cl_grow_ready, "armed");
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	nfs_grow_expect(test, clp, 1, 1, "drain period");
+	KUNIT_EXPECT_FALSE_MSG(test, clp->cl_grow_ready, "drain clears");
+	clear_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	nfs_grow_expect(test, clp, 1, 1, "first period after drain only arms");
+	nfs_grow_expect(test, clp, 1, 2, "second period grows");
+	nfs_grow_v41_done(clp);
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_NFS_V4)
+/*
+ * 14g: nfs4_free_client() with the grow work pending.  mvops.shutdown_client
+ * stands for nfs41_shutdown_client(): it frees the session, as
+ * nfs4_destroy_session() does.  The work must be gone by then.  Without the
+ * cancel in nfs4_shutdown_client() the work is pending (or running) at that
+ * point and the check fails.  The stand-in clears cl_session before kfree(),
+ * so a late work would read NULL, not freed memory: the guard is the
+ * work_busy() == 0 assertion, not a KASAN report.
+ */
+static void nfs_grow_test_shutdown(struct nfs_client *clp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct nfs4_session *s = clp->cl_session;
+
+	KUNIT_EXPECT_EQ_MSG(test, work_busy(&clp->cl_grow_work.work), 0U,
+			    "grow work still pending or running at session destroy");
+	clp->cl_session = NULL;
+	nfs4_shutdown_slot_table(&s->fc_slot_table);
+	kfree(s);
+	msleep(30);	/* the armed work runs here if nothing cancelled it */
+}
+
+static const struct nfs4_minor_version_ops nfs_grow_test_mvops = {
+	.shutdown_client = nfs_grow_test_shutdown,
+};
+
+static void nfs_grow_free_session_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client_v(test, 0, 1, 4, 1);
+	struct nfs4_session *s = nfs_grow_session(clp);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	/* What nfs4_alloc_client() sets up and nfs4_shutdown_client() tears down */
+	spin_lock_init(&clp->cl_lock);
+	INIT_LIST_HEAD(&clp->cl_deviceid_deletes);
+	rpc_init_wait_queue(&clp->cl_rpcwaitq, "grow test");
+	clp->cl_mvops = &nfs_grow_test_mvops;
+	nfs_grow_waiters(s, 1);
+	nfs_grow_pending(clp->cl_rpcclient, 1);
+	nfs_grow_set(clp->cl_rpcclient, 1, 0);
+	clp->cl_grow_ready = true;	/* the next run adds transports */
+	nfs_client_start_grow(clp);
+	KUNIT_EXPECT_TRUE(test, mod_delayed_work(system_percpu_wq,
+						 &clp->cl_grow_work,
+						 msecs_to_jiffies(10)));
+	/* Restore the stand-in transport state before the free, as the other cases do */
+	nfs_grow_pending(clp->cl_rpcclient, 0);
+	nfs_grow_set(clp->cl_rpcclient, 0, 0);
+	nfs4_free_client(clp);
+}
+#endif
+
+struct nfs_grow_name {
+	const char	*name;
+	unsigned int	n;
+};
+
+static int nfs_grow_name_one(struct rpc_clnt *clnt, struct rpc_xprt *xprt, void *data)
+{
+	struct nfs_grow_name *c = data;
+
+	if (xprt->servername && !strcmp(xprt->servername, c->name))
+		c->n++;
+	return 0;
+}
+
+/* Transports whose servername is @name. */
+static unsigned int nfs_grow_named(struct rpc_clnt *clnt, const char *name)
+{
+	struct nfs_grow_name c = { .name = name };
+
+	rpc_clnt_iterate_for_each_xprt(clnt, nfs_grow_name_one, &c);
+	return c.n;
+}
+
+/* 16: the spread goes to the address holding fewest transports. */
+static void nfs_grow_fewest_first_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client(test, 0, 4);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+
+	nfs_grow_add_at(clnt, 2, NFS_GROW_TEST_PORT);
+	KUNIT_ASSERT_EQ(test, nfs_grow_nxprts(clnt), 5);
+	nfs_grow_set(clnt, 5, 5);
+	clp->cl_grow_ready = true;
+	nfs_client_start_grow(clp);
+	KUNIT_EXPECT_TRUE(test, nfs_grow_run(clp, 1));
+	/* 5 adds: B 1 to 4, then the tie to the primary, then B: 5 and 5 */
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, 1), 5, "primary holds");
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, 2), 5, "B holds");
+	nfs_grow_set(clnt, 0, 0);
+	nfs_free_client(clp);
+}
+
+/* 17: v3 shape: cl_addr port 0, a bound and an unbound transport are one primary. */
+static void nfs_grow_primary_addr_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client(test, 0, 1);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+
+	rpc_set_port((struct sockaddr *)&clp->cl_addr, 0);
+	nfs_grow_add_at(clnt, 1, 0);
+	nfs_grow_add_at(clnt, 2, NFS_GROW_TEST_PORT);
+	KUNIT_ASSERT_EQ(test, nfs_grow_nxprts(clnt), 3);
+	nfs_grow_set(clnt, 3, 3);
+	clp->cl_grow_ready = true;
+	nfs_client_start_grow(clp);
+	KUNIT_EXPECT_TRUE(test, nfs_grow_run(clp, 1));
+	/* Primary 2 (one entry), B 1; 3 adds: B, the tie to the primary, B */
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, 1), 3, "primary holds");
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, 2), 3, "B holds");
+	/* cl_hostname: the original and the one add to cl_addr */
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_named(clnt, clp->cl_hostname), 2,
+			    "adds to cl_addr use cl_hostname");
+	nfs_grow_set(clnt, 0, 0);
+	nfs_free_client(clp);
+}
+
+/*
+ * 5 (grow half): a tally full at NFS_MAX_TRANSPORTS addresses.  The 17th
+ * address (127.0.0.17) gets no adds and the tally stays inside its array.
+ */
+static void nfs_grow_tally_full_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client(test, 0, 1);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct sockaddr_in sin = {
+		.sin_family = AF_INET,
+		.sin_port = htons(NFS_GROW_TEST_PORT),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK + NFS_MAX_TRANSPORTS + 1),
+	};
+	unsigned int i;
+
+	for (i = 2; i <= NFS_MAX_TRANSPORTS + 1; i++)
+		nfs_grow_add_at(clnt, i, NFS_GROW_TEST_PORT);
+	KUNIT_ASSERT_EQ(test, nfs_grow_nxprts(clnt), NFS_MAX_TRANSPORTS + 1);
+	nfs_grow_set(clnt, NFS_MAX_TRANSPORTS + 1, NFS_MAX_TRANSPORTS + 1);
+	clp->cl_grow_ready = true;
+	nfs_client_start_grow(clp);
+	KUNIT_EXPECT_TRUE(test, nfs_grow_run(clp, 1));
+	/* 17 adds: one each to the 16 tallied addresses, then the tie to the primary */
+	KUNIT_EXPECT_EQ(test, nfs_grow_nxprts(clnt), 2 * (NFS_MAX_TRANSPORTS + 1));
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, 1), 3, "primary");
+	for (i = 2; i < NFS_MAX_TRANSPORTS + 1; i++)
+		KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, i), 2, "tallied address");
+	KUNIT_EXPECT_EQ_MSG(test, nfs_grow_at(clnt, NFS_MAX_TRANSPORTS + 1), 1,
+			    "the 17th address gets no adds");
+	/* a full tally refuses a new address */
+	clp->cl_max_connect = NFS_MAX_TRANSPORTS;
+	KUNIT_EXPECT_EQ(test, nfs_client_trunk_room(clp, (struct sockaddr *)&sin), -ENOSPC);
+	nfs_grow_set(clnt, 0, 0);
+	nfs_free_client(clp);
+}
+
 static struct kunit_case nfs_grow_test_cases[] = {
 	KUNIT_CASE(nfs_grow_nconnect_one_test),
 	KUNIT_CASE(nfs_grow_few_busy_test),
 	KUNIT_CASE(nfs_grow_disconnected_test),
 	KUNIT_CASE_SLOW(nfs_grow_free_while_adding_test),
+	KUNIT_CASE_SLOW(nfs_grow_free_while_adding_v41_test),
+	KUNIT_CASE(nfs_grow_tally_full_test),
+	KUNIT_CASE(nfs_grow_discover_gate_test),
+	KUNIT_CASE(nfs_grow_trunkdiscovery_parse_test),
+	KUNIT_CASE(nfs_grow_v41_test),
+#if IS_REACHABLE(CONFIG_NFS_V4)
+	KUNIT_CASE(nfs_grow_v40_test),
+#endif
+#if IS_REACHABLE(CONFIG_NFS_V4)
+	KUNIT_CASE(nfs_grow_v41_slot_wait_test),
+	KUNIT_CASE(nfs_grow_v41_idle_xprt_test),
+	KUNIT_CASE(nfs_grow_v41_disconnected_pending_test),
+	KUNIT_CASE(nfs_grow_no_session_test),
+	KUNIT_CASE(nfs_grow_v41_drain_restart_test),
+#endif
+#if IS_BUILTIN(CONFIG_NFS_V4)
+	KUNIT_CASE(nfs_grow_free_session_test),
+#endif
+	KUNIT_CASE(nfs_grow_fewest_first_test),
+	KUNIT_CASE(nfs_grow_primary_addr_test),
 	{}
 };
 

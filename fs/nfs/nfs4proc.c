@@ -4161,14 +4161,31 @@ int nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *fhandle)
 struct nfs4_trunk_addr {
 	struct list_head	list;
 	unsigned short		port;
+	bool			mount;
 	unsigned int		len;
 	char			name[];	/* NUL-terminated */
 };
 
+/* Create the test transport for @args; a KUnit hook, no server needed. */
+VISIBLE_IF_KUNIT int nfs4_trunk_setup(struct nfs_client *clp,
+				      struct xprt_create *args,
+				      struct rpc_add_xprt_test *rpcdata)
+{
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_setup, clp, args, rpcdata);
+	return rpc_clnt_add_xprt(clp->cl_rpcclient, args,
+				 rpc_clnt_setup_test_and_add_xprt, rpcdata);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_setup);
+
 /* Test @name and, if it is a trunk of @clp's session, add its transport. */
 VISIBLE_IF_KUNIT void nfs4_trunk_probe(struct nfs_client *clp, char *name,
-				       unsigned int len, unsigned short port)
+				       unsigned int len, unsigned short port,
+				       bool mount)
 {
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct sockaddr *sap;
+	unsigned int i;
+
 	struct sockaddr_storage addr;
 	struct xprt_create xprt_args = {
 		.ident = 0,
@@ -4183,17 +4200,22 @@ VISIBLE_IF_KUNIT void nfs4_trunk_probe(struct nfs_client *clp, char *name,
 		.data = &xprtdata,
 	};
 
-	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_probe, clp, name, len, port);
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_probe, clp, name, len, port, mount);
 	rpcdata.add_xprt_test = clp->cl_mvops->session_trunk;
+	sap = (struct sockaddr *)&addr;
+	xprt_args.servername = mount ? clp->cl_hostname : name;	/* TLS peer name */
 	xprt_args.addrlen = nfs_parse_server_name(name, len, &addr, sizeof(addr),
 						  clp->cl_net, port);
-	if (!xprt_args.addrlen)
+	if (!xprt_args.addrlen || nfs_client_trunk_room(clp, sap))
 		return;
 	xprtdata.cred = nfs4_get_clid_cred(clp);
-	rpc_clnt_add_xprt(clp->cl_rpcclient, &xprt_args,
-			  rpc_clnt_setup_test_and_add_xprt, &rpcdata);
+	nfs4_trunk_setup(clp, &xprt_args, &rpcdata);
 	if (xprtdata.cred)
 		put_cred(xprtdata.cred);
+	if (nfs_client_trunk_room(clp, sap) == -EEXIST)		/* admitted */
+		for (i = 1; i < clp->cl_nconnect; i++)
+			if (rpc_clnt_add_xprt(clnt, &xprt_args, NULL, NULL) < 0)
+				break;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_probe);
 
@@ -4219,7 +4241,7 @@ void nfs4_trunk_work(struct work_struct *work)
 					      struct nfs4_trunk_addr, list))) {
 		if (refcount_read(&clp->cl_count) > 1) {
 			spin_unlock(&clp->cl_trunk_lock);
-			nfs4_trunk_probe(clp, ta->name, ta->len, ta->port);
+			nfs4_trunk_probe(clp, ta->name, ta->len, ta->port, ta->mount);
 			spin_lock(&clp->cl_trunk_lock);
 		}
 		list_del(&ta->list);
@@ -4236,32 +4258,37 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_work);
  * @name: server address (not NUL-terminated)
  * @len: length of @name
  * @port: port for a @name that carries none
+ * @mount: @name is the address of a new mount of this server (TLS peer is
+ *         @clp's hostname); false for an fs_locations entry
  *
  * Queue @name for nfs4_trunk_work() unless it is already queued or being
  * probed with @port.  The work holds one reference to @clp from the time its
  * list becomes non-empty until it has emptied the list.  An allocation
  * failure drops @name.
  */
-VISIBLE_IF_KUNIT void nfs4_trunk_add_async(struct nfs_client *clp,
+void nfs4_trunk_add_async(struct nfs_client *clp,
 					   const char *name, unsigned int len,
-					   unsigned short port)
+					   unsigned short port, bool mount)
 {
 	struct nfs4_trunk_addr *ta, *pos;
 	bool first;
 
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_add_async, clp, name, len, port, mount);
 	if (!len)
 		return;
 	ta = kmalloc(struct_size(ta, name, len + 1), GFP_KERNEL);
 	if (!ta)
 		return;
 	ta->port = port;
+	ta->mount = mount;
 	ta->len = len;
 	memcpy(ta->name, name, len);
 	ta->name[len] = '\0';
 
 	spin_lock(&clp->cl_trunk_lock);
 	list_for_each_entry(pos, &clp->cl_trunk_addrs, list) {
-		if (pos->port == port && pos->len == len && !memcmp(pos->name, name, len)) {
+		if (pos->port == port && pos->mount == mount && pos->len == len &&
+		    !memcmp(pos->name, name, len)) {
 			spin_unlock(&clp->cl_trunk_lock);
 			kfree(ta);
 			return;
@@ -4327,8 +4354,9 @@ static int _nfs4_discover_trunking(struct nfs_server *server,
 	if (!locations->fattr)
 		goto out_free_2;
 
-	status = nfs4_proc_get_locations(server, fhandle, locations, page,
-					 cred);
+	status = clp->cl_mvops->mig_recovery_ops->get_locations(server, fhandle,
+								 locations, page,
+								 cred);
 	if (status)
 		goto out_free_3;
 
@@ -4340,7 +4368,7 @@ static int _nfs4_discover_trunking(struct nfs_server *server,
 			continue;
 		for (j = 0; j < loc->nservers; j++)
 			nfs4_trunk_add_async(clp, loc->servers[j].data,
-					     loc->servers[j].len, server->port);
+					     loc->servers[j].len, server->port, false);
 	}
 out_free_3:
 	kfree(locations->fattr);
@@ -4353,25 +4381,19 @@ out_put_cred:
 	return status;
 }
 
-static int nfs4_discover_trunking(struct nfs_server *server,
-				  struct nfs_fh *fhandle)
+VISIBLE_IF_KUNIT int nfs4_discover_trunking(struct nfs_server *server,
+					   struct nfs_fh *fhandle)
 {
-	struct nfs4_exception exception = {
-		.interruptible = true,
-	};
 	struct nfs_client *clp = server->nfs_client;
-	int err = 0;
 
 	if (!nfs4_has_session(clp))
-		goto out;
-	do {
-		err = nfs4_handle_exception(server,
-				_nfs4_discover_trunking(server, fhandle),
-				&exception);
-	} while (exception.retry);
-out:
-	return err;
+		return 0;
+	if ((server->flags & NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT) &&
+	    !nfs4_trunk_default_ok(clp))
+		return 0;
+	return _nfs4_discover_trunking(server, fhandle);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_discover_trunking);
 
 static int _nfs4_lookup_root(struct nfs_server *server, struct nfs_fh *fhandle,
 			     struct nfs_fattr *fattr)

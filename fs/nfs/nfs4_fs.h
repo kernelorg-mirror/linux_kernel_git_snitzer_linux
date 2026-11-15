@@ -341,11 +341,22 @@ extern int nfs4_proc_get_locations(struct nfs_server *, struct nfs_fh *,
 				   struct nfs4_fs_locations *,
 				   struct page *page, const struct cred *);
 void nfs4_trunk_work(struct work_struct *work);
+void nfs4_trunk_add_async(struct nfs_client *clp, const char *name,
+			  unsigned int len, unsigned short port, bool mount);
+/* Default trunking only over a SP4_MACH_CRED client ID, whose BIND_CONN_TO_SESSION
+ * the server verifies (RFC 8881 2.10.5.1). */
+static inline bool nfs4_trunk_default_ok(const struct nfs_client *clp)
+{
+	return clp->cl_sp4_flags != 0;
+}
 #if IS_ENABLED(CONFIG_KUNIT)
 void nfs4_trunk_probe(struct nfs_client *clp, char *name, unsigned int len,
-		      unsigned short port);
-void nfs4_trunk_add_async(struct nfs_client *clp, const char *name,
-			  unsigned int len, unsigned short port);
+		      unsigned short port, bool mount);
+int nfs4_trunk_setup(struct nfs_client *clp, struct xprt_create *args,
+		     struct rpc_add_xprt_test *rpcdata);
+int nfs4_discover_trunking(struct nfs_server *server, struct nfs_fh *fhandle);
+void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old);
+void nfs4_client_arm_grow(struct nfs_client *clp);
 #endif
 extern int nfs4_proc_fsid_present(struct inode *, const struct cred *);
 extern struct rpc_clnt *nfs4_proc_lookup_mountpoint(struct inode *,

@@ -644,6 +644,7 @@ static int nfs_fs_context_parse_param(struct fs_context *fc,
 			ctx->flags &= ~NFS_MOUNT_NOCTO;
 		break;
 	case Opt_trunkdiscovery:
+		ctx->flags &= ~NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT;
 		if (result.negated)
 			ctx->flags &= ~NFS_MOUNT_TRUNK_DISCOVERY;
 		else
@@ -1748,6 +1749,8 @@ static int nfs_init_fs_context(struct fs_context *fc)
 		ctx->selected_flavor	= RPC_AUTH_MAXFLAVOR;
 		ctx->minorversion	= 0;
 		ctx->need_mount		= true;
+		ctx->flags		|= NFS_MOUNT_TRUNK_DISCOVERY |
+					   NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT;
 		ctx->xprtsec.policy	= RPC_XPRTSEC_NONE;
 		ctx->xprtsec.keyring_serial	= TLS_NO_KEYRING;
 		ctx->xprtsec.cert_serial	= TLS_NO_CERT;

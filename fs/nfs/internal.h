@@ -409,8 +409,12 @@ extern const struct rpc_program nfs_program;
 extern void nfs_clients_init(struct net *net);
 extern void nfs_clients_exit(struct net *net);
 extern struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *);
-#if IS_ENABLED(CONFIG_KUNIT)
+extern unsigned int nfs_client_max_connect(const struct nfs_client *clp);
+extern int nfs_client_trunk_room(struct nfs_client *clp,
+				 const struct sockaddr *sap);
 void nfs_client_start_grow(struct nfs_client *clp);
+#if IS_ENABLED(CONFIG_KUNIT)
+void nfs_server_discover_trunking(struct nfs_server *server, struct nfs_fh *mntfh);
 #endif
 int nfs_create_rpc_client(struct nfs_client *, const struct nfs_client_initdata *, rpc_authflavor_t);
 struct nfs_client *nfs_get_client(const struct nfs_client_initdata *);
