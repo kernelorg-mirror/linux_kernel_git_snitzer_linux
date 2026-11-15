@@ -815,6 +815,10 @@ int nfsd_set_nrthreads(int n, int *nthreads, struct net *net)
 		}
 	}
 
+	/* publish every pool's range before any thread starts */
+	svc_pools_publish_threads(nn->nfsd_serv, nn->min_threads,
+				  nthreads, n, false);
+
 	/* apply the new numbers */
 	for (i = 0; i < n; i++) {
 		err = svc_set_pool_threads(nn->nfsd_serv,
@@ -833,6 +837,9 @@ int nfsd_set_nrthreads(int n, int *nthreads, struct net *net)
 			goto out;
 	}
 out:
+	if (err)
+		svc_pools_publish_threads(nn->nfsd_serv, 0, NULL, 0,
+					  true);
 	return err;
 }
 

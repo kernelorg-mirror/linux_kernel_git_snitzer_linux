@@ -8646,6 +8646,273 @@ static void svcsock_rx_floor_follows_threads_test(struct kunit *test)
 }
 
 /*
+ * A pooled server's threads, each recording the region a carve would make
+ * as it starts, as the first accept of the first thread to run would.
+ */
+#define SVCSOCK_RX_DSR_MAX	64
+
+static struct {
+	atomic_t	started;
+	int		fail_at;	/* the start that fails, or -1 */
+	unsigned long	seen[SVCSOCK_RX_DSR_MAX];
+} svcsock_rx_dsr;
+
+static int svcsock_rx_dsr_thread(void *data)
+{
+	struct svc_rqst *rqstp = data;
+	int n = atomic_fetch_inc(&svcsock_rx_dsr.started);
+
+	if (n < SVCSOCK_RX_DSR_MAX)
+		svcsock_rx_dsr.seen[n] =
+			page_pool_rx_region_kunit_carve_size(1UL << 30);
+	svc_thread_init_status(rqstp, n == svcsock_rx_dsr.fail_at ? -EIO : 0);
+	while (!svc_thread_should_stop(rqstp))
+		msleep(1);
+	svc_exit_thread(rqstp);
+	return 0;
+}
+
+struct svcsock_rx_dsr_env {
+	struct svc_serv	*serv;
+	char		mode[16];
+};
+
+static void svcsock_rx_dsr_free(void *data)
+{
+	struct svcsock_rx_dsr_env *env = data;
+
+	svc_set_num_threads(env->serv, 0, 0);
+	svc_destroy(&env->serv);
+	sunrpc_set_pool_mode(env->mode);
+}
+
+/*
+ * A pooled server of at least two pools, bound to the initial namespace's
+ * consumer with no threads, and the region's carve size with no demand.
+ */
+static struct svc_serv *svcsock_rx_dsr_serv(struct kunit *test,
+					    unsigned long *base)
+{
+	const unsigned long ram = 1UL << 30;
+	struct svcsock_rx_dsr_env *env;
+
+	svcsock_rx_skip_live_consumer(test);
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	sunrpc_get_pool_mode(env->mode, sizeof(env->mode));
+	if (sunrpc_set_pool_mode("percpu"))
+		kunit_skip(test, "the pool mode is held");
+	env->serv = svc_create_pooled(&svcsock_rx_test_program, 1,
+				      NULL, SZ_1M, svcsock_rx_dsr_thread);
+	if (!env->serv) {
+		sunrpc_set_pool_mode(env->mode);
+		kunit_skip(test, "no pooled server");
+	}
+	if (kunit_add_action_or_reset(test, svcsock_rx_dsr_free, env))
+		kunit_skip(test, "no cleanup");
+	if (svc_serv_nrpools(env->serv) < 2)
+		kunit_skip(test, "one pool: needs two cpus");
+	svcsock_rx_own_consumer(test, 0, SZ_1M);
+	svc_tcp_rx_consumer_start(&init_net, env->serv);
+	*base = page_pool_rx_region_kunit_carve_size(ram);
+	if (*base != page_pool_rx_region_kunit_size_for(0, 0, ram))
+		kunit_skip(test, "other receive demand is registered");
+	atomic_set(&svcsock_rx_dsr.started, 0);
+	svcsock_rx_dsr.fail_at = -1;
+	return env->serv;
+}
+
+/* The region a carve makes for @threads of @serv. */
+static unsigned long svcsock_rx_dsr_size(struct svc_serv *serv,
+					 unsigned long threads)
+{
+	unsigned long f = svc_tcp_rx_consumer_floor(threads,
+						    serv->sv_max_payload);
+	unsigned long nr_read;
+
+	return page_pool_rx_region_kunit_split_for(0, f, f, 1UL << 30,
+						   &nr_read);
+}
+
+/*
+ * The first accept can come from the first thread started, while the pools
+ * after its are still to be set: the region is carved for every thread the
+ * call sets, not for the pools set so far.
+ */
+static void svcsock_rx_carve_at_configured_threads_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int total, n, checked;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	total = 4 * svc_serv_nrpools(serv);
+	want = svcsock_rx_dsr_size(serv, total);
+	KUNIT_ASSERT_NE(test, want, svcsock_rx_dsr_size(serv, total / 2));
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&svcsock_rx_dsr.started), (int)total);
+	/* The threads record only the first SVCSOCK_RX_DSR_MAX starts. */
+	checked = min_t(unsigned int, total, ARRAY_SIZE(svcsock_rx_dsr.seen));
+	for (n = 0; n < checked; n++)
+		KUNIT_EXPECT_EQ_MSG(test, svcsock_rx_dsr.seen[n], want,
+				    "thread %u", n);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_carve_size(1UL << 30),
+			want);
+}
+
+/*
+ * nfsd_set_nrthreads() with several counts: the same entry publishes the
+ * per-pool counts before any pool starts, then each pool is set in turn.
+ * The counts are uneven, so a pool whose maximum is published after a
+ * thread started would carve a smaller region.
+ */
+static void svcsock_rx_dsr_per_pool_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int nrpools, total = 0, n, i;
+	int counts[8];
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = min_t(unsigned int, svc_serv_nrpools(serv),
+			ARRAY_SIZE(counts));
+	for (i = 0; i < nrpools; i++) {
+		counts[i] = i + 2;
+		total += counts[i];
+	}
+	want = svcsock_rx_dsr_size(serv, total);
+	KUNIT_ASSERT_NE(test, want, svcsock_rx_dsr_size(serv, counts[0]));
+
+	svc_pools_publish_threads(serv, 0, counts, nrpools, false);
+	for (i = 0; i < nrpools; i++)
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax,
+				    (unsigned int)counts[i], "pool %u", i);
+	for (i = 0; i < nrpools; i++)
+		KUNIT_ASSERT_EQ(test, svc_set_pool_threads(serv,
+					&serv->sv_pools[i], 0, counts[i]), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&svcsock_rx_dsr.started), (int)total);
+	for (n = 0; n < total; n++)
+		KUNIT_EXPECT_EQ_MSG(test, svcsock_rx_dsr.seen[n], want,
+				    "thread %u", n);
+}
+
+/*
+ * Threads already run: lowering publishes the smaller ranges and stops to
+ * them, raising publishes the larger ranges and starts the missing threads
+ * of each pool (a start from a non-zero count), and a minimum is shared one
+ * per pool.
+ */
+static void svcsock_rx_dsr_raise_lower_test(struct kunit *test)
+{
+	unsigned long base;
+	struct svc_serv *serv;
+	unsigned int nrpools, total, i, sum;
+	int started;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = svc_serv_nrpools(serv);
+	total = 4 * nrpools;
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total / 2), 0);
+	for (i = 0, sum = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, pool->sp_nrthreads,
+				    "lowered, pool %u", i);
+		sum += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, sum, total / 2);
+
+	/* raise: each pool runs 2 and starts 2 more */
+	started = atomic_read(&svcsock_rx_dsr.started);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svcsock_rx_dsr.started) - started,
+			(int)(total / 2));
+	for (i = 0, sum = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, 4U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthreads, 4U, "pool %u", i);
+		sum += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, sum, total);
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, nrpools, total), 0);
+	for (i = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmin, 1U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, 4U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthreads, 4U, "pool %u", i);
+	}
+}
+
+/*
+ * A thread that does not start leaves the pools' maxima, which the routing
+ * reads, and the floor at the threads that run.
+ */
+static void svcsock_rx_dsr_start_failure_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int total, per, i, running = 0;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	total = 4 * svc_serv_nrpools(serv);
+	per = total / svc_serv_nrpools(serv);
+	/* pool 0 starts, pool 1 starts one thread and its second fails */
+	svcsock_rx_dsr.fail_at = per + 1;
+
+	KUNIT_ASSERT_NE(test, svc_set_num_threads(serv, 0, total), 0);
+	for (i = 0; i < svc_serv_nrpools(serv); i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax,
+				    pool->sp_nrthreads, "pool %u", i);
+		running += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmax, per);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[1].sp_nrthrmax, 1U);
+	/* with four or more cpus pool 1 is not the last: those after it got none */
+	for (i = 2; i < svc_serv_nrpools(serv); i++)
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax, 0U,
+				    "pool %u", i);
+	KUNIT_EXPECT_EQ(test, running, per + 1);
+	want = svcsock_rx_dsr_size(serv, running);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_carve_size(1UL << 30),
+			want);
+}
+
+/*
+ * With a minimum, a pool starts only to it: pool 0 starts its one thread,
+ * pool 1's fails.  The re-publish keeps min(min, running) of each pool, so
+ * pool 0 stays 1..1 and every pool after it is 0..0.
+ */
+static void svcsock_rx_dsr_start_failure_min_test(struct kunit *test)
+{
+	unsigned long base;
+	struct svc_serv *serv;
+	unsigned int nrpools, i;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = svc_serv_nrpools(serv);
+	svcsock_rx_dsr.fail_at = 1;
+
+	KUNIT_ASSERT_NE(test, svc_set_num_threads(serv, nrpools, 4 * nrpools),
+			0);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmin, 1U);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmax, 1U);
+	for (i = 1; i < nrpools; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmin, 0U,
+				    "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax, 0U,
+				    "pool %u", i);
+	}
+}
+
+/*
  * nfsd registers its consumer as it starts a server, not with a listener.
  * A 1-thread server started first, then a new 192-thread one, re-binds
  * the consumer: its floor is the new server's, and the region carved then
@@ -9998,6 +10265,11 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_second_consumer_test),
 	KUNIT_CASE(svcsock_rx_default_sizing_test),
 	KUNIT_CASE(svcsock_rx_floor_follows_threads_test),
+	KUNIT_CASE(svcsock_rx_carve_at_configured_threads_test),
+	KUNIT_CASE(svcsock_rx_dsr_per_pool_test),
+	KUNIT_CASE(svcsock_rx_dsr_raise_lower_test),
+	KUNIT_CASE(svcsock_rx_dsr_start_failure_test),
+	KUNIT_CASE(svcsock_rx_dsr_start_failure_min_test),
 	KUNIT_CASE(svcsock_rx_consumer_rebind_test),
 	KUNIT_CASE(svcsock_rx_region_default_off_test),
 	KUNIT_CASE(svcsock_rx_computed_default_test),

@@ -1388,45 +1388,28 @@ svc_stop_kthreads(struct svc_serv *serv, struct svc_pool *pool, int nrservs)
 	return 0;
 }
 
-/**
- * svc_set_pool_threads - adjust number of threads per pool
- * @serv: RPC service to adjust
- * @pool: Specific pool from which to choose threads
- * @min_threads: min number of threads to run in @pool
- * @max_threads: max number of threads in @pool (0 means kill all threads)
- *
- * Create or destroy threads in @pool to bring it into an acceptable range
- * between @min_threads and @max_threads.
- *
- * If @min_threads is 0 or larger than @max_threads, then it is ignored and
- * the pool will be set to run a static @max_threads number of threads.
- *
- * Caller must ensure mutual exclusion between this and server startup or
- * shutdown.
- *
- * Returns zero on success or a negative errno if an error occurred while
- * starting a thread.
+/*
+ * The pools' maxima are published: pools left without threads are served
+ * by one that has them, and the receive region's floor follows the
+ * threads, so that the region, carved at the first connection, READ or NIC
+ * pool, is sized for them.
  */
-int
-svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
-		     unsigned int min_threads, unsigned int max_threads)
+static void svc_pools_threads_published(struct svc_serv *serv)
 {
-	int delta;
-
-	if (!pool)
-		return -EINVAL;
-
-	/* clamp min threads to the max */
-	if (min_threads > max_threads)
-		min_threads = max_threads;
-
-	pool->sp_nrthrmin = min_threads;
-	pool->sp_nrthrmax = max_threads;
-	/* pools left without threads are served by one that has them */
 	svc_pool_ext_layout(serv->sv_pools, serv->sv_pool_ext,
 			    svc_serv_nrpools(serv));
-	/* the receive region's floor follows the threads */
 	svc_tcp_rx_serv_threads(serv);
+}
+
+/*
+ * Start or stop @pool's threads to bring them within its published
+ * sp_nrthrmin..sp_nrthrmax.
+ */
+static int svc_pool_adjust_threads(struct svc_serv *serv, struct svc_pool *pool)
+{
+	unsigned int min_threads = pool->sp_nrthrmin;
+	unsigned int max_threads = pool->sp_nrthrmax;
+	int delta;
 
 	/*
 	 * When min_threads is set, then only change the number of
@@ -1454,6 +1437,42 @@ svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 		return err;
 	}
 	return 0;
+}
+
+/**
+ * svc_set_pool_threads - adjust number of threads per pool
+ * @serv: RPC service to adjust
+ * @pool: Specific pool from which to choose threads
+ * @min_threads: min number of threads to run in @pool
+ * @max_threads: max number of threads in @pool (0 means kill all threads)
+ *
+ * Create or destroy threads in @pool to bring it into an acceptable range
+ * between @min_threads and @max_threads.
+ *
+ * If @min_threads is 0 or larger than @max_threads, then it is ignored and
+ * the pool will be set to run a static @max_threads number of threads.
+ *
+ * Caller must ensure mutual exclusion between this and server startup or
+ * shutdown.
+ *
+ * Returns zero on success or a negative errno if an error occurred while
+ * starting a thread.
+ */
+int
+svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
+		     unsigned int min_threads, unsigned int max_threads)
+{
+	if (!pool)
+		return -EINVAL;
+
+	/* clamp min threads to the max */
+	if (min_threads > max_threads)
+		min_threads = max_threads;
+
+	pool->sp_nrthrmin = min_threads;
+	pool->sp_nrthrmax = max_threads;
+	svc_pools_threads_published(serv);
+	return svc_pool_adjust_threads(serv, pool);
 }
 EXPORT_SYMBOL_GPL(svc_set_pool_threads);
 
@@ -1528,6 +1547,60 @@ svc_pool_split_next(struct svc_pool_split *s, const struct svc_pool_ext *ext,
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
 
 /**
+ * svc_pools_publish_threads - publish every pool's thread range
+ * @serv: RPC service
+ * @min_threads: minimum for each pool of @nthreads, or the service's, see below
+ * @nthreads: each pool's maximum, @n entries; pools beyond them get none.
+ *	NULL: @n threads are split over the pools as svc_set_num_threads()
+ *	does, with @min_threads split the same way.
+ * @n: the number of @nthreads entries, or the threads to split
+ * @running: publish each pool's running thread count as its maximum, from
+ *	the pool alone: @min_threads, @nthreads and @n are not read.  A mode
+ *	of its own, so no thread count can select it.
+ *
+ * Sets every pool's sp_nrthrmin and sp_nrthrmax, lays out the pools and
+ * sets the receive region's floor, in one pass.  The callers of
+ * svc_set_num_threads() and nfsd_set_nrthreads() publish before any thread
+ * of their call starts, so a thread that accepts a connection carves the
+ * receive region for the threads the call asks for, not for the pools set
+ * so far, and publish again with @running when a thread did not
+ * start: each pool's maximum is then the threads it has, so routing and the
+ * floor follow what runs, and the next write sets the ranges again.
+ * Starts and stops nothing; caller holds the service's mutex.
+ */
+void svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
+			       const int *nthreads, unsigned int n, bool running)
+{
+	unsigned int nrpools = svc_serv_nrpools(serv);
+	unsigned int served = min(n, nrpools);
+	struct svc_pool_split split;
+	unsigned int i, rank = 0;
+
+	if (!running && !nthreads)
+		svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, n);
+	for (i = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+		unsigned int threads, pmin;
+
+		if (running) {
+			threads = READ_ONCE(pool->sp_nrthreads);
+			pmin = pool->sp_nrthrmin;
+		} else if (nthreads) {
+			threads = i < n ? nthreads[i] : 0;
+			pmin = min_threads;
+		} else {
+			threads = svc_pool_split_next(&split, serv->sv_pool_ext, i);
+			pmin = threads && min_threads ?
+			       max(1U, svc_pool_share(min_threads, rank++, served)) : 0;
+		}
+		WRITE_ONCE(pool->sp_nrthrmax, threads);
+		WRITE_ONCE(pool->sp_nrthrmin, min(pmin, threads));
+	}
+	svc_pools_threads_published(serv);
+}
+EXPORT_SYMBOL_GPL(svc_pools_publish_threads);
+
+/**
  * svc_set_num_threads - adjust number of threads in serv
  * @serv: RPC service to adjust
  * @min_threads: min number of threads to run, split over the pools
@@ -1548,38 +1621,33 @@ EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
  * the number of pools with threads when that is larger, and never more
  * than @nrservs.
  *
+ * Every pool's range is published by svc_pools_publish_threads() before
+ * any thread starts, then each pool is started or stopped to its range.
+ *
  * Caller must ensure mutual exclusion between this and server startup or
  * shutdown.
  *
  * Returns zero on success or a negative errno if an error occurred while
  * starting a thread. On failure, some pools may have already been
- * adjusted; the caller is responsible for recovery.
+ * adjusted and every pool's maximum is the threads it runs; the caller is
+ * responsible for recovery.
  */
 int
 svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 		    unsigned int nrservs)
 {
 	unsigned int nrpools = svc_serv_nrpools(serv);
-	unsigned int served = min(nrservs, nrpools);
-	struct svc_pool_split split;
-	unsigned int i, rank = 0;
+	unsigned int i;
 	int err = 0;
 
-	svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, nrservs);
+	svc_pools_publish_threads(serv, min_threads, NULL, nrservs, false);
 	for (i = 0; i < nrpools; ++i) {
-		unsigned int threads = svc_pool_split_next(&split,
-							   serv->sv_pool_ext,
-							   i);
-		unsigned int min = 0;
-
-		if (threads && min_threads)
-			min = max(1U, svc_pool_share(min_threads, rank++,
-						     served));
-		err = svc_set_pool_threads(serv, &serv->sv_pools[i], min,
-					   threads);
+		err = svc_pool_adjust_threads(serv, &serv->sv_pools[i]);
 		if (err)
 			break;
 	}
+	if (err)
+		svc_pools_publish_threads(serv, 0, NULL, 0, true);
 	svc_rtc_pool_resize(serv);
 	return err;
 }

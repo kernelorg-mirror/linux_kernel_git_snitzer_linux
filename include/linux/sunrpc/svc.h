@@ -765,6 +765,9 @@ struct svc_serv *  svc_create_pooled(struct svc_program *prog,
 				     int (*threadfn)(void *data));
 int		   svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 					unsigned int min_threads, unsigned int max_threads);
+void		   svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
+					     const int *nthreads, unsigned int n,
+					     bool running);
 int		   svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 				       unsigned int nrservs);
 unsigned int	   svc_serv_maxthreads(const struct svc_serv *serv);

@@ -1677,7 +1677,8 @@ EXPORT_SYMBOL_GPL(svc_tcp_rx_consumer_stop);
 
 /**
  * svc_tcp_rx_serv_threads - @serv's thread count is being set
- * @serv: the server whose pool threads svc_set_pool_threads() sets
+ * @serv: the server whose pool threads svc_pools_publish_threads() and
+ *	svc_set_pool_threads() set
  *
  * The floor of the consumer @serv registered follows its threads (the
  * pools' maxima, or the threads running if more), so that the region,
