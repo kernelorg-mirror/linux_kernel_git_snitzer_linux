@@ -584,6 +584,33 @@ void rx_loan_consumer_set_floor(struct rx_loan_consumer *c,
 				unsigned long floor);
 void rx_loan_consumer_set_read_floor(struct rx_loan_consumer *c,
 				     unsigned long read_floor);
+/*
+ * The listed devices' pools the headroom is sized for: 16 receive queues,
+ * the queues of one ENA i8g.48xlarge device.
+ */
+#define RX_LOAN_REGION_POOLS	16
+/*
+ * Write-partition pages that bound pools hold with no credit charged, beyond
+ * their NIC rings (page_pool_rx_region_ring_pages()): each pool's recycle
+ * ring and alloc cache, and received data in TCP receive queues that a
+ * consumer has not yet charged, one maximum payload
+ * (PAGE_POOL_RX_REGION_READ_MIN).  2561 pages with 4K pages, 1217 with 64K.
+ *
+ * Its bounds: it is sized for RX_LOAN_REGION_POOLS bound pools, so with
+ * more (a device with more queues, or two listed devices) each further
+ * pool parks up to RX_REGION_POOL_RING + RX_REGION_POOL_CACHE pages it
+ * does not count; and it takes a pool's stack as RX_REGION_POOL_RING
+ * entries, so with the rx_region_stack override set larger it under-counts
+ * each pool by the difference.
+ *
+ * While a device is listed the computed region size adds it to the
+ * consumers' demand (rx_region_write_headroom() in net/core/page_pool.c), so
+ * at that size the default write budget is at least the demand.
+ */
+#define RX_LOAN_REGION_WRITE_HEADROOM					\
+	(RX_LOAN_REGION_POOLS * (RX_REGION_POOL_RING + RX_REGION_POOL_CACHE) + \
+	 PAGE_POOL_RX_REGION_READ_MIN)
+
 void rx_loan_region_carve(void);
 bool rx_loan_region_lends(void);
 bool rx_loan_region_reads_on(void);

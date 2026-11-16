@@ -1609,9 +1609,10 @@ rx_loan_consumer_read_floor(const struct rx_loan_consumer *c)
  * Registering only counts @floor in what the region is to hold: it is not
  * carved here, as a server registers when it starts, before it starts the
  * threads its floor follows (rx_loan_consumer_set_floor()).  It
- * is carved at the first READ (page_pool_rx_region_bind_reads()), when a
- * listed device's pool is attached, or at a consumer's first connection
- * (rx_loan_region_carve()), whichever comes first.  Every consumer's share is then the region over the consumers: a late
+ * is carved at the first READ (page_pool_rx_region_bind_reads()) or at a
+ * consumer's first connection (rx_loan_region_carve()), whichever comes
+ * first, with the listed devices' pools waiting then.  Every consumer's
+ * share is then the region over the consumers: a late
  * consumer gets its share of the region that exists, and the others'
  * shrink to theirs; credit they hold beyond it is not taken back, they
  * wait until it drains under their share.
@@ -1840,11 +1841,14 @@ EXPORT_SYMBOL_GPL(rx_loan_region_lends);
  * rx_loan_region_write_default - a namespace's write budget by default
  *
  * The region's write share, its pages less the read split, once a region
- * exists; 0 before.  Lockless: called under a budget's spinlock.
+ * exists; 0 before.  While listed devices' pools are bound their rings
+ * draw on that share without credit, so it is less their ring pages and
+ * RX_LOAN_REGION_WRITE_HEADROOM, floored at 0: credit runs out before the
+ * rings do.  Lockless: called under a budget's spinlock.
  */
 unsigned long rx_loan_region_write_default(void)
 {
-	unsigned long size, read;
+	unsigned long size, read, write, rings;
 
 #if IS_ENABLED(CONFIG_KUNIT)
 	if (!READ_ONCE(rx_loan_kunit_region_pages))
@@ -1853,7 +1857,12 @@ unsigned long rx_loan_region_write_default(void)
 			return 0;
 	size = rx_loan_region_size();
 	read = rx_loan_region_read_pages();
-	return size > read ? size - read : 0;
+	write = size > read ? size - read : 0;
+	rings = page_pool_rx_region_ring_pages();
+	if (!rings)
+		return write;
+	rings += RX_LOAN_REGION_WRITE_HEADROOM;
+	return write > rings ? write - rings : 0;
 }
 EXPORT_SYMBOL_GPL(rx_loan_region_write_default);
 

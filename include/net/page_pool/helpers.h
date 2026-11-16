@@ -337,6 +337,17 @@ static inline bool page_pool_unref_and_test(netmem_ref netmem)
  */
 #define PAGE_POOL_RX_REGION_READ_MIN	(((4UL << 20) >> PAGE_SHIFT) + 1)
 
+/*
+ * What a pool bound to the region parks beyond its NIC ring: a recycle
+ * ring (or stack) of RX_REGION_POOL_RING entries, refills of
+ * RX_REGION_POOL_REFILL pages and an alloc cache of at most
+ * RX_REGION_POOL_CACHE (net/core/page_pool.c).
+ */
+#define RX_REGION_POOL_RING	64
+#define RX_REGION_POOL_REFILL	(PP_ALLOC_CACHE_REFILL < 16 ? \
+				 PP_ALLOC_CACHE_REFILL : 16)
+#define RX_REGION_POOL_CACHE	(2 * RX_REGION_POOL_REFILL)
+
 #ifdef CONFIG_PAGE_POOL
 unsigned long page_pool_rx_region_size(void);
 
@@ -359,6 +370,7 @@ void page_pool_rx_region_demand(long delta);
 void page_pool_rx_region_read_demand(long delta);
 bool page_pool_rx_region_listed_any(void);
 bool page_pool_rx_region_pools_bound(void);
+unsigned long page_pool_rx_region_ring_pages(void);
 void page_pool_rx_region_carve(void);
 unsigned int page_pool_rx_region_take_pages(bool read, struct page **pages,
 					    unsigned int n);
@@ -387,6 +399,7 @@ int page_pool_rx_region_kunit_install(struct page *base, unsigned long nr,
 				      unsigned long nr_read);
 void page_pool_rx_region_kunit_remove(bool contig);
 void page_pool_rx_region_kunit_on_publish(void (*fn)(void *arg), void *arg);
+void page_pool_rx_region_kunit_on_carve(void (*fn)(void *arg), void *arg);
 void page_pool_rx_region_kunit_part(bool read, unsigned long out[4]);
 unsigned long page_pool_rx_region_kunit_shards(bool read, int i,
 					       unsigned long *cap,
@@ -404,6 +417,7 @@ bool page_pool_rx_region_kunit_recycle(struct page_pool *pool,
 				       struct page *page);
 bool page_pool_rx_region_kunit_defer(struct page_pool *pool,
 				     struct page *page);
+int page_pool_rx_region_kunit_release(struct page_pool *pool);
 #endif
 #else
 static inline unsigned long page_pool_rx_region_size(void)
@@ -436,6 +450,11 @@ static inline bool page_pool_rx_region_listed_any(void)
 static inline bool page_pool_rx_region_pools_bound(void)
 {
 	return false;
+}
+
+static inline unsigned long page_pool_rx_region_ring_pages(void)
+{
+	return 0;
 }
 
 static inline void page_pool_rx_region_carve(void)
