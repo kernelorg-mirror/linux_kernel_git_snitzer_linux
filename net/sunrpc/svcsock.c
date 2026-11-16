@@ -428,10 +428,10 @@ static unsigned int svc_tcp_rx_rcvbuf_effective(void)
  * zero-copy and returned when TCP frees the reply; a READ without pages
  * parks off-thread, never retried by the client.
  */
-static bool svc_tcp_rx_region_reads __read_mostly;
+static bool svc_tcp_rx_region_reads __read_mostly = true;
 module_param(svc_tcp_rx_region_reads, bool, 0644);
 MODULE_PARM_DESC(svc_tcp_rx_region_reads,
-		 "Confine NFSD READ payloads to the rx region, served by direct I/O (default: N; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one)");
+		 "Confine NFSD READ payloads to the rx region, served by direct I/O; N serves them unconfined (the region is carved at the first READ unless rx_region_dev already carved one; autosize sizes a region once opted in, it does not enable one)");
 
 /*
  * svc_tcp_rx_region_conn_share and rx_loan/sunrpc/conn_share, one for all;

@@ -8956,9 +8956,10 @@ static void svcsock_rx_pool_destroy(void *pool)
 }
 
 /*
- * The region is off unless rx_region_dev is set or
- * svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it
- * does not enable one.  With neither set, a one-thread server's demand
+ * The region is carved when rx_region_dev is set or at kNFSd's first
+ * READ, unless svc_tcp_rx_region_reads=N; autosize sizes a region once
+ * opted in, it does not enable one.  With neither (the suite runs with
+ * confinement off), a one-thread server's demand
  * sizes a region (small enough to carve, so that a default that enabled
  * it would show), yet a pool created on a device, the carve
  * svc_tcp_accept() makes and a READ leave none carved.
@@ -8978,7 +8979,8 @@ static void svcsock_rx_region_default_off_test(struct kunit *test)
 	svcsock_rx_skip_live_consumer(test);
 	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
-	/* The defaults: no device listed, an auto size, READs unconfined. */
+	/* No device listed, an auto size, and READs unconfined
+	 * (the suite's setting, not the default). */
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("dev", NULL, buf), 0);
 	KUNIT_EXPECT_STREQ(test, buf, "\n");
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("pages", NULL, buf), 0);
@@ -10117,6 +10119,20 @@ static void svcsock_rx_region_share_oversize_waiter_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 16U);
 }
 
+/*
+ * What the module loaded with, no svc_tcp_rx_region_reads given: a server
+ * booted that way confines NFSD READs to the rx region, N being the
+ * override.  The suite's other cases were written for READs unconfined
+ * unless they switch confinement on, so the suite runs with it off and
+ * puts the boot value back when it ends.
+ */
+static bool svcsock_rx_boot_reads;
+
+static void svcsock_rx_region_reads_boot_default_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, svcsock_rx_boot_reads);
+}
+
 static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_param_auto_manual_test),
 	KUNIT_CASE_PARAM(svcsock_rx_actor_split_test,
@@ -10272,6 +10288,7 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_dsr_start_failure_min_test),
 	KUNIT_CASE(svcsock_rx_consumer_rebind_test),
 	KUNIT_CASE(svcsock_rx_region_default_off_test),
+	KUNIT_CASE(svcsock_rx_region_reads_boot_default_test),
 	KUNIT_CASE(svcsock_rx_computed_default_test),
 	KUNIT_CASE(svcsock_rx_netns_lend_test),
 	KUNIT_CASE(svcsock_rx_rcvbuf_default_test),
@@ -10309,11 +10326,14 @@ static void svcsock_rx_test_exit(struct kunit *test)
 static int svcsock_rx_suite_init(struct kunit_suite *suite)
 {
 	svc_tcp_rx_kunit_save();
+	svcsock_rx_boot_reads = svc_tcp_rx_region_kunit_reads_on();
+	svc_tcp_rx_region_kunit_reads(false);
 	return 0;
 }
 
 static void svcsock_rx_suite_exit(struct kunit_suite *suite)
 {
+	svc_tcp_rx_region_kunit_reads(svcsock_rx_boot_reads);
 	svc_tcp_rx_kunit_restore();
 }
 
