@@ -369,6 +369,7 @@ bool page_pool_rx_region_bind_reads(void);
 void page_pool_rx_region_demand(long delta);
 void page_pool_rx_region_read_demand(long delta);
 bool page_pool_rx_region_listed_any(void);
+bool page_pool_rx_region_dev_listed(const struct net_device *netdev);
 bool page_pool_rx_region_pools_bound(void);
 unsigned long page_pool_rx_region_ring_pages(void);
 void page_pool_rx_region_carve(void);
@@ -443,6 +444,12 @@ static inline void page_pool_rx_region_read_demand(long delta)
 }
 
 static inline bool page_pool_rx_region_listed_any(void)
+{
+	return false;
+}
+
+static inline bool
+page_pool_rx_region_dev_listed(const struct net_device *netdev)
 {
 	return false;
 }

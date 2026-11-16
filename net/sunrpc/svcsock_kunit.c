@@ -6,6 +6,7 @@
 
 #include <linux/bitmap.h>
 #include <linux/delay.h>
+#include <linux/etherdevice.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -4916,12 +4917,74 @@ static void svcsock_rx_loopback_up(struct kunit *test)
 			svcsock_rx_loopback_down, lo), 0);
 }
 
+static void svcsock_rx_region_dev_restore(void *saved)
+{
+	page_pool_rx_region_kunit_param("dev", saved, NULL);
+}
+
+/* List @dev (page_pool.rx_region_dev) until the case ends. */
+static void svcsock_rx_region_dev(struct kunit *test, const char *dev)
+{
+	char *saved = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_GT(test,
+			page_pool_rx_region_kunit_param("dev", NULL, saved), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  svcsock_rx_region_dev_restore,
+						  saved), 0);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("dev", dev, NULL),
+			0);
+}
+
+/*
+ * The ingress of a loopback connection: none listed (a loopback mount), a
+ * NIC listed but not lo (a NIC without a region pool), then lo listed, as
+ * a region NIC would be.
+ */
+static const char * const svcsock_rx_ingress_dev[] = {
+	"", "rx-region-other-nic", "lo",
+};
+
+static const struct net_device_ops svcsock_rx_stacked_ops = {};
+
+static void svcsock_rx_stacked_down(void *dev)
+{
+	unregister_netdev(dev);
+	free_netdev(dev);
+}
+
+/*
+ * A device stacked on a NIC (a VLAN, bond, bridge, VRF or tunnel): no
+ * parent bus device, not loopback.  Registered until the case ends.
+ */
+static struct net_device *svcsock_rx_stacked_dev(struct kunit *test)
+{
+	struct net_device *dev = alloc_etherdev(0);
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->netdev_ops = &svcsock_rx_stacked_ops;
+	err = register_netdev(dev);
+	if (err)
+		free_netdev(dev);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	err = kunit_add_action_or_reset(test, svcsock_rx_stacked_down, dev);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_NULL(test, dev->dev.parent);
+	return dev;
+}
+
 /*
  * TCP sizes a connection's first window from its listener and never
  * shrinks it. From a listener with a large buffer the window is already
  * above what the region clamp allows when the accepted socket is held;
  * from a held listener (its buffer and ratio only) it opens within the
- * clamp, and the connection, held before its first read, keeps it there.
+ * clamp, and the connection, held before its first read when its ingress
+ * device is listed for the region, keeps it there.  One whose ingress
+ * device is not listed (loopback, another NIC) is not held: TCP's own
+ * buffer, unlocked.
  */
 static void svcsock_rx_listener_window_test(struct kunit *test)
 {
@@ -4942,7 +5005,8 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
 	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
 
-	for (held = 0; held < 2; held++) {
+	/* 0: a stock listener; 1..: a held one, by svcsock_rx_ingress_dev[]. */
+	for (held = 0; held <= ARRAY_SIZE(svcsock_rx_ingress_dev); held++) {
 		KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET,
 				SOCK_STREAM, IPPROTO_TCP, &lsock), 0);
 		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
@@ -4981,11 +5045,23 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 			KUNIT_EXPECT_GT(test, READ_ONCE(tp->rcv_wnd), (u32)want);
 			continue;
 		}
-		/* svc_tcp_init(): held before its first read. */
+		/* svc_tcp_init(): held before its first read, if it may lend. */
+		KUNIT_ASSERT_EQ(test, ssock->sk->sk_rx_dst_ifindex,
+				init_net.loopback_dev->ifindex);
+		svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[held - 1]);
 		child = svcsock_rx_credit_sock(test);
 		child->sk_sock = ssock;
 		child->sk_sk = ssock->sk;
 		svc_tcp_rx_hold_conn(child);
+		if (held < ARRAY_SIZE(svcsock_rx_ingress_dev)) {
+			KUNIT_EXPECT_FALSE_MSG(test, child->sk_rx_held,
+					       "ingress %s listed \"%s\"",
+					       init_net.loopback_dev->name,
+					       svcsock_rx_ingress_dev[held - 1]);
+			KUNIT_EXPECT_FALSE(test, ssock->sk->sk_userlocks &
+						 SOCK_RCVBUF_LOCK);
+			continue;
+		}
 		KUNIT_EXPECT_TRUE(test, child->sk_rx_held);
 		KUNIT_EXPECT_EQ(test, READ_ONCE(ssock->sk->sk_rcvbuf), SZ_256K);
 		KUNIT_EXPECT_TRUE(test, ssock->sk->sk_userlocks & SOCK_RCVBUF_LOCK);
@@ -5012,10 +5088,12 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 
 /*
  * A held listener must leave its connections TCP's own window scale: one
- * that never lends (a TLS session, svc_tcp_rx_hold_drop()) opens its
- * window past the hold, up to tcp_rmem, as one from a stock listener
- * does.  A lock or a window clamp on the listener fixes a small scale at
- * the SYN that no later release can widen.
+ * that never lends (a TLS session, svc_tcp_rx_hold_drop(), or one whose
+ * ingress device is not listed for the region) opens its window past the
+ * hold, up to tcp_rmem, as one from a stock listener does.  A lock or a
+ * window clamp on the listener fixes a small scale at the SYN that no
+ * later release can widen.  An ingress device the listing cannot judge
+ * (not known, gone, stacked on a NIC) is held.
  */
 static void svcsock_rx_listener_wscale_test(struct kunit *test)
 {
@@ -5025,9 +5103,10 @@ static void svcsock_rx_listener_wscale_test(struct kunit *test)
 	};
 	struct socket *lsock, *csock, *ssock;
 	struct svc_sock *svsk, *child;
+	int ifindex[3], held;
 	u8 wscale[2];
 	struct tcp_sock *tp;
-	int held;
+	unsigned int i, j;
 
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			svcsock_rx_budget_off, NULL), 0);
@@ -5081,9 +5160,51 @@ static void svcsock_rx_listener_wscale_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test,
 				   ssock->sk->sk_userlocks & SOCK_RCVBUF_LOCK);
 
-		/* Held before its first read, then found not to lend (TLS). */
+		/*
+		 * A budget that lends, an ingress device (lo) that cannot
+		 * deliver region pages: not held either.
+		 */
 		svc_tcp_rx_budget_kunit_configure(40, 10, 150);
 		svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+		KUNIT_ASSERT_EQ(test, ssock->sk->sk_rx_dst_ifindex,
+				init_net.loopback_dev->ifindex);
+		for (i = 0; i < ARRAY_SIZE(svcsock_rx_ingress_dev) - 1; i++) {
+			svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[i]);
+			svc_tcp_rx_hold_conn(child);
+			KUNIT_EXPECT_FALSE_MSG(test, child->sk_rx_held,
+					       "listed \"%s\"",
+					       svcsock_rx_ingress_dev[i]);
+			KUNIT_EXPECT_FALSE(test, ssock->sk->sk_userlocks &
+						 SOCK_RCVBUF_LOCK);
+			KUNIT_EXPECT_GT(test,
+					(u32)U16_MAX << tp->rx_opt.rcv_wscale,
+					(u32)SZ_256K);
+		}
+
+		/*
+		 * An ingress device not known yet (0), with no device at its
+		 * index, or stacked on a NIC the listing cannot name: held,
+		 * with nothing listed.
+		 */
+		svcsock_rx_region_dev(test, "");
+		ifindex[0] = 0;
+		ifindex[1] = INT_MAX;
+		ifindex[2] = svcsock_rx_stacked_dev(test)->ifindex;
+		for (j = 0; j < ARRAY_SIZE(ifindex); j++) {
+			WRITE_ONCE(ssock->sk->sk_rx_dst_ifindex, ifindex[j]);
+			svc_tcp_rx_hold_conn(child);
+			KUNIT_EXPECT_TRUE_MSG(test, child->sk_rx_held,
+					      "ingress ifindex %d", ifindex[j]);
+			svc_tcp_rx_hold_drop(child);
+		}
+		WRITE_ONCE(ssock->sk->sk_rx_dst_ifindex,
+			   init_net.loopback_dev->ifindex);
+
+		/*
+		 * lo listed, as a region NIC: held before its first read, then
+		 * found not to lend (TLS).
+		 */
+		svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[i]);
 		svc_tcp_rx_hold_conn(child);
 		KUNIT_ASSERT_TRUE(test, child->sk_rx_held);
 		svc_tcp_rx_hold_drop(child);

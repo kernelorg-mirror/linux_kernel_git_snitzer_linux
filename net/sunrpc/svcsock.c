@@ -7522,7 +7522,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_hold_buffer);
  * first window with (rx_loan_hold_listen()).  A lock or a window clamp
  * here would also fix a small window scale on every connection at its
  * SYN, for life, lending or not.  svc_tcp_init() holds each connection
- * fully before its first read.
+ * that may lend fully before its first read (svc_tcp_rx_hold_conn()).
  */
 VISIBLE_IF_KUNIT void svc_tcp_rx_hold_listener(struct svc_sock *svsk)
 {
@@ -7551,15 +7551,45 @@ VISIBLE_IF_KUNIT void svc_tcp_rx_hold_drop(struct svc_sock *svsk)
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_hold_drop);
 
 /*
+ * Can @sk's ingress device deliver region pages: is the device its
+ * segments arrive on (sk_rx_dst_ifindex) listed for the region
+ * (page_pool_rx_region_dev_listed())?  A device not known yet, or gone,
+ * may, and so may one stacked on a NIC (a VLAN, bond, bridge, VRF or
+ * tunnel: no parent bus device, not loopback), whose NIC the listing
+ * cannot name: the caller holds rather than under-hold.
+ */
+static bool svc_tcp_rx_region_ingress(struct sock *sk)
+{
+	int ifindex = READ_ONCE(sk->sk_rx_dst_ifindex);
+	struct net_device *dev;
+	bool listed = true;
+
+	if (!ifindex)
+		return true;
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(sock_net(sk), ifindex);
+	if (dev)
+		listed = (!dev->dev.parent && !(dev->flags & IFF_LOOPBACK)) ||
+			 page_pool_rx_region_dev_listed(dev);
+	rcu_read_unlock();
+	return listed;
+}
+
+/*
  * A new connection: whether it lends is known only after its first RPC
  * (TLS), and its first burst must not overflow the buffer it is held to,
- * so hold it before it is read when its budget lends at all.  One whose
- * budget is 0 copies every record: it gets back TCP's own buffer, from
- * the first window a held listener gave it.
+ * so hold it before it is read when its budget lends and its ingress
+ * device can deliver region pages.  One whose budget is 0 copies every
+ * record, and one whose device cannot deliver region pages (loopback, a
+ * NIC not listed for the region) never lends: each gets back TCP's own
+ * buffer, from the first window a held listener gave it.  If it later
+ * receives a region page, svc_tcp_recv_skb() holds it before its next
+ * read.
  */
 VISIBLE_IF_KUNIT void svc_tcp_rx_hold_conn(struct svc_sock *svsk)
 {
-	if (svc_tcp_rx_budget_none(svsk))
+	if (svc_tcp_rx_budget_none(svsk) ||
+	    !svc_tcp_rx_region_ingress(svsk->sk_sk))
 		svc_tcp_rx_hold_drop(svsk);
 	else
 		svc_tcp_rx_hold_buffer(svsk);

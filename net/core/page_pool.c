@@ -451,6 +451,13 @@ static bool page_pool_rx_region_listed(const char *dev)
 	return false;
 }
 
+/* A network device is listed by its parent bus device, else its own name. */
+static const char *rx_region_netdev_name(const struct net_device *netdev)
+{
+	return netdev->dev.parent ? dev_name(netdev->dev.parent) :
+				    netdev->name;
+}
+
 /*
  * The write headroom a computed size adds to a demand: only while a device
  * is listed.  With none (a region kNFSd's confined READs carve) no pool
@@ -972,8 +979,7 @@ page_pool_rx_region_get(const struct page_pool *pool)
 	if (pool->p.order || !rx_region_dev[0])
 		return NULL;
 	if (netdev)
-		dev = netdev->dev.parent ? dev_name(netdev->dev.parent) :
-					   netdev->name;
+		dev = rx_region_netdev_name(netdev);
 	else if (pool->p.dev)
 		dev = dev_name(pool->p.dev);
 	else
@@ -1109,6 +1115,23 @@ bool page_pool_rx_region_listed_any(void)
 	return READ_ONCE(rx_region_dev[0]);
 }
 EXPORT_SYMBOL_GPL(page_pool_rx_region_listed_any);
+
+/**
+ * page_pool_rx_region_dev_listed - can @netdev receive into the region
+ * @netdev: a network device
+ *
+ * Only the pools of a listed device take their pages from the region
+ * (page_pool_rx_region_get()), so a device that is not listed (loopback,
+ * a NIC left out) never delivers a region page.  A listed device's pools
+ * bind once the region is carved.  Lockless, as the pools' own check.
+ *
+ * Return: true if @netdev is listed in rx_region_dev.
+ */
+bool page_pool_rx_region_dev_listed(const struct net_device *netdev)
+{
+	return page_pool_rx_region_listed(rx_region_netdev_name(netdev));
+}
+EXPORT_SYMBOL_GPL(page_pool_rx_region_dev_listed);
 
 /**
  * page_pool_rx_region_pools_bound - is a listed device's pool attached
