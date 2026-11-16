@@ -7226,18 +7226,20 @@ static void svcsock_region_park_at_share(struct kunit *test,
 }
 
 /*
- * K20 (review-p4-r1 M1).  Two maximum READs park for credit and together
- * reach the share exactly; a READ larger than a small share (a connection
- * holding nothing may take one) parks the same way.  Once granted, the
- * stalled connection still replays them; before the fix nothing woke it.
+ * K20 (review-p4-r1 M1).  Two maximum READs and a 2-page one park for
+ * credit and together reach the share exactly; a READ larger than a small
+ * share (a connection holding nothing may take one) parks the same way.
+ * Once granted, the stalled connection still replays them; before the fix
+ * nothing woke it.
  */
 static void svcsock_rx_region_share_park_test(struct kunit *test)
 {
-	static const unsigned int two_max[] = { 5, 5 }, one_large[] = { 7 };
+	static const unsigned int two_max_small[] = { 5, 5, 2 }, one_large[] = { 7 };
 	struct svcsock_region *r = svcsock_region_alloc(test, 12, 12);
 
-	/* sv_max_payload 4 pages: a maximum READ is 5, the share 10. */
-	svcsock_region_park_at_share(test, r, two_max, ARRAY_SIZE(two_max));
+	/* sv_max_payload 4 pages: a maximum READ is 5, the share 12. */
+	svcsock_region_park_at_share(test, r, two_max_small,
+				     ARRAY_SIZE(two_max_small));
 	/* A share of 6 and a READ of 7. */
 	svcsock_rx_conn_share(test, "6");
 	svcsock_region_park_at_share(test, r, one_large, ARRAY_SIZE(one_large));
@@ -9250,10 +9252,10 @@ static void svcsock_rx_release_published_test(struct kunit *test)
 
 /*
  * Share sizing.  R is one largest READ with its direct-I/O
- * alignment page; B = max(R, min(2048, partition / connections)); a
- * largest READ is admitted while the connection holds at most min(B, 2R),
- * any other while it holds at most B.  The region fixture has R = 5 (a
- * 4-page largest READ) and, over one connection, B = its partition.
+ * alignment page; B = max(R, min(2048, partition / connections)); every
+ * READ, a largest one included, is admitted while the connection holds at
+ * most B.  The region fixture has R = 5 (a 4-page largest READ) and, over
+ * one connection, B = its partition.
  */
 
 /* Admit an @n-page READ on @r's transport and hand its reply to TCP. */
@@ -9367,8 +9369,37 @@ static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 }
 
 /*
- * S1.  The formula: R the floor, B capped at 2048 pages, a largest READ
- * held to min(B, 2R), any smaller READ to B; a nonzero conn_share is that
+ * S1a.  A largest READ is held to B like any other, not to two replies
+ * (RTC-DECLINE): with B above 2R its share is B, and the third of three
+ * pipelined largest READs on one connection is admitted, not parked.
+ */
+static void svcsock_rx_region_share_max_read_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 40, 40);
+	struct svc_sock *svsk = r->fx->svsk;
+	const unsigned int rr = 3;	/* R: 2-page payload plus one */
+	struct ubuf_info *ubuf[3] = {};
+	unsigned int i;
+
+	svsk->sk_xprt.xpt_server->sv_max_payload = 2 * PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 40), 40U);
+	/* Each reply is sent and completed on every path, pass or fail. */
+	for (i = 0; i < ARRAY_SIZE(ubuf); i++) {
+		ubuf[i] = svcsock_region_admit_send(test, r, rr);
+		KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight),
+				(int)(rr * (i + 1)));
+	}
+	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
+	for (i = 0; i < ARRAY_SIZE(ubuf); i++)
+		svcsock_region_complete(ubuf[i]);
+	/* A refused READ was parked: free it, so a failure leaks nothing. */
+	while (!list_empty(&svsk->sk_xprt.xpt_deferred))
+		svcsock_region_free_dr(r, svcsock_region_replay(test, r));
+}
+
+/*
+ * S1.  The formula: R the floor, B capped at 2048 pages, every READ held
+ * to B, a largest one included; a nonzero conn_share is that
  * many pages for every READ.  No transport is open, which counts as one.
  */
 static void svcsock_rx_region_share_rule_test(struct kunit *test)
@@ -9378,27 +9409,21 @@ static void svcsock_rx_region_share_rule_test(struct kunit *test)
 	const unsigned long big = 1UL << 20, mid = r + r / 2;
 
 	svsk->sk_xprt.xpt_server->sv_max_payload = SZ_1M;
-	/* A large partition: B is 2048, a largest READ still 2R. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 2048U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r - 1, big), 2048U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, big),
-			min(2048U, 2 * r));
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1000), max(r, 1000U));
+	/* A large partition: B is 2048, for a largest READ too. */
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 2048U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1000), max(r, 1000U));
 	/* Between R and 2R: B for every READ. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, mid), (unsigned int)mid);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, mid), (unsigned int)mid);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, mid), (unsigned int)mid);
 	/* Under R: one largest READ, the floor. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, r - 1), r);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, r - 1), r);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 0), r);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r - 1), r);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 0), r);
 
 	/* The manual share: that many pages for every READ, no reply term. */
 	svcsock_rx_conn_share(test, "7");
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 7U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, big), 7U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, 1), 7U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 7U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1), 7U);
 	svcsock_rx_conn_share(test, "0");
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 2048U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 2048U);
 }
 
 /*
@@ -9414,79 +9439,78 @@ static void svcsock_rx_region_share_conns_test(struct kunit *test)
 
 	/* R = 5: the partition (1200 pages) over the connections is B. */
 	svsk->sk_xprt.xpt_server->sv_max_payload = 4 * PAGE_SIZE;
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 	lsock = svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
 	l = svcsock_rx_tcp_init(test, lsock);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 	for (i = 0; i < ARRAY_SIZE(c); i++)
 		c[i] = svcsock_rx_tcp_init(test, ssock[i]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 400U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 400U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[0]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 600U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 600U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, l);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 600U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 600U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[1]);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[2]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 }
 
 /*
- * S3.  Largest and small READs on one connection (B = 16, 2R = 10): at most
- * two largest READs are in flight, smaller ones fill the connection to B,
- * a largest READ counts the smaller ones' pages against 2R, a small waiter
- * that fits is admitted while the largest waits, a waiter that does not
- * fit is not replayed, and every waiter is admitted once replies return.
+ * S3.  Largest and small READs on one connection (B = 16, R = 5): largest
+ * READs are held to B like any other, so three are in flight and a small
+ * one fills the connection; a waiter that fits once a reply returns is
+ * replayed, one that does not is not, and every waiter is admitted once
+ * replies return.
  */
 static void svcsock_rx_region_share_mixed_test(struct kunit *test)
 {
 	struct svcsock_region *r = svcsock_region_alloc(test, 16, 16);
 	struct svc_sock *svsk = r->fx->svsk;
-	struct ubuf_info *max1, *max2, *s4, *s2, *s1 = NULL, *max3 = NULL;
+	struct ubuf_info *max[4] = {}, *s1, *s2 = NULL;
 	struct svc_deferred_req *dr;
 
-	max1 = svcsock_region_admit_send(test, r, 5);
-	max2 = svcsock_region_admit_send(test, r, 5);
+	max[0] = svcsock_region_admit_send(test, r, 5);
+	max[1] = svcsock_region_admit_send(test, r, 5);
+	max[2] = svcsock_region_admit_send(test, r, 5);
+	s1 = svcsock_region_admit_send(test, r, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
 	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_region_stalled);
 	svcsock_region_conn_waits(test, r, 5);
-	s4 = svcsock_region_admit_send(test, r, 4);
-	s2 = svcsock_region_admit_send(test, r, 2);
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
-	svcsock_region_conn_waits(test, r, 1);
+	svcsock_region_conn_waits(test, r, 2);
 	KUNIT_EXPECT_EQ(test,
 			list_count_nodes(&svsk->sk_rx_region_waiters), 2);
 
 	/*
-	 * Both largest replies return: 6 held.  6 + 5 > 2R: the largest
-	 * waits and is not replayed; 6 + 1 <= B: the small one is reserved
-	 * and replayed.
+	 * A largest reply returns: 11 held.  11 + 5 <= B: the largest waiter
+	 * is reserved and replayed; 16 + 2 > B: the small one is not.
 	 */
-	svcsock_region_complete(max1);
-	svcsock_region_complete(max2);
-	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
-	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
-		dr = svcsock_region_replay(test, r);
-		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 1U);
-		s1 = svcsock_region_admit_send(test, r, 1);
-		svcsock_region_free_dr(r, dr);
-	}
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 7);
-	KUNIT_EXPECT_EQ(test,
-			list_count_nodes(&svsk->sk_rx_region_waiters), 1);
-
-	/* The 4-page reply returns: 3 + 5 <= 2R, the largest is admitted. */
-	svcsock_region_complete(s4);
+	svcsock_region_complete(max[0]);
 	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
 	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
 		dr = svcsock_region_replay(test, r);
 		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 5U);
-		max3 = svcsock_region_admit_send(test, r, 5);
+		max[3] = svcsock_region_admit_send(test, r, 5);
 		svcsock_region_free_dr(r, dr);
 	}
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 8);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
+	KUNIT_EXPECT_EQ(test,
+			list_count_nodes(&svsk->sk_rx_region_waiters), 1);
 
-	svcsock_region_complete(s2);
+	/* Another returns: 11 held, the 2-page waiter fits. */
+	svcsock_region_complete(max[1]);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
+	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
+		dr = svcsock_region_replay(test, r);
+		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 2U);
+		s2 = svcsock_region_admit_send(test, r, 2);
+		svcsock_region_free_dr(r, dr);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 13);
+
+	svcsock_region_complete(max[2]);
+	svcsock_region_complete(max[3]);
 	svcsock_region_complete(s1);
-	svcsock_region_complete(max3);
+	svcsock_region_complete(s2);
 	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_region_stalled);
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
@@ -9541,15 +9565,14 @@ static void svcsock_rx_region_share_many_conns_test(struct kunit *test)
 	svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
 	for (i = 0; i < ARRAY_SIZE(conn); i++)
 		conn[i] = svcsock_rx_tcp_init(test, ssock[i]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 12), 5U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 5, 12), 5U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 5U);
 	a = svcsock_region_admit_send(test, r, 3);
 	svcsock_region_conn_waits(test, r, 3);
 
 	/* Two close: B is 6, and the waiter fits beside a new 3-page READ. */
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[0]);
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[1]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 12), 6U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 6U);
 	svcsock_region_complete(a);
 	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
 		dr = svcsock_region_replay(test, r);
@@ -9732,7 +9755,7 @@ static void svcsock_rx_region_share_reserve_dead_test(struct kunit *test)
 
 /*
  * S10.  A smaller waiter behind one that does not fit within B is admitted
- * on the return that makes room for it, as at base (B = 16, 2R = 10): the
+ * on the return that makes room for it, as at base (B = 16): the
  * 4-page head waits, the 2-page waiter behind it is reserved and replayed,
  * and the head is admitted on a later return.
  */
@@ -9954,6 +9977,7 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_region_rtc_miss_grant_test),
 	KUNIT_CASE(svcsock_rx_region_rtc_miss_early_test),
 	KUNIT_CASE(svcsock_rx_region_escaped_capacity_test),
+	KUNIT_CASE(svcsock_rx_region_share_max_read_test),
 	KUNIT_CASE(svcsock_rx_region_share_rule_test),
 	KUNIT_CASE(svcsock_rx_region_share_conns_test),
 	KUNIT_CASE(svcsock_rx_region_share_mixed_test),

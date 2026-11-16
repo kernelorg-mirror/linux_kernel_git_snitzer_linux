@@ -962,7 +962,7 @@ static const struct kernel_param_ops svc_tcp_rx_conn_share_ops = {
 module_param_cb(svc_tcp_rx_region_conn_share, &svc_tcp_rx_conn_share_ops,
 		NULL, 0644);
 MODULE_PARM_DESC(svc_tcp_rx_region_conn_share,
-		 "Most rx region pages one connection's READ replies may hold (0: auto, the READ partition over the open connections, at most 2048 pages and at least one largest READ, with at most two largest READs in flight; read back as \"0 (auto)\")");
+		 "Most rx region pages one connection's READ replies may hold (0: auto, the READ partition over the open connections, at most 2048 pages and at least one largest READ; read back as \"0 (auto)\")");
 
 /*
  * A window of loaned records for each target.  A program names a call's
@@ -3676,16 +3676,15 @@ svc_rx_region_tx_make(struct svc_rx_region_park *w, struct page **pages)
 #define SVC_RX_REGION_SHARE_MAX	2048UL
 
 /*
- * Most region pages @svsk may hold once it admits an @n-page READ, out of
+ * Most region pages @svsk may hold once it admits a READ, out of
  * a READ partition of @span pages.  R, one largest READ with its direct-I/O
  * alignment page, is the floor; B is the partition over the open
- * connections, at most SVC_RX_REGION_SHARE_MAX.  A largest READ (@n == R)
- * fits within min(B, 2R), so at most two of their replies are in flight;
- * any other READ fits within B.  A nonzero svc_tcp_rx_region_conn_share is
- * the share of every READ.
+ * connections, at most SVC_RX_REGION_SHARE_MAX.  Every READ, a largest one
+ * included, fits within B, so a connection may pipeline as many largest
+ * replies as B holds.  A nonzero svc_tcp_rx_region_conn_share is the share
+ * of every READ.
  */
 VISIBLE_IF_KUNIT unsigned int svc_rx_region_share(const struct svc_sock *svsk,
-						  unsigned int n,
 						  unsigned long span)
 {
 	unsigned int share = READ_ONCE(svc_tcp_rx_region_conn_share);
@@ -3697,9 +3696,8 @@ VISIBLE_IF_KUNIT unsigned int svc_rx_region_share(const struct svc_sock *svsk,
 	r = DIV_ROUND_UP(svsk->sk_xprt.xpt_server->sv_max_payload,
 			 PAGE_SIZE) + 1;
 	conns = max(atomic_read(&svc_tcp_rx_region_conns), 1);
-	share = max_t(unsigned long, r,
-		      min(span / conns, SVC_RX_REGION_SHARE_MAX));
-	return n == r ? min(share, 2 * r) : share;
+	return max_t(unsigned long, r,
+		     min(span / conns, SVC_RX_REGION_SHARE_MAX));
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rx_region_share);
 
@@ -3759,10 +3757,9 @@ static bool svc_rx_region_share_get(struct svc_sock *svsk, unsigned int n,
  * Return @n pages of the share, then reserve it for each READ that waited
  * for room and fits, oldest first, and replay only those: each is admitted
  * on its reservation, and a waiter that does not fit stays parked, since
- * replaying it would only park it again.  A waiter that does not fit, a
- * largest READ held back by its 2R share or any READ held back by B, does
- * not hold back a smaller one behind it, so the waiters admitted are those
- * a replay of every waiter would admit.  The walk stops once B is full,
+ * replaying it would only park it again.  A waiter that does not fit within
+ * B does not hold back a smaller one behind it, so the waiters admitted are
+ * those a replay of every waiter would admit.  The walk stops once B is full,
  * since every READ is at least a page (svc_rqst_rx_region_read()).  A
  * reservation is pages in flight, so none is left without a waker.  A
  * closing connection's waiters are dropped by svc_rx_region_conn_drain(),
@@ -3784,7 +3781,7 @@ static void svc_rx_region_share_put(struct svc_sock *svsk, unsigned int n,
 			break;
 		if (!span) {
 			span = rx_loan_tx_span();
-			b = svc_rx_region_share(svsk, 0, span);
+			b = svc_rx_region_share(svsk, span);
 		}
 		cur = atomic_read(&svsk->sk_rx_region_inflight);
 		if (cur >= b)
@@ -3792,8 +3789,8 @@ static void svc_rx_region_share_put(struct svc_sock *svsk, unsigned int n,
 		/* Held back by B: pass over it on its count alone. */
 		if (cur && cur + park->count > b)
 			continue;
-		park->share = svc_rx_region_share(svsk, park->count, span);
-		/* Held back by its 2R share: pass over it too. */
+		park->share = b;
+		/* Lost the room to a concurrent admission: pass over it. */
 		if (!svc_rx_region_share_get(svsk, park->count, park->share,
 					     park->xid))
 			continue;
@@ -4097,7 +4094,7 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_region_read(struct svc_rqst *rqstp,
 		goto unconfined;
 	}
 	if (!want.shared) {
-		want.share = svc_rx_region_share(svsk, pages, span);
+		want.share = svc_rx_region_share(svsk, span);
 		if (!svc_rx_region_share_get(svsk, pages, want.share,
 					     rqstp->rq_xid)) {
 			ret = svc_rx_region_conn_park(rqstp, svsk, pages);
