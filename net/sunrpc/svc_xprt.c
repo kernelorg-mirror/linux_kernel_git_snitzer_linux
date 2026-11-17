@@ -8,6 +8,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/clock.h>
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/errno.h>
 #include <linux/freezer.h>
@@ -3782,11 +3783,12 @@ struct svc_steal_cycle {
 };
 
 /* Is there work this thread may take from a sibling pool? */
-static bool svc_thread_sibling_work(struct svc_rqst *rqstp,
-				    struct svc_steal_cycle *cyc)
+VISIBLE_IF_KUNIT bool svc_thread_sibling_work(struct svc_rqst *rqstp,
+					      struct svc_steal_cycle *cyc)
 {
 	struct svc_serv *serv = rqstp->rq_server;
 
+	KUNIT_STATIC_STUB_REDIRECT(svc_thread_sibling_work, rqstp, cyc);
 	if (!svc_pool_may_steal(serv, rqstp->rq_pool))
 		return false;
 	/* transports and rtc calls, in one pass */
@@ -3795,6 +3797,7 @@ static bool svc_thread_sibling_work(struct svc_rqst *rqstp,
 					   rqstp->rq_pool->sp_id);
 	return cyc->found;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_thread_sibling_work);
 
 static struct svc_xprt *svc_thread_steal(struct svc_rqst *rqstp,
 					 struct svc_pool **from,
@@ -4041,6 +4044,23 @@ dequeue_self:
 			 * that brought a transport (RQ_HANDOFF) passes the
 			 * transport on, queued again as an enqueue would.
 			 */
+			if (test_and_clear_bit(RQ_VICTIM, &rqstp->rq_flags)) {
+				/* The stop token (SP_NEED_VICTIM) was taken
+				 * by the recheck before the sleep, but a
+				 * thread not first cannot leave the list to
+				 * exit, and the stopper's wake went to the
+				 * first, which then finds no token and lies
+				 * down again in front of this thread: the
+				 * stopper would wait forever.  Hand the token
+				 * back to the first thread.  The barrier
+				 * orders the token before the load of the
+				 * first thread (svc_stop_kthreads() pairs).
+				 */
+				set_bit(SP_NEED_VICTIM, &pool->sp_flags);
+				smp_mb__after_atomic();
+				svc_pool_wake_idle_thread(pool);
+				continue;
+			}
 			if (test_and_clear_bit(RQ_WAKING, &rqstp->rq_flags)) {
 				struct svc_xprt *xprt;
 

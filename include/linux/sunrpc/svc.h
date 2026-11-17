@@ -818,6 +818,9 @@ struct svc_xprt *svc_xprt_steal(struct svc_pool *pools,
 				unsigned int self, unsigned int *from);
 bool svc_thread_idle_spin(struct svc_rqst *rqstp, unsigned int max_us);
 void svc_thread_pass_claim(struct svc_rqst *rqstp);
+struct svc_steal_cycle;
+bool svc_thread_sibling_work(struct svc_rqst *rqstp,
+			     struct svc_steal_cycle *cyc);
 void svc_pool_enqueue_xprt(struct svc_serv *serv, struct svc_pool *pool,
 			   struct svc_xprt *xprt);
 #endif
