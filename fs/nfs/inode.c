@@ -2887,11 +2887,31 @@ static void nfsiod_stop(void)
  */
 static int nfsiod_start(void)
 {
+	struct workqueue_attrs *attrs;
+	int ret;
+
 	dprintk("RPC:       creating workqueue nfsiod\n");
 	nfsiod_workqueue = alloc_workqueue("nfsiod",
 				WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_SYSFS, 0);
 	if (nfsiod_workqueue == NULL)
 		return -ENOMEM;
+	/*
+	 * The cpu affinity scope gives each CPU its own worker pool, so a work
+	 * item is woken on the CPU that queued it rather than anywhere in that
+	 * CPU's cache shard (the default scope).
+	 */
+	attrs = alloc_workqueue_attrs();
+	if (!attrs) {
+		nfsiod_stop();
+		return -ENOMEM;
+	}
+	attrs->affn_scope = WQ_AFFN_CPU;
+	ret = apply_workqueue_attrs(nfsiod_workqueue, attrs);
+	free_workqueue_attrs(attrs);
+	if (ret) {
+		nfsiod_stop();
+		return ret;
+	}
 	/*
 	 * The issue of a NOWAIT direct write over RPC (see
 	 * nfs_direct_write_nowait_issue()) may wait for a page cache folio

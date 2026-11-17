@@ -1434,7 +1434,9 @@ static int rpciod_start(void)
 {
 	const unsigned int wq_flags = WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_SYSFS |
 				      WQ_FREEZABLE;
+	struct workqueue_attrs *attrs;
 	struct workqueue_struct *wq;
+	int ret;
 
 	/*
 	 * Create the rpciod thread and wait for it to start.
@@ -1454,11 +1456,26 @@ static int rpciod_start(void)
 	if (!wq)
 		goto out_failed;
 	rpciod_workqueue = wq;
+	/*
+	 * The cache affinity scope gives each last level cache one worker pool,
+	 * so a work item runs on any CPU sharing the queuing CPU's LLC, not only
+	 * that CPU (cpu scope) or its cache shard (the default scope).
+	 */
 	wq = alloc_workqueue("xprtiod", wq_flags, 0);
 	if (!wq)
 		goto free_rpciod;
+	attrs = alloc_workqueue_attrs();
+	if (!attrs)
+		goto free_xprtiod;
+	attrs->affn_scope = WQ_AFFN_CACHE;
+	ret = apply_workqueue_attrs(wq, attrs);
+	free_workqueue_attrs(attrs);
+	if (ret)
+		goto free_xprtiod;
 	xprtiod_workqueue = wq;
 	return 1;
+free_xprtiod:
+	destroy_workqueue(wq);
 free_rpciod:
 	wq = rpciod_workqueue;
 	rpciod_workqueue = NULL;
