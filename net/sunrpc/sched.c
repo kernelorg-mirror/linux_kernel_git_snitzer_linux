@@ -1062,9 +1062,11 @@ static void __rpc_execute(struct rpc_task *task)
 		do_action(task);
 
 		/*
-		 * Lockless check for whether task is sleeping or not.
+		 * Lockless check for whether task is sleeping or not.  Acquire
+		 * pairs with rpc_make_runnable(): what the wake action stored
+		 * under q->lock is visible to the next tk_action.
 		 */
-		if (!RPC_IS_QUEUED(task)) {
+		if (!test_bit_acquire(RPC_TASK_QUEUED, &task->tk_runstate)) {
 			cond_resched();
 			continue;
 		}
