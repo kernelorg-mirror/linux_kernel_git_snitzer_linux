@@ -5993,6 +5993,146 @@ static void svcsock_rx_skb_region_pages_test(struct kunit *test)
 }
 
 /*
+ * The lazy hold of svc_tcp_recv_skb() on a connection svc_tcp_rx_hold_conn()
+ * left unheld: a real socket, its transport, and an skb carrying one region
+ * page.  The receive clamp is in force (svc_tcp_rx_rcvbuf_effective()) and
+ * there is no TLS session, so only the connection's budget decides.
+ */
+static struct sk_buff *
+svcsock_rx_lazy_hold_setup(struct kunit *test,
+			   struct svcsock_rx_fixture **out)
+{
+	static const u8 bytes[64];
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_sock *svsk = fixture->svsk;
+	struct svcsock_rx_pp *pp;
+	struct sk_buff *skb;
+	struct socket *sock;
+	struct page *page;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, svcsock_rx_budget_off,
+						  NULL), 0);
+	KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET, SOCK_STREAM,
+					       IPPROTO_TCP, &sock), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, svcsock_rx_sock_release,
+						  sock), 0);
+	svsk->sk_sock = sock;
+	svsk->sk_sk = sock->sk;
+	page = svcsock_rx_alloc_pp_page(test, &pp);
+	svcsock_rx_bind_region(test, pp->pool);
+	skb = svcsock_rx_build_linear_skb(test, bytes, 0);
+	get_page(page);
+	skb_add_rx_frag(skb, 0, page, 0, sizeof(bytes), PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_skb_region_pages(skb, 0, 0, skb->len),
+			1U);
+
+	/* No budget at accept, nor a default one: not held. */
+	svc_tcp_rx_budget_kunit_configure(0, 0, 150);
+	svc_tcp_rx_budget_kunit_default(0, 0);
+	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+	svc_tcp_rx_hold_conn(svsk);
+	KUNIT_ASSERT_FALSE(test, svsk->sk_rx_held);
+	KUNIT_ASSERT_FALSE(test, svsk->sk_rx_hold_pending);
+	*out = fixture;
+	return skb;
+}
+
+/* The actor sees @skb with nothing to read: only the lazy hold runs. */
+/* This relies on the hold being decided before the desc->count test. */
+static bool svcsock_rx_lazy_hold_pending(struct kunit *test,
+					 struct svcsock_rx_fixture *fixture,
+					 struct sk_buff *skb)
+{
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = 0 };
+
+	KUNIT_EXPECT_EQ(test, svcsock_rx_run_actor(fixture->rqstp, &actor,
+						   &desc, skb, 0, skb->len), 0);
+	return fixture->svsk->sk_rx_hold_pending;
+}
+
+/*
+ * A connection whose budget is 0 copies every record, so a region page
+ * does not hold it: it keeps TCP's own buffer, unlocked.  Under a lazy
+ * hold that ignores the budget it is set pending and, once the read
+ * releases the socket, held for life.
+ */
+static void svcsock_rx_lazy_hold_expect_none(struct kunit *test,
+					     struct svcsock_rx_fixture *fixture,
+					     struct sk_buff *skb)
+{
+	struct svc_sock *svsk = fixture->svsk;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_FALSE_MSG(test,
+				       svcsock_rx_lazy_hold_pending(test,
+								    fixture,
+								    skb),
+				       "budget 0, region page %d", i);
+		/* As svc_tcp_recvfrom() does once the read releases it. */
+		if (svsk->sk_rx_hold_pending)
+			svc_tcp_rx_hold_buffer(svsk);
+		KUNIT_EXPECT_FALSE(test, svsk->sk_rx_held);
+	}
+	KUNIT_EXPECT_FALSE(test, svsk->sk_sk->sk_userlocks & SOCK_RCVBUF_LOCK);
+}
+
+/* No budget anywhere: svc_tcp_rx_loans is off. */
+static void svcsock_rx_lazy_hold_budget_none_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+
+	svcsock_rx_lazy_hold_expect_none(test, fixture, skb);
+}
+
+/*
+ * A budget is requested, so svc_tcp_rx_loans is on, but the clamp below
+ * SVC_TCP_RX_RCVBUF_MIN leaves the connection's own budget at 0 while
+ * svc_tcp_rx_rcvbuf_effective() is not.
+ */
+static void svcsock_rx_lazy_hold_budget_zero_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+
+	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
+	svc_tcp_rx_budget_kunit_rcvbuf(svc_tcp_rx_kunit_rcvbuf_min() - 1);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_in_force(), 0UL);
+	svcsock_rx_lazy_hold_expect_none(test, fixture, skb);
+}
+
+/*
+ * A connection whose budget lends only after accept is set pending by its
+ * next region page and held when that read releases the socket
+ * (svc_tcp_recvfrom()), before its next read.
+ */
+static void svcsock_rx_lazy_hold_late_budget_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+	struct svc_sock *svsk = fixture->svsk;
+
+	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
+	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+	KUNIT_EXPECT_TRUE(test, svcsock_rx_lazy_hold_pending(test, fixture,
+							     skb));
+	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_held);
+	svc_tcp_rx_hold_buffer(svsk);
+	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_held);
+	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_hold_pending);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(svsk->sk_sk->sk_rcvbuf), SZ_256K);
+	KUNIT_EXPECT_TRUE(test, svsk->sk_sk->sk_userlocks & SOCK_RCVBUF_LOCK);
+	/* Held: a later region page leaves it so. */
+	KUNIT_EXPECT_FALSE(test, svcsock_rx_lazy_hold_pending(test, fixture,
+							      skb));
+	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_held);
+}
+
+/*
  * A loan of a region page raises the record's region count; a loan of a
  * plain page-pool page does not.  Charge measures what a record holds by it.
  */
@@ -10285,6 +10425,9 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_hold_small_request_floor_test),
 	KUNIT_CASE(svcsock_rx_hold_floor_ratio_test),
 	KUNIT_CASE(svcsock_rx_hold_again_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_budget_none_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_budget_zero_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_late_budget_test),
 	KUNIT_CASE_PARAM(svcsock_rx_overrun_release_test,
 			 svcsock_rx_ovr_gen_params),
 	KUNIT_CASE(svcsock_rx_overrun_drain_control_test),

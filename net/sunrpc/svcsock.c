@@ -6031,14 +6031,16 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 
 	/*
 	 * A transport holds its receive buffer to svc_tcp_rx_rcvbuf once it
-	 * receives region pages, if svc_tcp_init() did not already; a TLS
-	 * session never lends (svc_tcp_rx_hold_drop()).  svc_tcp_recvfrom()
-	 * applies it after the socket lock is released.
+	 * receives region pages while its budget lends, if svc_tcp_init() did
+	 * not already; one whose budget is 0 copies every record, and a TLS
+	 * session never lends (svc_tcp_rx_hold_drop()), so neither is held.
+	 * svc_tcp_recvfrom() applies it after the socket lock is released.
 	 */
 	if (!svsk->sk_rx_hold.held && !svsk->sk_rx_hold.pending &&
 	    svc_tcp_rx_rcvbuf_effective() &&
 	    svc_tcp_rx_skb_region_pages(skb, 0, offset, offset + len) &&
-	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags))
+	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags) &&
+	    !svc_tcp_rx_budget_none(svsk))
 		svsk->sk_rx_hold.pending = true;
 	else if (svsk->sk_rx_hold.held && svc_tcp_rx_hold_stale(svsk)) {
 		svsk->sk_rx_hold.held = false;
@@ -7583,8 +7585,8 @@ static bool svc_tcp_rx_region_ingress(struct sock *sk)
  * record, and one whose device cannot deliver region pages (loopback, a
  * NIC not listed for the region) never lends: each gets back TCP's own
  * buffer, from the first window a held listener gave it.  If it later
- * receives a region page, svc_tcp_recv_skb() holds it before its next
- * read.
+ * receives a region page while its budget lends, svc_tcp_recv_skb() holds
+ * it before its next read; while its budget is 0 it stays unheld.
  */
 VISIBLE_IF_KUNIT void svc_tcp_rx_hold_conn(struct svc_sock *svsk)
 {
