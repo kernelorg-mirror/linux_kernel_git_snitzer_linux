@@ -1599,16 +1599,12 @@ VISIBLE_IF_KUNIT unsigned long svc_tcp_rx_consumer_floor(unsigned int nrthreads,
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_consumer_floor);
 
 /*
- * @serv's request contexts: its pools' maxima, or the threads running if
+ * @serv's request contexts: its thread ceiling, or the threads running if
  * more, plus the rtc pool rqsts, which receive into the same region.
  */
 static unsigned int svc_tcp_rx_serv_nthreads(struct svc_serv *serv)
 {
-	unsigned int i, threads = 0, nrpools = svc_serv_nrpools(serv);
-
-	for (i = 0; i < nrpools; i++)
-		threads += READ_ONCE(serv->sv_pools[i].sp_nrthrmax);
-	return max(threads, READ_ONCE(serv->sv_nrthreads)) +
+	return max(svc_serv_maxthreads(serv), READ_ONCE(serv->sv_nrthreads)) +
 	       READ_ONCE(serv->sv_rtc_nr);
 }
 
@@ -2821,12 +2817,10 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_default_avail);
 struct rx_loan_consumer *svc_tcp_rx_kunit_consumer(unsigned int nrthreads,
 						   unsigned int max_payload)
 {
-	/* unpooled: svc_serv_nrpools() is 1, so it needs its one pool */
-	struct svc_pool pool = { .sp_nrthrmax = nrthreads };
 	struct svc_serv serv = {
 		.sv_nrthreads	= nrthreads,
+		.sv_maxthreads	= nrthreads,
 		.sv_max_payload	= max_payload,
-		.sv_pools	= &pool,
 	};
 	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
 
@@ -2869,12 +2863,10 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_grant_return);
 /* The initial namespace's server sets @nrthreads, as svc_set_pool_threads(). */
 void svc_tcp_rx_kunit_threads(unsigned int nrthreads, unsigned int max_payload)
 {
-	/* unpooled: svc_serv_nrpools() is 1, so it needs its one pool */
-	struct svc_pool pool = { .sp_nrthrmax = nrthreads };
 	struct svc_serv serv = {
 		.sv_nrthreads	= nrthreads,
+		.sv_maxthreads	= nrthreads,
 		.sv_max_payload	= max_payload,
-		.sv_pools	= &pool,
 	};
 	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
 	struct svc_serv *was;
