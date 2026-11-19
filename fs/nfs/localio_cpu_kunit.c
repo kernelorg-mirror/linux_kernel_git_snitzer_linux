@@ -24,6 +24,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/clnt.h>
+#include <linux/sunrpc/svc.h>
 #include <linux/uio.h>
 #include <net/net_namespace.h>
 
@@ -1740,6 +1741,54 @@ static void nfs_grow_tally_full_test(struct kunit *test)
 	nfs_free_client(clp);
 }
 
+#if IS_ENABLED(CONFIG_SUNRPC_BACKCHANNEL)
+/*
+ * The transport that carries an NFSv4.1+ backchannel (xprt->bc_serv, set by
+ * nfs_callback_up() on cl_xprt) is never idle-closed: its idle timer
+ * callback, xprt_init_autodisconnect(), returns before it touches the
+ * transport.  A transport without a backchannel keeps the idle close.  The
+ * test holds XPRT_LOCKED, so the callback never queues xprt_autoclose(); a
+ * callback that got past the backchannel test refreshes last_used first,
+ * and that is what the two cases read.
+ */
+static void nfs_bc_xprt_no_idle_close_test(struct kunit *test)
+{
+	struct nfs_client *clp = nfs_grow_client(test, 0, 1);
+	struct svc_serv *serv = kunit_kzalloc(test, sizeof(*serv), GFP_KERNEL);
+	struct rpc_xprt *xprt;
+	unsigned long stale;
+
+	KUNIT_ASSERT_NOT_NULL(test, serv);
+	rcu_read_lock();
+	xprt = xprt_get(rcu_dereference(clp->cl_rpcclient->cl_xprt));
+	rcu_read_unlock();
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	KUNIT_ASSERT_NULL(test, xprt->bc_serv);
+	KUNIT_ASSERT_NE(test, xprt->idle_timeout, 0UL);
+	KUNIT_ASSERT_TRUE(test, xprt->timer.function != NULL);
+	KUNIT_ASSERT_FALSE(test, test_and_set_bit(XPRT_LOCKED, &xprt->state));
+
+	/* backchannel transport: the callback returns at once */
+	stale = jiffies - HZ;
+	xprt->last_used = stale;
+	WRITE_ONCE(xprt->bc_serv, serv);
+	xprt->timer.function(&xprt->timer);
+	KUNIT_EXPECT_EQ_MSG(test, xprt->last_used, stale,
+			    "backchannel transport went on to the idle close");
+
+	/* fore-channel transport: the idle close goes ahead */
+	xprt->last_used = stale;
+	WRITE_ONCE(xprt->bc_serv, NULL);
+	xprt->timer.function(&xprt->timer);
+	KUNIT_EXPECT_NE_MSG(test, xprt->last_used, stale,
+			    "fore-channel transport skipped the idle close");
+
+	clear_bit_unlock(XPRT_LOCKED, &xprt->state);
+	xprt_put(xprt);
+	nfs_free_client(clp);
+}
+#endif
+
 static struct kunit_case nfs_grow_test_cases[] = {
 	KUNIT_CASE(nfs_grow_nconnect_one_test),
 	KUNIT_CASE(nfs_grow_few_busy_test),
@@ -1765,6 +1814,9 @@ static struct kunit_case nfs_grow_test_cases[] = {
 #endif
 	KUNIT_CASE(nfs_grow_fewest_first_test),
 	KUNIT_CASE(nfs_grow_primary_addr_test),
+#if IS_ENABLED(CONFIG_SUNRPC_BACKCHANNEL)
+	KUNIT_CASE(nfs_bc_xprt_no_idle_close_test),
+#endif
 	{}
 };
 

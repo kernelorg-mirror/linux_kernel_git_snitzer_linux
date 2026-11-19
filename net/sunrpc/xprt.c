@@ -873,6 +873,17 @@ xprt_init_autodisconnect(struct timer_list *t)
 
 	if (!xprt_recv_queue_empty(xprt))
 		return;
+#if defined(CONFIG_SUNRPC_BACKCHANNEL)
+	/*
+	 * An NFSv4.1+ session's backchannel lives only on this transport
+	 * (xprt->bc_serv, set by nfs_callback_up() on cl_xprt). An idle
+	 * close drops the server's only BACK connection and its callback
+	 * path goes DOWN until the client next sends a SEQUENCE. Never
+	 * idle-close it while bc_serv is set.
+	 */
+	if (READ_ONCE(xprt->bc_serv))
+		return;
+#endif
 	/* Reset xprt->last_used to avoid connect/autodisconnect cycling */
 	xprt->last_used = jiffies;
 	if (test_and_set_bit(XPRT_LOCKED, &xprt->state))
