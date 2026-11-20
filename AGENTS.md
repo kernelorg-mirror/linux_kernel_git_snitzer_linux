@@ -296,13 +296,16 @@ says why WRITEs cannot reach it.
   stack in the client's updates/"), the client's
   `/lib/modules/7.3.3-16.hs.541.canary.el9.x86_64/updates/` holds the
   17 NFS client modules built from `f5c0543b9f377` with `4352483fa4691`
-  since 20 November (Mike: "do install it in client's updates/"): the
-  reverts, FLAMEGRAPH round 145's two fixes, round 149's round-robin
-  array and round 163's idle timer (sunrpc `72B6522F5FD84CCD583F45D`;
-  `COMMIT` and `README` beside them; the stacks before, from
-  `f5c0543b9f377` (sunrpc `1EFC577AC45E5EEF6EC1592`), `bdf70175fc522`
-  (sunrpc `036CCE7D414F6EAC3D6FDDD`) and `9d2c9fcede7b6` (sunrpc
+  and `0e9aa447e911e` since 20 November (Mike: "yes, install it in
+  client's updates/ after the passes"): the reverts, FLAMEGRAPH round
+  145's two fixes, round 149's round-robin array, round 163's idle timer
+  and round 164's XID table (sunrpc `F55891CC4033B4C039DED19`; `COMMIT`
+  and `README` beside them; the stacks before, from `4352483fa4691`
+  (sunrpc `72B6522F5FD84CCD583F45D`), `f5c0543b9f377` (sunrpc
+  `1EFC577AC45E5EEF6EC1592`), `bdf70175fc522` (sunrpc
+  `036CCE7D414F6EAC3D6FDDD`) and `9d2c9fcede7b6` (sunrpc
   `2355B960B6A9951899AF6B4`), are in the client's
+  `/root/zc-ckern/updates-4352483fa4691/`,
   `/root/zc-ckern/updates-f5c0543b9f377/`,
   `/root/zc-ckern/updates-bdf70175fc522/` and
   `/root/zc-ckern/updates-9d2c9fcede7b6/`), so
