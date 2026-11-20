@@ -267,3 +267,27 @@ an A/B on this host can show: it removes the flush's 0.075 µs a READ
 and costs nothing, and its IOPS gain is below the spread.  Next, the
 push-down: the arm64 commits and a generic `flush_dcache_needed()`,
 compiled here, then Mike's kernel build.
+
+## The push-down (Mike: "once its proven in SUNRPC we can push it down to arm64")
+
+- `bc041bec697eb` ("mm: Add flush_dcache_needed()", code):
+  `include/linux/cacheflush.h` has `flush_dcache_needed()`,
+  `ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE` by default; arm64's
+  `asm/cacheflush.h` overrides it with `!cache_is_idc_dic()`.
+- With `aed76972e027f` and `af078d5f66c66`, the kernel side is three
+  commits.  SUNRPC moves onto `flush_dcache_needed()` and the two
+  `DROP:` commits (`bcfe43b0cf3e1`, `9d709b4963d15`) go once a kernel
+  with them runs: until then a module calling `flush_dcache_needed()`
+  or the inline wrappers would not load (`__flush_dcache_page` is not
+  exported by build 545).
+- **Built here:** a tree in `/dev/shm/zc-kb` from build 545's config
+  with `CONFIG_WERROR=y` (no sparse on tardis2): `arch/arm64/mm/flush.o`,
+  `copypage.o`, `mm/filemap.o`, `memory.o`, `highmem.o`,
+  `fs/iomap/buffered-io.o`, `lib/iov_iter.o`, SUNRPC's `svcsock.o`,
+  `xprtsock.o`, `xdr.o`, `socklib.o`, NFS's `read.o`, `write.o` and
+  `af_packet.o`: no error, no warning.  `flush.o` exports
+  `__flush_dcache_page` and `__flush_dcache_folio`; callers reference
+  only those, for CPUs without IDC and DIC.  The whole kernel and its
+  modules are building now.
+- **For the kernel build:** kmod-xsight is rebuilt against it, as for
+  any kernel (`flush_dcache_page` is now an inline, not an export).
