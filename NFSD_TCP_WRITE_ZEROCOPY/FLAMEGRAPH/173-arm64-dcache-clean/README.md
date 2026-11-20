@@ -211,3 +211,13 @@ left applied; `settled.sh apply` put the settled setting back.
   about 3%.  Either the flush costs more than its samples show (the
   pages' `struct page` lines, paid elsewhere) or this is chance; the
   restarted A/B, more pairs and Y first, decides.
+
+## Restarted on `9d709b4963d15`: `ab-loops.sh`
+
+The stack at `9d709b4963d15` (the loops skipped too), in
+`/dev/shm/zc-svcstack-loops`: sunrpc `4E70F5DB493C8E09EB11127`, nfsd
+`B427594DB28D068BB4E37C5`, no warning but the compiler's version.
+Y N Y N Y N Y N, `t2-r1317` to r1324, Y first this time, each with the
+slow-X capture; a profile at Y (`t2-r1325`); the passes at Y
+(`t2-r1326`, r1327).  Run under `setsid nohup`, its log followed, since
+what ended `ab-dcache.sh` is not known.
