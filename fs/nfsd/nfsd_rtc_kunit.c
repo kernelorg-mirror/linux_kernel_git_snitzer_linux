@@ -278,6 +278,12 @@ static void rtcn_counts(unsigned long *hits, unsigned long *acq)
 	nfsd_file_kunit_counts(hits, acq);
 }
 
+/* What svc_authenticate() leaves: AUTH_UNIX, so splice stays allowed. */
+static struct auth_ops rtcn_auth_ops = {
+	.name		= "rtcn",
+	.flavour	= RPC_AUTH_UNIX,
+};
+
 static struct svc_rqst *rtcn_rqst(struct kunit *test, struct rtcn *t)
 {
 	struct nfsd_thread_local_info *ntli;
@@ -302,6 +308,7 @@ static struct svc_rqst *rtcn_rqst(struct kunit *test, struct rtcn *t)
 	r->rq_private = ntli;
 	r->rq_rtc_priv = c;
 	r->rq_xprt = &t->xprt;
+	r->rq_authop = &rtcn_auth_ops;
 	r->rq_prog = RTCN_NFS_PROGRAM;
 	r->rq_vers = 3;
 	r->rq_proc = NFSPROC3_READ;
@@ -391,6 +398,8 @@ static int rtcn_init(struct kunit *test)
 	/* As a cache-built export without read_io=/write_io=: the knobs rule. */
 	t->exp->ex_read_io = NFSD_IO_DEFAULT;
 	t->exp->ex_write_io = NFSD_IO_DEFAULT;
+	/* As fh_verify() leaves it: nfsd_read_io_mode() reads fh_export. */
+	t->fh.fh_export = t->exp;
 	KUNIT_ASSERT_EQ(test, vfs_getattr(&t->file->f_path,
 					  &t->fh.fh_post_attr,
 					  STATX_BASIC_STATS,
@@ -2143,7 +2152,7 @@ static u8 *rtcn_lru_write(struct rtcn *t, loff_t offset, u32 count,
 {
 	struct kunit *test = t->test;
 	struct rtcn_res *resp;
-	int iocb_flags = 0;
+	int iocb_flags = rtcn_iocb_flags(UNSTABLE);
 	unsigned long cnt = count;
 	u8 *want;
 
@@ -3727,6 +3736,9 @@ static void rtcs_io_init(struct kunit *test, struct rtcs *s)
 	xkey.ex_flags = RTCS_EX_FLAGS;
 	xkey.ex_fsid = RTCS_FSID;
 	xkey.ex_xprtsec_modes = NFSEXP_XPRTSEC_ALL;
+	/* As svc_export_parse() leaves it: no read_io=/write_io=. */
+	xkey.ex_read_io = NFSD_IO_DEFAULT;
+	xkey.ex_write_io = NFSD_IO_DEFAULT;
 	xkey.h.expiry_time = seconds_since_boot() + 3600;
 	exp = svc_export_update(&xkey, exp);
 	KUNIT_ASSERT_NOT_NULL(test, exp);
