@@ -123,6 +123,7 @@ the reset when the boot is into a test kernel: `bootctl set-oneshot
 | 16 Nov, 19:54 | tardis2, build 534 with pseudo-NMI, the boot after the power reset of 20:00 (the split's teardown) | none (both answer before and after `bringup.sh`) | | round 104, the split's teardown made robust |
 | 20 Nov, 08:10 | tardis2, build 545 (`7.3.3-16.hs.545.canary`, the default entry), first boot | **a**, dead before `bringup.sh` (79 frames received, 143 dropped, 23 sent, neighbour FAILED both ways; the client's `ens3np0` up and pinging nothing; counters and dmesg in `port-dead/545-boot1/`) | 0 | nothing tried; power reset |
 | 20 Nov, 08:38 | tardis2, build 545, second boot (after the power reset for the first) | **a and b**, dead before `bringup.sh` (a: 185 frames received, 296 dropped, 21 sent; b: 39 received, 95 dropped, 20 sent; both neighbours FAILED, the client's two ports up and pinging neither; counters and dmesg in `port-dead/545-boot2/`) | 0 on both | nothing tried; power reset |
+| 20 Nov, 08:48 | tardis2, build 545, third boot (after the power reset for the second) | **a and b**, dead before `bringup.sh` (a: 126 frames received, 192 dropped, 20 sent; b: 103 received, 128 dropped, 20 sent; both neighbours INCOMPLETE, the client's two ports up and pinging neither; counters and dmesg in `port-dead/545-boot3/`) | 0 on both | nothing tried; power reset |
 
 The tardis1 case was seen after the first boot's slot test, which
 takes each port down and up, so it is not known whether that port was

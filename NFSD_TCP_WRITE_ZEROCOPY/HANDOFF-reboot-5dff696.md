@@ -173,6 +173,35 @@ The host needs another hard power reset.  After it, start again at
 Run `sync` after every commit on this host, so that a reset does not
 catch one half written.
 
+## The third boot into 545 (20 November, 08:52): both ports dead again
+
+After the second power reset the server came up on build 545 (up
+since 08:48).  The git tree came through intact this time.  Both
+ports are dead before `bringup.sh`, as on the second boot:
+
+| Port | Ping | Frames received | Dropped | Sent | Neighbour |
+|---|---|---|---|---|---|
+| a, `enp161s0f0` to 192.168.1.106 | 0 of 3 | 126 | 192 | 20 | INCOMPLETE |
+| b, `enp164s0f0` to 192.168.0.106 | 0 of 3 | 103 | 128 | 20 | INCOMPLETE |
+
+- The client (build 545, up 1:20) has `ens3np0` and `ens6np0` up
+  and cannot ping 192.168.1.213 or 192.168.0.213.
+- `port_rx_fifo_tc0_packets` reads 0 on both; ethtool reports the
+  link detected, speed unknown.
+- xeu is Release 17 from `extra/xsight/xeu.ko`, srcversion
+  `4FE2E7FF217385CDB5D4BB2`, `num_rings` 4.  The server's `updates/`
+  is empty.  `kexec_crash_loaded` reads 0 (no `bringup.sh` yet).
+- Counters, `ip -s link`, the neighbours and dmesg are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/545-boot3/`.
+- Nothing else was run.
+
+Three boots into 545 have lost a port, two of them both.  Before it,
+a dead port after a boot never lasted past the next power reset (one
+case on 16 November took two).  Whether 545 or its xeu (Release 17
+built for 545) has a part in it is Mike's to judge.  The host needs
+another hard power reset; after it, start again at "Check after the
+boot" above, pinging both ports before `bringup.sh`.
+
 ## What `5dff696` already carries
 
 Everything kept up to round 164 is in `5dff696`:
