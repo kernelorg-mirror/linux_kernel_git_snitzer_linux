@@ -134,6 +134,45 @@ The host needs a hard power reset.  545 is the default entry, so there
 is no one-shot to set again.  After the reset, start again at "Check
 after the boot" above, pinging both ports before `bringup.sh`.
 
+## The second boot into 545 (20 November, 08:45): both ports dead
+
+After the power reset the server came up on build 545 again (up since
+08:38).  Two things were found:
+
+**The git tree was damaged by the reset.**
+
+- The docs commit made at 08:35 for the first boot was being written
+  when the power was cut.  Its commit object, the branch ref
+  `kernel-7.3/canary` and `.git/index` were left at 0 bytes, so git
+  called the branch broken.
+- Its parent `f8fe2d31773d1` and the two edited files were intact.
+- The ref was set back to `f8fe2d31773d1`, the index rebuilt with
+  `git reset`, and the commit made again from `COMMIT_EDITMSG`.  The
+  empty files are kept in `/var/tmp/zc-run-logs/git-crash-545-boot1/`.
+
+**Both ports are dead before `bringup.sh`:**
+
+| Port | Ping | Frames received | Dropped | Sent | Neighbour |
+|---|---|---|---|---|---|
+| a, `enp161s0f0` to 192.168.1.106 | 0 of 3 | 185 | 296 | 21 | FAILED |
+| b, `enp164s0f0` to 192.168.0.106 | 0 of 3 | 39 | 95 | 20 | FAILED |
+
+- The client (build 545, up 1:11, its 17 modules in `updates/`) has
+  `ens3np0` and `ens6np0` up and its management address answers; it
+  cannot ping the server on either port.
+- `port_rx_fifo_tc0_packets` reads 0 on both.
+- xeu is Release 17 from `extra/xsight/xeu.ko`, srcversion
+  `4FE2E7FF217385CDB5D4BB2`, `num_rings` 4.  The server's `updates/`
+  is empty.  `kexec_crash_loaded` reads 0 (no `bringup.sh` yet).
+- Counters, `ip -s link`, the neighbours and dmesg are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/545-boot2/`.
+- Nothing else was run.
+
+The host needs another hard power reset.  After it, start again at
+"Check after the boot" above, pinging both ports before `bringup.sh`.
+Run `sync` after every commit on this host, so that a reset does not
+catch one half written.
+
 ## What `5dff696` already carries
 
 Everything kept up to round 164 is in `5dff696`:
