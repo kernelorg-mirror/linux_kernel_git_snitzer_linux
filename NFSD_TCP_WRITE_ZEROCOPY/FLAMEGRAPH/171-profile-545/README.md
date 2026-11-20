@@ -112,3 +112,18 @@ by 15.41 / 18.63 as round 167 scaled its own.
   there every 128 calls a CPU.
 - A plain per-CPU `u64` with `this_cpu_add()` is one preempt round
   trip and an LSE `stadd`, which does not wait.
+
+**Not pursued (Mike, 20 November: "Not worth it").**  Mike asked
+first what a conversion would grow, after per-operation per-CPU
+conversions on the NFS client that cost more than they saved.  None
+of these is allocated per operation, but the gain is small:
+
+| counter | allocated | as per-CPU `u64` on 64 CPUs |
+|---|---|---|
+| `sp_messages_arrived` | once a pool | +216 B (296 to 512) |
+| nfsd_net's `IO_READ`, `RC_NOCACHE` | once a net | +432 B |
+| the export's `IO_READ`, `IO_READ_STORAGE` | once an export and client (`export_stats_get()`, shared across cache refreshes) | +432 B each, 3.4 KiB here, +43 MB at 1000 exports and 100 clients |
+
+The net and sunrpc counters alone would save about 0.04 to 0.07 µs a
+READ, with the export's 0.08 to 0.12, against a spread from run to
+run of 14.1 to 14.7 µs.
