@@ -490,3 +490,29 @@ build 541 and keeps booting it.  545's entry is left in place.
 After the reset, ping both ports from the client and the server
 before `bringup.sh`, and record the outcome in
 `PORT-DEAD-AFTER-BOOT.md` as for the boots above.
+
+## Build 541 after the reset (20 November, 17:02): both ports up
+
+The server came up on build 541 (up since 16:55).  Before
+`bringup.sh`, both ports were pinged from the client and the server:
+
+| Port | Ping (client, server) | Neighbour |
+|---|---|---|
+| a, `ens3np0` / `enp161s0f0`, 192.168.1.x | 3 of 3, 3 of 3 | REACHABLE |
+| b, `ens6np0` / `enp164s0f0`, 192.168.0.x | 3 of 3, 3 of 3 | REACHABLE |
+
+- xeu is Release 17 from 541's `extra/xsight/xeu.ko`, srcversion
+  `4FE2E7FF217385CDB5D4BB2` (the same as 545's), `num_rings` 4.
+- `port_rx_fifo_tc0_packets` reads 0 on both here too, so that
+  counter says nothing about a dead port.
+- `kexec_crash_loaded` already reads 1 before `bringup.sh`.
+- `updates/` holds the old server stack (sunrpc `FF88…`, nfsd
+  `78F2…`).  The client runs build 545 (up 9:30), the tip's 17
+  modules in its `updates/`.
+- Counters, `ip -s link`, `ethtool`, the neighbours, dmesg and the
+  client's pings are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/541-boot1/`.
+
+So six boots of 545 lost a port and the first of 541 after them did
+not, with the same xeu.  Next: `bringup.sh`, `settled.sh apply`, then
+the passes and the IOPS run from `t2-r1276`.
