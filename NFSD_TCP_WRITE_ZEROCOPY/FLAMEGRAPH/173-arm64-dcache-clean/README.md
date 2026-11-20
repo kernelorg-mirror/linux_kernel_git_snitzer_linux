@@ -74,3 +74,18 @@ Plan for this part, after round 172's slow-X runs:
 3. The passes at Y.
 Then the kernel build with `aed76972e027f` (Mike: "will reboot to new
 kernel if that makes sense").
+
+## The SUNRPC A/B: `ab-dcache.sh`
+
+The stack, `build-svcstack.sh` from the tip (round 172's batch and
+`bcfe43b0cf3e1`'s wrapper), in `/dev/shm/zc-svcstack-dcache`: sunrpc
+`AECE72B5236B9B53BECB9F0`, nfsd `B427594DB28D068BB4E37C5`, no warning
+but the compiler's version.  Swapped into build 545's `updates/` over
+round 172's stack; N is `rpc_flush_dcache_skip_ab` N, Y skips.
+
+- `profile-net.sh` at N (`t2-r1307`) and Y (`t2-r1308`), with the
+  samples under `flush_dcache_*`;
+- N Y N Y N Y IOPS runs, `t2-r1309` to r1314, each with round 172's
+  slow-X capture (every connection twice inside the window, and the
+  rtc_stats delta) in `$L/t2-r<n>/conn/`;
+- the WRITE and READ passes at Y, `t2-r1315` and r1316.
