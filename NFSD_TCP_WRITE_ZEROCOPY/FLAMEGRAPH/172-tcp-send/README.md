@@ -82,3 +82,7 @@ Mike, 20 November: "yes, write it and run the A/B".
 before), then B (N) against X (Y), B X B X B X, `t2-r1286` to r1291;
 `count-sends.sh` at X, `t2-r1292`; the WRITE and READ passes at X,
 `t2-r1293` and r1294.
+
+`ab-batch2.sh` (Mike: "yes, run a second B/X set after the passes"):
+on the same stack, X B X B X B, `t2-r1295` to r1300, after
+`ab-batch.sh` ends.
