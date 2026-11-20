@@ -154,3 +154,9 @@ Kept: nothing in the code.  Open for Mike: `net.ipv4.tcp_autocorking
 settled-iops.sh"):** `settled-iops.sh` holds `net.ipv4.tcp_autocorking`
 at 0 through its `EXP_SYSCTL` since then; `settled.sh` keeps 1 at rest
 and for the WRITE and READ passes, which do not change.
+
+**The first run on it, `t2-r1270`** (sunrpc `FF8835E8473FBC55068D0B9`,
+autocorking 0 from `settled-iops.sh`'s own setting): 3.43 M IOPS
+(ports 1.63 / 1.81 M), p99 4.01 / 3.06 ms, 14.55 µs of the server's
+CPU and 11.20 of the client's a READ; no new kernel warning, and
+autocorking back at 1 after it.
