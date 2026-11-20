@@ -84,3 +84,31 @@ by 15.41 / 18.63 as round 167 scaled its own.
   workqueue pool's lock contended in `process_one_work` 0.07.
 - Scheduler and workqueue are the one group to grow: rpciod's and
   xprtiod's wakeups and the pool lock, IOPS.md's limit.
+
+## The per-CPU counters (Mike: "focus on nfsd's and sunrpc's per-CPU counters")
+
+`percpu_counter_add_batch` is 0.30 µs a READ of `t2-r1283`'s samples
+(raw, nfsd's CPUs; 0.25 scaled), by caller:
+
+| caller | counter(s) | calls a READ | µs |
+|---|---|---|---|
+| `nfsd_finish_read` | `NFSD_STATS_IO_READ` (net), `EXP_STATS_IO_READ` and `EXP_STATS_IO_READ_STORAGE` (export), all `_add_local` | 3 | 0.112 |
+| `svc_xprt_recv_call` | `sp_messages_arrived`, `percpu_counter_inc` (batch 128) | 1 | 0.077 |
+| `nfsd_cache_lookup` | `NFSD_STATS_RC_NOCACHE`, `_add_local` | 1 | 0.039 |
+| `svc_rtc_after_process`, `svc_rtc_unpark` | the rtc pool's `parked`, batch 64 | 2 | 0.068 |
+
+- **The folds cost nothing:** samples under the fold's
+  `raw_spin_lock_irqsave` are below 0.001 µs a READ.  The cost is the
+  fast path, about 0.035 µs a call: on arm64 (`ARCH_HAVE_NMI_SAFE_CMPXCHG`)
+  it is `this_cpu_read()` then `this_cpu_try_cmpxchg()`, two
+  preempt-count round trips and an LSE `cas` that waits for its old
+  value.  `perf annotate`: 19% of its samples after the `cas`, 27%
+  after the two preempt-count checks.
+- **`svc_xprt_recv_call`'s one call costs twice the others':** 13% of
+  the function's samples stall on the load of `fbc->counters`.
+  `sp_messages_arrived` is in `struct svc_pool`'s second line (offset
+  88) with `sp_all_threads` and `sp_idle_threads`, an llist every
+  idling thread pushes, and its own fold writes `lock` and `count`
+  there every 128 calls a CPU.
+- A plain per-CPU `u64` with `this_cpu_add()` is one preempt round
+  trip and an LSE `stadd`, which does not wait.
