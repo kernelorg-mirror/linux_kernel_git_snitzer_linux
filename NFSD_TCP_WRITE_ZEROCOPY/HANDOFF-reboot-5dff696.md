@@ -106,6 +106,34 @@ server.
   `t2-r1273` to r1275.
 - The next run number is `t2-r1276`.
 
+## The first boot into 545 (20 November, 08:35): port a dead
+
+The server came up on build 545 (the default entry, up since 08:10).
+Before `bringup.sh`, as `PORT-DEAD-AFTER-BOOT.md` step 0 asks, both
+ports were pinged as the boot left them:
+
+| Port | Ping | Frames received | Dropped | Sent | Neighbour |
+|---|---|---|---|---|---|
+| a, `enp161s0f0` to 192.168.1.106 | 0 of 3 | 79 | 143 | 23 | FAILED |
+| b, `enp164s0f0` to 192.168.0.106 | 3 of 3 | | | | REACHABLE |
+
+- The client's `ens3np0` (192.168.1.106) is up and cannot ping
+  192.168.1.213 either, so this is not a fault at the client.
+- `port_rx_fifo_tc0_packets` reads 0 on port a.
+- The counters, `ip -s link`, the neighbours and dmesg are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/545-boot1/`.
+- Nothing else was run: no `bringup.sh` (so kdump is not armed yet),
+  no `settled.sh`, no build.
+- xeu is kmod-xsight Release 17 for 545, resolving through
+  `extra/xsight/xeu.ko` this boot (not `weak-updates/`), srcversion
+  `4FE2E7FF217385CDB5D4BB2`, `num_rings` 4.  The server's `updates/`
+  is empty.
+- The client runs build 545 with the tip's 17 modules in `updates/`.
+
+The host needs a hard power reset.  545 is the default entry, so there
+is no one-shot to set again.  After the reset, start again at "Check
+after the boot" above, pinging both ports before `bringup.sh`.
+
 ## What `5dff696` already carries
 
 Everything kept up to round 164 is in `5dff696`:
