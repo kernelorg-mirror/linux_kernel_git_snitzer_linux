@@ -604,9 +604,15 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # EXP_CLI_KERNEL holds a run to another client kernel, and EXP_CLI_WQ
 # ("rpciod/per_cpu=0 ...") its workqueues to what that kernel has
 # (build 469's rpciod is not per-CPU: FLAMEGRAPH round 136).
-CLI_KERNEL=7.3.3-16.hs.541.canary.el9.x86_64
+# Build 545 since 20 November (Mike rebooted the client into it), with
+# the tip's 17 NFS client modules in its updates/.  Its sunrpc has the
+# per-CPU transport choice behind nconnect_percpu, which is N: the
+# balanced round-robin, as the reverted stack in build 541's updates/
+# ran (FLAMEGRAPH round 136).  xprt_numa_map needs nconnect_percpu=Y,
+# so it is held at its default N; the reverted stack had neither.
+CLI_KERNEL=7.3.3-16.hs.545.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
-declare -A CLI_MOD=([sunrpc/xprt_numa_map]=Y [nfs/nowait_writable]=N)
+declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N)
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
 CLI_MTU=9000
 CLI_WQ_SCOPE_REST=cache_shard
