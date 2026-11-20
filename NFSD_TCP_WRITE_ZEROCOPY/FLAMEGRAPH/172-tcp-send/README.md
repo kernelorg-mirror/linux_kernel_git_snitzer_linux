@@ -55,3 +55,25 @@ warning.  In sends.bt's 8 s, on port 2049's sockets:
   READ).
 - The rtc's drain sends 1.95 replies a pass (`rtc_stats` since boot:
   344.8 M sends in 177.0 M batches).
+
+## The change: one sendmsg a drain pass
+
+Mike, 20 November: "yes, write it and run the A/B".
+
+- `f77381d3d4b47` ("SUNRPC: Send an rtc drain's replies in one
+  sendmsg", code): an optional `->xpo_sendto_batch`; the drain hands
+  it each pass's replies (at most `SVC_RTC_SEND_BUDGET`, 8), and TCP's
+  writes their records with one `sock_sendmsg()` over `sk_bvec`, with
+  `MSG_MORE` as `svc_tcp_sendmsg()` decides it for the last.  A reply
+  with region pages or under kTLS, or past what `sk_bvec` holds, is
+  sent on its own as before; a short send closes the connection and
+  fails the replies not wholly sent.
+- `9a6f06f62a5f8` (`DROP:`): `sunrpc.svc_rtc_send_batch_ab`, default Y.
+- The stack, `build-svcstack.sh` (`struct svc_xprt_ops` grew), in
+  `/dev/shm/zc-svcstack-batch`: sunrpc `645179C4BE0E20D3440F9DF`, nfsd
+  `B427594DB28D068BB4E37C5`; no warning but the compiler's version.
+
+`ab-batch.sh`: the stack swapped into build 545's `updates/` (empty
+before), then B (N) against X (Y), B X B X B X, `t2-r1286` to r1291;
+`count-sends.sh` at X, `t2-r1292`; the WRITE and READ passes at X,
+`t2-r1293` and r1294.
