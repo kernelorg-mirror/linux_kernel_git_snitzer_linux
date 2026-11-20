@@ -112,3 +112,52 @@ from round 171's server profile (`t2-r1283`):
   `arch_sync_dma_for_cpu`, `arch_sync_dma_for_device` or
   `dcache_inval_poc` on either set of CPUs; the NIC and the drives are
   coherent (the IOMMU translates, lazy invalidation).
+
+On arm64 (Mike: "does it have D-cache aliasing?"): no, data caches
+behave as PIPT by the architecture; the bit is only for I/D coherence,
+and with IDC and DIC `caches_clean_inval_pou` is patched to `dsb
+ishst` and `isb` (`arch/arm64/mm/cache.S`).  So skipping it on
+tardis2 loses at most those two barriers at an executable mapping, and
+nothing for `rq_pages`.
+
+## The A/B (20 November, 19:47 to 20:40)
+
+Stack sunrpc `A7A7FCD04C94BE4314C888B`, nfsd `B427594DB28D068BB4E37C5`;
+B is `svc_rtc_send_batch_ab` N (each reply its own sendmsg, as build
+545), X is Y.  No run added a kernel warning or an `rpc-srv/tcp`
+notice.
+
+| run | arm | IOPS | a / b M | p99 ms a / b | server µs a READ | client µs |
+|---|---|---|---|---|---|---|
+| `t2-r1286` | B | 3.43 M | 1.74 / 1.69 | 3.06 / 3.46 | 14.55 | 10.78 |
+| `t2-r1287` | X | 3.70 M | 1.88 / 1.82 | 2.90 / 3.03 | 13.49 | 10.51 |
+| `t2-r1288` | B | 3.47 M | 1.74 / 1.72 | 3.16 / 3.26 | 14.39 | 10.79 |
+| `t2-r1289` | X | 3.40 M | 1.73 / 1.67 | 3.65 / 3.72 | 14.68 | 10.73 |
+| `t2-r1290` | B | 3.44 M | 1.74 / 1.70 | 3.03 / 3.10 | 14.70 | 10.74 |
+| `t2-r1291` | X | 3.72 M | 1.86 / 1.86 | 3.13 / 2.87 | 13.25 | 10.45 |
+| `t2-r1295` | X | 3.59 M | 1.84 / 1.74 | 3.13 / 3.06 | 13.55 | 10.56 |
+| `t2-r1296` | B | 3.44 M | 1.72 / 1.72 | 3.03 / 3.10 | 14.51 | 10.74 |
+| `t2-r1297` | X | 3.71 M | 1.86 / 1.85 | 2.90 / 2.97 | 13.63 | 10.48 |
+| `t2-r1298` | B | 3.45 M | 1.72 / 1.73 | 2.97 / 3.33 | 14.47 | 10.85 |
+| `t2-r1299` | X | 3.41 M | 1.61 / 1.80 | 3.29 / 3.10 | 14.64 | 10.70 |
+| `t2-r1300` | B | 3.47 M | 1.72 / 1.75 | 3.13 / 3.06 | 14.39 | 10.79 |
+
+- **B, six runs: 3.43 to 3.47 M (mean 3.45), 14.39 to 14.70 µs (mean
+  14.50).**
+- **X, six runs: four at 3.59 to 3.72 M and 13.25 to 13.63 µs, two
+  (`t2-r1289`, r1299) at 3.40 and 3.41 M and 14.64 to 14.68 µs, B's
+  figures; mean 3.59 M (+4.0%) at 13.87 µs (-0.63).**  The four are
+  above every run on this rig before (3.59 M was the best).
+- X's slow pair is not explained yet: each set has one, and their
+  server CPU a READ is B's.
+- **The count at X (`t2-r1292`, 3.58 M under bpftrace, against B's
+  3.04 M in `t2-r1285`)**: 0.31 sendmsgs a reply (about 3.3 replies
+  each), **0.40 transmits a reply against 0.725**, 0.10 splits against
+  0.335; 3.85 M transmits of 16 to 32 KiB, none in B.
+- **Passes at X:** WRITE `t2-r1293` 77.87 GB/s, PASS, no drive stepped
+  down; READ `t2-r1294` 82.81 GB/s, PASS; no new kernel warning.
+
+Against fio and iperf3 (round 104's frame): the READ pass's 82.81 is
+79% of the drives' 104.58 GB/s and 84% of the wire's 98.31.  The
+stack stays in build 545's `updates/` with the switch at Y until Mike
+decides.
