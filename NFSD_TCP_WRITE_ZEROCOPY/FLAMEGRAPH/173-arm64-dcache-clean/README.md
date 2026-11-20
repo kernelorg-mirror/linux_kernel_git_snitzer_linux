@@ -151,3 +151,32 @@ avoid the call?"): `rpc_flush_dcache_page()` is `static inline` in
 switch and takes two patched branches, and makes no call and no read
 of the page.  The A/B measures what the kernel's form gives SUNRPC's
 sites, less that one load.
+
+## The loops that only flush (Mike: "are there tight loops in sunrpc code whose work is only focused on calling flush_dcache_*?  If so those loops could be elided")
+
+Two: `svc_tcp_flush_pages()` (the received call's pages, one for a
+READ, 64 for a 1 MiB WRITE at 16 KiB pages, or the loaned bvec table
+with a `test_bit()` an entry) and the client's `xs_flush_bvec()` (a
+`bvec_iter` over the reply's pages).  The other eight sites (xdr five,
+socklib) are inside copy loops that do real work.
+
+`9d709b4963d15` (`DROP:`): `rpc_flush_dcache_needed()` in `sunrpc.h`,
+tested once before each of the two loops; `rpc_flush_dcache_page()`
+uses it.  The inline kernel wrappers would not elide these loops
+either: their test is an asm goto the compiler cannot see through, so
+a loop would still walk every page.  That needs a predicate a caller
+tests once, which is the one generic part of the push-down: a
+`flush_dcache_needed()` in `include/linux/cacheflush.h`
+(`ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE` by default, `!cache_is_idc_dic()`
+on arm64) for SUNRPC, and any other flush-only loop, to use.
+
+The A/B running (`ab-dcache.sh`) has the wrapper without the loop
+skip; after it, the stack is rebuilt with `9d709b4963d15` and profiled
+at Y to see `svc_tcp_flush_pages()` itself go.
+
+**The order (Mike: "once its proven in SUNRPC we can push it down to
+arm64"):** the SUNRPC A/B; then `aed76972e027f`, `af078d5f66c66` and
+the generic `flush_dcache_needed()` built here with `CONFIG_WERROR=y`;
+Mike's kernel build and the reboot; the `DROP:` commits dropped, SUNRPC
+on `flush_dcache_needed()`; the same profile, IOPS runs and passes
+against the wrapper's.
