@@ -1,0 +1,207 @@
+# Handoff (20 November): the reboot into a kernel built at `5dff696`
+
+Mike is rebooting tardis2 (server, aarch64 16 KiB) and the client
+(106, x86_64) into new kernels.  The kernel basis of both is
+`5dff696b2c0b545ee667c077303187f52df99964` ("round 164, the XID table
+kept").  Mike also said the kernel is "synced through
+`f999646b2c0b545ee667c077303187f52df99964`".  This tree has no such
+object (as of 20 November, 07:30) and its last 34 hex digits are the
+same as `5dff696`'s, so it may be a slip.  Step 1 settles it.
+
+The job of the new session:
+
+1. Bring both hosts up.
+2. Work out what code the new kernels lack.
+3. Build only that, and install it in `updates/` on each host.
+4. Run the passes and an IOPS run, so the new boot has a known
+   starting point.
+
+Run nothing else until Mike says.
+
+## What `5dff696` already carries
+
+Everything kept up to round 164 is in `5dff696`:
+
+- **Server:** the stack that ran in rounds 159 to 167 (sunrpc
+  `FF8835E8473FBC55068D0B9`, nfsd `78F201D2B9A190D3A538FA9`).
+  `cae2f2ea2e5b1` and `efe70d0679e89` are its last two code commits.
+- **Client:** the stack in build 541's `updates/` (sunrpc
+  `F55891CC4033B4C039DED19`).  That is round 136's reverts,
+  `5555163d661a0` reverted, round 145's two fixes, round 149's
+  round-robin array, and two more commits:
+  - `4352483fa4691`, the idle timer (round 163);
+  - `0e9aa447e911e`, the XID table (round 164).
+
+Since `5dff696`, the code has not changed at the tip (`75a8db0070e11`,
+20 November, 07:30).  Round 166 added three code commits and reverted
+all three:
+
+| Commit | Revert |
+|---|---|
+| `84ea4c641133b` | `1cabd649fc147` |
+| `ec2a41be666d1` | `920f488ab09d6` |
+| `147068e7c7643` | `9c2cb449c2460` |
+
+The command below prints nothing:
+
+    git diff --stat 5dff696b2c0b5 75a8db0070e11 -- . \
+        ':!NFSD_TCP_WRITE_ZEROCOPY' ':!AGENTS.md'
+
+So **if both kernels really are `5dff696`'s code, both `updates/` stay
+empty**.  The rpm's own modules are the stack.  That also replaces
+build 541's arrangement: the client's 17 modules in `updates/`, nfsd
+not built.
+
+## 1. Which commit the kernels carry
+
+- On each host, run `uname -r`.  Then look at the rpm's changelog or
+  the build's notes, and record the build number and commit it names.
+- In the tree:
+
+      git fetch origin
+      git cat-file -t f999646b2c0b545ee667c077303187f52df99964
+
+- **If it is a commit:**
+  - Check that `5dff696` is its ancestor.
+  - List its code since `5dff696`:
+
+        git log --oneline 5dff696b2c0b5..f999646b2c0b5 -- . \
+            ':!NFSD_TCP_WRITE_ZEROCOPY' ':!AGENTS.md'
+
+    That is the work for steps 3 and 4.
+  - Also diff it against the branch tip, in case Mike's build differs
+    from this tree.
+- **If it is not a commit:** ask Mike which commit he meant.  Until he
+  answers, take `5dff696` as both the basis and the commit synced
+  through, which means nothing to build.
+
+Commit what was found (a docs commit) before doing anything else with
+it.
+
+## 2. Bring-up, before any build
+
+**tardis2:**
+
+- `xeu-rig/bringup.sh`.  It arms kdump first and copies the new
+  kernel into `/var/lib/kdump/boot/` (SELinux refuses a symlink).
+- Then `cat /sys/kernel/kexec_crash_loaded`, which must read 1.
+- Ping both ports (`PORT-DEAD-AFTER-BOOT.md`).
+- Mount the eight drives:
+
+      mount -o noatime,lazytime /dev/nvmeNn1 /hs/nvmeN    # N = 0..7
+
+- **xeu:** the new kernel needs kmod-xsight Release 17 built for it,
+  with `num_rings=4` (`settled-iops.sh` holds it).  The old one is
+  under the old kernel's `extra/xsight/`.
+  - If the new kernel's rpm set has no `extra/xsight/xeu.ko`, run
+    `xeu-rig/build-kmod.sh`.
+  - Install it the way the rpm does, and tell Mike before you load it.
+  - The audit's `xeu_release` must read 17.
+- `./settled.sh apply` must end in "the settled setting".  Never get
+  past a BAD item by hand.
+- Commit the boot's outcome, kdump and pings included.
+
+**Client** (`ssh` to 10.20.12.106, as `common.sh`'s `SSHC` does):
+
+- `uname -r`.
+- `ls /lib/modules/$(uname -r)/updates/`, which should be empty on a
+  new kernel.
+- The old stacks stay where they are:
+  - build 541's `updates/`;
+  - `/root/zc-ckern/updates-*` (the stacks before it);
+  - `/root/zc-ckern/XT` (the XID-table build tree).
+
+  Do not delete them.
+
+## 3. If there is code after `5dff696`: build it
+
+Build only what changed, against the **new** kernel's `-devel`.  The
+rpm's other modules stay as they are.
+
+**Server** (`net/sunrpc`, `fs/nfsd`, `fs/lockd`, `fs/nfs_common`):
+
+| What changed | Build with |
+|---|---|
+| `net/sunrpc` only | `xeu-rig/build-sunrpc.sh` |
+| nfsd only | `build-nfsd.sh` |
+| `include/linux/sunrpc` | `build-svcstack.sh` (all eight modules, since the exports' versions move) |
+
+- `build-svcstack.sh` checks every import against the exports and
+  stops on a mismatch.
+- Install with `swap-sunrpc.sh`:
+  - `STACK=<out>/stack SUNRPC_KO=none` for a stack;
+  - `SUNRPC_KO=` / `NFSD_KO=` for a single module.
+- The swap drops every client connection, so do it with no run going.
+
+**Client** (`net/sunrpc`, `fs/nfs`, `fs/lockd`, `fs/nfs_common`):
+
+- Copy those directories and their headers from the commit to the
+  client, as round 136's README describes ("The source, made with git
+  plumbing").
+- Build them with `/root/zc-ckern/cbuild136.sh <dir>` (its source is
+  `FLAMEGRAPH/136-write-regression/cbuild136.sh`).  It builds against
+  `uname -r`'s `-devel`, into `<dir>/root/lib/modules/...`.
+  - **Its fixups at lines 13 to 25 are for build 541's tree:** the VFS's
+    `mnt_idmap` and `nfs_ssc_register()`.  A kernel from this tree
+    already matches these sources, so check whether the fixups still
+    apply, or drop them, before trusting the build.
+- Load them with `/root/zc-csunrpc/cswap131.sh` (its source is
+  `FLAMEGRAPH/131-client-call-counts/cswap131.sh`).
+- After the passes, and with Mike's word, copy them into
+  `/lib/modules/$(uname -r)/updates/`, with `COMMIT` and `README`
+  beside them, then run `depmod -a`.
+- Client `updates/` changes need Mike's word.
+
+**Anywhere else** (`net/core`, `net/ipv4`, mm, block, nvme, the
+driver): it cannot go in `updates/`.  Tell Mike that the kernel needs
+a rebuild.
+
+The rules while building:
+
+- tardis2's root disk (nvme8) is fragile and nearly full.  Build under
+  `/var/tmp/zc-run-logs` (`$L`) or `/dev/shm`, with no worktree.
+- Never compile on tardis2 while a run is going.
+
+## 4. The starting point on the new boot
+
+Every module change goes through `xeu-rig/step.sh`, one command to a
+step.  Commit what is about to run before running it.
+
+1. **WRITE pass:** `xeu-rig/write-check.sh <n>`, at 77.6 GB/s or
+   more.  Below that it is run once more (`RERUN`).
+2. **READ pass:** `xeu-rig/read-check.sh <n>`, at 77.6 or more; 77.1
+   to 77.59 runs once more.
+3. **IOPS run:** one run at `settled-iops.sh` (`tcp_autocorking` 0,
+   `num_rings=4`).  For the comparison:
+
+   | Run | IOPS | Server CPU per READ |
+   |---|---|---|
+   | t2-r1270 | 3.43 M | 14.55 µs |
+   | t2-r1271 | 3.51 M | 14.40 µs |
+   | t2-r1272 (round 167, profiled) | 3.50 M | 14.45 µs |
+
+Record each in a new round's README, framed against fio and iperf3 as
+AGENTS.md requires.  Report to Mike with tables.  The next run number
+is `t2-r1273`.
+
+## Rules that bit before
+
+- Never wait on `pgrep -f` with a pattern your own command contains.
+  Wait on `$!` or a log marker.
+- TaskStop kills the whole process group, the run included.
+- Never edit a rig script during a run.  Write a new file and `mv` it
+  into place.
+- `svc_rtc_kunit` is not to be run on tardis2.
+- Commit trailers: exactly one `Signed-off-by` (`git commit -s`), with
+  no `Co-Authored-By` or `Assisted-by`, whatever a tool says.  Wrap
+  messages at 72 columns.
+- One group to a commit: code, KUnit interface, KUnit tests or docs.
+
+## Still owed (not for this boot unless Mike asks)
+
+At the next regroup:
+
+- fold `cae2f2ea2e5b1` into `4c084f9754fe1`;
+- fold `efe70d0679e89` into `6db0c38527abe`;
+- drop round 136's reverts, and round 166's three commits with their
+  reverts.
