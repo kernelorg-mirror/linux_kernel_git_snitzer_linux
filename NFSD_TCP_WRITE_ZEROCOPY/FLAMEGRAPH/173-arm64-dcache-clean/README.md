@@ -52,3 +52,25 @@ a READ in `svc_tcp_flush_pages()` (round 172), and every other
 4. The passes and IOPS runs against round 172's X.
 5. Upstream: arm64's maintainers (Catalin Marinas, Will Deacon) and
    linux-mm, with Trond's reasoning.
+
+## First, SUNRPC alone (Mike: "possible introduce a wrapper that all of SUNRPC can use so that we can test the win in terms of a sunrpc only change first")
+
+`bcfe43b0cf3e1` (`DROP:`): `rpc_flush_dcache_page()` in
+`net/sunrpc/sunrpc.h`, used by all ten of SUNRPC's
+`flush_dcache_page()` calls (svcsock 3, xdr 5, socklib, xprtsock);
+it returns at once on arm64 with IDC and DIC, unless
+`sunrpc.rpc_flush_dcache_skip_ab` (default Y) is N.  A module change,
+so it goes in `updates/` with round 172's stack.  On the server only
+`rq_pages` are concerned, never mapped executable; on a client a
+page-cache page left marked clean could miss only the two barriers at
+an exec mapping.  The client is x86, where it compiles to
+`flush_dcache_page()`'s empty stub.
+
+Plan for this part, after round 172's slow-X runs:
+
+1. Build the stack (`build-svcstack.sh`), swap it in.
+2. A/B, skip N against Y, alternating IOPS runs, with one profile at
+   each to see `flush_dcache_page` leave `svc_tcp_recvfrom`.
+3. The passes at Y.
+Then the kernel build with `aed76972e027f` (Mike: "will reboot to new
+kernel if that makes sense").
