@@ -470,3 +470,23 @@ were pinged first from the client, then from the server:
 
 Six boots into 545 have now lost port a, four of them b too.  The
 host needs another hard power reset, unless Mike decides otherwise.
+
+## Back to build 541 (20 November, 16:55)
+
+Mike: "please switch the kernel back to the previous kernel, I think
+541.. lets see if that kernel works better".  The default entry is
+now `ofp-rocky-7.3.3-16.hs.541.canary.el10.aarch64+16k.conf`
+(`bootctl set-default`; it was 545's), so the next power reset boots
+build 541 and keeps booting it.  545's entry is left in place.
+
+- 541's xeu is Release 17 from its own `extra/xsight/xeu.ko`, with
+  the same srcversion as 545's (`4FE2E7FF217385CDB5D4BB2`), so a
+  difference between the two boots is the kernel's, not xeu's.
+- 541's `updates/` still holds the old server stack (sunrpc
+  `FF8835E8473FBC55068D0B9`, nfsd `78F201D2B9A190D3A538FA9`), which
+  ran rounds 159 to 167, so that is what loads.
+- The client stays on build 545 with the tip's modules in `updates/`.
+
+After the reset, ping both ports from the client and the server
+before `bringup.sh`, and record the outcome in
+`PORT-DEAD-AFTER-BOOT.md` as for the boots above.
