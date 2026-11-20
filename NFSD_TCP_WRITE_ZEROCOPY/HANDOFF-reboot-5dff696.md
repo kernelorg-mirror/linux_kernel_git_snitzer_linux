@@ -18,6 +18,94 @@ The job of the new session:
 
 Run nothing else until Mike says.
 
+## Where it stands (20 November, 08:15): read this first
+
+This supersedes steps 1 and 3 below.  Steps 2 and 4 still hold for the
+server.
+
+**The commit:**
+
+- `f999646…` does not exist.
+- Mike rebuilt `kernel-7.3/canary` on
+  `origin/kernel-7.3/hs-7.3.3-16.canary` (`193e54d5f2918`), with
+  rounds 165 to 168 cherry-picked on top.
+- The tip and `origin/kernel-7.3/canary-WIP` (07:37) have the same
+  code as `193e54d5f2918`: round 166's code commits are all reverted.
+- Both hosts run **build 545**, `7.3.3-16.hs.545.canary`, built
+  20 November at 04:38 UTC.
+
+**The client is done (round 168):**
+
+- It runs build 545.  Its `updates/` holds the tip's 17 NFS client
+  modules (sunrpc `3CECD056E5F3BA0A42D7359`), built with
+  `cbuild136.sh` in `/root/zc-ckern/T0474c66d0e5fc`.
+- `settled.sh` audits the client at build 545, with
+  `nconnect_percpu` N and `xprt_numa_map` N (Mike: "keep the
+  settled.sh change").
+- Its passes, with the server still on build 541:
+
+  | Run | What | Result |
+  |---|---|---|
+  | `t2-r1273` | WRITE | 77.85 GB/s |
+  | `t2-r1274` | READ | 83.06 GB/s |
+  | `t2-r1275` | IOPS | 3.45 M, 14.10 µs server and 10.71 µs client CPU per READ |
+
+**Build 545 vs the tip:**
+
+- Seven of build 545's client modules have other srcversions than the
+  tip's build: sunrpc, lockd, nfs, nfsv3, nfsv4, nfsidmap and
+  nfs_localio.
+- Their code is the same.  sunrpc's 3917 functions, lockd's 514 and
+  nfs's 2152 have the same instruction counts, and the parameters and
+  symbols are the same.  So the difference is text that is not code.
+  The tip's modules stay in the client's `updates/` all the same.
+
+**The server: expect nothing in `updates/`.**
+
+- Build 545's aarch64 sunrpc has the same srcversion as the x86 one
+  (`05B22055F4D6F32EBB42B89`), so it is the same source.  That source
+  is code-identical to the tip on the client paths.
+- The server-side differences between `5dff696` and the tip are the
+  canary commits.  Build 545's changelog carries them, as it does the
+  rtc fixes the old stack had (`cae2f2ea…` and `efe70d06…`'s
+  subjects):
+  - nfsd's `io_cache_write` modes that persist each direct WRITE;
+  - the updated `stable_how`;
+  - the NFSD_IO_DIRECT interlock;
+  - the per-CPU transport choice.
+- Build 545's nfsd is `23C5A706EC192748630B902`.  Its `updates/` is
+  empty.  The old stack (`FF88…`, `78F2…`) is in build 541's
+  `updates/` and does not load on build 545.
+
+**Check after the boot, before the passes:**
+
+1. Run `xeu-rig/build-svcstack.sh`, which builds for `uname -r`.
+2. Compare each module with build 545's own, function by function:
+   `objdump -d --no-show-raw-insn -r`, with addresses and constants
+   masked, then each function's length joined by name, under
+   `LC_ALL=C` sort.  This is how round 168 compared the client's.
+3. Install the stack with `swap-sunrpc.sh STACK=…` only if code
+   differs.
+4. If the code is the same, run on build 545's own modules and record
+   that.
+
+**kmod-xsight Release 17 for build 545 is installed:**
+
+- `kmod-16k-xsight-…545.canary-17`.  modinfo resolves `xeu` through
+  `weak-updates/xsight/xeu.ko`, which no package owns.
+- So `settled.sh`'s `xeu_release` may read "not from an RPM" instead
+  of 17.  If it does, check that the module is Release 17's, then fix
+  the lookup in `settled.sh` (new file, then `mv`).  Do not get past
+  the BAD item by hand.
+
+**Then:**
+
+- The server's bring-up, step 2.
+- `settled.sh apply`, which must end in "the settled setting".
+- The WRITE and READ passes, and one IOPS run, as in step 4, against
+  `t2-r1273` to r1275.
+- The next run number is `t2-r1276`.
+
 ## What `5dff696` already carries
 
 Everything kept up to round 164 is in `5dff696`:
