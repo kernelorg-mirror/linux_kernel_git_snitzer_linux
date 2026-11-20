@@ -131,3 +131,23 @@ makes sense once the SUNRPC A/B shows what one site gains: the kernel
 form reaches every caller, but on a READ IOPS run SUNRPC's receive is
 the only hot one, so the kernel's gain on that run is about the
 wrapper's.
+
+## Form 2 chosen (Mike: "yes, I want inline wrappers that avoid the call from every caller")
+
+`af078d5f66c66` ("arm64: mm: Inline flush_dcache_page() and
+flush_dcache_folio()", code, on `aed76972e027f`): both are
+`__always_inline` in `arch/arm64/include/asm/cacheflush.h`, test IDC
+and DIC by alternative (`cache_is_idc_dic()`, moved there from
+`flush.c`), and call the out-of-line `__flush_dcache_page()` or
+`__flush_dcache_folio()` (exported in their place) only without both.
+No arm64 code takes their addresses; `copypage.c`'s call is inlined
+like any other.  Every module is rebuilt with the kernel, kmod-xsight
+included.  To be built here (`flush.o` and a module that calls it) once
+the A/B ends.
+
+SUNRPC's wrapper is inline too (Mike: "can't the SUNRPC local wrapper
+avoid the call?"): `rpc_flush_dcache_page()` is `static inline` in
+`net/sunrpc/sunrpc.h`, so on tardis2 at Y each site reads the A/B
+switch and takes two patched branches, and makes no call and no read
+of the page.  The A/B measures what the kernel's form gives SUNRPC's
+sites, less that one load.
