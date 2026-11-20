@@ -291,3 +291,16 @@ compiled here, then Mike's kernel build.
   modules are building now.
 - **For the kernel build:** kmod-xsight is rebuilt against it, as for
   any kernel (`flush_dcache_page` is now an inline, not an export).
+- **The whole kernel, built here (20 November, 22:28):** `vmlinux` and
+  all 2127 modules of build 545's config from the tip, with
+  `CONFIG_WERROR=y`: no error, no warning, modpost nothing undefined.
+  `Module.symvers` exports `__flush_dcache_page` and
+  `__flush_dcache_folio` and no longer `flush_dcache_page` or
+  `flush_dcache_folio`.  (tardis2 has no `openssl`, so module signing
+  was turned off in this check tree; the gitlab build signs as usual.)
+- **Ready for Mike's kernel build from the tip.**  After the reboot:
+  the boot's checks, kmod-xsight for the new kernel, then a commit
+  reverting the two `DROP:` commits and moving SUNRPC's two loops onto
+  `flush_dcache_needed()`, built with `build-svcstack.sh`; the profile
+  (nothing under `flush_dcache_*`, and none in NFS's or iomap's
+  frames), IOPS runs and the passes against `ab-loops.sh`'s Y.
