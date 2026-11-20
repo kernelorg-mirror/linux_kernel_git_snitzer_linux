@@ -307,29 +307,6 @@ static void fslt_addr(struct kunit *test, int ifindex, const char *a,
 	KUNIT_ASSERT_EQ_MSG(test, ack.err.error, 0, "%s refused", a);
 }
 
-static void fslt_lo_down(void *data)
-{
-	rtnl_lock();
-	dev_close(data);
-	rtnl_unlock();
-}
-
-/* A built-in KUnit run starts before anything brings up lo. */
-static void fslt_lo_up(struct kunit *test)
-{
-	struct net_device *lo = init_net.loopback_dev;
-	int err;
-
-	if (netif_running(lo))
-		return;
-	rtnl_lock();
-	err = dev_open(lo, NULL);
-	rtnl_unlock();
-	KUNIT_ASSERT_EQ(test, err, 0);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, fslt_lo_down, lo),
-			0);
-}
-
 /* A TCP listener on @a, port chosen by the kernel. */
 static void fslt_listen(struct kunit *test, const char *a)
 {
@@ -382,8 +359,6 @@ static int fslt_init(struct kunit *test)
 {
 	int up, down;
 
-	/* Before the service binds 127.0.0.1; closed after it is gone. */
-	fslt_lo_up(test);
 	nfsd_kunit_env_init(test, &fslt_program);
 
 	up = fslt_dev(test, FSLT_DEV_UP, true, true)->ifindex;

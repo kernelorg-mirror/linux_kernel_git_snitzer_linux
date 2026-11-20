@@ -3014,29 +3014,6 @@ struct rtcs {
 	bool			saved_rtc_write_on;
 };
 
-static void rtcs_lo_down(void *dev)
-{
-	rtnl_lock();
-	dev_close(dev);
-	rtnl_unlock();
-}
-
-/* A built-in KUnit run starts before anything brings up lo. */
-static void rtcs_lo_up(struct kunit *test)
-{
-	struct net_device *lo = init_net.loopback_dev;
-	int err;
-
-	if (netif_running(lo))
-		return;
-	rtnl_lock();
-	err = dev_open(lo, NULL);
-	rtnl_unlock();
-	KUNIT_ASSERT_EQ(test, err, 0);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_lo_down, lo),
-			0);
-}
-
 static void rtcs_umount(void *mnt)
 {
 	kern_unmount(mnt);
@@ -3244,7 +3221,6 @@ static struct rtcs *__rtcs_setup(struct kunit *test, bool io)
 	__be32 *p;
 	u32 seqid;
 
-	rtcs_lo_up(test);
 	nfsd_kunit_env_init(test, &rtcs_program);
 	env = test->priv;
 	rtcs_nfsdfs(test);
