@@ -53,3 +53,25 @@ The audit at rest reads the settled setting.
 - one IOPS run at `settled-iops.sh`, `t2-r1275`.
 
 The server is unchanged: build 541, sunrpc `FF8835E8473FBC55068D0B9`.
+
+## Results (20 November, 07:48 to 08:01)
+
+| Run | Pass | GB/s | Mark | |
+|---|---|---|---|---|
+| `t2-r1273` | WRITE | 77.85 | 77.6 | PASS, no drive stepped down, no new kernel warning |
+| `t2-r1274` | READ | 83.06 | 77.6 | PASS, no new kernel warning |
+
+| Run | Client stack | IOPS | a / b M | p99 ms a / b | Server µs a READ | Client µs a READ |
+|---|---|---|---|---|---|---|
+| `t2-r1270` (166) | build 541, `updates/` F558… | 3.43 M | 1.63 / 1.81 | | 14.55 | |
+| `t2-r1271` (166) | build 541, `updates/` F558… | 3.51 M | 1.77 / 1.74 | | 14.40 | |
+| `t2-r1272` (167, profiled) | build 541, `updates/` F558… | 3.50 M | | 2.93 / 3.19 | 14.45 | |
+| `t2-r1275` | build 545, `updates/` 3CEC… | 3.45 M | 1.77 / 1.68 | 3.16 / 3.16 | 14.10 | 10.71 |
+
+- Round 164's six runs on the old stack put the client at 10.88 to
+  11.42 µs of CPU a READ, so 10.71 is at or below that range.
+- The server's busy was 76%, with its busiest CPU at 100%.  14.10 µs
+  is the lowest server cost so far, though it is one run.
+- IOPS are within the spread of t2-r1270 to r1272.
+- The audit after reads the settled setting.  The client stays on the
+  tip's modules in its `updates/`.
