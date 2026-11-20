@@ -516,3 +516,88 @@ The server came up on build 541 (up since 16:55).  Before
 So six boots of 545 lost a port and the first of 541 after them did
 not, with the same xeu.  Next: `bringup.sh`, `settled.sh apply`, then
 the passes and the IOPS run from `t2-r1276`.
+
+## Why 545 loses its ports (20 November, 17:30): nothing in the code
+
+Mike asked whether anything between `5dff696` (all the code build
+541 runs, with its `updates/`) and the tip (build 545) could explain
+the dead ports.  Nothing found does.
+
+**The code.**  `git diff --stat 5dff696b2c0b5 HEAD`, docs excluded,
+is 38 files:
+
+- the NFS client: sunrpc's transport choice (`xprtmultipath.c`, +433
+  lines), `xprt_queue_work()` in `xprtsock.c`, xprtrdma's completion
+  vector;
+- nfsd: the `io_cache_write` modes, `stable_how`, the NFSD_IO_DIRECT
+  interlock;
+- fcntl's open flags, a selftest removed, the changelog and two KUnit
+  configs (`=m`).
+
+Nothing in `drivers/`, `net/core`, `net/ipv4`, PCI, arch, mm or the
+IOMMU.  None of it runs before a port answers ARP.  xeu is out of tree
+and has the same srcversion (`4FE2E7FF217385CDB5D4BB2`) on both.
+
+**The built kernels, on tardis2:**
+
+| | 541 against 545 |
+|---|---|
+| `.config` | the same but the build salt and the two KUnit modules |
+| boot entry options | the same (`console=ttyAMA0 rodata=noalias crashkernel=1G`) |
+| dmesg, 545-boot6 (dead) against 541-boot1 (good) | the same line for line with times and hex masked; xeu probes, enables and renames both devices at the same points; only nvme's probe order moves |
+| `ethtool -S` | no counter is 0 on the good boot and nonzero on every dead one, or the other way |
+| initrd | 545's adds `nf_tables`, `nfs_dio`, `binfmt_misc` and a stray depmod file for 541's drbd; none loads at boot, and nftables is disabled |
+
+**The history.**  Dead ports are older than 545
+(`PORT-DEAD-AFTER-BOOT.md`): most new kernels lost a port on their
+first boot (the 514 A/B kernel, held-mark, 519, 522, 534 with
+pseudo-NMI), and so did boots after a crash.  514, 522 and 534 lost
+one on later boots too.  Until 545 a power reset or two always
+brought both back.  So 545 is the worst run of the same fault, not a
+new one: six resets in a row, four with both ports dead.  One good
+boot of 541 does not show 541 is better.
+
+**Every dead boot looks the same:** the link is detected, frames reach
+the rings with good checksums, about a quarter are dropped (the good
+boot drops a share too), a few are sent, and ARP never resolves either
+way.
+
+## The next boot into 545: triage before the power reset
+
+If 545 is booted again and a port is dead, run these before
+`bringup.sh` and before the reset, saving the output in
+`port-dead/545-bootN/` as for the boots above.  They split receive
+from transmit.
+
+1. **Capture both ends at once** while the client pings the server
+   over the dead port (port a shown; for b use `enp164s0f0`,
+   `ens6np0`, 192.168.0.x):
+
+       # server
+       timeout 20 tcpdump -eni enp161s0f0 -c 200 'arp or icmp' \
+           > $D/tcpdump-a-server.txt 2>&1 &
+       # client, through $SSHC
+       timeout 20 tcpdump -eni ens3np0 -c 200 'arp or icmp' \
+           > /root/tcpdump-a-client.txt 2>&1 &
+       ping -c10 -I ens3np0 192.168.1.213    # on the client
+
+   Then copy the client's file into `$D`.  Read it as:
+   - the client's ARP requests are not in the server's capture:
+     receive is broken (the card or the ring does not hand them up);
+   - they are, the server's replies are in its capture and not in
+     the client's: transmit is broken;
+   - they are and the server does not reply: the host's stack
+     (`ip addr`, `arp_ignore`, `rp_filter`, the neighbour table).
+2. **What the 25% dropped frames are:** `tcpdump -eni enp161s0f0
+   -c 100 not arp and not icmp`, to see whether the frames received
+   are the client's or something else on the wire (LLDP, IPv6).
+3. **The client's counters** on the dead port before and after the
+   ping: `ip -s link show ens3np0` and `ethtool -S ens3np0`, to see
+   whether the server's 20 or 30 frames sent ever arrive.
+4. **The rest, as before:** `ip -s link`, `ethtool`, `ethtool -S`,
+   `ip neigh`, dmesg.  Do not run `bringup.sh`, reload `xeu` or rescan
+   PCI on that boot unless Mike asks; on 7 November none of those
+   brought a port back.
+
+Also worth Mike's call: a few power resets of 541, recorded the same
+way, to see whether 541 really boots better or this was luck.
