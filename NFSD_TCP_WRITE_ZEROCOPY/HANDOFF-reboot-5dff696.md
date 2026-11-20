@@ -622,3 +622,28 @@ After the power cycle:
    apply` (watch `xeu_release`), the stack comparison with
    `build-svcstack.sh`, then the passes.  545's `updates/` is empty.
    The next run number is `t2-r1280`.
+
+## The seventh boot into 545 (20 November, 17:48): both ports up
+
+The server came up on build 545 (up since 17:47).  Before
+`bringup.sh`, both ports were pinged from the client and the server:
+
+| Port | Ping (client, server) | Neighbour |
+|---|---|---|
+| a, `ens3np0` / `enp161s0f0`, 192.168.1.x | 3 of 3, 3 of 3 | REACHABLE |
+| b, `ens6np0` / `enp164s0f0`, 192.168.0.x | 3 of 3, 3 of 3 | REACHABLE |
+
+- xeu is Release 17 from `extra/xsight/xeu.ko`, srcversion
+  `4FE2E7FF217385CDB5D4BB2`, `num_rings` 4.  `updates/` is empty.
+  `kexec_crash_loaded` reads 0 (no `bringup.sh` yet).
+- The client runs build 545 (up 10:17), the tip's 17 modules in its
+  `updates/`.
+- Counters, `ip -s link`, `ethtool`, the neighbours, dmesg and the
+  client's pings are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/545-boot7/`.
+
+So 545 can boot with both ports: six dead boots in a row, then 541's
+good one, then this.  That fits "the worst run of the same fault"
+above better than a fault of 545's own.  Next: `bringup.sh 32768
+256`, `settled.sh apply`, the stack comparison, then the passes from
+`t2-r1280`.
