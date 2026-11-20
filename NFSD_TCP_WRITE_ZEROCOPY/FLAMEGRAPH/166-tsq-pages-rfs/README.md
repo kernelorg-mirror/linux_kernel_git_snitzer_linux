@@ -33,3 +33,28 @@ B: `net.ipv4.tcp_autocorking` 1 (settled); N: 0, through
 `packets.sh`; on the first two, 2 s of `tsq.bt` from the load's 19th
 second (after the mpstat window): TSQ throttles, `tcp_push` calls,
 and `tcp_tsq_handler` calls on ring and nfsd CPUs.
+
+### The runs (20 November, 04:13 to 04:34)
+
+| run | arm | IOPS | p99 ms a / b | server µs a READ | client µs | segments out a READ |
+|---|---|---|---|---|---|---|
+| `t2-r1254` | B, tsq.bt | 3.43 M | 3.29 / 3.95 | 15.11 | 11.20 | 0.756 |
+| `t2-r1255` | N, tsq.bt | 3.30 M | 3.23 / 3.29 | 15.52 | 11.49 | 0.730 |
+| `t2-r1256` | B | 3.49 M | 3.19 / 3.13 | 14.85 | 11.14 | 0.750 |
+| `t2-r1257` | N | 3.48 M | 3.13 / 3.13 | 14.53 | 11.17 | 0.709 |
+| `t2-r1258` | N | 3.51 M | 3.10 / 3.16 | 14.40 | 11.08 | 0.702 |
+| `t2-r1259` | B | 3.45 M | 3.52 / 4.23 | 14.84 | 10.99 | 0.753 |
+
+tsq.bt over 2 s on t2-r1254 (B): TSQ's own limit throttled 16 sends
+against 4.65 M checks, while `tcp_tsq_handler` sent 2.24 M times on
+the ring CPUs (from 1.09 M `tcp_tsq_workfn` runs), about 0.33 a READ.
+On t2-r1255 (N) it never ran.  So TSQ's work on the rings is all
+autocorking's, and `tcp_limit_output_bytes` has nothing to do with it.
+
+**Reading:** the bpftrace runs cost the server their probes (both arms
+slower; not counted).  On the four plain runs autocorking off takes
+0.38 µs less of the server's CPU a READ (14.47 against 14.85), at the
+same or slightly higher IOPS, with no worse p99, and 5% fewer segments
+out (0.71 against 0.75): a corked reply sent later from the ring's CPU
+sometimes goes out on its own after all.  A candidate for
+`settled-iops.sh` (IOPS only), Mike's to decide; not changed.
