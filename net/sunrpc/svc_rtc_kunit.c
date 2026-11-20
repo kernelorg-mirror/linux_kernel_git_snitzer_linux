@@ -1119,6 +1119,7 @@ static struct svc_program rtc_program = {
 	.pg_class		= "rtctest",
 	.pg_authenticate	= rtc_authenticate,
 	.pg_init_request	= svc_generic_init_request,
+	.pg_rpcbind_set		= svc_generic_rpcbind_set,
 };
 
 /* One AUTH_NULL call, delivered whole, as svc_tcp_recvfrom() would. */
