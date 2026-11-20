@@ -221,3 +221,49 @@ Y N Y N Y N Y N, `t2-r1317` to r1324, Y first this time, each with the
 slow-X capture; a profile at Y (`t2-r1325`); the passes at Y
 (`t2-r1326`, r1327).  Run under `setsid nohup`, its log followed, since
 what ended `ab-dcache.sh` is not known.
+
+### `ab-loops.sh`'s runs (20 November, 21:38 to 22:20)
+
+Stack sunrpc `4E70F5DB493C8E09EB11127`; round 172's batch at Y in all.
+No run added a kernel warning; the audit after reads the settled
+setting.
+
+| run | arm | IOPS | a / b M | replies a pass | server µs a READ | client µs | connections < 120 MB/s |
+|---|---|---|---|---|---|---|---|
+| `t2-r1317` | Y | 3.60 M | 1.75 / 1.85 | 2.43 | 13.87 | 10.40 | 6 |
+| `t2-r1318` | N | 3.63 M | 1.82 / 1.81 | 2.92 | 13.75 | 10.45 | 3 |
+| `t2-r1319` | Y | 3.76 M | 1.92 / 1.84 | 3.21 | 13.45 | 10.34 | 3 |
+| `t2-r1320` | N | 3.39 M | 1.68 / 1.71 | 2.24 | 14.73 | 10.76 | 4 (at 60) |
+| `t2-r1321` | Y | 3.72 M | 1.89 / 1.84 | 3.24 | 13.42 | 10.45 | 3 |
+| `t2-r1322` | N | 3.71 M | 1.89 / 1.82 | 3.28 | 13.46 | 10.48 | 3 |
+| `t2-r1323` | Y | 3.74 M | 1.88 / 1.86 | 3.30 | 13.35 | 10.40 | 0 |
+| `t2-r1324` | N | 3.73 M | 1.86 / 1.87 | 3.18 | 13.38 | 10.42 | 0 |
+
+- **Y: 3.60 to 3.76 M, mean 3.71; N: 3.39 to 3.73, mean 3.62, or
+  3.69 without its slow `t2-r1320`.**  The first set's "every N run
+  slow" was chance: N had one slow run in four here, Y none (its
+  `t2-r1317` is between).  Without the slow runs Y is about 0.02 M
+  (0.5%) above N, inside the spread, as the 0.075 µs a READ of
+  samples said.
+- **Profile at Y (`t2-r1325`, 3.70 M):** 0.008 µs raw a READ left under
+  `flush_dcache_*` or `svc_tcp_flush_pages` (its frame and the guard),
+  against 0.075 at N in `t2-r1307`; all samples 16.22 µs.
+- **Passes at Y:** WRITE `t2-r1326` 77.90 GB/s, PASS, no drive stepped
+  down; READ `t2-r1327` 82.75 GB/s, PASS.  Against fio and iperf3: 79%
+  of the drives' 104.58 GB/s, 84% of the wire's 98.31.
+
+**What the per-connection capture shows of the slow runs (round
+172).**  Each connection sends 60 to 290 MB/s in the window.  In a
+slow run the whole distribution moves down (`t2-r1320`: 68 of the 96
+connections at 140 to 160 MB/s, against 31 to 38 there in fast runs,
+whose mass is at 160 to 180), with three or four connections at 60 to
+100 MB/s in most runs, slowest in the slow ones; the two fastest runs
+have none.  A shift of all of them points at something every
+connection shares (the client's side, or the server's pools), not at
+a few connections placed badly.
+
+**So:** the SUNRPC skip is proven in the sense Mike asked, as far as
+an A/B on this host can show: it removes the flush's 0.075 µs a READ
+and costs nothing, and its IOPS gain is below the spread.  Next, the
+push-down: the arm64 commits and a generic `flush_dcache_needed()`,
+compiled here, then Mike's kernel build.
