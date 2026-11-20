@@ -71,3 +71,39 @@ Copy a small TCP reply rather than splicing it": a reply of at most
 (sunrpc `28E930BEC43BDB924DD2FB9`) and swapped in; B is copy_max 0,
 C 8192 (a 4 KiB READ's reply, about 4.2 KB, copied), B C C B, then the
 two passes at C.
+
+### The runs (20 November, 04:36 to 04:58)
+
+Stack sunrpc `28E930BEC43BDB924DD2FB9` (nfsd `78F201D2B9A190D3A538FA9`).
+
+| run | arm | IOPS | p99 ms a / b | server µs a READ | client µs |
+|---|---|---|---|---|---|
+| `t2-r1260` | B, copy_max 0 | 3.55 M | 2.93 / 3.13 | 14.78 | 10.95 |
+| `t2-r1261` | C, copy_max 8192 | 3.39 M | 3.98 / 3.65 | 15.29 | 11.04 |
+| `t2-r1262` | C | 3.38 M | 3.16 / 3.19 | 15.53 | 11.22 |
+| `t2-r1263` | B | 3.54 M | 3.36 / 3.46 | 14.64 | 10.98 |
+
+Passes on the stack at copy_max 8192 (a WRITE's reply is copied too):
+WRITE `t2-r1264` 77.95 GB/s, no drive stepped down; READ `t2-r1265`
+81.56 GB/s; no new kernel warning.
+
+**Reading: dropped.**  Copying a 4 KiB READ's reply costs 0.7 µs more
+of the server's CPU than the page's free and allocation it saves, and
+4% of the IOPS: the data came from the drive by DMA and is not in the
+CPU's caches, so the copy reads it from DRAM.  B on the new stack,
+with only the page kept, reads as before (14.64 to 14.78 against 14.84
+to 14.85).  Both commits are reverted at the tip (`920f488ab09d6`,
+`1cabd649fc147`).  What is left of item 2 is the sent skbs' frees on the
+ring CPUs, which (c) moves.
+
+## (c) Rings on nfsd's CPUs, no RFS: `ab-rings.sh`
+
+Code: `147068e7c7643` ("SUNRPC: Let an rtc connection be placed on its
+first receive's CPU", `sunrpc.svc_rtc_place_rx`, default N), stack
+sunrpc `D6026A7263F0814EB69EACE`.  Rig: `ring-irqs.sh` takes
+`EXP_RING_CPUS_A` / `_B`, a CPU list for a port's rings (Rx-i and Tx-i
+on its i-th CPU).  xeu has no aRFS (X9), so the hand-off goes only if
+RSS lands each connection's frames on its work item's CPU: 24 rings of
+16 a port (384 buffers a port, fewer than the settled load's 512), port
+a's on 8-31 and port b's on 32-55, no RPS or RFS, and each connection
+placed where its first frame arrived.  B R R B, `t2-r1266` to r1269.
