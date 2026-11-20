@@ -89,3 +89,45 @@ round 172's stack; N is `rpc_flush_dcache_skip_ab` N, Y skips.
   slow-X capture (every connection twice inside the window, and the
   rtc_stats delta) in `$L/t2-r<n>/conn/`;
 - the WRITE and READ passes at Y, `t2-r1315` and r1316.
+
+## The full scope of the kernel change (Mike: "full scope the MM change for flush_dcache, will reboot to new kernel if that makes sense")
+
+**Who gains.**  `flush_dcache_page()` and `flush_dcache_folio()` are
+called on every page the kernel writes that user space may map: the
+page cache's buffered writes (`fs/iomap/buffered-io.c` three sites,
+`mm/filemap.c` four), the `highmem.h` copy and zero helpers
+(`memcpy_to_page()`, `memzero_page()`, `folio_zero_*()`), CoW and huge
+page clears (`mm/memory.c`), 38 files in `fs/` (NFS's receive among
+them), 19 in `drivers/`, and in `net/` SUNRPC, xprtrdma
+(`rpc_rdma.c`, which the SUNRPC wrapper does not reach), `af_packet`
+and RDS.  On tardis2 each is a call and a read of the page's flags
+that buys nothing.
+
+**Which architectures.**  Fourteen set `ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE`
+(arc, arm, arm64, m68k, microblaze, mips, nios2, openrisc, parisc,
+powerpc, riscv, sh, sparc, xtensa); the rest already have empty
+stubs.  Only arm64 has a run-time statement that the hardware keeps I
+and D coherent (CTR_EL0.IDC and DIC).  riscv tracks `PG_dcache_clean`
+the same way for its I-cache but has no such bit in its base ISA; the
+others alias or flush.  So the change is arm64's, not a generic one:
+the generic contract (an architecture with nothing to do has no-ops)
+already holds, and arm64 is the one that could say at run time that
+it has nothing to do and does not.
+
+**Two forms.**
+
+1. `aed76972e027f`, as committed: the out-of-line functions return
+   before touching the page.  Small and ABI-neutral (modules built for
+   the kernel before keep loading); a caller still pays the call.
+2. Inline wrappers in `asm/cacheflush.h` that test the caps by
+   alternative and call an out-of-line `__flush_dcache_folio()` only
+   without them: no call at all in any caller, modules included.  The
+   exported symbols change, so every module is rebuilt with the
+   kernel (as they are for a new kernel anyway); arm64's maintainers
+   may prefer it.
+
+Measure with form 1 (or the SUNRPC wrapper, above) first.  A reboot
+makes sense once the SUNRPC A/B shows what one site gains: the kernel
+form reaches every caller, but on a READ IOPS run SUNRPC's receive is
+the only hot one, so the kernel's gain on that run is about the
+wrapper's.
