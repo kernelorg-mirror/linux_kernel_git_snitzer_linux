@@ -149,3 +149,8 @@ the settled setting with xeu at 4 rings.  `ring-irqs.sh`'s
 
 Kept: nothing in the code.  Open for Mike: `net.ipv4.tcp_autocorking
 0` in `settled-iops.sh` (IOPS only; the passes would not change).
+
+**Decided (Mike, 20 November: "yes, add autocorking 0 to
+settled-iops.sh"):** `settled-iops.sh` holds `net.ipv4.tcp_autocorking`
+at 0 through its `EXP_SYSCTL` since then; `settled.sh` keeps 1 at rest
+and for the WRITE and READ passes, which do not change.

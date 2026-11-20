@@ -8,6 +8,13 @@
 #   nfsd threads 768          David's 2.2 (settled: 512)    EXP_NFSD_THREADS
 #   net.core.rmem_max, wmem_max 256 MiB                       EXP_SYSCTL
 #   net.ipv4.tcp_rmem, tcp_wmem "4096 1048576 268435456"   (his 2.4)
+#   net.ipv4.tcp_autocorking 0  (settled: 1) a short reply goes out from
+#                             nfsd's CPU at once, not from the ring's CPU
+#                             after a TX completion (tcp_tsq_workfn): 0.38
+#                             us less server CPU a READ at the same IOPS and
+#                             p99 (FLAMEGRAPH round 166, t2-r1256 to r1259;
+#                             Mike, 20 November: "yes, add autocorking 0 to
+#                             settled-iops.sh")                  EXP_SYSCTL
 #   sunrpc.pool_mode percpu   64 pools of 12 threads (settled: pernode,
 #                             one pool)                    EXP_POOL_MODE
 #   sunrpc.svcauth_borrow Y   the AUTH_SYS borrow: 2.54 to 2.55 M IOPS
@@ -124,7 +131,7 @@ export EXP_FH_BORROW_SLOTS=${EXP_FH_BORROW_SLOTS:-48}
 export EXP_RTC_SEND_MORE=${EXP_RTC_SEND_MORE:-Y}
 export EXP_TCP_LOB=${EXP_TCP_LOB:-1048576}
 export EXP_RTC_REBALANCE_MS=${EXP_RTC_REBALANCE_MS:-250}
-export EXP_SYSCTL=${EXP_SYSCTL:-"net.core.rmem_max=268435456;net.core.wmem_max=268435456;net.ipv4.tcp_rmem=4096 1048576 268435456;net.ipv4.tcp_wmem=4096 1048576 268435456"}
+export EXP_SYSCTL=${EXP_SYSCTL:-"net.core.rmem_max=268435456;net.core.wmem_max=268435456;net.ipv4.tcp_rmem=4096 1048576 268435456;net.ipv4.tcp_wmem=4096 1048576 268435456;net.ipv4.tcp_autocorking=0"}
 case "${1:-}" in
 apply|audit) exec ./settled.sh "$@" ;;
 run)
