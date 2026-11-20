@@ -9,6 +9,8 @@
 #include <linux/kthread.h>
 #include <linux/in.h>
 #include <linux/net.h>
+#include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/sched/task.h>
@@ -2295,6 +2297,29 @@ static struct svc_xprt *rtc_real_conn(struct rtc_real *r)
 	return xprt;
 }
 
+static void rtc_real_lo_down(void *dev)
+{
+	rtnl_lock();
+	dev_close(dev);
+	rtnl_unlock();
+}
+
+/* A built-in KUnit run starts before anything brings up lo. */
+static void rtc_real_lo_up(struct kunit *test)
+{
+	struct net_device *lo = init_net.loopback_dev;
+	int err;
+
+	if (netif_running(lo))
+		return;
+	rtnl_lock();
+	err = dev_open(lo, NULL);
+	rtnl_unlock();
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtc_real_lo_down,
+							lo), 0);
+}
+
 static struct rtc_real *rtc_real_new(struct kunit *test)
 {
 	struct sockaddr_in addr = {
@@ -2306,6 +2331,8 @@ static struct rtc_real *rtc_real_new(struct kunit *test)
 	int port, ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, r);
+	/* Before the service binds 127.0.0.1; closed after it is gone. */
+	rtc_real_lo_up(test);
 	rtc_e2e_cur = &r->e;
 	r->e.mode = RTC_M_SYNC;
 	r->serv = svc_create(&rtc_real_program, 65536, rtc_real_thread);
