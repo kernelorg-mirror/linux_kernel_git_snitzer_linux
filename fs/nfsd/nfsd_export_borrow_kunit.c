@@ -275,6 +275,8 @@ static void ebt_net_init(struct kunit *test, struct ebt_net *en)
 	KUNIT_ASSERT_NOT_NULL(test, ng);
 	ng->ptr[nfsd_net_id] = en->nn;
 	RCU_INIT_POINTER(en->net->gen, ng);
+	/* As nfsd_net_init() does: nfsd_nl_cache_flush_doit() takes it. */
+	mutex_init(&en->nn->nfsd_mutex);
 	KUNIT_ASSERT_EQ(test, percpu_counter_init_many(en->nn->counter, 0,
 						       GFP_KERNEL,
 						       NFSD_STATS_COUNTERS_NUM),
