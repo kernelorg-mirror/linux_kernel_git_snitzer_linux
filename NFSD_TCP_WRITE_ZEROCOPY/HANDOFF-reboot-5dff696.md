@@ -601,3 +601,24 @@ from transmit.
 
 Also worth Mike's call: a few power resets of 541, recorded the same
 way, to see whether 541 really boots better or this was luck.
+
+## Back to build 545 (20 November, 17:40)
+
+Mike: "please configure 545 to be the kernel now and I'll power
+cycle".  Round 169 ran on 541 first: WRITE 77.87, READ 82.45, IOPS
+3.30 and 3.43 M (`t2-r1276` to r1279).  The default entry is now
+`ofp-rocky-7.3.3-16.hs.545.canary.el10.aarch64+16k.conf` again
+(`bootctl set-default`); 541's entry is left in place.
+
+After the power cycle:
+
+1. Ping both ports from the client and the server before
+   `bringup.sh`.
+2. **If a port is dead,** run "The next boot into 545: triage before
+   the power reset" above before anything else, and save it in
+   `port-dead/545-boot7/`.
+3. **If both answer,** carry on from "Check after the boot, before
+   the passes" at the top: `bringup.sh 32768 256`, `settled.sh
+   apply` (watch `xeu_release`), the stack comparison with
+   `build-svcstack.sh`, then the passes.  545's `updates/` is empty.
+   The next run number is `t2-r1280`.
