@@ -86,3 +86,29 @@ before), then B (N) against X (Y), B X B X B X, `t2-r1286` to r1291;
 `ab-batch2.sh` (Mike: "yes, run a second B/X set after the passes"):
 on the same stack, X B X B X B, `t2-r1295` to r1300, after
 `ab-batch.sh` ends.
+
+## Trond's idea: eliding `flush_dcache_page()` / `flush_dcache_folio()`
+
+Mike, 20 November: "For IO (either READ or WRITE) that is able to be
+serviced to/from the L3 cache; is it possible for use to elide
+flush_dcache_page and flush_dcache_folio".  What it costs on tardis2,
+from round 171's server profile (`t2-r1283`):
+
+- **arm64 does no cache maintenance in it.**  `flush_dcache_folio()`
+  (`arch/arm64/mm/flush.c`) tests `PG_dcache_clean` and clears it; the
+  clean it defers runs in `__sync_icache_dcache()` only when the page
+  is mapped executable to user space, and tardis2's CPUs report DIC and
+  IDC at boot ("Instruction cache invalidation not required", "Data
+  cache clean to the PoU not required"), so even that is nearly free.
+  Where the data sits (L3 or DRAM) does not change what it does.  The
+  client is x86, where both are empty stubs.
+- **Its cost: 0.065 µs raw a READ (about 0.05 scaled, 0.4%), all from
+  `svc_tcp_flush_pages()`** in `svc_tcp_recvfrom`, one
+  `flush_dcache_page()` a received page of the call (one for a READ's).
+  Those are sunrpc's own `rq_pages`, never in the page cache and never
+  mapped to user space, so the bit cleared is never read.  Too small
+  for an A/B to show.
+- **DMA cache maintenance is nil:** no samples in
+  `arch_sync_dma_for_cpu`, `arch_sync_dma_for_device` or
+  `dcache_inval_poc` on either set of CPUs; the NIC and the drives are
+  coherent (the IOMMU translates, lazy invalidation).
