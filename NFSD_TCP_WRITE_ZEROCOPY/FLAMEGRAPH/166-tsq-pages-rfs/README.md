@@ -160,3 +160,8 @@ autocorking 0 from `settled-iops.sh`'s own setting): 3.43 M IOPS
 (ports 1.63 / 1.81 M), p99 4.01 / 3.06 ms, 14.55 µs of the server's
 CPU and 11.20 of the client's a READ; no new kernel warning, and
 autocorking back at 1 after it.
+
+**`t2-r1271`**, the second on it: 3.51 M IOPS (ports 1.77 / 1.74 M),
+p99 3.19 / 3.06 ms, 14.40 µs of the server's CPU and 11.08 of the
+client's a READ; no new kernel warning.  The ports even again:
+t2-r1270's port a was that run's.
