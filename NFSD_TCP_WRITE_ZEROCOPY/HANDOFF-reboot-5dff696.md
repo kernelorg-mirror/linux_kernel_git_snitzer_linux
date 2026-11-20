@@ -389,3 +389,29 @@ At the next regroup:
 - fold `efe70d0679e89` into `6db0c38527abe`;
 - drop round 136's reverts, and round 166's three commits with their
   reverts.
+
+## The fourth boot into 545 (20 November, 08:58): port a dead
+
+After the third power reset the server came up on build 545 (up
+since 08:56).  The git tree came through intact.  Before
+`bringup.sh`, both ports were pinged from the server and, first as
+Mike asked, from the client over both:
+
+| Port | Ping (server, client) | Frames received | Dropped | Sent | Neighbour |
+|---|---|---|---|---|---|
+| a, `enp161s0f0` / `ens3np0`, 192.168.1.x | 0 of 3, 0 of 3 | 55 | 121 | 19 | FAILED |
+| b, `enp164s0f0` / `ens6np0`, 192.168.0.x | 3 of 3, 3 of 3 | | | | REACHABLE |
+
+- The client runs build 545 (up 1:27), both its ports up.
+- `port_rx_fifo_tc0_packets` reads 0 on both ports (also on b, which
+  works); port a reports the link detected, speed unknown.
+- xeu is Release 17 from `extra/xsight/xeu.ko`, srcversion
+  `4FE2E7FF217385CDB5D4BB2`, `num_rings` 4.  The server's `updates/`
+  is empty.  `kexec_crash_loaded` reads 0 (no `bringup.sh` yet).
+- Counters, `ip -s link`, the neighbours, dmesg and the client's
+  pings are in
+  `/var/tmp/zc-run-logs/t2-514-canary/port-dead/545-boot4/`.
+- Nothing else was run.
+
+Four boots into 545 have now lost port a (two of them b too).  The
+host needs another hard power reset, unless Mike decides otherwise.
