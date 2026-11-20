@@ -2024,6 +2024,59 @@ static bool svc_rtc_conn_dead(struct svc_rtc_conn *conn)
 	       test_bit(XPT_DEAD, &conn->xprt->xpt_flags);
 }
 
+static void svc_rtc_send_reply(struct svc_xprt *xprt,
+			       struct svc_rtc_send *send, bool dead);
+static void svc_rtc_rqst_release(struct svc_rtc_rqst *r);
+
+/*
+ * Send up to @max of a live drain's replies with one call to the
+ * transport (xpo_sendto_batch), xpt_mutex held, then release them.  On
+ * TCP their records leave in one sendmsg, so a pass's replies go to the
+ * device as one multi-segment skb rather than one skb a segment.
+ * @more_on is svc_rtc_send_more.  Return: the number of replies sent.
+ */
+static unsigned int svc_rtc_send_batch(struct svc_rtc_conn *conn,
+				       unsigned int max, bool more_on)
+{
+	struct svc_rqst *rqstps[SVC_RTC_SEND_BUDGET];
+	struct svc_rtc_rqst *rs[SVC_RTC_SEND_BUDGET];
+	int status[SVC_RTC_SEND_BUDGET];
+	struct svc_xprt *xprt = conn->xprt;
+	unsigned int n = 0, i;
+	bool more;
+
+	max = min_t(unsigned int, max, SVC_RTC_SEND_BUDGET);
+	while (n < max && svc_rtc_refill(conn)) {
+		struct svc_rtc_send *send = llist_entry(conn->pending,
+							struct svc_rtc_send,
+							node);
+
+		if (send->fn != svc_rtc_send_reply)
+			break;
+		conn->pending = send->node.next;
+		rs[n] = container_of(send, struct svc_rtc_rqst, send);
+		rqstps[n] = rs[n]->rqstp;
+		n++;
+	}
+	if (!n)
+		return 0;
+	/* as svc_rtc_drain_sends() decides it for one reply */
+	more = more_on && (conn->pending || !llist_empty(&conn->sendq) ||
+			   atomic_read(&conn->parked));
+	xprt->xpt_ops->xpo_sendto_batch(xprt, rqstps, n, more_on, more,
+					status);
+	if (more_on)
+		this_cpu_add(svc_rtc_send_more_n, n - 1 + more);
+	for (i = 0; i < n; i++) {
+		trace_svc_send(rqstps[i], status[i]);
+		if (status[i] >= 0)
+			svc_rtc_stat_inc(fast_completed);
+		rs[i]->queued = false;
+		svc_rtc_rqst_release(rs[i]);
+	}
+	return n;
+}
+
 /**
  * svc_rtc_drain_sends - Send (or, if @dead, release) queued replies
  * @conn: the transport's work item; called from it or with it idle
@@ -2050,6 +2103,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		return 0;
 	if (!dead)
 		mutex_lock(&xprt->xpt_mutex);
+	if (!dead && xprt->xpt_ops->xpo_sendto_batch &&
+	    !svc_rtc_conn_dead(conn))
+		n = svc_rtc_send_batch(conn, budget, more);
+	/* one by one: whatever the batch did not take */
 	while (n < budget && svc_rtc_refill(conn)) {
 		struct llist_node *node = conn->pending;
 		struct svc_rtc_send *send;

@@ -27,6 +27,16 @@ struct svc_xprt_ops {
 	/* xpo_sendto() for a caller that holds xpt_mutex (rtc send FIFO) */
 	int		(*xpo_sendto_locked)(struct svc_rqst *);
 	/*
+	 * Send several replies, in order, with xpt_mutex held, putting
+	 * each one's result (bytes sent or a negative errno) in the
+	 * array.  Optional: the rtc send FIFO otherwise sends each with
+	 * xpo_sendto_locked().
+	 */
+	void		(*xpo_sendto_batch)(struct svc_xprt *xprt,
+					    struct svc_rqst **rqstps,
+					    unsigned int n, bool more_on,
+					    bool more, int *status);
+	/*
 	 * Release xpt_mutex taken for xpo_sendto_locked().  A transport
 	 * whose other senders queue records for the mutex holder (TCP
 	 * flat combining) sends none of them here: it hands the holder's
