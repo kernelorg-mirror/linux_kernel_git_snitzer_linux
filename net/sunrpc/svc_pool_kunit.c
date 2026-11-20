@@ -577,6 +577,15 @@ static void svc_pool_three_node_test(struct kunit *test)
 	struct svc_xprt *x;
 	unsigned int s, p, i, from, pass;
 
+	/*
+	 * The per-cpu pools of each node form one run, so a far walk needs at
+	 * most nodes-1 hops, and MAX_NUMNODES hops always suffice. This case
+	 * relabels pools onto three nodes, so it needs two hops. Without NUMA
+	 * MAX_NUMNODES is 1 and the bound allows one hop.
+	 */
+	if (MAX_NUMNODES < 3)
+		kunit_skip(test, "needs MAX_NUMNODES >= 3");
+
 	for (pass = 0; pass < 2; pass++) {
 		for (s = 2; s <= 10; s++) {
 			rig = svc_pool_test_rig(test, 14, 1, NULL);
