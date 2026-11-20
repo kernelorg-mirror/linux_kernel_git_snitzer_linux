@@ -46,3 +46,15 @@ back on B.
   ms did not come back in t2-r1250 (3.00 on both ports).
 - **Kept (Mike, 20 November: "keep this change")**, `0e9aa447e911e`;
   its WRITE and READ passes follow.
+
+## X's passes, and the client's updates/ (01:33 to 01:45)
+
+| run | pass | GB/s | mark | |
+|---|---|---|---|---|
+| `t2-r1251` | WRITE | 77.94 | 77.6 | PASS, no drive stepped down, no new kernel warning |
+| `t2-r1252` | READ | 82.03 | 77.6 | PASS, no new kernel warning |
+
+The settled setting after.  X's stack is in the client's `updates/`
+since 01:45 (Mike: "yes, install it in client's updates/ after the
+passes"), sunrpc `F55891CC4033B4C039DED19` loaded; round 163's stack
+is kept in `/root/zc-ckern/updates-4352483fa4691/`.
