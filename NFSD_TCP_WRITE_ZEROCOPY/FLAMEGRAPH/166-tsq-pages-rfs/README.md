@@ -58,3 +58,16 @@ same or slightly higher IOPS, with no worse p99, and 5% fewer segments
 out (0.71 against 0.75): a corked reply sent later from the ring's CPU
 sometimes goes out on its own after all.  A candidate for
 `settled-iops.sh` (IOPS only), Mike's to decide; not changed.
+
+## (b) The READ reply's page kept: `ab-copy.sh`
+
+Two code commits at the tip: `84ea4c641133b` ("SUNRPC: Keep a reply
+page that only the request holds": `svc_rqst_release_pages()` leaves a
+page that no page cache, LRU, page_pool or skb holds in its slot, and
+`alloc_pages_bulk()` skips filled slots) and `ec2a41be666d1` ("SUNRPC:
+Copy a small TCP reply rather than splicing it": a reply of at most
+`sunrpc.svc_tcp_send_copy_max` bytes, default 0, is sent without
+`MSG_SPLICE_PAGES`).  The stack is built with `build-svcstack.sh`
+(sunrpc `28E930BEC43BDB924DD2FB9`) and swapped in; B is copy_max 0,
+C 8192 (a 4 KiB READ's reply, about 4.2 KB, copied), B C C B, then the
+two passes at C.
