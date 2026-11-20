@@ -161,3 +161,20 @@ Against fio and iperf3 (round 104's frame): the READ pass's 82.81 is
 79% of the drives' 104.58 GB/s and 84% of the wire's 98.31.  The
 stack stays in build 545's `updates/` with the switch at Y until Mike
 decides.
+
+## Kept; chasing X's slow runs
+
+Mike, 20 November: "yes, keep X and chase the slow X runs".  The stack
+stays in build 545's `updates/` with the switch at Y.
+
+What the runs on disk say about `t2-r1289` and r1299: nothing that
+sets them apart.  nfsd's CPUs read 98 to 99% busy in every run (the
+work items spin), so "server µs a READ" there is the IOPS inverted;
+ring drops (0 to 4008), each connection's cwnd and ssthresh (all 96
+have had a reduction, in every run) and retransmits (0 or 1) are the
+same in fast and slow runs; fio reports each port as one group.
+
+`slow-x.sh`: six more runs at X, `t2-r1301` to r1306, each with the
+deltas of `rtc_stats` (replies a drain pass, the send bound's
+`send_nospace`, budget exhausted), `nstat` and the ports' packet
+counts.
