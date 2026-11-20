@@ -525,6 +525,12 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After the reboot of 20 November (both hosts onto kernels built at
+`5dff696b2c0b5`), start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-5dff696.md`:** which commit
+the kernels carry, the bring-up, what (if anything) goes in each
+host's `updates/`, then the passes and one IOPS run.
+
 **On tardis2 now (17 November, 19:20), start at "Handoff (17
 November, 19:20): where IOPS stand" at the end of
 `NFSD_TCP_WRITE_ZEROCOPY/IOPS.md`:** 4 KiB READs at 1.05 M IOPS on
