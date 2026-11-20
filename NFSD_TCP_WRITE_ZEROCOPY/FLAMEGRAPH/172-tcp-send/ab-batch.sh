@@ -2,7 +2,8 @@
 # ab-batch.sh: FLAMEGRAPH round 172, an rtc drain's replies in one sendmsg
 # (Mike, 20 November: "yes, write it and run the A/B").  The stack from
 # the tip with f77381d3d4b47 ("SUNRPC: Send an rtc drain's replies in one
-# sendmsg") and its A/B switch 9a6f06f62a5f8, built with build-svcstack.sh
+# sendmsg"), aa2a02abf7a4e (region pages kept out of a batch, contexts
+# released first) and the A/B switch 9a6f06f62a5f8, built with build-svcstack.sh
 # into /dev/shm/zc-svcstack-batch and swapped into build 545's updates/,
 # empty before (to go back: STACK=none SUNRPC_KO=none ./swap-sunrpc.sh).
 # Then B (sunrpc.svc_rtc_send_batch_ab N: each reply its own sendmsg, as
