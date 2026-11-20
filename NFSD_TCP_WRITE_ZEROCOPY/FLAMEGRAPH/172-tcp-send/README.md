@@ -69,8 +69,13 @@ Mike, 20 November: "yes, write it and run the A/B".
   sent on its own as before; a short send closes the connection and
   fails the replies not wholly sent.
 - `9a6f06f62a5f8` (`DROP:`): `sunrpc.svc_rtc_send_batch_ab`, default Y.
+- `aa2a02abf7a4e` (code; Mike: "are you adding checks to ensure that
+  region pool users cannot use this mechanism?"): a reply holding
+  region pages at all, used or not, stays out of the batch, and each
+  reply's receive context (a WRITE's loaned pages) is released before
+  its reply is looked at, as `svc_tcp_sendto_locked()` does.
 - The stack, `build-svcstack.sh` (`struct svc_xprt_ops` grew), in
-  `/dev/shm/zc-svcstack-batch`: sunrpc `645179C4BE0E20D3440F9DF`, nfsd
+  `/dev/shm/zc-svcstack-batch`: sunrpc `A7A7FCD04C94BE4314C888B`, nfsd
   `B427594DB28D068BB4E37C5`; no warning but the compiler's version.
 
 `ab-batch.sh`: the stack swapped into build 545's `updates/` (empty
