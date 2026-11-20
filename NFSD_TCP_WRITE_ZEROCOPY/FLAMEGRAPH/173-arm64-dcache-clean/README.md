@@ -180,3 +180,34 @@ the generic `flush_dcache_needed()` built here with `CONFIG_WERROR=y`;
 Mike's kernel build and the reboot; the `DROP:` commits dropped, SUNRPC
 on `flush_dcache_needed()`; the same profile, IOPS runs and passes
 against the wrapper's.
+
+### `ab-dcache.sh`'s runs (20 November, 21:10 to 21:34), cut short
+
+Mike: "just do one of each ARM N and Y, then shortciruit and quickly
+pivot to testing [9d709b4963d15], effectively restarating 173 with the
+A/B having B use 9d709b4963d15".  The script ended by itself at the
+start of `t2-r1313`, after `settled-iops.sh` had applied the IOPS
+setting and restarted nfsd and before the run wrote anything; neither
+its log, dmesg nor the journal says why (it was already gone when a
+SIGSTOP meant to stop it after r1313 reached it).  The IOPS setting was
+left applied; `settled.sh apply` put the settled setting back.
+
+| run | arm | IOPS | a / b M | replies a pass | server µs a READ | client µs |
+|---|---|---|---|---|---|---|
+| `t2-r1307` (profile) | N | 3.53 M | 1.73 / 1.80 | | | |
+| `t2-r1308` (profile) | Y | 3.70 M | 1.84 / 1.87 | | | |
+| `t2-r1309` | N | 3.39 M | 1.73 / 1.67 | 2.01 | 14.91 | 10.76 |
+| `t2-r1310` | Y | 3.66 M | 1.81 / 1.85 | 3.07 | 13.64 | 10.49 |
+| `t2-r1311` | N | 3.43 M | 1.79 / 1.64 | 1.97 | 14.74 | 10.64 |
+| `t2-r1312` | Y | 3.70 M | 1.86 / 1.84 | 3.21 | 13.49 | 10.38 |
+
+- **Profiles:** under `flush_dcache_*` 0.075 µs raw a READ at N,
+  nothing at Y; TCP/IP send 1.89 and 1.52, all samples 17.29 and
+  16.46 µs.
+- **Every N run is in round 172's slow state** (about two replies a
+  pass, one port low) **and every Y run is fast**: +8%, far more than
+  the 0.075 µs the samples put under the flush.  Slow runs were 17% of
+  round 172's X runs, so two N runs both slow by chance has odds of
+  about 3%.  Either the flush costs more than its samples show (the
+  pages' `struct page` lines, paid elsewhere) or this is chance; the
+  restarted A/B, more pairs and Y first, decides.
