@@ -23,3 +23,35 @@ split means skbs holding more than one reply, cut at a window.
 8 s from the load's eighth second, on port 2049's sockets: sends,
 transmits and their lengths, `tcp_write_xmit` calls, splits and where
 they cut, the driver's xmits, and the READs in the window.
+
+## The count (`t2-r1285`, 20 November, 18:49)
+
+3.04 M IOPS under bpftrace (ports 1.51 / 1.53 M), no new kernel
+warning.  In sends.bt's 8 s, on port 2049's sockets:
+
+| | count | a reply |
+|---|---|---|
+| sends (`tcp_sendmsg_locked`), all 4 to 8 KiB | 29.13 M | 1 |
+| `tcp_write_xmit` | 34.48 M | 1.18 |
+| transmits (`__tcp_transmit_skb`) | 21.12 M | 0.725 |
+| of them 4 to 8 KiB | 16.74 M | 0.575 |
+| of them 512 B to 4 KiB | 4.27 M | 0.147 |
+| splits (`skb_split`), 8 to 16 KiB cut below 8 KiB | 9.77 M | 0.335 |
+
+- `svc_rtc_send_more` (Y for IOPS since round 120) sends a reply with
+  more behind it with `MSG_MORE`.  Two 4.2 KiB replies are 8.4 KiB,
+  past the 7740-byte MSS: TCP sends the full MSS at once, cuts off the
+  700-byte tail (`tso_fragment`) and holds it for the next reply.  So
+  replies leave packed, one MSS a transmit at most: 0.725 transmits a
+  reply against 1.1 without (round 120).
+- `MSG_MORE` holds back only a tail shorter than an MSS, so no
+  transmit carries more than one MSS: TSO (on, 64 KiB, 256 segments)
+  is never used for READ replies.
+- The split costs little (`tcp_stream_alloc_skb` and `skb_split`
+  under `tcp_write_xmit`, 0.11 µs raw a READ).  A transmit costs a
+  lot: `__tcp_transmit_skb` is 1.77 µs raw a READ for 0.725 of them,
+  about 2.0 µs a skb scaled (IP, qdisc, driver), and each skb is
+  completed and freed again on the ring CPU (TX completion 0.91 µs a
+  READ).
+- The rtc's drain sends 1.95 replies a pass (`rtc_stats` since boot:
+  344.8 M sends in 177.0 M batches).
