@@ -62,3 +62,11 @@ Compared with round 168's `t2-r1273` (WRITE 77.85), `t2-r1274` (READ
 `-Z`; the READ pass's 82.45 is 79% of the drives and 84% of the
 wire.  These passes take no memory or cache-fill counts, so the
 frame's other rows are not filled in for this round.
+
+## A second IOPS run
+
+Mike, 20 November: "run a second IOPS run".  `t2-r1279`, the same as
+`t2-r1278`, nothing changed on either host:
+
+    ./step.sh /var/tmp/zc-run-logs/541 s541-1279 ./settled-iops.sh run \
+        ../FLAMEGRAPH/108-4k-randread/nfs4k.sh 1279:96
