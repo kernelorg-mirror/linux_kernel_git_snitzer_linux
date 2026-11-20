@@ -70,3 +70,21 @@ Mike, 20 November: "run a second IOPS run".  `t2-r1279`, the same as
 
     ./step.sh /var/tmp/zc-run-logs/541 s541-1279 ./settled-iops.sh run \
         ../FLAMEGRAPH/108-4k-randread/nfs4k.sh 1279:96
+
+| Run | IOPS | a / b M | p99 ms a / b | Server µs a READ | Client µs a READ |
+|---|---|---|---|---|---|
+| `t2-r1278` | 3.30 M | 1.64 / 1.66 | 3.36 / 3.16 | 14.74 | 10.76 |
+| **`t2-r1279`** | **3.43 M** | 1.74 / 1.69 | 3.06 / 3.19 | 14.55 | 10.78 |
+
+- `t2-r1279` is inside the spread of `t2-r1270` to r1275 (3.43 to
+  3.51 M, 14.10 to 14.55 µs), at its low end.  So `t2-r1278`'s
+  3.30 M is taken as the spread between runs, not a change: the two
+  hosts ran the same stacks and settings for both.
+- Server busy 78% (busiest CPU 100%), client 77% (busiest 92%), no
+  new kernel warning; the audit after reads the settled setting.
+- `t2-r1278` laid out its files before the run and `t2-r1279` kept
+  them; `t2-r1275` laid them out too and read 3.45 M, so that does
+  not explain the difference.
+
+So build 541's fresh boot is at round 168's starting point: WRITE
+77.87, READ 82.45, IOPS 3.30 and 3.43 M.
