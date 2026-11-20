@@ -7100,6 +7100,135 @@ static int svc_tcp_sendto_locked(struct svc_rqst *rqstp)
 				   svc_tcp_reply_marker(rqstp));
 }
 
+/*
+ * Can @rqstp's reply share a batch's sendmsg?  Not one that holds
+ * receive region pages, used or not (svc_tcp_sendmsg_rx_region() sends
+ * those zero-copy, under the reply's ubuf_info, so that they go back to
+ * the region), and none under kTLS or a KUnit hook, which send as
+ * svc_tcp_sendmsg() does.  Each is sent on its own, as before.
+ */
+static bool svc_tcp_batch_ok(const struct svc_sock *svsk,
+			     const struct svc_rqst *rqstp)
+{
+	if (svc_rqst_rx_region_held(rqstp) ||
+	    svc_rqst_rx_region_used(rqstp) ||
+	    test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags))
+		return false;
+#if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
+	if (rcu_access_pointer(svc_tcp_kunit_hooks))
+		return false;
+#endif
+	return true;
+}
+
+/*
+ * ->xpo_sendto_batch for the rtc send FIFO, xpt_mutex held: write the
+ * records of @rqstps in order with one sock_sendmsg().
+ *
+ * Sent one by one, with MSG_MORE (svc_rtc_send_more), each reply's
+ * sendmsg ends in a push that sends every whole segment at once, so
+ * small replies go to the device packed but one segment a skb, each
+ * through IP, the qdisc and the driver, and back through TX completion.
+ * In one sendmsg the pass's replies build one skb up to the size goal,
+ * pushed once as a multi-segment (TSO) skb.  The segments on the wire
+ * are the same.
+ *
+ * The batch takes the replies from the first while they fit sk_bvec
+ * and can share a sendmsg (svc_tcp_batch_ok()); the rest are sent one
+ * by one as svc_tcp_sendto_locked() sends them.  A short send closes the
+ * connection, as for one record: the replies wholly sent count as sent,
+ * the others fail with -EAGAIN.
+ */
+static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
+				 struct svc_rqst **rqstps, unsigned int n,
+				 bool more_on, bool more, int *status)
+{
+	struct svc_sock *svsk = container_of(xprt, struct svc_sock, sk_xprt);
+	struct msghdr msg = { .msg_flags = MSG_SPLICE_PAGES };
+	unsigned int cap = svsk->sk_maxpages + 1;
+	struct bio_vec *bv = svsk->sk_bvec;
+	unsigned int i, nb = 0, nvec = 0;
+	rpc_fraghdr *markers = NULL;
+	size_t total = 0, left;
+	int ret;
+
+	lockdep_assert_held(&xprt->xpt_mutex);
+	if (n < 2 || !bv || svc_xprt_is_dead(xprt))
+		goto one_by_one;
+	markers = page_frag_alloc_align(&svsk->sk_frag_cache,
+					n * sizeof(*markers), GFP_KERNEL,
+					sizeof(*markers));
+	if (!markers)
+		goto one_by_one;
+	for (; nb < n; nb++) {
+		struct svc_rqst *rqstp = rqstps[nb];
+		int count;
+
+		if (nvec + 1 >= cap || !svc_tcp_batch_ok(svsk, rqstp))
+			break;
+		/*
+		 * As svc_tcp_sendto_locked() does, before the reply is
+		 * looked at: a WRITE's loaned pages go back here.  A reply
+		 * left to the one by one sends finds no context to release.
+		 */
+		svc_tcp_release_ctxt(xprt, rqstp->rq_xprt_ctxt);
+		rqstp->rq_xprt_ctxt = NULL;
+		count = xdr_buf_to_bvec(bv + nvec + 1, cap - nvec - 1,
+					&rqstp->rq_res);
+		if (count < 0)
+			break;
+		markers[nb] = svc_tcp_reply_marker(rqstp);
+		bvec_set_virt(&bv[nvec], &markers[nb], sizeof(*markers));
+		nvec += 1 + count;
+		total += sizeof(*markers) + rqstp->rq_res.len;
+	}
+	if (nb < 2) {
+		nb = 0;
+		goto one_by_one;
+	}
+	/* as svc_tcp_sendmsg() decides it, for the last of the batch */
+	if ((nb < n ? more_on : more) &&
+	    READ_ONCE(tcp_sk(svsk->sk_sk)->packets_out))
+		msg.msg_flags |= MSG_MORE;
+	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bv, nvec, total);
+	ret = sock_sendmsg(svsk->sk_sock, &msg);
+	trace_svcsock_tcp_send(xprt, ret);
+
+	left = ret > 0 ? ret : 0;
+	for (i = 0; i < nb; i++) {
+		size_t len = sizeof(*markers) + rqstps[i]->rq_res.len;
+
+		if (left >= len) {
+			status[i] = len;
+			left -= len;
+		} else {
+			status[i] = -EAGAIN;
+			left = 0;
+		}
+	}
+	if (ret != total) {
+		pr_notice("rpc-srv/tcp: %s: %s %d when sending %zu bytes of %u replies - shutting down socket\n",
+			  xprt->xpt_server->sv_name,
+			  ret < 0 ? "got error" : "sent", ret, total, nb);
+		svc_xprt_deferred_close(xprt);
+		/* nothing more goes on a stream that is out of step */
+		for (; nb < n; nb++)
+			status[nb] = -EAGAIN;
+	}
+
+one_by_one:
+	if (markers)
+		page_frag_free(markers);
+	for (i = nb; i < n; i++) {
+		struct svc_rqst *rqstp = rqstps[i];
+
+		if (more_on && (i + 1 < n || more))
+			set_bit(RQ_SEND_MORE, &rqstp->rq_flags);
+		status[i] = svc_tcp_sendto_locked(rqstp);
+		clear_bit(RQ_SEND_MORE, &rqstp->rq_flags);
+	}
+}
+
 static struct svc_xprt *svc_tcp_create(struct svc_serv *serv,
 				       struct net *net,
 				       struct sockaddr *sa, int salen,
@@ -7165,6 +7294,7 @@ static const struct svc_xprt_ops svc_tcp_ops = {
 	.xpo_recvfrom = svc_tcp_recvfrom,
 	.xpo_sendto = svc_tcp_sendto,
 	.xpo_sendto_locked = svc_tcp_sendto_locked,
+	.xpo_sendto_batch = svc_tcp_sendto_batch,
 	.xpo_send_unlock = svc_tcp_xpo_send_unlock,
 	.xpo_result_payload = svc_sock_result_payload,
 	.xpo_release_ctxt = svc_tcp_release_ctxt,
