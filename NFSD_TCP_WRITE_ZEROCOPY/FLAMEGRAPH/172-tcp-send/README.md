@@ -178,3 +178,33 @@ same in fast and slow runs; fio reports each port as one group.
 deltas of `rtc_stats` (replies a drain pass, the send bound's
 `send_nospace`, budget exhausted), `nstat` and the ports' packet
 counts.
+
+### `slow-x.sh` (20 November, 20:45 to 21:08)
+
+| run | IOPS | a / b M | replies a pass | budget exhausted | send bound (`send_nospace`) | server µs a READ |
+|---|---|---|---|---|---|---|
+| `t2-r1301` | 3.63 M | 1.87 / 1.77 | 2.71 | 1.07 M | 0 | 13.75 |
+| **`t2-r1302`** | **3.41 M** | **1.64** / 1.77 | **2.27** | 0.53 M | 0 | 14.64 |
+| `t2-r1303` | 3.63 M | 1.86 / 1.77 | 2.99 | 0.61 M | 0 | 13.75 |
+| `t2-r1304` | 3.58 M | 1.75 / 1.84 | 2.60 | 0.61 M | 0 | 13.94 |
+| `t2-r1305` | 3.73 M | 1.87 / 1.86 | 3.08 | 0.83 M | 0 | 13.38 |
+| `t2-r1306` | 3.62 M | 1.75 / 1.87 | 2.95 | 0.99 M | 0 | 13.61 |
+
+No new kernel warning; the audit after reads the settled setting.
+
+- One slow run in six; over the eighteen X runs, three slow (17%).
+- **A slow run is one port slow** (`t2-r1302` and r1299 port a at 1.64
+  and 1.61 M; `t2-r1289` both ports lower), with smaller batches on
+  it (2.27 replies a pass against 2.60 to 3.08).  The smaller batches
+  follow from a lower rate; they do not show batching failing.
+- **Not the cause, the same in fast and slow runs:** the send bound
+  (`send_full`, `send_nospace` 0 in every run), the rtc's fallbacks
+  and diverts, its rebalances (6 to 9), the ring CPUs (one of the 16
+  at 36 to 66% in every run, the others 3 to 25%), the ring shares
+  (22 to 28%), the client's CPUs (88 to 90% busy on average in every
+  run; fewer above 90% in a slow one, the effect of less work), ring
+  drops, cwnd and retransmits (above).
+- The connections are made again for each run, so `ss-server.txt` of
+  two runs cannot be set against each other.  Next: two snapshots of
+  every connection inside a run, at the window's start and end, for
+  each connection's rate, carried in round 173's runs.
