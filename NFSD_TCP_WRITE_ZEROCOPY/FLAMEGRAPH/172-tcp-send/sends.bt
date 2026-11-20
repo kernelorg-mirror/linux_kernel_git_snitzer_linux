@@ -1,0 +1,20 @@
+// sends.bt: FLAMEGRAPH round 172, the reply's TCP send counted for
+// 8 s on the server's NFS connections (port 2049).
+kprobe:tcp_sendmsg_locked /((struct sock *)arg0)->__sk_common.skc_num == 2049/ {
+	@send = count(); @send_len = hist(arg2);
+}
+kprobe:__tcp_transmit_skb /((struct sock *)arg0)->__sk_common.skc_num == 2049/ {
+	@xmit = count();
+	@xmit_len = hist(((struct sk_buff *)arg1)->len);
+	@xmit_clone[arg2] = count();
+}
+kprobe:tcp_write_xmit /((struct sock *)arg0)->__sk_common.skc_num == 2049/ {
+	@write_xmit = count();
+}
+kprobe:skb_split {
+	@split = count();
+	@split_at = hist(arg2);
+	@split_from = hist(((struct sk_buff *)arg0)->len);
+}
+kprobe:xeu_start_xmit { @drv_xmit = count(); }
+interval:s:8 { exit(); }
