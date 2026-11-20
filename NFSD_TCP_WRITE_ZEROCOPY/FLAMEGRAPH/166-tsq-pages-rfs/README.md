@@ -107,3 +107,45 @@ RSS lands each connection's frames on its work item's CPU: 24 rings of
 16 a port (384 buffers a port, fewer than the settled load's 512), port
 a's on 8-31 and port b's on 32-55, no RPS or RFS, and each connection
 placed where its first frame arrived.  B R R B, `t2-r1266` to r1269.
+
+### The runs (20 November, 05:00 to 05:20)
+
+| run | arm | IOPS | p99 ms a / b | server µs a READ | client µs | NET_RX softirqs a READ (ring + other) | RPS IPIs a READ |
+|---|---|---|---|---|---|---|---|
+| `t2-r1266` | B | 3.46 M | 3.26 / 3.13 | 14.80 | 11.10 | 0.34 + 0.56 | 0.56 |
+| `t2-r1267` | R | 2.41 M | 4.62 / 6.78 | 20.18 | 12.55 | 1.95 + 0 | 0 |
+| `t2-r1268` | R | refused by the audit | | | | | |
+| `t2-r1269` | B | 3.52 M | 2.87 / 3.33 | 14.91 | 11.05 | 0.34 + 0.56 | 0.56 |
+
+xeu loaded at `num_rings=24` (the card's maximum read 24 a port), all
+48 rings received (16 K to 95 K frames a second each), no drops.
+t2-r1268 never loaded: `twoport.sh` puts every ring back to 256
+entries after its load, so the next run's audit found 24 x 256 where
+it wanted 24 x 16 (the script should have reopened the ports between
+R runs).  One R run is enough to read it.
+
+**Reading: dropped.**  R took away the hand-off (no RPS IPIs) and cost
+5.4 µs more of the server's CPU a READ, at 30% fewer IOPS.  Spread over
+48 rings, each ring sees one frame every 18 µs or so, and with NAPI's
+deferral at 2 polls and 10 µs every frame takes its own interrupt and
+softirq: 1.95 softirqs a READ, one a frame in and out, against 0.90.
+Four rings a port batch about six completions a poll (round 152); the
+hand-off's IPI is the price of that batching, and is cheaper.  Only the
+card can have both, by steering a flow to its CPU's ring (aRFS) or by
+coalescing completions in hardware (X9, questions 1 and 3).
+`147068e7c7643` is reverted at the tip (`9c2cb449c2460`), and tardis2 is
+back on the stack the passes last ran on (sunrpc
+`FF8835E8473FBC55068D0B9`, from `/dev/shm/zc-stack-pre-copy/`), at
+the settled setting with xeu at 4 rings.  `ring-irqs.sh`'s
+`EXP_RING_CPUS_A/B` stays: unset, it changes nothing.
+
+## Where round 166 leaves items 1 to 3
+
+| item | candidate | result | µs a READ |
+|---|---|---|---|
+| 3, TSQ on the rings | (a) autocorking off | the ring CPUs' TSQ sends go; TSQ's own limit never throttles | -0.38 (14.47 against 14.85), same IOPS |
+| 2, page churn | (b) copy small replies, keep the page | the copy reads cold DMA'd data | +0.7, -4% IOPS: dropped |
+| 1, the RFS hand-off | (c) rings on nfsd's CPUs, placement by RSS | interrupts a frame without coalescing | +5.4, -30% IOPS: dropped |
+
+Kept: nothing in the code.  Open for Mike: `net.ipv4.tcp_autocorking
+0` in `settled-iops.sh` (IOPS only; the passes would not change).
