@@ -8,7 +8,9 @@
 # -g at 999 Hz from its eighth second) with the rtc send counters over
 # the run and the connections' spread from run/ss-server.txt beside its
 # rate.  Runs t2-r<first> on, <count> of them: 1362 and 6 when not
-# given.  The switch is left at Y.
+# given.  The switch is left at Y.  NFSD_SV= names the nfsd srcversion
+# to run on (updates/'s 9D4F... when not given); each run also prints
+# prepare_creds() and put_cred_rcu() a READ from its profile.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 F=${1:-1362}; C=${2:-6}
@@ -22,7 +24,8 @@ for n in $(seq $F $((F + C - 1))); do [ -e $L/t2-r$n ] && { say "t2-r$n exists";
 	{ say "not round 175's xfs.ko: xfs $(cat /sys/module/xfs/srcversion)"; exit 1; }
 [ "$(cat /sys/module/sunrpc/srcversion)" = AAC8D247BDF5AB573764F3A ] ||
 	{ say "not round 175's sunrpc.ko: sunrpc $(cat /sys/module/sunrpc/srcversion)"; exit 1; }
-[ "$(cat /sys/module/nfsd/srcversion)" = 9D4F20021EC42BD62FA30DF ] ||
+NFSD_SV=${NFSD_SV:-9D4F20021EC42BD62FA30DF}
+[ "$(cat /sys/module/nfsd/srcversion)" = $NFSD_SV ] ||
 	{ say "not round 175's nfsd.ko: nfsd $(cat /sys/module/nfsd/srcversion)"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 echo Y > $PRM
@@ -43,6 +46,8 @@ for n in $(seq $F $((F + C - 1))); do
 	/bytes_sent:/ { for (i = 1; i <= NF; i++) if ($i ~ /^bytes_sent:/) { v = substr($i, 12) / 1e6; k = (ip ~ /192\.168\.1\./) ? "a" : "b"; if (!(k in mn) || v < mn[k]) mn[k] = v; if (v > mx[k]) mx[k] = v } }
 	END { if (mn["a"] && mn["b"]) printf "  slowest conn %.0f / %.0f MB, max/min %.2f / %.2f\n", mn["a"], mn["b"], mx["a"]/mn["a"], mx["b"]/mn["b"] }' $L/t2-r$n/run/ss-server.txt
 	cat $L/t2-r$n/stages.txt
+	R=$(awk '{print $2}' $L/t2-r$n/prof-window.txt)
+	awk -v R=$R '/;prepare_creds[; ]/ {p += $NF} /;put_cred_rcu[; ]/ {q += $NF} END {printf "  creds: prepare_creds %.3f us, put_cred_rcu %.3f us a READ\n", p / 999 / R * 1e6, q / 999 / R * 1e6}' $L/t2-r$n/nfsd.folded
 done
 say "after: read_skip_ili_ab $(cat $PRM); $(./settled.sh audit rest 2>&1 | tail -1)"
 say "profile-y all done"
