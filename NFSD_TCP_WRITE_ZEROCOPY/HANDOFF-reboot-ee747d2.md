@@ -32,6 +32,10 @@ rig script sets them.
   neighbour INCOMPLETE; the client pings a and not b), port a answered.
   Nothing run; handed to Mike for a power reset
   (`PORT-DEAD-AFTER-BOOT.md`, `port-dead/546-boot1/`).
+- **21 November, 17:02, second boot (after the power reset):** both
+  ports answer, 3 of 3 from the server and from the client on each,
+  both neighbours REACHABLE (`port-dead/546-boot2/`).  Kdump not yet
+  armed (`kexec_crash_loaded` 0): `bringup.sh` is next.
 
 ## The new session's job
 
