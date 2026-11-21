@@ -929,3 +929,45 @@ both.
 **Next (Mike: "yes, add placement and cache-miss counters to the
 profile runs"):** `profile-place.sh`, `t2-r1376` to r1381, then the
 passes.
+
+## Placement and cache counters: `profile-place.sh` (`t2-r1376` to r1381, 22:48 to 23:15)
+
+On the fixed nfsd (`FDC9…`), as `profile-y.sh` with each run's rtc
+placement (connections a CPU, 4 s into the profile window) and 8 s of
+cache counters per CPU beside it.  No new kernel warning, no cred cost
+in any run.  The counters ran beside `perf record` and were each
+counted about 88% of the time (perf scales them), and they take
+samples from the profile: its totals (13.8 to 14.3 us) compare with
+one another, not with the 15.5 to 17.5 of the runs before.  nfsd's
+CPUs (8-55), a READ:
+
+| run | M IOPS | a / b | server us (mpstat) | replies a pass | CPUs with 1 / 2 / 3 conns | IPC | L2 refills | LLC reads | LLC read misses | memory-stalled |
+|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1376 | 3.77 | 1.88 / 1.89 | 12.73 | 2.91 | 3 / 42 / 3 | 1.241 | 323 | 635 | 144 | 30.6% |
+| t2-r1377 | 3.71 | 1.80 / 1.91 | 13.11 | 2.72 | 3 / 42 / 3 | 1.236 | 327 | 629 | 138 | 29.6% |
+| t2-r1378 | 3.73 | 1.90 / 1.83 | 13.21 | 3.20 | 1 / 46 / 1 | 1.226 | 335 | 648 | 144 | 30.7% |
+| t2-r1379 | 3.71 | 1.89 / 1.82 | 13.11 | 2.46 | 2 / 44 / 2 | 1.246 | 314 | 618 | 146 | 30.2% |
+| t2-r1380 | 3.75 | 1.92 / 1.83 | 12.97 | 2.63 | 2 / 44 / 2 | 1.250 | 318 | 617 | 138 | 29.5% |
+| t2-r1381 | 3.68 | 1.90 / 1.78 | 13.22 | 2.69 | 2 / 44 / 2 | 1.228 | 331 | 636 | 140 | 30.1% |
+
+The ring CPUs: IPC 0.953 to 0.974, 15 to 16 LLC read misses a READ,
+22.3 to 22.8% memory-stalled, in every run.
+
+**No slow run came:** 3.68 to 3.77 M (mean 3.725), the tightest six
+of the boot, where `t2-r1368` to r1373 on the same nfsd had two at
+3.52 and 3.54.  So the set cannot set a slow run's placement or misses
+against a fast one's; what it does show:
+
+- **Placement by count differs from run to run** (1 to 3 CPUs holding
+  three connections, as many holding one) and goes with nothing: the
+  most even, `t2-r1378`, is neither the fastest nor the cheapest.
+- **The cache counters hardly move:** IPC 1.23 to 1.25, 138 to 146 LLC
+  read misses a READ, 29.5 to 30.7% of cycles stalled on memory.
+- **Low batching no longer makes a slow run by itself:** `t2-r1379`
+  at 2.46 replies a pass ran 3.71 M, where 2.40 to 2.68 meant 3.40 to
+  3.60 M on `9D4F…`.
+
+Whether the counters running beside the load keep slow runs away (a
+perturbation that changes timing) cannot be told from six runs;
+`t2-r1368` to r1373 ran without them.  On the fixed nfsd, 10 of 12
+runs are at 3.68 M or more.
