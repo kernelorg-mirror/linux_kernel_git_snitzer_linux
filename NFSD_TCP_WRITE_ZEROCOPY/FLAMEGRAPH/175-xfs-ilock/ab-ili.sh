@@ -5,8 +5,8 @@
 # changed at runtime").  On the one-shot entry ofp-rocky-546-xfs175.conf,
 # whose initramfs carries the round's xfs.ko (srcversion
 # 9A7D8BF14466BCC1EC7D5E9): root is on XFS, so the module is the boot's.
-# sunrpc.ko from updates/ with 90dc57ab3a9b7 (srcversion
-# 37B9A8B49BA729DC4DCCB16, Mike: "yes, put it in updates/"), the same on
+# sunrpc.ko from updates/ with 90dc57ab3a9b7 and 0a4bf91a050b1 (srcversion
+# AAC8D247BDF5AB573764F3A, Mike: "yes, put it in updates/"), the same on
 # both arms.
 # Y skips ili_lock on a read, N takes it as before.  Y N Y N Y N Y N,
 # t2-r1338 to r1345, one IOPS run each at settled-iops.sh (nfs4k.sh,
@@ -22,7 +22,7 @@ for n in $(seq 1338 1348); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1;
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(cat /sys/module/xfs/srcversion)" = 9A7D8BF14466BCC1EC7D5E9 ] && [ -e $PRM ] ||
 	{ say "not round 175's xfs.ko: xfs $(cat /sys/module/xfs/srcversion)"; exit 1; }
-[ "$(cat /sys/module/sunrpc/srcversion)" = 37B9A8B49BA729DC4DCCB16 ] ||
+[ "$(cat /sys/module/sunrpc/srcversion)" = AAC8D247BDF5AB573764F3A ] ||
 	{ say "not round 175's sunrpc.ko from updates/: sunrpc $(cat /sys/module/sunrpc/srcversion)"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 say "running: $(uname -r), xfs $(cat /sys/module/xfs/srcversion), sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"
