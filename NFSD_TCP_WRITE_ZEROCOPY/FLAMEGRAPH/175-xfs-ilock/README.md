@@ -708,6 +708,11 @@ eight runs cannot see it.
 **The WRITE pass at Y, `t2-r1360` (21:27):** PASS, 77.79 GB/s, no
 drive stepped down, no new kernel warning.
 
+**The READ pass at Y, `t2-r1361` (21:33):** PASS, 82.76 GB/s, no new
+kernel warning.  `ab-ili.sh` ended at 21:33 with the switch at Y and
+the settled setting at rest; `profile-y.sh` (`t2-r1362` to r1367)
+started after it.
+
 **Kept, the switch dropped (Mike, 21 November, 21:25: "keep the
 ili_lock change, drop the ab switch via rebase"):** `bc8ddcfc26ffc`
 stays; "DROP: xfs: A/B switch for FLAMEGRAPH round 175"
