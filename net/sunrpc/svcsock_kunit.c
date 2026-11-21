@@ -495,6 +495,27 @@ static const struct svc_xprt_ops svcsock_rx_test_xprt_ops = {
 	.xpo_has_wspace	= svcsock_rx_test_has_wspace,
 };
 
+/* The one pool the transport enqueues on, empty. */
+static struct svc_pool *svcsock_rx_test_pool(struct kunit *test,
+					     struct svcsock_rx_fixture *fixture)
+{
+	struct svc_pool *pool;
+	int ret;
+
+	pool = kunit_kzalloc(test, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	lwq_init(&pool->sp_xprts);
+	init_llist_head(&pool->sp_idle_threads);
+	ret = percpu_counter_init(&pool->sp_sockets_queued, 0, GFP_KERNEL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = kunit_add_action_or_reset(test,
+					svcsock_rx_destroy_pool_counter,
+					&pool->sp_sockets_queued);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	fixture->rqstp->rq_server->sv_pools = pool;
+	return pool;
+}
+
 static struct svc_pool *
 svcsock_rx_prepare_outer_receive(struct kunit *test,
 				 struct svcsock_rx_fixture *fixture,
@@ -525,17 +546,7 @@ svcsock_rx_prepare_outer_receive(struct kunit *test,
 	fixture->svsk->sk_sock = sock;
 	fixture->svsk->sk_sk = sock->sk;
 
-	pool = kunit_kzalloc(test, sizeof(*pool), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, pool);
-	lwq_init(&pool->sp_xprts);
-	init_llist_head(&pool->sp_idle_threads);
-	ret = percpu_counter_init(&pool->sp_sockets_queued, 0, GFP_KERNEL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	ret = kunit_add_action_or_reset(test,
-					svcsock_rx_destroy_pool_counter,
-					&pool->sp_sockets_queued);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	fixture->rqstp->rq_server->sv_pools = pool;
+	pool = svcsock_rx_test_pool(test, fixture);
 
 	fixture->svsk->sk_xprt.xpt_ops = &svcsock_rx_test_xprt_ops;
 	kref_init(&fixture->svsk->sk_xprt.xpt_ref);
@@ -9834,10 +9845,10 @@ static void svcsock_rx_tcp_detach(void *data)
 }
 
 /* What svc_setup_socket() does with @sock: a TCP transport. */
-static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
-					    struct socket *sock)
+static struct svc_sock *svcsock_rx_tcp_attach(struct kunit *test,
+					     struct svc_sock *svsk,
+					     struct socket *sock)
 {
-	struct svc_sock *svsk = svcsock_rx_alloc_fixture(test, 8)->svsk;
 	struct sock *sk = sock->sk;
 	int ret;
 
@@ -9856,9 +9867,18 @@ static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
 	return svsk;
 }
 
+static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
+					    struct socket *sock)
+{
+	return svcsock_rx_tcp_attach(test,
+				     svcsock_rx_alloc_fixture(test, 8)->svsk,
+				     sock);
+}
+
 /* @n accepted loopback connections in @ssock, and their listener. */
 static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 						struct socket **ssock,
+						struct socket **csocks,
 						unsigned int n)
 {
 	struct sockaddr_in addr = {
@@ -9890,6 +9910,8 @@ static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 		ret = kernel_connect(csock, (struct sockaddr_unsized *)&addr,
 				     sizeof(addr), 0);
 		KUNIT_ASSERT_EQ(test, ret, 0);
+		if (csocks)
+			csocks[i] = csock;
 		KUNIT_ASSERT_EQ(test, kernel_accept(lsock, &ssock[i], 0), 0);
 		ret = kunit_add_action_or_reset(test, svcsock_rx_sock_release,
 						ssock[i]);
@@ -9970,7 +9992,8 @@ static void svcsock_rx_region_share_conns_test(struct kunit *test)
 	/* R = 5: the partition (1200 pages) over the connections is B. */
 	svsk->sk_xprt.xpt_server->sv_max_payload = 4 * PAGE_SIZE;
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
-	lsock = svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
+	lsock = svcsock_rx_loopback_conns(test, ssock, NULL,
+					 ARRAY_SIZE(ssock));
 	l = svcsock_rx_tcp_init(test, lsock);
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 	for (i = 0; i < ARRAY_SIZE(c); i++)
@@ -10092,7 +10115,7 @@ static void svcsock_rx_region_share_many_conns_test(struct kunit *test)
 	struct svc_deferred_req *dr;
 	unsigned int i;
 
-	svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
+	svcsock_rx_loopback_conns(test, ssock, NULL, ARRAY_SIZE(ssock));
 	for (i = 0; i < ARRAY_SIZE(conn); i++)
 		conn[i] = svcsock_rx_tcp_init(test, ssock[i]);
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 5U);
@@ -10394,7 +10417,193 @@ static void svcsock_rx_region_reads_boot_default_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, svcsock_rx_boot_reads);
 }
 
+/*
+ * Whether a complete record leaves XPT_DATA set follows what the socket
+ * still holds: a later record's bytes keep it, an empty socket clears it
+ * and the next arrival's data_ready sets it again.
+ */
+enum { SVCSOCK_RX_EMPTY_BODY = 7 * XDR_UNIT + 12 };
+
+struct svcsock_rx_empty {
+	struct svcsock_rx_fixture *fx;
+	struct svc_sock *svsk;
+	struct svc_pool *pool;
+	struct socket *csock;
+};
+
+static struct svcsock_rx_empty *svcsock_rx_empty_alloc(struct kunit *test)
+{
+	struct svcsock_rx_empty *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	struct socket *ssock[1], *csock[1];
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->fx = svcsock_rx_alloc_fixture(test, 8);
+	svcsock_rx_loopback_conns(test, ssock, csock, 1);
+	e->csock = csock[0];
+	e->pool = svcsock_rx_test_pool(test, e->fx);
+	e->svsk = svcsock_rx_tcp_attach(test, e->fx->svsk, ssock[0]);
+	return e;
+}
+
+static void svcsock_rx_empty_send(struct kunit *test,
+				  struct svcsock_rx_empty *e,
+				  const u8 *buf, unsigned int len)
+{
+	struct kvec vec = { .iov_base = (void *)buf, .iov_len = len };
+	struct msghdr msg = {};
+
+	KUNIT_ASSERT_EQ(test,
+			kernel_sendmsg(e->csock, &msg, &vec, 1, len), (int)len);
+}
+
+/* One recvfrom pass on a transport the way the pool hands it over. */
+static int svcsock_rx_empty_pass(struct svcsock_rx_empty *e,
+				 struct svc_rqst *rqstp)
+{
+	set_bit(XPT_BUSY, &e->svsk->sk_xprt.xpt_flags);
+	return svc_tcp_recvfrom(rqstp);
+}
+
+static void svcsock_rx_empty_drain_pool(struct svcsock_rx_empty *e)
+{
+	while (lwq_dequeue(&e->pool->sp_xprts, struct svc_xprt, xpt_ready))
+		percpu_counter_dec(&e->pool->sp_sockets_queued);
+}
+
+/* The arrival reached svc_xprt_enqueue(): the transport is on the pool's queue. */
+static void svcsock_rx_expect_enqueued(struct kunit *test,
+				       struct svcsock_rx_empty *e)
+{
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&e->pool->sp_sockets_queued), 1);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&e->pool->sp_xprts));
+}
+
+static void svcsock_rx_complete_empty_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_ASSERT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_FALSE(test,
+			   test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+}
+
+static void svcsock_rx_complete_queued_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[2 * REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_fill_record(rec + REC, SVCSOCK_RX_EMPTY_BODY, true,
+			       RPC_CALL, RPC_AUTH_NULL);
+	/* Record N whole, then only the first bytes of N+1's marker */
+	svcsock_rx_empty_send(test, e, rec, REC + 2);
+
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The rest of N+1 arrives: its data_ready sets XPT_DATA again. */
+	clear_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags);
+	/* the thread that took the queued transport is done with it */
+	clear_bit(XPT_BUSY, &e->svsk->sk_xprt.xpt_flags);
+	svcsock_rx_empty_send(test, e, rec + REC + 2, REC - 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+}
+
+static void svcsock_rx_complete_arrival_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_ASSERT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_ASSERT_FALSE(test,
+			   test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The next record arrives later: data_ready re-arms it to complete. */
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+	ret = svcsock_rx_empty_pass(e, svcsock_rx_alloc_request(test, e->fx, 4));
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+}
+
+/*
+ * A transport left waiting for a place in a target's window whose record
+ * then completes without drawing one (the copy branch) no longer waits:
+ * a stale wait would hold off the next svc_data_ready().
+ */
+static void svcsock_rx_complete_forgets_target_wait_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svc_tcp_rx_target_kunit_park(e->svsk);
+	KUNIT_ASSERT_TRUE(test, svc_tcp_rx_target_kunit_waiting(e->svsk));
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_ASSERT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_FALSE(test, svc_tcp_rx_target_kunit_waiting(e->svsk));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The next arrival's data_ready reaches svc_xprt_enqueue(). */
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+}
+
+/* The peek tells an empty socket from a short header. */
+static void svcsock_rx_peek_empty_partial_test(struct kunit *test)
+{
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	struct svc_xprt *xprt = &e->svsk->sk_xprt;
+	struct svc_call_peek pk = {};
+	static const u8 two[2] = { 0x80, 0 };
+
+	set_bit(XPT_BUSY, &xprt->xpt_flags);
+	KUNIT_EXPECT_EQ(test, xprt->xpt_ops->xpo_peek_call(xprt, &pk), -ENODATA);
+	svcsock_rx_empty_send(test, e, two, sizeof(two));
+	KUNIT_EXPECT_EQ(test, xprt->xpt_ops->xpo_peek_call(xprt, &pk),
+			-EINPROGRESS);
+	svcsock_rx_empty_drain_pool(e);
+	clear_bit(XPT_BUSY, &xprt->xpt_flags);
+}
+
 static struct kunit_case svcsock_rx_test_cases[] = {
+	KUNIT_CASE(svcsock_rx_complete_empty_test),
+	KUNIT_CASE(svcsock_rx_complete_queued_test),
+	KUNIT_CASE(svcsock_rx_complete_arrival_test),
+	KUNIT_CASE(svcsock_rx_complete_forgets_target_wait_test),
+	KUNIT_CASE(svcsock_rx_peek_empty_partial_test),
 	KUNIT_CASE(svcsock_rx_param_auto_manual_test),
 	KUNIT_CASE_PARAM(svcsock_rx_actor_split_test,
 			 svcsock_rx_split_gen_params),

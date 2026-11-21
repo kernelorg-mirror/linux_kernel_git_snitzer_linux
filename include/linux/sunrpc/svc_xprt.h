@@ -77,8 +77,9 @@ struct svc_xprt_ops {
 	/*
 	 * Read the next call's header (struct svc_call_peek) without
 	 * consuming it.  Called with XPT_BUSY held; must not sleep.
-	 * Returns 0; -ENODATA when a fresh record has not all of its
-	 * header in yet, with XPT_DATA cleared unless more data came since,
+	 * Returns 0; -ENODATA when the socket holds nothing, or
+	 * -EINPROGRESS when a fresh record has not all of its header in
+	 * yet, either with XPT_DATA cleared unless more data came since,
 	 * so that the arrival of the rest enqueues the transport again; or
 	 * -EAGAIN when the header is not at hand otherwise.
 	 */
@@ -218,6 +219,7 @@ enum svc_rtc_reason {
 	SVC_RTC_FB_V4_SHAPE,		/* COMPOUND not a fast shape, or an op failed */
 	SVC_RTC_FB_V4_STATEID,		/* READ/WRITE with a special stateid */
 	SVC_RTC_FB_V4_SEQ,		/* SEQUENCE claimed no slot (error, replay) */
+	SVC_RTC_FB_EMPTY,		/* socket empty: wait for the next call */
 	SVC_RTC_NR_REASONS
 };
 

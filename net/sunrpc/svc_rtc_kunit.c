@@ -998,6 +998,7 @@ struct rtc_e2e {
 	int mode;		/* RTC_M_*: what the proc does on a work item */
 	bool empty;		/* receive finds no record */
 	unsigned int more;	/* calls queued behind the one received */
+	int peek_ret;		/* what the peek returns, when not 0 */
 	struct svc_rqst *pending;	/* async call awaiting completion */
 	int region_held;	/* fake RX-region admissions outstanding */
 	bool complete_eagain;	/* ops->complete() returns -EAGAIN */
@@ -1170,6 +1171,11 @@ static int rtc_x_sendto(struct svc_rqst *rqstp)
 
 static int rtc_x_peek(struct svc_xprt *xprt, struct svc_call_peek *pk)
 {
+	if (rtc_e2e_cur->peek_ret) {
+		/* as the real peek: nothing more until the next arrival */
+		clear_bit(XPT_DATA, &xprt->xpt_flags);
+		return rtc_e2e_cur->peek_ret;
+	}
 	*pk = (struct svc_call_peek){
 		.prog	= RTC_PROG,
 		.vers	= RTC_VERS,
@@ -1410,6 +1416,33 @@ static void rtc_e2e_auth_to_thread(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.read_offered - a.read_offered, 1);
 	rtc_e2e_expect_thread_unreceived(test, e);
 	rtc_e2e_done(test, e);
+}
+
+/* An empty socket and a short header are counted as the reasons they are. */
+static void rtc_e2e_peek_reason(struct kunit *test, int peek_ret,
+				unsigned int hit,
+				unsigned int other)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_stats a, b;
+
+	e->peek_ret = peek_ret;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, hit), 1);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, other), 0);
+	rtc_e2e_done(test, e);
+}
+
+static void rtc_e2e_empty_vs_partial(struct kunit *test)
+{
+	rtc_e2e_peek_reason(test, -ENODATA, SVC_RTC_FB_EMPTY,
+			    SVC_RTC_FB_PARTIAL);
+}
+
+static void rtc_e2e_partial_header(struct kunit *test)
+{
+	rtc_e2e_peek_reason(test, -EINPROGRESS, SVC_RTC_FB_PARTIAL,
+			    SVC_RTC_FB_EMPTY);
 }
 
 /* No free pool rqst: the call is left for a thread, unreceived. */
@@ -3486,6 +3519,8 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_pool_parked_ceiling),
 	KUNIT_CASE(rtc_e2e_pool_decay_ceiling),
 	KUNIT_CASE(rtc_e2e_recv_empty),
+	KUNIT_CASE(rtc_e2e_empty_vs_partial),
+	KUNIT_CASE(rtc_e2e_partial_header),
 	KUNIT_CASE(rtc_e2e_pass_takes_next),
 	KUNIT_CASE(rtc_e2e_miss_handoff),
 	KUNIT_CASE(rtc_e2e_miss_steal),

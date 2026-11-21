@@ -1106,7 +1106,7 @@ static void svc_tcp_rx_target_unwait_locked(struct svc_sock *svsk)
 	svsk->sk_rx_target_wait = NULL;
 }
 
-/* A transport going away, or admitted elsewhere, stops waiting. */
+/* A transport going away, admitted elsewhere or reading on unadmitted stops waiting. */
 static void svc_tcp_rx_target_forget(struct svc_sock *svsk)
 {
 	struct svc_tcp_rx_target *t = READ_ONCE(svsk->sk_rx_target_wait);
@@ -2751,6 +2751,28 @@ void svc_tcp_rx_budget_kunit_free(struct svc_tcp_rx_budget *c)
 	svc_tcp_rx_budget_free(c);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_free);
+
+/* @svsk waits, by hand, on a place in the initial budget's first target. */
+void svc_tcp_rx_target_kunit_park(struct svc_sock *svsk)
+{
+	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
+
+	spin_lock_bh(&c->target_lock);
+	list_add_tail(&svsk->sk_rx_target_node, &c->targets[0].waiters);
+	svsk->sk_rx_target_wait = &c->targets[0];
+	spin_unlock_bh(&c->target_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_target_kunit_park);
+
+/* @svsk is parked, or a waiter remains on the first target. */
+bool svc_tcp_rx_target_kunit_waiting(struct svc_sock *svsk)
+{
+	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
+
+	return svsk->sk_rx_target_wait || !list_empty(&svsk->sk_rx_target_node) ||
+	       !list_empty(&c->targets[0].waiters);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_target_kunit_waiting);
 
 /* Stocked credit is available. */
 long svc_tcp_rx_budget_kunit_avail(void)
@@ -6165,6 +6187,9 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 		 */
 		if (!paused && svc_tcp_rx_credit_waiting(svsk))
 			svc_tcp_rx_credit_forget(svsk);
+		/* Likewise a target place: a stale wait would hold off svc_data_ready(). */
+		if (!paused)
+			svc_tcp_rx_target_forget(svsk);
 		if (remaining) {
 			if (state->mode == SVC_TCP_RX_COPY) {
 				error = svc_tcp_rx_copy_skb(svsk, rqstp, skb,
@@ -6356,6 +6381,7 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
 		.count		= serv->sv_max_mesg + sizeof(rpc_fraghdr),
 	};
 	struct socket *sock = svsk->sk_sock;
+	bool more = false;
 	ssize_t len;
 	__be32 *p;
 	__be32 calldir;
@@ -6383,6 +6409,14 @@ again:
 		desc.error = -EPROTO;
 	svc_tcp_rx_set_want(svsk, rqstp->rq_tcp_rx,
 			    !ctx.complete && !desc.error && desc.count);
+	/* Whatever follows the record is re-armed below. The socket lock
+	 * keeps rcv_nxt still, so what arrives from here on reaches
+	 * svc_data_ready(), which finds XPT_DATA clear and sets it. A TLS
+	 * session can hold plaintext outside TCP's sequence space.
+	 */
+	if (ctx.complete)
+		more = test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags) ||
+		       tcp_sk(sock->sk)->rcv_nxt != tcp_sk(sock->sk)->copied_seq;
 	release_sock(sock->sk);
 	if (svsk->sk_rx_hold.pending)
 		svc_tcp_rx_hold_buffer(svsk);
@@ -6439,9 +6473,11 @@ again:
 
 	/* Completing one message stops ->read_sock with whatever
 	 * follows still queued, and no path from here re-arms XPT_DATA.
-	 * The queued message would wait for unrelated traffic.
+	 * The queued message would wait for unrelated traffic, so re-arm
+	 * for it; an empty socket would only draw a pass that finds nothing.
 	 */
-	set_bit(XPT_DATA, &svsk->sk_xprt.xpt_flags);
+	if (more)
+		set_bit(XPT_DATA, &svsk->sk_xprt.xpt_flags);
 
 	p = (__be32 *)rqstp->rq_arg.head[0].iov_base;
 	calldir = p[1];
@@ -7304,7 +7340,7 @@ static int svc_tcp_peek_call(struct svc_xprt *xprt, struct svc_call_peek *pk)
 					 SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
 		if (len == SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 			set_bit(XPT_DATA, &xprt->xpt_flags);
-		return -ENODATA;
+		return len == -EAGAIN ? -ENODATA : -EINPROGRESS;
 	}
 	if (len != SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 		return -EAGAIN;

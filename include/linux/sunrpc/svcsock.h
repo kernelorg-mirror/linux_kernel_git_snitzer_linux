@@ -333,6 +333,8 @@ bool svc_tcp_rx_budget_copy(struct svc_sock *svsk);
 long svc_tcp_rx_budget_avail(void);
 unsigned int svc_tcp_rx_budget_cost_factor(void);
 long svc_tcp_rx_budget_kunit_avail(void);
+void svc_tcp_rx_target_kunit_park(struct svc_sock *svsk);
+bool svc_tcp_rx_target_kunit_waiting(struct svc_sock *svsk);
 long svc_tcp_rx_budget_reserve_avail(void);
 void svc_tcp_rx_release_payload(struct svc_sock *svsk, struct svc_rqst *rqstp);
 int svc_tcp_rx_bounce(struct svc_sock *svsk, struct svc_rqst *rqstp,

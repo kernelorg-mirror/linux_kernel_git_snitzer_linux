@@ -1340,6 +1340,7 @@ void svc_rtc_stats_show(struct seq_file *m)
 		[SVC_RTC_FB_V4_SHAPE]	= "v4_shape",
 		[SVC_RTC_FB_V4_STATEID]	= "v4_stateid",
 		[SVC_RTC_FB_V4_SEQ]	= "v4_seq",
+		[SVC_RTC_FB_EMPTY]	= "empty",
 	};
 	struct svc_rtc_stats s;
 	int i;
@@ -2024,7 +2025,7 @@ static bool svc_rtc_divert(struct svc_xprt *xprt)
  *
  * Return: %SVC_RTC_THREAD to queue @xprt on a thread (XPT_BUSY passes to
  * it), %SVC_RTC_WAIT to release @xprt until the rest of a partly received
- * call header arrives, or %SVC_RTC_IDLE when @xprt is dead (XPT_BUSY
+ * call header (or the first bytes of a call, on an empty socket) arrives, or %SVC_RTC_IDLE when @xprt is dead (XPT_BUSY
  * stays set, as on any dead transport).
  */
 VISIBLE_IF_KUNIT enum svc_rtc_verdict
@@ -2076,6 +2077,9 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 	case 0:
 		break;
 	case -ENODATA:
+		*reason = SVC_RTC_FB_EMPTY;
+		return SVC_RTC_WAIT;
+	case -EINPROGRESS:
 		*reason = SVC_RTC_FB_PARTIAL;
 		return SVC_RTC_WAIT;
 	default:
