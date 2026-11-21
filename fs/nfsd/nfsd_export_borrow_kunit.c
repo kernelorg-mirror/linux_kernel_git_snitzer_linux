@@ -385,6 +385,12 @@ static void ebt_exit(struct kunit *test)
 	}
 	if (t->rqstp && t->rqstp->rq_cred.cr_group_info)
 		put_group_info(t->rqstp->rq_cred.cr_group_info);
+	/*
+	 * Drop what the sweep handed to the nfsd threads (an unlinked
+	 * file's dentry, with a reference on its mount) before the inode
+	 * and the mounts go.
+	 */
+	nfsd_exp_slots_drain();
 	for (i = 0; i < 2; i++)
 		ebt_net_exit(&t->n[i]);
 	rcu_barrier();
@@ -1750,6 +1756,36 @@ static void ebt_fh_sweep_unlinked(struct kunit *test)
 	set_nlink(t->inode, 1);
 }
 
+/*
+ * 41, handed: an unlinked file's dentry goes to the nfsd threads with its
+ * reference, not dropped by the sweep, and a thread's nfsd_fh_dispose()
+ * drops it.
+ */
+static void ebt_fh_sweep_unlinked_handed(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct dentry *dentry;
+	struct ebt_delta d;
+
+	ebt_fh_inode(t, S_IFREG | 0644);
+	ebt_install(t);
+	dentry = ebt_fh_verify(t, 0x5a, nfs_ok);
+	KUNIT_ASSERT_EQ(test, d_count(dentry), 1);
+	dget(dentry);		/* the test's own, to watch the slot's */
+	clear_nlink(t->inode);
+	ebt_mark(&d);
+	nfsd_fh_slots_sweep(seconds_since_boot(), 3600);
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 0);
+	EBT_EXPECT_DELTA(test, &d, fh_aged, 1);
+	EBT_EXPECT_DELTA(test, &d, fh_handed, 1);
+	/* handed, not dropped: the slot's reference is on the list */
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+	nfsd_fh_dispose(t->n[0].nn);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+	set_nlink(t->inode, 1);
+	dput(dentry);
+}
+
 /* 42: with every entry kept, a new handle replaces the least recently used. */
 static void ebt_fh_evict(struct kunit *test)
 {
@@ -1817,6 +1853,7 @@ static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_fh_export_replaced),
 	KUNIT_CASE(ebt_fh_sweep),
 	KUNIT_CASE(ebt_fh_sweep_unlinked),
+	KUNIT_CASE(ebt_fh_sweep_unlinked_handed),
 	KUNIT_CASE(ebt_fh_evict),
 	{}
 };
