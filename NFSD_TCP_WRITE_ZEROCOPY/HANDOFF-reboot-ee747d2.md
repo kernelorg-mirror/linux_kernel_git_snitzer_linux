@@ -36,6 +36,11 @@ rig script sets them.
   ports answer, 3 of 3 from the server and from the client on each,
   both neighbours REACHABLE (`port-dead/546-boot2/`).  Kdump not yet
   armed (`kexec_crash_loaded` 0): `bringup.sh` is next.
+  Then `bringup.sh 32768 256` and the settled setting; round 174's
+  passes: WRITE `t2-r1328` 78.07 GB/s, READ `t2-r1329` 83.11, both
+  PASS, and one IOPS run, `t2-r1330`, 3.69 M
+  (`FLAMEGRAPH/174-kernel-ee747d2/`).  The next run number is
+  `t2-r1331`.
 
 ## The new session's job
 
@@ -78,7 +83,7 @@ where it is, for build 545 only.
    client); incremental gains for X (a larger send budget:
    budget_exhausted is about 3% of passes).
 
-The next run number is `t2-r1328`.
+The next run number was `t2-r1328` (now `t2-r1331`).
 
 ## Rules that bite here
 
