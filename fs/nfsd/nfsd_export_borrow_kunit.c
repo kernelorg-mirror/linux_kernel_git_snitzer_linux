@@ -1811,6 +1811,93 @@ static void ebt_fh_evict(struct kunit *test)
 	EBT_EXPECT_DELTA(test, &d, fh_miss, 2);
 }
 
+/* Verify a root handle on @r, as a request does, and put it. */
+static void ebt_fh_verify_root(struct ebt *t, struct svc_rqst *r)
+{
+	struct svc_fh fh;
+
+	ebt_fh(t, &fh, FILEID_ROOT);
+	KUNIT_ASSERT_EQ(t->test, fh_verify(r, &fh, 0, NFSD_MAY_NOP), nfs_ok);
+	fh_put(&fh);
+}
+
+/*
+ * 43: a run-to-completion rqst goes back to the real cred after each
+ * request; on a task with another real cred (as on another kworker) the
+ * decode installs the raised copy it already has rather than build one.
+ */
+static void ebt_fh_cred_other_real(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_thread_local_info *ntli;
+	const struct cred *fh_cred, *fh_base;
+	struct svc_rqst *r;
+	struct cred *other;
+
+	ebt_install(t);
+	r = ebt_rtc_new(t);
+	ntli = r->rq_private;
+	nfsd3_rtc_ops.rqst_done(r);
+	KUNIT_ASSERT_PTR_EQ(test, current_cred(), current_real_cred());
+
+	ebt_fh_verify_root(t, r);
+	fh_cred = ntli->ntli_fh_cred;
+	fh_base = ntli->ntli_fh_base;
+	KUNIT_ASSERT_NOT_NULL(test, fh_cred);
+	KUNIT_EXPECT_TRUE(test, ntli->ntli_fh_real);
+	nfsd3_rtc_ops.rqst_done(r);
+	KUNIT_ASSERT_PTR_EQ(test, current_cred(), current_real_cred());
+
+	/* this task now has a real cred of its own, another pointer */
+	other = prepare_creds();
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	commit_creds(other);
+	KUNIT_ASSERT_PTR_NE(test, current_real_cred(), fh_base);
+
+	ebt_fh_verify_root(t, r);
+	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_cred, fh_cred);
+	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_base, fh_base);
+	KUNIT_EXPECT_TRUE(test, ntli->ntli_fh_real);
+	nfsd3_rtc_ops.rqst_done(r);
+}
+
+/*
+ * 44: a base that is not the task's real cred is still matched by
+ * pointer: another one builds a new raised copy, the same one does not.
+ */
+static void ebt_fh_cred_override(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_thread_local_info *ntli = t->ntli;
+	const struct cred *real_copy;
+	struct cred *base;
+
+	ebt_install(t);
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	ebt_fh_verify_root(t, t->rqstp);
+	real_copy = ntli->ntli_fh_cred;
+	KUNIT_ASSERT_NOT_NULL(test, real_copy);
+	KUNIT_EXPECT_TRUE(test, ntli->ntli_fh_real);
+
+	/* a base of the request's own, not the task's real cred */
+	put_cred(revert_creds(get_cred(current_real_cred())));
+	base = prepare_creds();
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	put_cred(override_creds(base));
+
+	ebt_fh_verify_root(t, t->rqstp);
+	KUNIT_EXPECT_PTR_NE(test, ntli->ntli_fh_cred, real_copy);
+	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_base, (const struct cred *)base);
+	KUNIT_EXPECT_FALSE(test, ntli->ntli_fh_real);
+	real_copy = ntli->ntli_fh_cred;
+
+	/* the same base again: the same copy */
+	put_cred(override_creds(get_cred(base)));
+	ebt_fh_verify_root(t, t->rqstp);
+	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_cred, real_copy);
+	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_base, (const struct cred *)base);
+}
+
 static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_hit_no_refcount),
 	KUNIT_CASE(ebt_export_replaced),
@@ -1855,6 +1942,8 @@ static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_fh_sweep_unlinked),
 	KUNIT_CASE(ebt_fh_sweep_unlinked_handed),
 	KUNIT_CASE(ebt_fh_evict),
+	KUNIT_CASE(ebt_fh_cred_other_real),
+	KUNIT_CASE(ebt_fh_cred_override),
 	{}
 };
 
