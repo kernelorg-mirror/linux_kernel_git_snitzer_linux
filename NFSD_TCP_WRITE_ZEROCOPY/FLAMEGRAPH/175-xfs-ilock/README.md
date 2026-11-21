@@ -159,10 +159,10 @@ ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
 fell back to the rpm's XFS: say so and stop.  Commit the boot's
 outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1335` to r1342, one IOPS run
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1336` to r1343, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1343`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1344`, r1345).  Against round 174 on the rpm's XFS:
+(`t2-r1344`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1345`, r1346).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
@@ -195,5 +195,13 @@ sunrpc loads from the root's `/lib/modules` after the switch, and so
 does every boot of build 546 from here, the default entry's too.
 `ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
 it, and against round 174 the boot differs in this commit and the xfs
-change at Y; the profile at Y (`t2-r1343`) is to show nothing under
+change at Y; the profile at Y (`t2-r1344`) is to show nothing under
 `svc_tcp_flush_pages`.
+
+**First, on this boot (Mike, 21 November: "I would like to test this
+sunrpc change now, with an IOPS run"):** `swap-sunrpc.sh` with the
+`sunrpc.ko` above, through `step.sh` (every NFS connection dropped,
+nfsd restarted on the rpm's XFS), `settled.sh apply`, then one IOPS
+run, round 174's `iops.sh 1335`, against its 3.69 to 3.77 M at 13.01
+to 13.07 µs of the server's CPU a READ.  `ab-ili.sh` moves to
+`t2-r1336` to r1346.
