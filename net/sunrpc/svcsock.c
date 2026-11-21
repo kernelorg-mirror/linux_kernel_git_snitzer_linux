@@ -5356,8 +5356,6 @@ static void svc_tcp_flush_pages(struct svc_sock *svsk,
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	unsigned int pg;
 
-	if (!flush_dcache_needed())
-		return;
 	if (state->mode == SVC_TCP_RX_MIXED) {
 		struct page *last = rqstp->rq_pages[0];
 
@@ -6437,7 +6435,8 @@ again:
 	if (svsk->sk_datalen < 8)
 		goto err_nuts;
 
-	svc_tcp_flush_pages(svsk, rqstp);
+	if (flush_dcache_needed())
+		svc_tcp_flush_pages(svsk, rqstp);
 	len = svc_tcp_rx_publish(svsk, rqstp);
 	if (len < 0)
 		goto err_nuts;
