@@ -22,6 +22,17 @@ No A/B switch is left: `sunrpc.svc_rtc_send_batch_ab` and
 `sunrpc.rpc_flush_dcache_skip_ab` do not exist on this kernel, and no
 rig script sets them.
 
+## The boots
+
+- **21 November, 16:52, first boot into build 546
+  (`7.3.3-16.hs.546.canary`):** the kernel checks of step 1 pass
+  (`__flush_dcache_folio` present, no exported `flush_dcache_page` or
+  `flush_dcache_folio`, no `batch_ab` or `skip_ab`, `updates/` empty).
+  Port b was dead before `bringup.sh` (35 frames received, 64 dropped,
+  neighbour INCOMPLETE; the client pings a and not b), port a answered.
+  Nothing run; handed to Mike for a power reset
+  (`PORT-DEAD-AFTER-BOOT.md`, `port-dead/546-boot1/`).
+
 ## The new session's job
 
 **Nothing is built or swapped in: the new kernel's own modules are the
