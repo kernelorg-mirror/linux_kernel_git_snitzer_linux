@@ -246,3 +246,40 @@ modules ran 13.01 to 13.07.  Which of the two it is is not known: the
 rpm's `sunrpc.ko` swapped back in the same way would tell (`SUNRPC_KO`
 the rpm's module), and so does whether the xfs boot's A/B is to be
 read against round 174 at all.
+
+## gcc 14.4.1, and the modules rebuilt with it (21 November, 18:50)
+
+Mike: "try to install gcc 14.4.1 with dnf", then "both modules meaning
+xfs as well?  and rebuilding the initramfs for the oneshot boot?".
+
+- `dnf upgrade gcc`: gcc, cpp, gcc-c++, libgcc, libgomp, libstdc++
+  (and -devel), libgccjit and gcc-plugin-annobin 14.3.1-4.4.el10 to
+  **14.4.1-5.el10_3**, `gcc (GCC) 14.4.1 20260724 (Red Hat 14.4.1-5)`.
+  The kernel was built with `14.4.1 20260724 (Red Hat 14.4.1-4)`, so
+  `build-sunrpc.sh` still warns that the compiler differs (the
+  package release).
+- **A module built here now carries the rpm's code:** `ee747d2`'s own
+  `net/sunrpc` built with it (in
+  `/var/tmp/zc-run-logs/sunrpc-ee747d2-gcc1441/`) has a `.text`
+  byte for byte the rpm `sunrpc.ko`'s; only `.rodata` (400 bytes: the
+  source paths in WARN strings, `clnt.c` here for `net/sunrpc/clnt.c`)
+  and `.modinfo` differ.  So the 0.6 to 0.8 µs of `t2-r1335` to
+  r1337 above were run on a module whose code was not the rpm's.
+- **`updates/sunrpc.ko`** is now the tip's (`90dc57ab3a9b7` and
+  `0a4bf91a050b1`, "SUNRPC: Test flush_dcache_needed() before calling
+  xs_flush_bvec()") built with gcc 14.4.1, srcversion
+  `AAC8D247BDF5AB573764F3A`, in
+  `/var/tmp/zc-run-logs/sunrpc-175-gcc1441/`.  Not loaded: the
+  running boot keeps the gcc 14.3.1 build (`37B9A8B49BA729DC4DCCB16`)
+  until the reboot.  `ab-ili.sh` checks for `AAC8…`.
+- **`xfs.ko`** rebuilt with gcc 14.4.1
+  (`/var/tmp/zc-run-logs/xfs-175-gcc1441/`): the same srcversion
+  `9A7D8BF14466BCC1EC7D5E9` (a hash of the source), the same imports;
+  by function, only `xfs_bmbt_to_iomap` differs from the rpm's
+  `xfs.ko` (0x1bc to 0x1e0 bytes).
+- **`initrd-xfs175`** remade with it, as before (the module in
+  `updates/fs/xfs/` for the dracut run only) and copied over the one
+  in `/boot/ofp-rocky/<kver>/`; its `xfs.ko.xz` is the gcc 14.4.1
+  build, it carries no `sunrpc.ko`.  `updates/` holds `sunrpc.ko`
+  alone.  The one-shot stays armed (`OneShot Entry:
+  ofp-rocky-546-xfs175.conf`).
