@@ -977,3 +977,11 @@ runs are at 3.68 M or more.
 warning; READ `t2-r1375` PASS, 82.55 GB/s, no new kernel warning.
 `FDC929E3275B75DD934AAAC` stays in `updates/`; round 175's passes at
 Y on `9D4F…` were 77.79 and 82.76.
+
+**Next (Mike: "do 6 IOPS runs without 'perf stat' to see if any are
+slow"):** round 174's `iops.sh`, once for each of `t2-r1382` to r1387,
+on the fixed nfsd: one IOPS run each at `settled-iops.sh` (`nfs4k.sh`,
+iodepth 96), no `perf record` and no cache counters (twoport's own
+count of cycles and instructions stays, as in every run since
+`t2-r1345`), with the slowest connections from `ss-server.txt`
+beside each rate.  Into `/var/tmp/zc-run-logs/546/iops6-fhreal.log`.
