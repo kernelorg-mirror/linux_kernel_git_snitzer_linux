@@ -68,3 +68,11 @@ the one IOPS run is inside 545's Y spread (3.60 to 3.76, mean 3.71),
 at 0.3 to 0.9 µs less server CPU a READ than any of them.  One run
 says nothing about the slow runs of round 172: its 2.49 replies a
 pass and the uneven ports are like `t2-r1317`, 545's slowest Y.
+
+## Then: a second IOPS run and a profile
+
+Mike, 21 November: "do another IOPS run, then do the profile run after
+to select next round".  `iops.sh 1331`, then round 165's
+`profile-net.sh 1332` (8 s of `perf record -a -g` in an IOPS run at
+the settled setting, the stage table and the network stages), read to
+choose round 175's target.

@@ -5,16 +5,18 @@
 # 4 KiB random-READ run at settled-iops.sh (nfs4k.sh, iodepth 96,
 # nconnect 12), t2-r1330, as round 173's ab-loops.sh ran each
 # but with no A/B switch: build 546 has none.  It prints IOPS, the
-# CPU a READ on each end and the rtc send counters.
+# CPU a READ on each end and the rtc send counters.  iops.sh [n]: the
+# run number, 1330 when not given.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
+N=${1:-1330}
 RS=/sys/kernel/debug/nfsd/rtc_stats
 say() { echo "$(date +%T) $*"; }
-for n in $(seq 1330 1330); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+for n in $(seq $N $N); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 say "running: $(uname -r), sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"
-for n in $(seq 1330 1330); do
+for n in $(seq $N $N); do
 	say "t2-r$n"
 	cat $RS > /dev/shm/zc-rs.0 2>/dev/null
 	line=$(./settled-iops.sh run ../FLAMEGRAPH/108-4k-randread/nfs4k.sh $n:96 2>&1 | grep -E "t2-r$n 4k" | tail -1)
