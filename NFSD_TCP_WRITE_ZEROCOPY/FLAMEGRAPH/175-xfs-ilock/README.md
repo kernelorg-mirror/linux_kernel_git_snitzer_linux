@@ -205,3 +205,14 @@ nfsd restarted on the rpm's XFS), `settled.sh apply`, then one IOPS
 run, round 174's `iops.sh 1335`, against its 3.69 to 3.77 M at 13.01
 to 13.07 µs of the server's CPU a READ.  `ab-ili.sh` moves to
 `t2-r1336` to r1346.
+
+**`t2-r1335` (18:23), the first run after the swap:** 3.57 M IOPS
+(1.74 / 1.83 M), p99 3.39 / 3.42 ms, the server 13.80 µs and the
+client 10.62 µs of CPU a READ, 2.63 replies a pass, budget_exhausted
+953833, send_nospace 0, no new kernel warning; the settled setting
+before and after.  Below build 546's own sunrpc in round 174 (3.69 to
+3.77 M, 13.01 to 13.07 µs).  The change takes a call away and cannot
+add 0.7 µs a READ, so one run does not say it costs anything: it looks
+like round 172's slow runs (few replies a pass, as `t2-r1330`'s 2.49),
+and it is the first run after a swap, as round 173's `t2-r1317` (3.60
+M, the slowest of its Y runs) was.
