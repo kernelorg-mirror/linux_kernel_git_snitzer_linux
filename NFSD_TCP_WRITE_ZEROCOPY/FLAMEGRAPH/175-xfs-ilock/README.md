@@ -880,3 +880,13 @@ the settled setting`, both ports answer, kdump armed, no client
 connected.  Logs in `/var/tmp/zc-run-logs/kunit-fhcred-175/`.  Next,
 on Mike's word: an nfsd from the tip without the suites in `updates/`
 and IOPS runs with the profile beside each rate.
+
+**The passes moved after the placement runs (Mike, 21 November,
+22:45: "you can skip the passes, and just move on to the new profile
+runs.. I have confidence that READ and WRITE passes will be fine, push
+those until after the new profile runs"):** `iops-fhreal.sh` was
+stopped (its own shell, PID checked by its command line) while
+`profile-y.sh` ran `t2-r1373`, which went on to its end; the WRITE and
+READ passes (`t2-r1374`, r1375) run after `profile-place.sh`'s six
+runs (`t2-r1376` to r1381), on the same nfsd, into
+`/var/tmp/zc-run-logs/546/passes-fhreal.log`.
