@@ -784,3 +784,58 @@ slowest connection does not tell them apart.
 What this leaves to find: why a run's replies a pass settle low, and
 why the cred frees come together in some runs (when the callbacks
 run, and whether one `user_struct` is shared by every request).
+
+## `put_cred_rcu`: where the creds come from (Mike, 21 November: "look into the put_cred_rcu free_uid contention")
+
+From the profiles above and the source, nothing run.  Every
+`prepare_creds()` sample in all seven profiles is on a kworker, under
+`__fh_verify()` -> `nfsd_set_fh_dentry()` -> `nfsd_raise_fh_creds()`
+(the NOSUBTREECHECK raise for the decode), and every `__put_cred()`
+sample is under the same caller.  `nfsd_setuser()` builds none: its
+per-thread cred (`ntli_user_cred`) is reused.
+
+| run | M IOPS | `prepare_creds` us | `put_cred_rcu` us | kworker samples in `prepare_creds` |
+|---|---|---|---|---|
+| t2-r1359 | 3.78 | 0.021 | 0.041 | 628 |
+| t2-r1366 | 3.73 | 0.029 | 0.058 | 871 |
+| t2-r1367 | 3.69 | 0.022 | 0.045 | 661 |
+| t2-r1363 | 3.60 | 0.023 | 0.044 | 683 |
+| t2-r1362 | 3.47 | 0.022 | 0.044 | 615 |
+| t2-r1364 | 3.40 | 0.072 | 0.167 | 1982 |
+| t2-r1365 | 3.43 | 0.114 | 0.292 | 3137 |
+
+**Why the raise misses on the rtc path.**  `nfsd_raise_fh_creds()`
+(`fabaf846c7f2f`) keeps the raised copy in the rqst's `ntli` and
+reuses it only while `current_cred()` is the cred it was copied from
+(`ntli_fh_base`).  On the rtc path `nfsd3_rtc_rqst_done()` reverts to
+`current_real_cred()` at the end of every request ("a shared kworker
+must not keep the client's credentials"), so the next decode's base is
+the real cred of whichever kworker runs it.  kworkers are not
+`CLONE_THREAD`, so `copy_creds()` gives each its own cred, and a pool
+rqst (`svc_rtc_pool_get()`: this CPU's list, then the shared list,
+then the other CPUs') runs on whatever kworker the work item gets.
+Each time an rqst lands on another kworker than last time, the raise
+builds a cred (`prepare_creds()`: `get_uid()`, `get_group_info()`,
+`get_user_ns()`, `get_ucounts()`, all on lines every CPU shares, since
+every kworker is root in `init_user_ns`) and drops the old copy and
+its base, whose RCU callback (`put_cred_rcu()`: `free_uid()`,
+`put_group_info()`, `put_ucounts()`, `put_user_ns()`) touches the same
+lines from rcu softirq on nfsd's CPUs.
+
+Not settled by the profiles: whether the slow runs miss more often or
+each miss costs more for the shared lines bouncing (samples are time,
+not calls).  Both would raise `prepare_creds` and `put_cred_rcu`
+together, as here.  A count of the raise's misses a READ (bpftrace on
+`prepare_creds` from `nfsd_set_fh_dentry`, by comm) during a fast and
+a slow run would tell.
+
+**What would remove it.**  The base on the rtc path is always some
+kworker's real cred, and those are copies of one another (kthreadd's:
+root, every capability, `init_user_ns`, the same LSM label).  So the
+rtc rqst can keep one raised cred for all of them: build it once
+(`nfsd3_rtc_rqst_init()`, from the kworker's real cred, or from
+`prepare_kernel_cred(&init_task)`) and install it whenever the base is
+the current kworker's real cred, rather than comparing pointers.
+Then the raise never builds or frees a cred on that path, and neither
+`get_uid()` nor `free_uid()` is reached a READ.  It waits on Mike's
+word.
