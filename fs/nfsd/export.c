@@ -2436,7 +2436,6 @@ static bool nfsd_fh_ent_dispose(struct nfsd_fh_slot_ent *f)
 {
 	struct nfsd_net *nn = net_generic(f->exp->cd->net, nfsd_net_id);
 	struct nfsd_fh_dispose *d;
-	struct svc_serv *serv;
 
 	d = kmalloc(sizeof(*d), GFP_KERNEL | __GFP_NOWARN);
 	if (!d)
@@ -2444,28 +2443,11 @@ static bool nfsd_fh_ent_dispose(struct nfsd_fh_slot_ent *f)
 	d->path.mnt = mntget(f->exp->ex_path.mnt);
 	d->path.dentry = f->dentry;
 	memset(f, 0, sizeof(*f));
-	spin_lock(&nfsd_fh_dispose_lock);
-	list_add_tail(&d->list, &nfsd_fh_dispose_list);
-	spin_unlock(&nfsd_fh_dispose_lock);
-	serv = READ_ONCE(nn->nfsd_serv);
-	if (serv)
-		svc_wake_up(serv);
+	INIT_LIST_HEAD(&d->list);
+	nfsd_dispose_queue(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list,
+			   &d->list, READ_ONCE(nn->nfsd_serv));
 	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_handed);
 	return true;
-}
-
-/* Move up to @max handed-over dentries to @batch; whether more are left. */
-static bool nfsd_fh_dispose_take(struct list_head *batch, unsigned int max)
-{
-	unsigned int i;
-	bool more;
-
-	spin_lock(&nfsd_fh_dispose_lock);
-	for (i = 0; i < max && !list_empty(&nfsd_fh_dispose_list); i++)
-		list_move_tail(nfsd_fh_dispose_list.next, batch);
-	more = !list_empty(&nfsd_fh_dispose_list);
-	spin_unlock(&nfsd_fh_dispose_lock);
-	return more;
 }
 
 /* Drop the dentries and mounts on @batch.  May sleep. */
@@ -2494,7 +2476,8 @@ void nfsd_fh_dispose(struct nfsd_net *nn)
 
 	if (list_empty(&nfsd_fh_dispose_list))
 		return;
-	if (nfsd_fh_dispose_take(&batch, 8) && nn->nfsd_serv)
+	if (nfsd_dispose_take(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list,
+			      &batch, 8) && nn->nfsd_serv)
 		svc_wake_up(nn->nfsd_serv);
 	nfsd_fh_dispose_put(&batch);
 }
@@ -2842,7 +2825,8 @@ void nfsd_exp_slots_drain(void)
 	}
 	mutex_unlock(&nfsd_exp_slots_mutex);
 	/* and the dentries handed to the threads, with their mounts */
-	nfsd_fh_dispose_take(&batch, UINT_MAX);
+	nfsd_dispose_take(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list, &batch,
+			  UINT_MAX);
 	nfsd_fh_dispose_put(&batch);
 }
 
