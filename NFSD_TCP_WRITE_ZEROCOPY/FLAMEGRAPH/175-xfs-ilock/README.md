@@ -159,10 +159,10 @@ ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
 fell back to the rpm's XFS: say so and stop.  Commit the boot's
 outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1338` to r1345, one IOPS run
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1341` to r1348, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1346`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1347`, r1348).  Against round 174 on the rpm's XFS:
+(`t2-r1349`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1350`, r1351).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
@@ -195,7 +195,7 @@ sunrpc loads from the root's `/lib/modules` after the switch, and so
 does every boot of build 546 from here, the default entry's too.
 `ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
 it, and against round 174 the boot differs in this commit and the xfs
-change at Y; the profile at Y (`t2-r1346`) is to show nothing under
+change at Y; the profile at Y (`t2-r1349`) is to show nothing under
 `svc_tcp_flush_pages`.
 
 **First, on this boot (Mike, 21 November: "I would like to test this
@@ -283,3 +283,9 @@ xfs as well?  and rebuilding the initramfs for the oneshot boot?".
   build, it carries no `sunrpc.ko`.  `updates/` holds `sunrpc.ko`
   alone.  The one-shot stays armed (`OneShot Entry:
   ofp-rocky-546-xfs175.conf`).
+
+**Then (Mike: "re-run the IOPS with the sunrpc built with latest
+gcc"):** `swap-sunrpc.sh` with the gcc 14.4.1 `sunrpc.ko`
+(`AAC8D247BDF5AB573764F3A`), through `step.sh`, `settled.sh apply`,
+then three IOPS runs, `iops.sh 1338` to 1340, as `t2-r1335` to r1337
+on the 14.3.1 build.  `ab-ili.sh` moves to `t2-r1341` to r1351.
