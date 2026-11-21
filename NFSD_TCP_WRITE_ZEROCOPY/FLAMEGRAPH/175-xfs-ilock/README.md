@@ -438,3 +438,47 @@ fast run before them:
 should be even) or on the client (where its receive and rpciod work
 run).  That is the next measurement: a run with both recorded a
 connection, to set the slow ones against their CPUs.
+
+## The trace (`t2-r1344`, 19:08): our fh borrow sweep, on a ring CPU
+
+`trace-inodegc.sh 1344`: 3.53 M IOPS (1.63 / 1.89 M), 13.96 µs a READ,
+2.01 replies a pass, no new kernel warning; CPU 1 at 66% (sys 50,
+softirq 16) in the mpstat window, the deletion back for this run.
+`$L/t2-r1344/inodegc.txt`.  The `bal-*` files' 96 inodes were handed
+to inodegc by two paths, 48 each:
+
+| who | CPU | stack (from `xfs_fs_destroy_inode`) |
+|---|---|---|
+| nfsd | nfsd's, spread over 8-55 | `iput` ← `nfsd_unlink` ← `nfsd3_proc_remove`: the REMOVE dropped the last reference |
+| `kworker/u264:4` | **1, a ring CPU, all 48** | `iput` ← `dentry_unlink_inode` ← `dentry_kill` ← `dput` ← `nfsd_fh_ent_put` ← `nfsd_fh_slots_sweep` ← `nfsd_fh_slots_age` |
+
+The second half were still held by **nfsd's file handle borrow slots**
+(`0565c69f38733` "NFSD: Lend each thread's recently decoded NFSv3 file
+handles", `fs/nfsd/export.c`): a slot keeps its entry's dentry until
+the entry has been idle `fh_borrow_ttl` seconds (2).  The sweep that
+drops them, `nfsd_fh_age_work`, is queued on `system_dfl_wq`, an
+unbound workqueue, whose workers may run on any CPU in
+`/sys/devices/virtual/workqueue/cpumask` (all 64 here).  So one sweep
+dropped the last reference of 48 deleted files on one ring CPU, and
+XFS, queueing inodegc on the releasing CPU, put all 48 inactivations
+there: CPU 1's 52 `xfs_inactive()` calls.  The other `xfs_inactive()`
+calls are one or two a CPU.  (The trace also caught this session's
+own deletes on the root filesystem, the `Bun Pool`, `git` and
+`bpftrace` tasks on ring CPUs; they are not the exports' and are left
+out.)
+
+**What would keep it off the rings:**
+
+1. **The setting:** `/sys/devices/virtual/workqueue/cpumask` set to
+   nfsd's CPUs (8-55) in `settled.sh`.  Every unbound worker, this
+   sweep, the file cache's laundrette and the export stats reaper
+   (also `system_dfl_wq`) and any other subsystem's, runs off the
+   rings.  Per-CPU work still runs where it is queued.  The sweep's 48
+   would then land on one nfsd CPU, beside that CPU's connections.
+2. **The code:** a REMOVE (and RENAME over a file) drops the borrow
+   slot's entry for the dentry it unlinks, in the nfsd thread, so the
+   last reference goes in the REMOVE itself, on the CPU of the
+   connection that asked, spread as the first 48 were.  Then a
+   deleted file is not held up to 4 s by a slot either.
+3. Both: (2) for the deletes, (1) for whatever else unbound work
+   releases.
