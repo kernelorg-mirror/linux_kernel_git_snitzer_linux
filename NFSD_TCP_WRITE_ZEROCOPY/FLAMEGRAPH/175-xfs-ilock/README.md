@@ -656,3 +656,31 @@ then `settled.sh apply` ending in "the settled setting".  Modules: xfs
 `updates/`.  No NFS connection up.  The only warnings are the usual
 nfsdcld and `rx_ip_align` lines.  Next, `ab-ili.sh` (`t2-r1351` to
 r1361).
+
+## `ab-ili.sh`'s runs (21 November, from 20:53)
+
+Recorded as they come (Mike: "record the results in the README as
+they come").  Each is one IOPS run at `settled-iops.sh` (`nfs4k.sh`,
+iodepth 96, nconnect 12): no new kernel warning, `send_nospace` 0.
+The slowest connection and max/min are from `run/ss-server.txt`
+(`bytes_sent`), as for `t2-r1345` to r1350.
+
+| run | arm | M IOPS | a / b | p99 ms a / b | server us a READ | client us a READ | replies a pass | slowest conn a / b MB | max/min a / b |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1351 | Y | 3.68 | 1.87 / 1.81 | 3.16 / 3.36 | 13.22 | 10.57 | 2.92 | 943 / 936 | 2.68 / 2.19 |
+| t2-r1352 | N | 3.78 | 1.88 / 1.90 | 2.93 / 3.00 | 12.70 | 10.41 | 3.02 | 912 / 903 | 2.01 / 2.53 |
+| t2-r1353 | Y | 3.79 | 1.92 / 1.87 | 3.03 / 3.10 | 12.66 | 10.39 | 3.22 | 823 / 826 | 3.04 / 2.96 |
+| t2-r1354 | N | 3.69 | 1.81 / 1.88 | 3.23 / 3.06 | 13.18 | 10.28 | 2.60 | 905 / 908 | 2.91 / 2.70 |
+| t2-r1355 | Y | 3.49 | 1.80 / 1.68 | 3.23 / 3.36 | 13.75 | 10.73 | 2.20 | 968 / 967 | 2.81 / 2.79 |
+
+So far the switch shows nothing: each arm has fast and slow runs, and
+the two arms are within the spread.  What the rate follows is the
+replies a pass: 3.02 and 3.22 on the fast runs (3.78 and 3.79 M,
+12.66 to 12.70 us), 2.20 to 2.92 on the slow ones (3.49 to 3.69 M,
+13.18 to 13.75 us).  The slowest connection does not tell them apart
+here: `t2-r1353`, the fastest, has the lowest.
+
+**Next (Mike: "we should do more profile runs with Y to catch whatever
+the difference is between slow and fast"):** after `ab-ili.sh` ends,
+more `profile-net.sh` runs at Y, each with its replies a pass beside
+its profile, to set a fast run's stages against a slow one's.
