@@ -971,3 +971,9 @@ Whether the counters running beside the load keep slow runs away (a
 perturbation that changes timing) cannot be told from six runs;
 `t2-r1368` to r1373 ran without them.  On the fixed nfsd, 10 of 12
 runs are at 3.68 M or more.
+
+**The passes on the fixed nfsd (after the placement runs):** WRITE
+`t2-r1374` PASS, 77.76 GB/s, no drive stepped down, no new kernel
+warning; READ `t2-r1375` PASS, 82.55 GB/s, no new kernel warning.
+`FDC929E3275B75DD934AAAC` stays in `updates/`; round 175's passes at
+Y on `9D4F…` were 77.79 and 82.76.
