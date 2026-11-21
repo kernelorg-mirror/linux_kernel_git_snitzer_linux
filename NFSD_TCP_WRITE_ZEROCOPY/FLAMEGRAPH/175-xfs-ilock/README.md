@@ -150,20 +150,34 @@ boot, flipped between runs.
   boot that falls back, or a power cycle after the one-shot is spent,
   runs the rpm's XFS.
 
-**The boot:** `bootctl set-oneshot ofp-rocky-546-xfs175.conf`, check
-`bootctl status` shows it, reboot.  Then as every boot: ping both
-ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
-256` (kdump), `settled.sh apply`, and check
-`/sys/module/xfs/srcversion` reads `9A7D8BF14466BCC1EC7D5E9` and
-`/sys/module/xfs/parameters/read_skip_ili_ab` exists; if not, the boot
-fell back to the rpm's XFS: say so and stop.  Commit the boot's
-outcome, then `ab-ili.sh`.
+**The boot (as of 21 November, 20:40; the one-shot text above is
+history):** `ofp-rocky-546-xfs175.conf` is the default entry, so any
+boot or power reset comes up on it; reboot until both ports answer.
+Then as every boot: ping both ports before anything
+(`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768 256` (kdump), `settled.sh
+apply` ending in "the settled setting" (it now sets the unbound
+workqueues on 8-55 too), and check: `/sys/module/xfs/srcversion` reads
+`9A7D8BF14466BCC1EC7D5E9` and `/sys/module/xfs/parameters/read_skip_ili_ab`
+exists (else the boot ran the rpm's XFS: say so and stop); sunrpc
+`AAC8D247BDF5AB573764F3A` and nfsd `9D4F20021EC42BD62FA30DF` from
+`updates/`.  Commit the boot's outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1348` to r1355, one IOPS run
+**The NFSD changes are settled (Mike, 21 November, 20:40: "the NFSD
+changes are settled"):** `f5aaf9ce1908c`, `7ab1e327db30c` and their
+test `c1a42d25c553a` are kept, with `settled.sh`'s workqueue mask; the
+nfsd built from them stays in `updates/` and is on both arms of the
+A/B.
+
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1351` to r1358, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1356`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1357`, r1358).  Against round 174 on the rpm's XFS:
-3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
+(`t2-r1359`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1360`, r1361).  **Its N arm is judged against the
+runs on the same nfsd and sunrpc on the rpm's XFS, `t2-r1345` to
+r1350: 3.56 to 3.73 M (mean 3.64), 13.21 to 13.84 us of the server's
+CPU a READ**, and its Y arm against its N arm; round 174 (3.69 to
+3.77 M, 13.01 to 13.07 us) is on another nfsd.  Read each run's
+slowest connections beside its rate: the spread between runs (about
+4%) is as large as the change may be.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
 
