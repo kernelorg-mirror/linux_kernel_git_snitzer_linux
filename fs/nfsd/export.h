@@ -165,9 +165,12 @@ struct nfsd_exp_borrow_counts {
 	unsigned long	fh_evict;	/* a fill that dropped a kept one */
 	unsigned long	fh_stale;	/* a kept handle's file unlinked */
 	unsigned long	fh_aged;	/* kept handles idle past the ttl */
+	unsigned long	fh_handed;	/* of those, unlinked: to the threads */
 };
 
 void			nfsd_exp_borrow_read_counts(struct nfsd_exp_borrow_counts *c);
+struct nfsd_net;
+void			nfsd_fh_dispose(struct nfsd_net *nn);
 struct svc_export *	rqst_exp_get_by_name(struct svc_rqst *,
 					     const struct path *);
 struct svc_export *	rqst_exp_parent(struct svc_rqst *,

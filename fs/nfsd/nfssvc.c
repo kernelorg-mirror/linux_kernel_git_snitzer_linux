@@ -1049,6 +1049,7 @@ nfsd(void *vrqstp)
 			break;
 		}
 		nfsd_file_net_dispose(nn);
+		nfsd_fh_dispose(nn);
 	}
 
 	atomic_dec(&nfsd_th_cnt);
