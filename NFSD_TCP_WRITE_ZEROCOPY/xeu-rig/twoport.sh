@@ -234,9 +234,9 @@ cleanup() {
 	[ -n "${ENTRIES:-}${RINGS:-}" ] && { for p in $PORTS; do ethtool -G ${DEV[$p]} rx 256 2>/dev/null; done; sleep 7; }
 	for p in $PORTS; do
 		if [ "${KEEP_FILES:-0}" = 1 ]; then
-			cl "rm -f /mnt/rxr-$p[0-9]*/bal-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+			cl "for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
 		else
-			cl "rm -f /mnt/rxr-$p[0-9]*/f-* /mnt/rxr-$p[0-9]*/bal-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+			cl "rm -f /mnt/rxr-$p[0-9]*/f-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
 			for fs in ${FS[$p]}; do rm -f $fs/zcbudget/.twoport-filled; done
 		fi
 		for fs in ${FS[$p]}; do exportfs -u "${CLI[$p]}:$fs/zcbudget" 2>/dev/null; done
@@ -442,7 +442,11 @@ wrote > wrote.0
 # at a ring.  The mounts stay up, so the flows measured are those placed.
 if [ "${PLACE:-1}" != 0 ]; then
 	for p in $PORTS; do job $p bal 16 "" write | clput /tmp/twoport-bal-$p.fio; done
-	for p in $PORTS; do cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1; rm -f /mnt/rxr-$p[0-9]*/bal-*" & done
+	# The bal-* files are kept and written in place each run (Mike, 21
+	# November: "yes, keep the bal files"): deleted, their extents were
+	# freed by XFS's inodegc on a ring CPU of the server, into the load
+	# (FLAMEGRAPH round 175, "Why the runs spread").
+	for p in $PORTS; do cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1" & done
 	sleep 3
 	for p in $PORTS; do
 		d=${DEV[$p]}
