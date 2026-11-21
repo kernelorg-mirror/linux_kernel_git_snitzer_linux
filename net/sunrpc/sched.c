@@ -55,6 +55,7 @@ static struct rpc_wait_queue delay_queue;
  * rpciod-related stuff
  */
 struct workqueue_struct *rpciod_workqueue __read_mostly;
+EXPORT_SYMBOL_IF_KUNIT(rpciod_workqueue);
 struct workqueue_struct *xprtiod_workqueue __read_mostly;
 EXPORT_SYMBOL_GPL(xprtiod_workqueue);
 
@@ -1422,10 +1423,10 @@ void rpciod_down(void)
 	module_put(THIS_MODULE);
 }
 
-static bool rpciod_per_cpu = true;
+static bool rpciod_per_cpu;
 module_param(rpciod_per_cpu, bool, 0444);
 MODULE_PARM_DESC(rpciod_per_cpu,
-		 "Run rpciod per-CPU (Y) or unbound (N)");
+		 "Run rpciod per-CPU (Y) or unbound (N, the default)");
 
 /*
  * Start up the rpciod workqueue.
@@ -1441,15 +1442,15 @@ static int rpciod_start(void)
 	/*
 	 * Create the rpciod thread and wait for it to start.
 	 *
-	 * rpciod is per-CPU by default: an async task is woken on the CPU
-	 * that saw its reply and runs there.  An unbound rpciod shares one
+	 * rpciod is unbound by default: the scheduler spreads a CPU's
+	 * backlog of tasks over its node.  rpciod_per_cpu=Y selects a
+	 * per-CPU rpciod instead: an async task is woken on the CPU that
+	 * saw its reply and runs there.  An unbound rpciod shares one
 	 * nr_active limit per NUMA node, so with tens of thousands of RPCs
 	 * in flight most work items go inactive and every completion must
 	 * activate one under the node's lock.  A per-CPU pwq has its own
-	 * max_active and never touches the node limit.  An unbound rpciod
-	 * (rpciod_per_cpu=N) lets the scheduler spread a CPU's backlog of
-	 * tasks over its node instead.  WQ_MEM_RECLAIM gives either a
-	 * rescuer.
+	 * max_active and never touches the node limit.  WQ_MEM_RECLAIM
+	 * gives either a rescuer.
 	 */
 	wq = alloc_workqueue("rpciod", rpciod_per_cpu ?
 			     (wq_flags & ~WQ_UNBOUND) | WQ_PERCPU : wq_flags, 0);

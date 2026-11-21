@@ -151,6 +151,20 @@ config SUNRPC_CACHE_KUNIT_TEST
 
 	  For more information, see Documentation/dev-tools/kunit/.
 
+config SUNRPC_SCHED_KUNIT_TEST
+	tristate "KUnit test for the SUNRPC rpciod workqueue" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SUNRPC
+	default KUNIT_ALL_TESTS
+	help
+	  Build a focused test that checks that, with the default
+	  rpciod_per_cpu=N, work queued on rpciod is not pinned to one CPU.
+	  The test fails when rpciod_per_cpu=Y is set. It needs unbound
+	  workers allowed on at least two CPUs and skips otherwise. This
+	  test is intended for kernel developers and is not useful in a
+	  production kernel.
+
+	  For more information, see Documentation/dev-tools/kunit/.
+
 config SUNRPC_SVCAUTH_UNIX_KUNIT_TEST
 	tristate "KUnit tests for the SUNRPC AUTH_SYS per-rqst borrow" if !KUNIT_ALL_TESTS
 	depends on KUNIT && SUNRPC
