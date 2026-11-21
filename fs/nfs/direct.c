@@ -283,7 +283,7 @@ static inline void nfs_direct_nowait_admit_hold(void) {}
 #endif
 
 /*
- * Extend inode admission with empty-cache exclusion for the NFSv3 path.  The
+ * Extend inode admission with empty-cache exclusion for the NOWAIT path.  The
  * nrpages check is unlocked, as is the one before invalidation in blocking
  * O_DIRECT: no lock held across issue could keep a folio out (an mmap fault
  * or a buffered read can insert one after the check), so a folio inserted
@@ -739,8 +739,7 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 	size_t requested_bytes = 0;
 	size_t rsize = max_t(size_t, NFS_SERVER(inode)->rsize, PAGE_SIZE);
 	LIST_HEAD(nfs_page_list);
-	bool nowait = NFS_PROTO(inode)->version == 3 && dreq->iocb &&
-		(dreq->iocb->ki_flags & IOCB_NOWAIT);
+	bool nowait = dreq->iocb && (dreq->iocb->ki_flags & IOCB_NOWAIT);
 	/* A NOWAIT read batches only from a bvec: nfs_direct_read_batch() */
 	bool batch_ok = !nowait || iov_iter_is_bvec(iter);
 	bool local = batch_ok && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
@@ -748,7 +747,8 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 		     nfs_server_is_local(NFS_SERVER(inode)->nfs_client);
 	bool batch = batch_ok && READ_ONCE(direct_read_batching);
 
-	nfs_pageio_init_read(&desc, dreq->inode, false,
+	/* NOWAIT never takes a layout driver's pg_ops (pnfs_update_layout()) */
+	nfs_pageio_init_read(&desc, dreq->inode, nowait,
 			     &nfs_direct_read_completion_ops);
 	desc.pg_nowait = nowait;
 	get_dreq(dreq);
@@ -865,6 +865,25 @@ static bool nfs_direct_nowait_multi_request(const struct iov_iter *iter,
 }
 
 /**
+ * nfs_direct_open_nowait - admit NOWAIT direct reads on an NFSv4 open
+ * @filp: file whose open context is set
+ *
+ * As nfs_file_open() does for NFSv3: a read-only open advertises
+ * FMODE_NOWAIT and prepares what nfs_file_direct_read() admission needs,
+ * the context's ll_cred and its LOCALIO nowait_file.  NOWAIT writes stay
+ * NFSv3 only (nfs_file_direct_write()).  May sleep: open paths only.
+ */
+void nfs_direct_open_nowait(struct file *filp)
+{
+	if (filp->f_mode & FMODE_WRITE)
+		return;
+	filp->f_mode |= FMODE_NOWAIT;
+	nfs_ctx_key_to_expire(nfs_file_open_context(filp), file_inode(filp));
+	nfs_local_open_prepare(filp);
+}
+EXPORT_SYMBOL_GPL(nfs_direct_open_nowait);
+
+/**
  * nfs_file_direct_read - file direct read operation for NFS files
  * @iocb: target I/O control block
  * @iter: vector of user buffers into which to read data
@@ -896,14 +915,18 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 	ssize_t result, requested;
 	size_t count = iov_iter_count(iter);
 	bool lockless = false;
-	bool nowait = NFS_PROTO(inode)->version == 3 &&
-		(iocb->ki_flags & IOCB_NOWAIT);
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 
 	if (nowait) {
 		if (is_sync_kiocb(iocb) || swap ||
 		    nfs_direct_nowait_multi_request(iter, count,
 						    NFS_SERVER(inode)->rsize))
 			return -EAGAIN;
+#if IS_ENABLED(CONFIG_NFS_V4)
+		/* pNFS: layout get and recovery may sleep in the submitter */
+		if (pnfs_enabled_sb(NFS_SERVER(inode)))
+			return -EAGAIN;
+#endif
 		result = nfs_key_timeout_notify_nowait(file);
 		if (result)
 			return result;
@@ -940,13 +963,8 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 		goto out_release;
 	}
 	dreq->l_ctx = l_ctx;
-	if (!is_sync_kiocb(iocb)) {
+	if (!is_sync_kiocb(iocb))
 		dreq->iocb = iocb;
-	} else if (iocb->ki_flags & IOCB_NOWAIT) {
-		result = -EAGAIN;
-		nfs_direct_req_release(dreq);
-		goto out_release;
-	}
 
 	if (user_backed_iter(iter))
 		dreq->flags = NFS_ODIRECT_SHOULD_DIRTY;
@@ -954,8 +972,6 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 	if (!swap) {
 		if (nowait)
 			result = nfs_direct_start_io_nowait(inode);
-		else if (iocb->ki_flags & IOCB_NOWAIT)
-			result = nfs_start_io_direct_nowait(inode);
 		else
 			result = nfs_start_io_direct(inode);
 		if (result < 0) {

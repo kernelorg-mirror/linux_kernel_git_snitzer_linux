@@ -1323,6 +1323,7 @@ static inline bool nfs_localio_optimized_completion_enabled(void)
 
 bool nfs_direct_queue_task_work(struct nfs_direct_req *dreq,
 				struct callback_head *work);
+void nfs_direct_open_nowait(struct file *filp);
 void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 			      struct nfs_direct_req *dreq);
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
