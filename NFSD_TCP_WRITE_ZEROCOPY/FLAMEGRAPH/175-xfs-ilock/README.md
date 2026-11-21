@@ -562,3 +562,14 @@ get both ports up".
   apply`.  So after it this boot runs `updates/`'s nfsd (`9D4F…`), the
   fh hand-off included.  Logs in `/var/tmp/zc-run-logs/kunit-export-175/`.
   No client connected, kdump armed.
+
+**The suite passes (20:00):** `kunit-export.sh`, test nfsd
+`250ED6E6C51C3F3B5B19436` (its one build warning the "compiler
+differs" of the package release): **`sunrpc-nfsd-export-borrow` 43 of
+43, no skip, no `WARNING:`, `BUG:` or `Oops` in its run**; `ok 41
+ebt_fh_sweep_unlinked` (which now hands its dentry off, drained by the
+fixture's teardown) and `ok 42 ebt_fh_sweep_unlinked_handed`, the new
+case.  The host stayed up; the stack back from `updates/` (sunrpc
+`AAC8D247BDF5AB573764F3A`, nfsd `9D4F20021EC42BD62FA30DF`) and
+`settled.sh audit rest: the settled setting`; both ports answer, kdump
+armed.  Logs and results in `/var/tmp/zc-run-logs/kunit-export-175/`.
