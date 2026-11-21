@@ -183,7 +183,17 @@ svc_tcp_flush_pages()" (code) moves the test to the caller.  Built
 with `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-175-flushcall/`
 (465 exports, none with another version): in `svc_tcp_recvfrom()` the
 patched site (a `nop`, a branch on these CPUs) now jumps over the
-`bl svc_tcp_flush_pages`.  Not installed: the xfs boot above runs the
-rpm's sunrpc, so its A/B is against round 174; a later profile
-(`profile-net.sh`) with this `sunrpc.ko` in `updates/` should show
-nothing under `svc_tcp_flush_pages`.
+`bl svc_tcp_flush_pages`.
+
+**In `updates/` for the xfs boot (Mike, 21 November: "yes, put it in
+updates/ and rebuild the one-shot initramfs (if it includes
+sunrpc)"):** `/lib/modules/<kver>/updates/sunrpc.ko`, srcversion
+`37B9A8B49BA729DC4DCCB16`, `depmod -a`, not loaded on the running
+boot.  Neither initramfs carries `sunrpc.ko` (only
+`etc/modprobe.d/sunrpc.conf`), so `initrd-xfs175` was not rebuilt:
+sunrpc loads from the root's `/lib/modules` after the switch, and so
+does every boot of build 546 from here, the default entry's too.
+`ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
+it, and against round 174 the boot differs in this commit and the xfs
+change at Y; the profile at Y (`t2-r1343`) is to show nothing under
+`svc_tcp_flush_pages`.
