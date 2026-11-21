@@ -470,20 +470,15 @@ nfsd_file_dispose_list_delayed(struct list_head *dispose)
 		struct nfsd_file *nf = list_first_entry(dispose,
 						struct nfsd_file, nf_gc);
 		struct nfsd_net *nn = net_generic(nf->nf_net, nfsd_net_id);
-		struct svc_serv *serv;
-
-		spin_lock(&nn->fcache_dispose_lock);
-		list_move_tail(&nf->nf_gc, &nn->fcache_dispose_list);
-		spin_unlock(&nn->fcache_dispose_lock);
 
 		/*
 		 * The filecache laundrette is shut down after the
 		 * nn->nfsd_serv pointer is cleared, but before the
 		 * svc_serv is freed.
 		 */
-		serv = nn->nfsd_serv;
-		if (serv)
-			svc_wake_up(serv);
+		nfsd_dispose_queue(&nn->fcache_dispose_lock,
+				   &nn->fcache_dispose_list, &nf->nf_gc,
+				   nn->nfsd_serv);
 	}
 }
 
@@ -500,13 +495,9 @@ void nfsd_file_net_dispose(struct nfsd_net *nn)
 {
 	if (!list_empty(&nn->fcache_dispose_list)) {
 		LIST_HEAD(dispose);
-		int i;
 
-		spin_lock(&nn->fcache_dispose_lock);
-		for (i = 0; i < 8 && !list_empty(&nn->fcache_dispose_list); i++)
-			list_move(nn->fcache_dispose_list.next, &dispose);
-		spin_unlock(&nn->fcache_dispose_lock);
-		if (!list_empty(&nn->fcache_dispose_list)) {
+		if (nfsd_dispose_take(&nn->fcache_dispose_lock,
+				      &nn->fcache_dispose_list, &dispose, 8)) {
 			/*
 			 * Wake up another thread to share the work
 			 * *before* doing any actual disposing.
