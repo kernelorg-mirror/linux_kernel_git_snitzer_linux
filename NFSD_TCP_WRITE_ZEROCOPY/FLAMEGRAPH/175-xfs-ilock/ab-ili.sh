@@ -9,16 +9,16 @@
 # 37B9A8B49BA729DC4DCCB16, Mike: "yes, put it in updates/"), the same on
 # both arms.
 # Y skips ili_lock on a read, N takes it as before.  Y N Y N Y N Y N,
-# t2-r1336 to r1343, one IOPS run each at settled-iops.sh (nfs4k.sh,
-# iodepth 96); profile-net.sh at Y (t2-r1344); the WRITE and READ passes
-# at Y (t2-r1345, r1346).  The switch is left at Y.
+# t2-r1338 to r1345, one IOPS run each at settled-iops.sh (nfs4k.sh,
+# iodepth 96); profile-net.sh at Y (t2-r1346); the WRITE and READ passes
+# at Y (t2-r1347, r1348).  The switch is left at Y.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 G=/var/tmp/zc-run-logs/546; mkdir -p $G
 PRM=/sys/module/xfs/parameters/read_skip_ili_ab
 RS=/sys/kernel/debug/nfsd/rtc_stats
 say() { echo "$(date +%T) $*"; }
-for n in $(seq 1336 1346); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+for n in $(seq 1338 1348); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(cat /sys/module/xfs/srcversion)" = 9A7D8BF14466BCC1EC7D5E9 ] && [ -e $PRM ] ||
 	{ say "not round 175's xfs.ko: xfs $(cat /sys/module/xfs/srcversion)"; exit 1; }
@@ -27,7 +27,7 @@ for n in $(seq 1336 1346); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1;
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 say "running: $(uname -r), xfs $(cat /sys/module/xfs/srcversion), sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"
 say "$(./settled.sh apply 2>&1 | tail -1)"
-for x in 1336:Y 1337:N 1338:Y 1339:N 1340:Y 1341:N 1342:Y 1343:N; do
+for x in 1338:Y 1339:N 1340:Y 1341:N 1342:Y 1343:N 1344:Y 1345:N; do
 	n=${x%:*}; echo ${x#*:} > $PRM
 	say "t2-r$n arm read_skip_ili_ab $(cat $PRM)"
 	cat $RS > /dev/shm/zc-rs.0
@@ -40,12 +40,12 @@ for x in 1336:Y 1337:N 1338:Y 1339:N 1340:Y 1341:N 1342:Y 1343:N; do
 	awk '{v[$1]=$2} END{if (v["send_batches"]) printf "  replies/pass %.2f budget_exhausted %d send_nospace %d\n", v["sends"]/v["send_batches"], v["budget_exhausted"], v["send_nospace"]}' $L/t2-r$n/conn/rtc_stats.delta
 done
 echo Y > $PRM
-say "t2-r1344 profile at read_skip_ili_ab $(cat $PRM)"
-../FLAMEGRAPH/165-server-net/profile-net.sh 1344 > $G/t2-r1344.prof.log 2>&1
-grep -E "t2-r1344 4k" $G/t2-r1344.prof.log | tail -1 | cut -d' ' -f2- | sed 's/ | files[^|]*//'
-grep -E '^READs|^XFS' $L/t2-r1344/stages.txt
-perf script -i /dev/shm/zc-s160-1344.data -F ip,sym 2>/dev/null | awk -v R=$(awk '{print $2}' $L/t2-r1344/prof-window.txt) 'BEGIN{RS=""} {n=split($0,l,"\n"); split(l[1],a," "); split(l[2],b," "); if (a[2] ~ /^_raw_spin_(un)?lock$/ && (b[2]=="xfs_read_iomap_begin" || b[2]=="xfs_bmbt_to_iomap")) s++} END{printf "  ili_lock samples: %.4f us a READ (round 174 at N: 0.102)\n", s/999/R*1e6}'
-say "the WRITE pass t2-r1345 at read_skip_ili_ab $(cat $PRM): $(./write-check.sh 1345 2>&1 | grep 'write check' | tail -1)"
-say "the READ pass t2-r1346 at read_skip_ili_ab $(cat $PRM): $(./read-check.sh 1346 2>&1 | grep 'read check' | tail -1)"
+say "t2-r1346 profile at read_skip_ili_ab $(cat $PRM)"
+../FLAMEGRAPH/165-server-net/profile-net.sh 1346 > $G/t2-r1346.prof.log 2>&1
+grep -E "t2-r1346 4k" $G/t2-r1346.prof.log | tail -1 | cut -d' ' -f2- | sed 's/ | files[^|]*//'
+grep -E '^READs|^XFS' $L/t2-r1346/stages.txt
+perf script -i /dev/shm/zc-s160-1346.data -F ip,sym 2>/dev/null | awk -v R=$(awk '{print $2}' $L/t2-r1346/prof-window.txt) 'BEGIN{RS=""} {n=split($0,l,"\n"); split(l[1],a," "); split(l[2],b," "); if (a[2] ~ /^_raw_spin_(un)?lock$/ && (b[2]=="xfs_read_iomap_begin" || b[2]=="xfs_bmbt_to_iomap")) s++} END{printf "  ili_lock samples: %.4f us a READ (round 174 at N: 0.102)\n", s/999/R*1e6}'
+say "the WRITE pass t2-r1347 at read_skip_ili_ab $(cat $PRM): $(./write-check.sh 1347 2>&1 | grep 'write check' | tail -1)"
+say "the READ pass t2-r1348 at read_skip_ili_ab $(cat $PRM): $(./read-check.sh 1348 2>&1 | grep 'read check' | tail -1)"
 say "after: read_skip_ili_ab $(cat $PRM); $(./settled.sh audit rest 2>&1 | tail -1)"
 say "ab-ili all done"
