@@ -71,3 +71,43 @@ between CPUs.  Then what each lock could give up:
   under the fork's sequence counter.
 - the IOLOCK: what keeps out truncate and exclusive writes; the
   largest, and the hardest.
+
+## The misses (`t2-r1334`, 21 November, 17:46)
+
+`breakdown.sh 1334`: 3.66 M IOPS (1.79 / 1.88 M), p99 3.72 / 3.03 ms,
+the server 78% busy (busiest 100%), no new kernel warning; three perf
+records at once, so the rate is below the unprofiled runs' 3.69 to
+3.77.  Each event's samples by site, as a share of that event's
+samples on the whole host (idle included):
+
+| site | cycles | L2 refills (reads) | LL misses (reads) |
+|---|---|---|---|
+| IOLOCK take | 0.65% | 0.63% | 0.53% |
+| IOLOCK release | 1.01% | 0.65% | 0.75% |
+| ILOCK take | 0.65% | 0.56% | 0.64% |
+| ILOCK release | 0.24% | 0.57% | 0.26% |
+| `ili_lock` | 0.58% | 0.44% | 0.52% |
+| **the locks** | **3.13%** | **2.85%** | **2.70%** |
+| `xfs_iext_lookup_extent` | 1.18% | 1.73% | 0.86% |
+| `nfsd_fh_borrow`, for contrast | 1.20% | **3.92%** | **3.26%** |
+
+**The locks' misses do not outrun their cycles,** as
+`nfsd_fh_borrow`'s do (three times its cycles' share in L2 refills).
+Their samples stall after the `cas` and the `ldadd` (above), so their
+cost is the atomics themselves on lines every nfsd CPU writes: an LSE
+atomic on a contended line is carried out at the line's home in the
+mesh, and its round trip is not a counted read refill.  So nothing
+short of fewer atomics a READ removes it; moving or padding the lines
+would not.
+
+## What there is to do, by size and by how likely upstream
+
+| change | µs a READ | where |
+|---|---|---|
+| no `ili_lock` on a plain read (neither `IOMAP_WRITE` nor `IOMAP_REPORT`) in `xfs_bmbt_to_iomap()` | 0.10 | `fs/xfs/xfs_iomap.c`, in `xfs.ko` |
+| the ILOCK: the extent lookup without it, under the fork's sequence counter, retried on a change | 0.16 | XFS's extent tree; large |
+| the IOLOCK: a direct read that does not take `i_rwsem` | 0.30 | XFS's exclusion of truncate and exclusive writes; largest, least likely |
+
+The first is self-contained and goes in `updates/` as an `xfs.ko`
+(the module only), so it can be A/B'd on this boot.  It waits on
+Mike's word.
