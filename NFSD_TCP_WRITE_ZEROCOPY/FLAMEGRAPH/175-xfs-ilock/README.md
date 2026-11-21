@@ -705,6 +705,9 @@ rings, which `t2-r1332` did not have.  The 0.10 us a READ is real but
 under 1% of 13 us, well inside the 4% between runs, which is why the
 eight runs cannot see it.
 
+**The WRITE pass at Y, `t2-r1360` (21:27):** PASS, 77.79 GB/s, no
+drive stepped down, no new kernel warning.
+
 **Kept, the switch dropped (Mike, 21 November, 21:25: "keep the
 ili_lock change, drop the ab switch via rebase"):** `bc8ddcfc26ffc`
 stays; "DROP: xfs: A/B switch for FLAMEGRAPH round 175"
