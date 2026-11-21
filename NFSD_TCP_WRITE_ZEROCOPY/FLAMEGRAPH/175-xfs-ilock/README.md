@@ -159,10 +159,10 @@ ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
 fell back to the rpm's XFS: say so and stop.  Commit the boot's
 outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1345` to r1352, one IOPS run
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1348` to r1355, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1353`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1354`, r1355).  Against round 174 on the rpm's XFS:
+(`t2-r1356`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1357`, r1358).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
@@ -195,7 +195,7 @@ sunrpc loads from the root's `/lib/modules` after the switch, and so
 does every boot of build 546 from here, the default entry's too.
 `ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
 it, and against round 174 the boot differs in this commit and the xfs
-change at Y; the profile at Y (`t2-r1353`) is to show nothing under
+change at Y; the profile at Y (`t2-r1356`) is to show nothing under
 `svc_tcp_flush_pages`.
 
 **First, on this boot (Mike, 21 November: "I would like to test this
@@ -573,3 +573,13 @@ case.  The host stayed up; the stack back from `updates/` (sunrpc
 `AAC8D247BDF5AB573764F3A`, nfsd `9D4F20021EC42BD62FA30DF`) and
 `settled.sh audit rest: the settled setting`; both ports answer, kdump
 armed.  Logs and results in `/var/tmp/zc-run-logs/kunit-export-175/`.
+
+**Three IOPS runs on this boot (Mike: "before I reboot to test the XFS
+changes, please run 3 IOPS tests to test the nfsd change.. I want to
+improve IOPS consistency"):** `iops.sh 1345` to 1347, on `updates/`'s
+nfsd (`9D4F…`, the fh hand-off) and sunrpc (`AAC8…`), the unbound
+workqueues on nfsd's CPUs, the `bal-*` files kept; each with its
+ring CPUs and its connections' spread (`ss-server.txt`) beside its
+rate.  The runs delete nothing, so the hand-off itself is not reached:
+they show the spread with everything else in place.  `ab-ili.sh`
+moves to `t2-r1348` to r1358.
