@@ -518,9 +518,16 @@ drop 2"), and the test in a commit of its own.
 - `70f4f5e4765ad` (docs): AGENTS.md's hard rule "One change to a
   commit, within a group too".
 
-**Built, not run:** `build-nfsd.sh` at the tip
-(`/var/tmp/zc-run-logs/nfsd-175-fhdispose3/`): no warning, 630
-imports all versioned, the suite linked in.  Not installed: `updates/`
-holds `sunrpc.ko` alone, and the xfs boot's `initrd-xfs175` carries
-the rpm's nfsd.  The borrow suite is to be run on the host as on 18
+**Built:** `build-nfsd.sh` at the tip
+(`/var/tmp/zc-run-logs/nfsd-175-fhdispose3/`, gcc 14.4.1): no warning,
+630 imports all versioned, the suite linked in.  **In `updates/` since
+21 November, 19:40 (Mike: "install the new nfsd.ko in updates/ and
+rebuild the initramfs (only if nfsd is in the initramfs, but it
+shouldn't be)"):** `updates/nfsd.ko`, srcversion
+`9D4F20021EC42BD62FA30DF`, beside `sunrpc.ko`; not loaded on this
+boot (nfsd is the rpm's, `23C5A706EC192748630B902`).  Neither
+initramfs carries `nfsd.ko`, so neither was rebuilt.  The rpm's nfsd
+carries the same suites and depends on `kunit` as this one does; the
+kernel boots with KUnit disabled (`kunit: disabled` at each load), so
+loading it runs no suite.  `ab-ili.sh` checks for it.  The borrow suite is to be run on the host as on 18
 November (round 111's README), each step through `step.sh`.
