@@ -610,3 +610,22 @@ inodegc was queued, ring CPUs or nfsd's.  t2-r1344, the run that found
 the sweep, had it queued from `kworker`s on the ring CPUs; with the
 hand-off it should be `nfsd` on 8-55.  `ab-ili.sh` moves to `t2-r1351`
 to r1361.
+
+**The runs that delete (20:13 to 20:25):** no new kernel warning, the
+settled setting after each.
+
+| run | M IOPS | a / b | p99 ms a / b | server us a READ | replies a pass | slowest conn a / b MB | max/min a / b | fh_handed | inodegc from nfsd: nfsd CPUs / ring CPUs |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1348 | 3.56 | 1.75 / 1.81 | 3.13 / 3.03 | 13.84 | 2.68 | 845 / 842 | 2.80 / 3.20 | +22721 | 96 / 0 |
+| t2-r1349 | 3.67 | 1.88 / 1.79 | 2.93 / 3.10 | 13.25 | 3.28 | 714 / 713 | 3.86 / 2.63 | +22413 | 48 / 0 |
+| t2-r1350 | 3.66 | 1.84 / 1.82 | 3.03 / 3.03 | 13.46 | 3.13 | 858 / 859 | 2.24 / 3.02 | +22567 | 48 / 0 |
+
+Mean 3.63 M, 3.56 to 3.67, against 3.64 (3.57 to 3.73) for t2-r1345
+to r1347 that delete nothing: the deletes cost nothing measurable and
+the spread is the same.  The hand-off runs: about 22,500 references
+handed a run, and every inodegc queue from an nfsd thread is on 8-55.
+What still queues on the ring CPUs: `rpc.mountd` and `exportfs` (18 to
+30 a run, the export flushes of the run's setup and teardown, whose
+drain drops the slots' references in their own context), the session's
+own Bun process and bpftrace.  When in the run those come is not in
+this trace (only the first and last queue, 5.5 s and 198 s).
