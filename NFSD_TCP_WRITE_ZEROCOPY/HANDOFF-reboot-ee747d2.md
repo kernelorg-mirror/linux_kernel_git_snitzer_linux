@@ -45,8 +45,12 @@ rig script sets them.
   19:55 (no longer a one-shot: a boot that loses a port is booted
   again into it) `ofp-rocky-546-xfs175.conf`, build 546 with an initramfs carrying
   round 175's `xfs.ko` and its A/B switch `xfs.read_skip_ili_ab`
-  (root is on XFS, so the module is the boot's).  Start at "The boot"
-  in `FLAMEGRAPH/175-xfs-ilock/README.md`, then its `ab-ili.sh`.
+  (root is on XFS, so the module is the boot's).  **Start at "The
+  boot (as of 21 November, 20:40" in `FLAMEGRAPH/175-xfs-ilock/README.md`,
+  then its `ab-ili.sh` (`t2-r1351` to r1361), judged against
+  `t2-r1345` to r1350.**  The NFSD changes of round 175 are settled
+  (Mike).  The sections below, from "The new session's job", are
+  the boot of 21 November into build 546 and are history.
   `updates/` holds round 175's `sunrpc.ko` (`90dc57ab3a9b7`, srcversion
   `37B9A8B49BA729DC4DCCB16`, since rebuilt with gcc 14.4.1 as
   `AAC8D247BDF5AB573764F3A` with `0a4bf91a050b1`) and `nfsd.ko`
