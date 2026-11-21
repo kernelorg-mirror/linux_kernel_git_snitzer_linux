@@ -643,3 +643,16 @@ What still queues on the ring CPUs: `rpc.mountd` and `exportfs` (18 to
 drain drops the slots' references in their own context), the session's
 own Bun process and bpftrace.  When in the run those come is not in
 this trace (only the first and last queue, 5.5 s and 198 s).
+
+## The xfs175 boot (21 November, 20:38)
+
+Booted on the default entry `ofp-rocky-546-xfs175.conf` after a reset
+(`initrd-xfs175` on the command line).  Both ports answered at once:
+port a 192.168.1.106 and port b 192.168.0.106, 0% loss.  Kdump armed
+(`kexec_crash_loaded` 1, `crashkernel=1G`).  `bringup.sh 32768 256`,
+then `settled.sh apply` ending in "the settled setting".  Modules: xfs
+`9A7D8BF14466BCC1EC7D5E9` with `read_skip_ili_ab` present, sunrpc
+`AAC8D247BDF5AB573764F3A` and nfsd `9D4F20021EC42BD62FA30DF` from
+`updates/`.  No NFS connection up.  The only warnings are the usual
+nfsdcld and `rx_ip_align` lines.  Next, `ab-ili.sh` (`t2-r1351` to
+r1361).
