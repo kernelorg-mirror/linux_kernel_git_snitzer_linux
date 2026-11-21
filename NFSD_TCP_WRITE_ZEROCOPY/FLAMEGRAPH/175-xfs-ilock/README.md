@@ -890,3 +890,42 @@ stopped (its own shell, PID checked by its command line) while
 READ passes (`t2-r1374`, r1375) run after `profile-place.sh`'s six
 runs (`t2-r1376` to r1381), on the same nfsd, into
 `/var/tmp/zc-run-logs/546/passes-fhreal.log`.
+
+## The six runs on the fixed nfsd (`t2-r1368` to r1373, 22:20 to 22:48)
+
+`FDC929E3275B75DD934AAAC` in `updates/` (sunrpc `AAC8…`), the settled
+setting; `profile-y.sh` runs at Y, no new kernel warning.  Against
+`t2-r1362` to r1367 on `9D4F…`, the same in every other way:
+
+| run | nfsd | M IOPS | a / b | server us a READ | profile all us | replies a pass | slowest conn MB | `prepare_creds` / `put_cred_rcu` us |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1368 | fixed | 3.74 | 1.93 / 1.81 | 12.83 | 15.63 | 3.13 | 999 / 838 | 0.000 / 0.000 |
+| t2-r1369 | fixed | 3.78 | 1.85 / 1.93 | 12.87 | 15.51 | 3.00 | 899 / 900 | 0.000 / 0.000 |
+| t2-r1370 | fixed | 3.54 | 1.82 / 1.72 | 13.92 | 17.01 | 2.68 | 847 / 855 | 0.000 / 0.000 |
+| t2-r1371 | fixed | 3.76 | 1.84 / 1.91 | 13.11 | 15.72 | 3.18 | 1038 / 1029 | 0.000 / 0.000 |
+| t2-r1372 | fixed | 3.52 | 1.65 / 1.87 | 13.82 | 17.04 | 2.29 | 837 / 874 | 0.000 / 0.000 |
+| t2-r1373 | fixed | 3.76 | 1.90 / 1.86 | 12.94 | 15.74 | 3.12 | 691 / 690 | 0.000 / 0.000 |
+
+Mean 3.68 M (3.52 to 3.78) and 13.25 us of the server's CPU a READ,
+against 3.55 M (3.40 to 3.73) and 13.74 us on `9D4F…`: four fast runs
+of six against two.  No sample is left under `prepare_creds()` or
+`put_cred_rcu()` in any run (0.02 to 0.11 and 0.04 to 0.29 before).
+The two slow runs (`t2-r1370`, r1372) carry the other signature only:
+replies a pass 2.68 and 2.29, TCP/IP send and the RX on nfsd's CPUs
+up, and about 0.1 us more in most other stages.
+
+**What the counters say of a slow run (cycles and instructions from
+each run's `perf-stat-window.txt`, nfsd's CPUs 8-55):** the CPUs spend
+the same cycles in every run (about 965 G in the window, saturated);
+fast runs retire about 30.3 k instructions a READ at an IPC of 1.22 to
+1.24.  `t2-r1362` (replies 1.97, no cred cost) retired about 7% more a
+READ at a normal IPC (1.207): low batching is more work a READ, more
+send passes and ACKs.  `t2-r1364` and r1365 (the cred contention) ran
+at an IPC of 1.14: stalls.  `t2-r1370` (fixed) has some of each (3%
+more, IPC 1.174).  Per-CPU busy on 8-55 (`srv-mpstat.txt`) does not
+tell fast from slow: mean 97.4 to 98.7%, 1 to 3 CPUs under 90%, in
+both.
+
+**Next (Mike: "yes, add placement and cache-miss counters to the
+profile runs"):** `profile-place.sh`, `t2-r1376` to r1381, then the
+passes.
