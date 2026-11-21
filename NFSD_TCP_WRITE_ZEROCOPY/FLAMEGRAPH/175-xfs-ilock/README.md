@@ -839,3 +839,30 @@ the current kworker's real cred, rather than comparing pointers.
 Then the raise never builds or frees a cred on that path, and neither
 `get_uid()` nor `free_uid()` is reached a READ.  It waits on Mike's
 word.
+
+## The fix and its test (Mike, 21 November: "write the fix, then the KUnit test")
+
+- `17e15cef202b3` "NFSD: Raise a kworker's real cred for a decode
+  once, not per kworker" (code, `fs/nfsd/nfsfh.c`, `fs/nfsd/nfsd.h`):
+  `ntli` notes whether its raised copy was made from the task's real
+  cred (`ntli_fh_real`), and `nfsd_raise_fh_creds()` installs that copy
+  for any task's real cred, as `nfsd_setuser()` already installs its
+  cred across them.  A base that is not a real cred is still matched
+  by pointer.  `Fixes: 0b97ed479dbbc` (the rtc READ path, whose
+  `nfsd3_rtc_rqst_done()` reverts to the kworker's real cred).
+- `3a57c3ea595b7` "NFSD: test the raised decode cred across real creds
+  in the borrow suite" (KUnit tests): case 43, `ebt_fh_cred_other_real`,
+  an rtc rqst whose task gets another real cred (`commit_creds()` of a
+  copy) between two requests keeps its raised copy; case 44,
+  `ebt_fh_cred_override`, a base that is not the real cred builds a new
+  copy, and the same base again installs it.  No interface commit: the
+  suite reaches all it needs already.
+
+**Built, not run:** `build-nfsd.sh` against build 546, with the suites
+(`/var/tmp/zc-run-logs/nfsd-fhreal-kunit/`): no warning, every import
+at the version exported (631; `commit_creds` is the new one, from the
+suite).  Neither the suite nor the nfsd has been loaded.  Next, on
+Mike's word: the borrow suite on the host as on 18 November (no client
+connected, through `step.sh`, committed first), then an nfsd built
+without the suites in `updates/` and IOPS runs, with `prepare_creds`
+and `put_cred_rcu` in a profile beside the rate.
