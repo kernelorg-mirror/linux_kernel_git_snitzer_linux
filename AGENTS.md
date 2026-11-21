@@ -268,6 +268,39 @@ docs. What was done:
 The tips before the regroup are kept with the suffix
 `.pre-regroup-1104` (branch and the four markers).
 
+## One change to a commit, within a group too (hard rule)
+
+**Within a group, strict separation (Mike, 21 November: "within a
+group we need to follow strict separation.. please make this a hard
+rule").**  Each commit is one change, made in the order
+code, then KUnit interface, then KUnit tests:
+
+- **A change and its follow-up are two commits.**  A refactor that
+  shares the new code with existing code (helpers factored out of
+  both, say) comes after the change, in its own commit, and its
+  message says what it depends on.  If the change is dropped, the
+  follow-up is dropped with it (Mike: "if 1 is dropped we also drop
+  2").
+- **Code is as static as it can be.**  A function is non-static in a
+  code commit only when other kernel code calls it, never for a test
+  (Mike: "if it makes sense for a method to be static, make it
+  static").
+- **What only the suites need is a KUnit interface commit of its own**
+  (`VISIBLE_IF_KUNIT`, `EXPORT_SYMBOL_IF_KUNIT`, a `CONFIG_KUNIT`
+  helper), after the code commits it exposes, its subject ending "for
+  the KUnit suites" (Mike: "only make it not static in the Kunit
+  interface code, which is supposed to come after core code changes
+  ... in a separate commit").  When the suites need nothing new, there
+  is no interface commit.
+- **A new or changed test is a KUnit tests commit of its own**, after
+  the interface commit if there is one (Mike: "and then the Kunit test
+  added in yet another separate commit").
+- **Docs** (a round's README, the rig's scripts, this file) are their
+  own commits, as above.
+
+Before each commit, check `git diff --cached --stat` names one change
+of one group, and nothing else.
+
 ## Every READ round keeps WRITEs at 78 GB/s (hard rule)
 
 **From round 104 on, the work turns to READ performance, and every
