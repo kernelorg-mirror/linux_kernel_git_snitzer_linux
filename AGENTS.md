@@ -525,6 +525,12 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's reboot of 21 November into the kernel built at
+`ee747d2be4576` (the cleaned-up tip: round 172's batch and round 173's
+flush commits in the kernel, no A/B switch, nothing in `updates/`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-ee747d2.md`.**  The
+paragraph below is the boot before it.
+
 **After the reboot of 20 November (both hosts onto kernels built at
 `5dff696b2c0b5`), start at
 `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-5dff696.md`:** which commit
