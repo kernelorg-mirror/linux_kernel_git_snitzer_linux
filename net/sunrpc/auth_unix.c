@@ -45,7 +45,8 @@ static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 {
 	struct rpc_cred *ret;
 
-	ret = kmalloc_obj(*ret, rpc_task_gfp_mask());
+	ret = kmalloc_obj(*ret, (flags & RPCAUTH_LOOKUP_NOWAIT) ?
+			  GFP_NOWAIT | __GFP_NOWARN : rpc_task_gfp_mask());
 	if (!ret) {
 		if (!(flags & RPCAUTH_LOOKUP_ASYNC))
 			return ERR_PTR(-ENOMEM);

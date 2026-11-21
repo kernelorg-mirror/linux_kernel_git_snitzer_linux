@@ -1822,6 +1822,7 @@ xprt_transmit(struct rpc_task *task)
 {
 	struct rpc_rqst *next, *req = task->tk_rqstp;
 	struct rpc_xprt	*xprt = req->rq_xprt;
+	unsigned int batch_reqs = 0, batch_bytes = 0;
 	int status;
 
 	spin_lock(&xprt->queue_lock);
@@ -1830,6 +1831,14 @@ xprt_transmit(struct rpc_task *task)
 						struct rpc_rqst, rq_xmit);
 		if (!next)
 			break;
+		/* Bound what one holder sends for others after its own */
+		if (!test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate)) {
+			if (batch_reqs >= XPRT_XMIT_BATCH_REQS ||
+			    batch_bytes >= XPRT_XMIT_BATCH_BYTES)
+				break;
+			batch_reqs++;
+			batch_bytes += next->rq_slen;
+		}
 		xprt_pin_rqst(next);
 		spin_unlock(&xprt->queue_lock);
 		status = xprt_request_transmit(next, task);
@@ -1846,9 +1855,13 @@ xprt_transmit(struct rpc_task *task)
 		if (xprt_request_data_received(task) &&
 		    !test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate))
 			break;
-		cond_resched_lock(&xprt->queue_lock);
+		if (!rpc_task_in_nowait_leg(task))
+			cond_resched_lock(&xprt->queue_lock);
 	}
 	spin_unlock(&xprt->queue_lock);
+	/* Push what MSG_MORE held back before the send lock is released */
+	if (xprt->xmit_more_pending)
+		xprt->ops->flush_send(xprt);
 }
 
 static void xprt_complete_request_init(struct rpc_task *task)
@@ -1918,7 +1931,8 @@ out:
 	return ret;
 }
 
-static struct rpc_rqst *xprt_dynamic_alloc_slot(struct rpc_xprt *xprt)
+static struct rpc_rqst *xprt_dynamic_alloc_slot(struct rpc_xprt *xprt,
+						struct rpc_task *task)
 {
 	struct rpc_rqst *req = ERR_PTR(-EAGAIN);
 
@@ -1926,7 +1940,7 @@ static struct rpc_rqst *xprt_dynamic_alloc_slot(struct rpc_xprt *xprt)
 		goto out;
 	++xprt->num_reqs;
 	spin_unlock(&xprt->reserve_lock);
-	req = kzalloc_obj(*req, rpc_task_gfp_mask());
+	req = kzalloc_obj(*req, rpc_task_leg_gfp(task));
 	spin_lock(&xprt->reserve_lock);
 	if (req != NULL)
 		goto out;
@@ -1956,7 +1970,7 @@ void xprt_alloc_slot(struct rpc_xprt *xprt, struct rpc_task *task)
 		list_del(&req->rq_list);
 		goto out_init_req;
 	}
-	req = xprt_dynamic_alloc_slot(xprt);
+	req = xprt_dynamic_alloc_slot(xprt, task);
 	if (!IS_ERR(req))
 		goto out_init_req;
 	switch (PTR_ERR(req)) {

@@ -658,6 +658,8 @@ rpcauth_bindcred(struct rpc_task *task, const struct cred *cred, int flags)
 
 	if (flags & RPC_TASK_ASYNC)
 		lookupflags |= RPCAUTH_LOOKUP_NEW | RPCAUTH_LOOKUP_ASYNC;
+	if (rpc_task_in_nowait_leg(task))
+		lookupflags |= RPCAUTH_LOOKUP_NOWAIT;
 	if (task->tk_op_cred)
 		/* Task must use exactly this rpc_cred */
 		new = get_rpccred(task->tk_op_cred);

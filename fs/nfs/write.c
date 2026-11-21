@@ -1734,9 +1734,6 @@ int nfs_initiate_commit(struct rpc_clnt *clnt, struct nfs_commit_data *data,
 
 	if (nfs_server_capable(data->inode, NFS_CAP_MOVEABLE))
 		task_setup_data.flags |= RPC_TASK_MOVEABLE;
-	/* O_DIRECT commits only, as in nfs_initiate_pgio() */
-	if (data->dreq)
-		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 
 	/* Set up the initial task struct.  */
 	nfs_ops->commit_setup(data, &msg, &task_setup_data.rpc_client);
@@ -1747,6 +1744,11 @@ int nfs_initiate_commit(struct rpc_clnt *clnt, struct nfs_commit_data *data,
 	if (localio)
 		return nfs_local_commit(localio, data, call_ops);
 
+	/* As in nfs_initiate_pgio() */
+	if (rpc_inline_ok(&task_setup_data,
+			  data->dreq ? RPC_INLINE_DIRECT : RPC_INLINE_PAGECACHE,
+			  &data->inode->i_mapping->invalidate_lock))
+		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 	task = rpc_run_task(&task_setup_data);
 	if (IS_ERR(task))
 		return PTR_ERR(task);
@@ -2234,8 +2236,13 @@ int nfs_migrate_folio(struct address_space *mapping, struct folio *dst,
 	 *        the folio lock.
 	 */
 	if (folio_test_private(src)) {
-		if (mode == MIGRATE_SYNC)
+		if (mode == MIGRATE_SYNC) {
+			/* Folio locked: keep the flush's RPC legs on rpciod */
+			unsigned int nofs = memalloc_nofs_save();
+
 			nfs_wb_folio(src->mapping->host, src);
+			memalloc_nofs_restore(nofs);
+		}
 		if (folio_test_private(src))
 			return -EBUSY;
 	}

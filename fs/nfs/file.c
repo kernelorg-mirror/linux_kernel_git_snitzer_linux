@@ -29,6 +29,7 @@
 #include <linux/pagemap.h>
 #include <linux/gfp.h>
 #include <linux/rmap.h>
+#include <linux/sched/mm.h>
 #include <linux/compaction.h>
 #include <linux/swap_ops.h>
 #include <linux/uaccess.h>
@@ -567,6 +568,9 @@ static void nfs_invalidate_folio(struct folio *folio, size_t offset,
  */
 static bool nfs_release_folio(struct folio *folio, gfp_t gfp)
 {
+	unsigned int nofs;
+	int ret;
+
 	dfprintk(PAGECACHE, "NFS: release_folio(%p)\n", folio);
 
 	/* If the private flag is set, then the folio is not freeable */
@@ -574,8 +578,11 @@ static bool nfs_release_folio(struct folio *folio, gfp_t gfp)
 		if ((current_gfp_context(gfp) & GFP_KERNEL) != GFP_KERNEL ||
 		    current_is_kswapd() || current_is_kcompactd())
 			return false;
-		if (nfs_wb_folio_reclaim(folio->mapping->host, folio) < 0 ||
-		    folio_test_private(folio))
+		/* Folio locked: keep the flush's RPC legs on rpciod */
+		nofs = memalloc_nofs_save();
+		ret = nfs_wb_folio_reclaim(folio->mapping->host, folio);
+		memalloc_nofs_restore(nofs);
+		if (ret < 0 || folio_test_private(folio))
 			return false;
 	}
 	return nfs_fscache_release_folio(folio, gfp);
@@ -738,10 +745,11 @@ static vm_fault_t nfs_vm_page_mkwrite(struct vm_fault *vmf)
 {
 	struct file *filp = vmf->vma->vm_file;
 	struct inode *inode = file_inode(filp);
-	unsigned pagelen;
+	unsigned pagelen, nofs;
 	vm_fault_t ret = VM_FAULT_NOPAGE;
 	struct address_space *mapping;
 	struct folio *folio = page_folio(vmf->page);
+	bool updated;
 
 	dfprintk(PAGECACHE, "NFS: vm_page_mkwrite(%pD2(%llu), offset %lld)\n",
 		 filp, filp->f_mapping->host->i_ino,
@@ -772,8 +780,12 @@ static vm_fault_t nfs_vm_page_mkwrite(struct vm_fault *vmf)
 		goto out_unlock;
 
 	ret = VM_FAULT_LOCKED;
-	if (nfs_flush_incompatible(filp, folio) == 0 &&
-	    nfs_update_folio(filp, folio, 0, pagelen) == 0)
+	/* Folio and mmap or VMA lock held: keep any flush's RPC legs on rpciod */
+	nofs = memalloc_nofs_save();
+	updated = nfs_flush_incompatible(filp, folio) == 0 &&
+		  nfs_update_folio(filp, folio, 0, pagelen) == 0;
+	memalloc_nofs_restore(nofs);
+	if (updated)
 		goto out;
 
 	ret = VM_FAULT_SIGBUS;

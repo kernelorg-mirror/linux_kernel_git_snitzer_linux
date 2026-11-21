@@ -1601,13 +1601,8 @@ struct nfs_direct_req {
 	struct pnfs_ds_commit_info ds_cinfo;	/* Storage for cinfo */
 	struct work_struct	work;
 	int			flags;
-	/*
-	 * NOWAIT write the submitter routed to RPC: the requests it built,
-	 * which nfsiod_nowait_workqueue issues.
-	 */
-	bool			nowait_rpc;
-	struct list_head	nowait_reqs;
-	struct work_struct	nowait_work;
+	struct work_struct	nowait_work;	/* NOWAIT write's invalidation */
+	pgoff_t			nowait_last;	/* its last page, set at submit */
 	/* Batched WRITEs by RPC, kept until the write finishes. */
 	struct list_head	write_batches;
 	/* for write */

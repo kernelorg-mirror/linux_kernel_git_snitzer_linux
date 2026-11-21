@@ -30,6 +30,10 @@
 #define RPC_MAXCWND(xprt)	((xprt)->max_reqs << RPC_CWNDSHIFT)
 #define RPCXPRT_CONGESTED(xprt) ((xprt)->cong >= (xprt)->cwnd)
 
+/* Requests and bytes one xprt_transmit() sends after the caller's own */
+#define XPRT_XMIT_BATCH_REQS	16
+#define XPRT_XMIT_BATCH_BYTES	(128 * 1024)
+
 #define RPC_GSS_SEQNO_ARRAY_SIZE 3U
 
 enum rpc_display_format_t {
@@ -175,6 +179,7 @@ struct rpc_xprt_ops {
 					   struct xdr_buf *buf);
 	int		(*send_request)(struct rpc_rqst *req);
 	void		(*abort_send_request)(struct rpc_rqst *req);
+	void		(*flush_send)(struct rpc_xprt *xprt);
 	void		(*wait_for_reply_request)(struct rpc_task *task);
 	void		(*timer)(struct rpc_xprt *xprt, struct rpc_task *task);
 	void		(*release_request)(struct rpc_task *task);
@@ -287,6 +292,7 @@ struct rpc_xprt {
 
 	struct list_head	xmit_queue;	/* Send queue */
 	atomic_long_t		xmit_queuelen;
+	bool			xmit_more_pending; /* send lock holder only */
 
 	struct svc_xprt		*bc_xprt;	/* NFSv4.1 backchannel */
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)

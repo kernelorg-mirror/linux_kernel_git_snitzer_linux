@@ -21,6 +21,7 @@
 #include <linux/mutex.h>
 #include <linux/freezer.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/task_stack.h>
 
 #include <kunit/visibility.h>
 #include <linux/sunrpc/clnt.h>
@@ -1020,6 +1021,17 @@ static bool xprt_needs_memalloc(struct rpc_xprt *xprt, struct rpc_task *tk)
 }
 
 /*
+ * True while an async task runs its first leg in its submitter: the task
+ * opted in (rpc_inline_ok()) and this is not a workqueue worker.  rpc_inline_ok()
+ * refuses workqueue workers, so every later leg, on rpciod, is one.
+ */
+static bool rpc_task_in_inline_leg(const struct rpc_task *task)
+{
+	return RPC_IS_ASYNC(task) && (task->tk_flags & RPC_TASK_INLINE_OK) &&
+	       !(current->flags & PF_WQ_WORKER);
+}
+
+/*
  * This is the RPC `scheduler' (or rather, the finite state machine).
  */
 static void __rpc_execute(struct rpc_task *task)
@@ -1048,6 +1060,24 @@ static void __rpc_execute(struct rpc_task *task)
 			task->tk_status = status;
 			do_action = rpc_exit_task;
 		}
+		/*
+		 * An inline first leg ends before the task exits or decodes a
+		 * reply, or where a NOWAIT leg would block (LEG_HANDOFF):
+		 * rpc_call_done() and rpc_release() never run in the
+		 * submitter.  RPC_TASK_RUNNING stays set, so the work item owns
+		 * the task (and any pending tk_callback) from here; do not
+		 * touch it again.
+		 */
+		if (rpc_task_in_inline_leg(task) &&
+		    ((test_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate) &&
+		      test_and_clear_bit(RPC_TASK_LEG_HANDOFF,
+					 &task->tk_runstate)) ||
+		     do_action == rpc_exit_task ||
+		     (task->tk_rqstp &&
+		      READ_ONCE(task->tk_rqstp->rq_reply_bytes_recvd)))) {
+			rpc_queue_runnable(rpciod_workqueue, task);
+			goto out;
+		}
 		/* Callbacks override all actions */
 		if (task->tk_callback) {
 			do_action = task->tk_callback;
@@ -1068,7 +1098,8 @@ static void __rpc_execute(struct rpc_task *task)
 		 * under q->lock is visible to the next tk_action.
 		 */
 		if (!test_bit_acquire(RPC_TASK_QUEUED, &task->tk_runstate)) {
-			cond_resched();
+			if (!rpc_task_in_nowait_leg(task))
+				cond_resched();
 			continue;
 		}
 
@@ -1122,28 +1153,76 @@ out:
 }
 
 /*
- * An async task runs its first FSM leg in the caller instead of on rpciod
- * only when its submitter opted in with RPC_TASK_INLINE_OK, after auditing
- * that its rpc_call_prepare and rpc_call_done callbacks may run under the
- * locks it holds at rpc_run_task() time, and only from a plain process
- * context: no spinlock held, irqs and BH enabled, not in reclaim, not a
- * workqueue worker, and not already inside an RPC state machine
- * (__rpc_execute always runs under memalloc_nofs).  Without
- * CONFIG_PREEMPT_COUNT preemptible() is always false and every task is
- * queued.  A TLS transport is excluded: its transmit takes the kTLS tx_lock
- * mutex under the caller's locks.  The leg ends when the task first sleeps.
+ * May an async task of caller class @class run its first leg in the current
+ * context, its submitter, instead of on rpciod?  This is the only place that
+ * decides; the submitter calls it right before rpc_run_task() and sets
+ * RPC_TASK_INLINE_OK on true.
+ *
+ * Never: a swap task, a TLS
+ * transport (its transmit takes the kTLS tx_lock mutex under the caller's
+ * locks), a flavor other than AUTH_NULL/AUTH_UNIX (a GSS refresh is an
+ * upcall), a context that is not plain process context (preemptible, no RCU
+ * read lock, not in reclaim, not a workqueue worker), a submitter inside
+ * memalloc_nofs (readahead, an NFS NOFS scope, or an RPC leg: the nesting
+ * detector, as __rpc_execute always runs under memalloc_nofs), or less than
+ * RPC_INLINE_STACK_MIN of stack left.  Without CONFIG_PREEMPT_COUNT
+ * preemptible() is always false and no task runs inline.
+ *
+ * A NOWAIT task also needs a TCP transport, the only one whose leg cannot
+ * sleep: in the leg every allocation is GFP_NOWAIT and the send owns the
+ * socket only by lock_sock_try(); any would-block point hands the task to
+ * rpciod (RPC_TASK_LEG_HANDOFF).  The transport is the task's own tk_xprt,
+ * not known here: rpc_run_task() checks it once chosen (a non-TCP task
+ * loses RPC_TASK_INLINE_OK and runs on rpciod), and call_start() again
+ * where a MOVEABLE task may move.  The submitter holds no lock the leg
+ * takes, so it skips the lock checks below.
+ *
+ * A page-cache task also needs @invalidate_lock (of the I/O's own inode)
+ * and @mmap_lock (current's) unlocked: a fault or a page-cache read issues
+ * under them, and the transmit would take the socket lock beneath them.
+ * rwsem_is_locked() cannot tell who holds a lock, so another holder costs a
+ * trip to rpciod, never safety.  An O_DIRECT submitter holds i_rwsem at most.
  */
-static bool rpc_execute_inline_ok(const struct rpc_task *task)
+VISIBLE_IF_KUNIT bool __rpc_inline_ok(const struct rpc_task_setup *setup,
+				      enum rpc_inline_class class,
+				      struct rw_semaphore *invalidate_lock,
+				      struct rw_semaphore *mmap_lock)
 {
-	if (!(task->tk_flags & RPC_TASK_INLINE_OK))
+	const struct rpc_clnt *clnt = setup->rpc_client;
+
+	if (setup->flags & RPC_TASK_SWAPPER)
 		return false;
-	if (task->tk_client &&
-	    task->tk_client->cl_xprtsec.policy != RPC_XPRTSEC_NONE)
+	if (clnt->cl_xprtsec.policy != RPC_XPRTSEC_NONE)
 		return false;
-	return in_task() && preemptible() && !rcu_preempt_depth() &&
-	       !(current->flags & (PF_MEMALLOC | PF_MEMALLOC_NOFS)) &&
-	       !RPC_IS_SWAPPER(task) && !current_work();
+	if (clnt->cl_auth->au_flavor != RPC_AUTH_NULL &&
+	    clnt->cl_auth->au_flavor != RPC_AUTH_UNIX)
+		return false;
+	if (!in_task() || !preemptible() || rcu_preempt_depth() ||
+	    (current->flags & (PF_MEMALLOC | PF_MEMALLOC_NOFS)) ||
+	    current_work())
+		return false;
+	if ((unsigned long)__builtin_frame_address(0) -
+	    (unsigned long)task_stack_page(current) < RPC_INLINE_STACK_MIN)
+		return false;
+	if (class == RPC_INLINE_DIRECT || class == RPC_INLINE_NOWAIT)
+		return true;
+	return !rwsem_is_locked(invalidate_lock) &&
+	       !(mmap_lock && rwsem_is_locked(mmap_lock));
 }
+EXPORT_SYMBOL_IF_KUNIT(__rpc_inline_ok);
+
+bool rpc_inline_ok(struct rpc_task_setup *setup,
+		   enum rpc_inline_class class,
+		   struct rw_semaphore *invalidate_lock)
+{
+	struct mm_struct *mm = current->mm;
+	bool ok = __rpc_inline_ok(setup, class, invalidate_lock,
+				  mm ? &mm->mmap_lock : NULL);
+
+	setup->inline_nowait = ok && class == RPC_INLINE_NOWAIT;
+	return ok;
+}
+EXPORT_SYMBOL_GPL(rpc_inline_ok);
 
 /*
  * User-visible entry point to the scheduler.
@@ -1159,8 +1238,11 @@ void rpc_execute(struct rpc_task *task)
 	bool is_async = RPC_IS_ASYNC(task);
 
 	rpc_set_active(task);
-	if (is_async && rpc_execute_inline_ok(task)) {
-		/* As rpc_make_runnable(), but run here instead of queueing */
+	if (is_async && (task->tk_flags & RPC_TASK_INLINE_OK)) {
+		/*
+		 * The submitter passed rpc_inline_ok() just before
+		 * rpc_run_task().  As rpc_make_runnable(), but run here.
+		 */
 		bool need_run = !rpc_test_and_set_running(task);
 		unsigned int pflags;
 
@@ -1170,6 +1252,11 @@ void rpc_execute(struct rpc_task *task)
 		pflags = memalloc_nofs_save();
 		__rpc_execute(task);
 		memalloc_nofs_restore(pflags);
+		/* rpc_run_task's reference still pins the task */
+		if (test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate)) {
+			clear_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate);
+			clear_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+		}
 		return;
 	}
 	rpc_make_runnable(rpciod_workqueue, task, NULL);
@@ -1210,7 +1297,7 @@ int rpc_malloc(struct rpc_task *task)
 	struct rpc_rqst *rqst = task->tk_rqstp;
 	size_t size = rqst->rq_callsize + rqst->rq_rcvsize;
 	struct rpc_buffer *buf;
-	gfp_t gfp = rpc_task_gfp_mask();
+	gfp_t gfp = rpc_task_leg_gfp(task);
 
 	size += sizeof(struct rpc_buffer);
 	if (size <= RPC_BUFFER_MAXSIZE) {
@@ -1270,6 +1357,9 @@ static void rpc_init_task(struct rpc_task *task, const struct rpc_task_setup *ta
 
 	task->tk_xprt = rpc_task_get_xprt(task_setup_data->rpc_client,
 			xprt_get(task_setup_data->rpc_xprt));
+	/* tk_xprt is usually chosen later: rpc_run_task() checks it is TCP */
+	if (task_setup_data->inline_nowait)
+		__set_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate);
 
 	task->tk_op_cred = get_rpccred(task_setup_data->rpc_op_cred);
 

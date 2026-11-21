@@ -180,6 +180,20 @@ config SUNRPC_SVCAUTH_UNIX_KUNIT_TEST
 
 	  For more information, see Documentation/dev-tools/kunit/.
 
+config SUNRPC_XPRT_KUNIT_TEST
+	tristate "KUnit tests for the SUNRPC client transmit path" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SUNRPC && INET
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests that drive async RPC tasks through a recording
+	  transport: which tasks run their first state-machine leg in the
+	  submitter, what parks that leg, and that it hands the task to
+	  rpciod before it exits or decodes a reply. These tests are
+	  intended for kernel developers and are not useful in a production
+	  kernel.
+
+	  For more information, see Documentation/dev-tools/kunit/.
+
 config SUNRPC_XPRT_RDMA
 	tristate "RPC-over-RDMA transport"
 	depends on SUNRPC && INFINIBAND && INFINIBAND_ADDR_TRANS

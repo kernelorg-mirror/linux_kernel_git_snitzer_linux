@@ -1552,6 +1552,13 @@ void rpc_task_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 		task->tk_xprt = rpc_task_get_next_xprt(clnt);
 }
 
+/* The only transport a NOWAIT leg may run on (design C (ii-a)) */
+static bool rpc_task_xprt_is_tcp(const struct rpc_task *task)
+{
+	return task->tk_xprt &&
+	       task->tk_xprt->xprt_class->ident == XPRT_TRANSPORT_TCP;
+}
+
 static
 void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 {
@@ -1609,16 +1616,34 @@ static const struct rpc_call_ops rpc_default_ops = {
  */
 struct rpc_task *rpc_run_task(const struct rpc_task_setup *task_setup_data)
 {
+	bool nowait = task_setup_data->inline_nowait;
 	struct rpc_task *task;
 
 	task = rpc_new_task(task_setup_data);
 	if (IS_ERR(task))
 		return task;
+	/*
+	 * A NOWAIT leg reports any sleep (P1, CONFIG_DEBUG_ATOMIC_SLEEP).
+	 * Not over rpc_new_task(): NFS passes its own task, and allocating
+	 * one uses rpc_task_gfp_mask(), which may reclaim.
+	 *
+	 * The suspensions in xprt_sendmsg() and xs_tcp_flush_send() drop
+	 * exactly one level, so a caller must not hold a window of its own
+	 * across this call (nfs_initiate_pgio() suspends its own for that).
+	 */
+	if (nowait)
+		non_block_start();
 
 	if (!RPC_IS_ASYNC(task))
 		task->tk_flags |= RPC_TASK_CRED_NOREF;
 
 	rpc_task_set_client(task, task_setup_data->rpc_client);
+	/* A NOWAIT leg runs on the tk_xprt just chosen: only TCP keeps it */
+	if (test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate) &&
+	    !rpc_task_xprt_is_tcp(task)) {
+		clear_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate);
+		task->tk_flags &= ~RPC_TASK_INLINE_OK;
+	}
 	rpc_task_set_rpc_message(task, task_setup_data->rpc_message);
 
 	if (task->tk_action == NULL)
@@ -1626,6 +1651,8 @@ struct rpc_task *rpc_run_task(const struct rpc_task_setup *task_setup_data)
 
 	atomic_inc(&task->tk_count);
 	rpc_execute(task);
+	if (nowait)
+		non_block_end();
 	return task;
 }
 EXPORT_SYMBOL_GPL(rpc_run_task);
@@ -2149,6 +2176,21 @@ call_start(struct rpc_task *task)
 		clnt->cl_program->version[clnt->cl_vers]->counts[idx]++;
 	task->tk_action = call_reserve;
 	rpc_task_set_transport(task, clnt);
+	/* A MOVEABLE task may have moved: the leg stays only on TCP */
+	if (rpc_task_in_nowait_leg(task) && !rpc_task_xprt_is_tcp(task))
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+}
+
+/*
+ * Out of memory: a NOWAIT leg hands the task to rpciod, which retries with
+ * GFP_KERNEL at once; any other context backs off for @delay.
+ */
+static void rpc_delay_nomem(struct rpc_task *task, unsigned long delay)
+{
+	if (rpc_task_in_nowait_leg(task))
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+	else
+		rpc_delay(task, delay);
 }
 
 /*
@@ -2192,7 +2234,7 @@ call_reserveresult(struct rpc_task *task)
 
 	switch (status) {
 	case -ENOMEM:
-		rpc_delay(task, HZ >> 2);
+		rpc_delay_nomem(task, HZ >> 2);
 		fallthrough;
 	case -EAGAIN:	/* woken up; retry */
 		task->tk_action = call_retry_reserve;
@@ -2264,7 +2306,7 @@ call_refreshresult(struct rpc_task *task)
 	case -EKEYEXPIRED:
 		break;
 	case -ENOMEM:
-		rpc_delay(task, HZ >> 4);
+		rpc_delay_nomem(task, HZ >> 4);
 		return;
 	}
 	trace_rpc_refresh_status(task);
@@ -2317,7 +2359,7 @@ call_allocate(struct rpc_task *task)
 
 	if (RPC_IS_ASYNC(task) || !fatal_signal_pending(current)) {
 		task->tk_action = call_allocate;
-		rpc_delay(task, HZ>>4);
+		rpc_delay_nomem(task, HZ>>4);
 		return;
 	}
 
@@ -2377,8 +2419,10 @@ call_encode(struct rpc_task *task)
 		/* Was the error nonfatal? */
 		switch (task->tk_status) {
 		case -EAGAIN:
-		case -ENOMEM:
 			rpc_delay(task, HZ >> 4);
+			break;
+		case -ENOMEM:
+			rpc_delay_nomem(task, HZ >> 4);
 			break;
 		case -EKEYEXPIRED:
 			if (!task->tk_cred_retry) {
@@ -2437,6 +2481,11 @@ call_bind(struct rpc_task *task)
 
 	if (xprt_bound(xprt)) {
 		task->tk_action = call_connect;
+		return;
+	}
+	/* rpcbind allocates and sends on its own transport */
+	if (rpc_task_in_nowait_leg(task)) {
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
 		return;
 	}
 
@@ -2720,7 +2769,7 @@ call_transmit_status(struct rpc_task *task)
 		 */
 	case -ENOMEM:
 	case -ENOBUFS:
-		rpc_delay(task, HZ>>2);
+		rpc_delay_nomem(task, HZ>>2);
 		fallthrough;
 	case -EBADSLT:
 	case -EAGAIN:

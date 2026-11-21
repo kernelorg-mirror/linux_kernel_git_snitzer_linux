@@ -110,8 +110,6 @@ void nfs_pgheader_init(struct nfs_pageio_descriptor *desc,
 	/* @hdr is the caller's alone until its RPC is started. */
 	if (desc->pg_nowait)
 		__set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
-	if (desc->pg_nowait_rpc)
-		__set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
 	nfs_netfs_set_pgio_header(hdr, desc);
 	hdr->release = release;
 	hdr->completion_ops = desc->pg_completion_ops;
@@ -682,13 +680,10 @@ size_t nfs_generic_pg_test(struct nfs_pageio_descriptor *desc,
 }
 EXPORT_SYMBOL_GPL(nfs_generic_pg_test);
 
-/*
- * A NOWAIT I/O allocates without sleeping, unless it is issued from task
- * context after its submitter has accepted it (pg_nowait_rpc).
- */
+/* A NOWAIT I/O allocates without sleeping. */
 static bool nfs_pgio_alloc_nowait(const struct nfs_pageio_descriptor *desc)
 {
-	return desc->pg_nowait && !desc->pg_nowait_rpc;
+	return desc->pg_nowait;
 }
 
 struct nfs_pgio_header *nfs_pgio_header_alloc(struct nfs_pageio_descriptor *desc)
@@ -836,8 +831,7 @@ static void nfs_pgio_prepare(struct rpc_task *task, void *calldata)
 /*
  * Whether a header goes to LOCALIO rather than an RPC: when the local file
  * was opened, or for a NOWAIT I/O, which may not open it, when the server
- * is or was local.  @nowait is false for a NOWAIT I/O whose submitter
- * already routed it to RPC (NFS_IOHDR_NOWAIT_RPC): that is not re-decided.
+ * is or was local.
  */
 static bool nfs_pgio_goes_local(const struct nfs_client *clp,
 				struct nfs_open_context *ctx, bool nowait,
@@ -897,6 +891,7 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 		.workqueue = nfsiod_workqueue,
 		.flags = RPC_TASK_ASYNC | flags,
 	};
+	bool nowait = test_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
 
 	if (nfs_server_capable(hdr->inode, NFS_CAP_MOVEABLE))
 		task_setup_data.flags |= RPC_TASK_MOVEABLE;
@@ -912,11 +907,18 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 
 	if (nfs_pgio_goes_local(NFS_SERVER(hdr->inode)->nfs_client,
 				hdr->args.context,
-				test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) &&
-				!test_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags),
-				localio))
-		return nfs_local_doio(NFS_SERVER(hdr->inode)->nfs_client,
-				      localio, hdr, call_ops);
+				nowait, localio)) {
+		int ret;
+
+		/* LOCALIO is outside the NOWAIT no-sleep window (P1) */
+		if (nowait)
+			non_block_end();
+		ret = nfs_local_doio(NFS_SERVER(hdr->inode)->nfs_client,
+				     localio, hdr, call_ops);
+		if (nowait)
+			non_block_start();
+		return ret;
+	}
 
 	/*
 	 * A fragmented header's page array cannot describe its payload to an
@@ -926,28 +928,35 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 	 * than send the wrong bytes.
 	 */
 	if (WARN_ON_ONCE(test_bit(NFS_IOHDR_FRAGMENTED, &hdr->flags))) {
-		bool nowait = test_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
-
 		nfs_set_pgio_error(hdr, nowait ? -EAGAIN : -EIO, hdr->io_start);
 		hdr->completion_ops->completion(hdr);
 		return nowait ? -EAGAIN : 0;
 	}
 
 	/*
-	 * Let the first RPC leg of an O_DIRECT pgio run here: its callbacks
-	 * take no lock the submitter holds, and the submitter holds no mmap,
-	 * VMA or invalidate_lock.  Page-cache I/O can come from a fault or
-	 * from readahead under those, and a NOWAIT submitter must not block.
+	 * rpc_inline_ok() decides whether the first RPC leg runs here.  An
+	 * O_DIRECT submitter holds at most i_rwsem.  Page-cache pgio runs
+	 * inline only when it holds neither this inode's invalidate_lock nor
+	 * an mmap lock (a fault or a page-cache read does) and is not inside
+	 * memalloc_nofs (readahead is).  A NOWAIT submitter must not block.
 	 */
-	if (hdr->dreq && !test_bit(NFS_IOHDR_NOWAIT, &hdr->flags))
+	if (rpc_inline_ok(&task_setup_data,
+			  nowait ? RPC_INLINE_NOWAIT :
+			  hdr->dreq ? RPC_INLINE_DIRECT : RPC_INLINE_PAGECACHE,
+			  &hdr->inode->i_mapping->invalidate_lock))
 		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 	if (nfs_pgio_release_in_place(hdr, call_ops)) {
 		task_setup_data.callback_ops = &nfs_pgio_direct_read_ops;
 		task_setup_data.workqueue = NULL;
 	}
+	/* rpc_run_task() opens its own P1 window for a NOWAIT leg */
+	if (task_setup_data.inline_nowait)
+		non_block_end();
 	task = rpc_run_task(&task_setup_data);
+	if (task_setup_data.inline_nowait)
+		non_block_start();
 	if (IS_ERR(task)) {
-		if (test_bit(NFS_IOHDR_NOWAIT, &hdr->flags)) {
+		if (nowait) {
 			nfs_set_pgio_error(hdr, PTR_ERR(task), hdr->io_start);
 			hdr->completion_ops->completion(hdr);
 		}
@@ -1043,7 +1052,6 @@ void nfs_pageio_init(struct nfs_pageio_descriptor *desc,
 {
 	desc->pg_moreio = 0;
 	desc->pg_nowait = false;
-	desc->pg_nowait_rpc = false;
 	desc->pg_bvec_frags = false;
 	desc->pg_inode = inode;
 	desc->pg_ops = pg_ops;
@@ -1268,7 +1276,7 @@ static int nfs_generic_pg_pgios(struct nfs_pageio_descriptor *desc)
 					    &ctx->nfl, ctx->mode);
 	if (mirror->pg_fragmented &&
 	    !nfs_pgio_goes_local(clp, ctx,
-				 desc->pg_nowait && !desc->pg_nowait_rpc,
+				 desc->pg_nowait,
 				 localio))
 		return nfs_generic_pg_pgios_runs(desc);
 	return nfs_generic_pg_pgios_one(desc, localio);

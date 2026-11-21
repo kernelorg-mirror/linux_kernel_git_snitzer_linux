@@ -71,4 +71,8 @@ void rpc_stat_alloc_version(struct rpc_stat *statp,
 extern bool rpc_xprt_nconnect_percpu;
 void rpc_xprt_numa_map_check(void);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct rpc_xprt;
+bool xs_tcp_xmit_more(const struct rpc_xprt *xprt);
+#endif
 #endif /* _NET_SUNRPC_SUNRPC_H */

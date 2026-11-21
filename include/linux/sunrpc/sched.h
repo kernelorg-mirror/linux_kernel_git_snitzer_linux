@@ -122,6 +122,7 @@ struct rpc_task_setup {
 	struct workqueue_struct *workqueue;
 	unsigned short flags;
 	signed char priority;
+	bool inline_nowait;	/* set by rpc_inline_ok() for RPC_INLINE_NOWAIT */
 };
 
 /*
@@ -151,6 +152,26 @@ struct rpc_task_setup {
 #define RPC_WAS_SENT(t)		((t)->tk_flags & RPC_TASK_SENT)
 #define RPC_IS_MOVEABLE(t)	((t)->tk_flags & RPC_TASK_MOVEABLE)
 
+/*
+ * Caller class of an async task whose submitter asks rpc_inline_ok()
+ * whether the task may run its first leg in the submitter
+ * (RPC_TASK_INLINE_OK).  The class is set at the call site; the decision
+ * is rpc_inline_ok()'s alone.
+ */
+enum rpc_inline_class {
+	RPC_INLINE_DIRECT,	/* O_DIRECT pgio or commit, not NOWAIT */
+	RPC_INLINE_NOWAIT,	/* NOWAIT pgio: the submitter must not block */
+	RPC_INLINE_PAGECACHE,	/* page-cache pgio or commit */
+};
+
+/*
+ * Stack the submitter must have left for an inline first leg: the deepest
+ * leg (transmit down to the NIC driver, or direct reclaim under
+ * memalloc_nofs) plus margin.  Provisional value; the measured one
+ * replaces it.
+ */
+#define RPC_INLINE_STACK_MIN	(8 * 1024)
+
 enum {
 	RPC_TASK_RUNNING,
 	RPC_TASK_QUEUED,
@@ -158,6 +179,8 @@ enum {
 	RPC_TASK_NEED_XMIT,
 	RPC_TASK_NEED_RECV,
 	RPC_TASK_MSG_PIN_WAIT,
+	RPC_TASK_LEG_NOWAIT,	/* first leg admitted as RPC_INLINE_NOWAIT */
+	RPC_TASK_LEG_HANDOFF,	/* NOWAIT leg hit a would-block point */
 };
 
 #define rpc_test_and_set_running(t) \
@@ -218,6 +241,16 @@ struct rpc_wait_queue {
  */
 struct rpc_task *rpc_new_task(const struct rpc_task_setup *);
 struct rpc_task *rpc_run_task(const struct rpc_task_setup *);
+struct rw_semaphore;
+bool		rpc_inline_ok(struct rpc_task_setup *setup,
+			      enum rpc_inline_class class,
+			      struct rw_semaphore *invalidate_lock);
+#if IS_ENABLED(CONFIG_KUNIT)
+bool		__rpc_inline_ok(const struct rpc_task_setup *setup,
+				enum rpc_inline_class class,
+				struct rw_semaphore *invalidate_lock,
+				struct rw_semaphore *mmap_lock);
+#endif
 struct rpc_task *rpc_run_bc_task(struct rpc_rqst *req,
 		struct rpc_timeout *timeout);
 void		rpc_put_task(struct rpc_task *);
@@ -290,6 +323,27 @@ extern struct workqueue_struct *rpciod_workqueue;
 extern struct workqueue_struct *xprtiod_workqueue;
 void		rpc_prepare_task(struct rpc_task *task);
 gfp_t		rpc_task_gfp_mask(void);
+
+/*
+ * True while @task runs its NOWAIT first leg in its submitter.  rpciod and
+ * xprtiod are workqueue workers, so a bit left set after the leg is inert;
+ * admission refuses a submitter with current_work, so PF_WQ_WORKER tells
+ * them apart.
+ * Send sites pass xprt->snd_task, the task current runs.
+ */
+static inline bool rpc_task_in_nowait_leg(const struct rpc_task *task)
+{
+	return test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate) &&
+	       !(current->flags & PF_WQ_WORKER);
+}
+
+/* Allocation mask for @task's own allocations: no reclaim in a NOWAIT leg. */
+static inline gfp_t rpc_task_leg_gfp(const struct rpc_task *task)
+{
+	if (rpc_task_in_nowait_leg(task))
+		return GFP_NOWAIT | __GFP_NOWARN;
+	return rpc_task_gfp_mask();
+}
 
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG) || IS_ENABLED(CONFIG_TRACEPOINTS)
 static inline const char * rpc_qname(const struct rpc_wait_queue *q)

@@ -1,0 +1,2698 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit tests for the SUNRPC client transmit path.
+ *
+ * Suite sunrpc_inline_first_leg: which async tasks run their first FSM leg
+ * in the submitter (rpc_inline_ok()), what blocks that leg, and where it
+ * ends.  A recording transport (F-rec) stands in for a socket: it records
+ * the context of every send and can complete the reply from inside the
+ * send.  Every row samples the test thread's nvcsw right after
+ * rpc_run_task() returns, before it waits for anything.
+ *
+ * Suite sunrpc_xprt_tcp_send: a record goes out with MSG_MORE while another
+ * request is queued behind it, and xprt_transmit() pushes what MSG_MORE held
+ * back before it gives up the send lock.  Each case drives a real TCP
+ * rpc_clnt over loopback to a peer socket the test owns (F-tcp).  The
+ * transport ops are copied and wrapped only to observe: every wrapper calls
+ * the real op.  While a batch is sent the test holds lock_sock() on the
+ * peer, so incoming data waits in its backlog and no ACK can release a
+ * held tail before the socket is read.
+ *
+ * Rows that need a kernel option (MEMCG, FAILSLAB) fail rather than skip
+ * without it: evidence kernels carry the config.
+ */
+
+#include <kunit/test.h>
+#include <kunit/visibility.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/in.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+#include <linux/net.h>
+#include <linux/netdevice.h>
+#include <linux/pagemap.h>
+#include <linux/rtnetlink.h>
+#include <linux/rwsem.h>
+#include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/task_stack.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/sunrpc/clnt.h>
+#include <linux/sunrpc/sched.h>
+#include <linux/sunrpc/xprt.h>
+#include <linux/sunrpc/xprtsock.h>
+#include <linux/workqueue.h>
+#include <net/hotdata.h>
+#include <net/tcp.h>
+
+#include "sunrpc.h"
+
+#define XK_MAX_TASKS	(XPRT_XMIT_BATCH_REQS + 4)
+#define XK_MAX_SENDS	32
+#define XK_MAX_SESS	8
+#define XK_WAIT_MS	5000
+
+enum { XK_PROC_NULL, XK_PROC_PAGES };
+
+struct xk_pages {
+	struct page **pages;
+	unsigned int len;
+};
+
+/* One send_request call */
+struct xk_send {
+	long qlen;		/* xmit_queuelen when the send started */
+	bool more;		/* xs_tcp_xmit_more() when the send started */
+	int status;
+	u32 xid;
+	unsigned int slen;
+	unsigned int bytes_sent;	/* rq_bytes_sent after the send */
+	u32 unsent;		/* write_seq - snd_nxt after the send */
+	bool cork;		/* TCP_NAGLE_CORK left set after the send */
+	bool pending;		/* xmit_more_pending after the send */
+	bool leg;		/* sent from a NOWAIT leg (the test thread) */
+	bool handoff;		/* the send handed the leg to rpciod */
+	bool owned;		/* leg_owned after the send: past lock_sock_try() */
+	gfp_t allocation;	/* sk_allocation at entry, before any harness swap */
+};
+
+/* One hold of the send lock, closed by release_xprt */
+struct xk_sess {
+	unsigned int sends;
+	unsigned int flushes;
+	bool last_pending;	/* xmit_more_pending after the last send */
+	u32 unsent;		/* at release */
+	bool pending;		/* at release */
+};
+
+struct xk_ctx {
+	struct rpc_xprt_ops ops;
+	const struct rpc_xprt_ops *real;
+	struct rpc_clnt *clnt;
+	struct rpc_xprt *xprt;
+	struct sock *sk;
+	struct socket *lsock;
+	struct socket *peer;
+	void (*after_send)(struct xk_ctx *ctx, struct rpc_rqst *req);
+	unsigned int ncall;
+	bool nowait;			/* xk_start() admits RPC_INLINE_NOWAIT */
+	unsigned int inject_at;		/* send_request call that fails */
+	bool nomem;			/* every send's socket allocation fails */
+	unsigned int nsend;
+	struct xk_send send[XK_MAX_SENDS];
+	unsigned int sess_sends;
+	unsigned int sess_flushes;
+	bool last_pending;
+	unsigned int nsess;
+	struct xk_sess sess[XK_MAX_SESS];
+	unsigned int ntask;
+	struct rpc_task *task[XK_MAX_TASKS];
+	int status[XK_MAX_TASKS];
+	struct xk_rec {
+		u32 xid;
+		u32 len;
+	} rec[XK_MAX_SENDS];		/* records the peer read, matched in xk_finish() */
+	unsigned int nrec;
+	bool skip;
+	u32 skip_xid;			/* reply already completed by the test */
+	/* The last flush that ended a NOWAIT leg's owned section */
+	bool flush_leg;
+	int flush_saved;		/* leg_sndbuf */
+	int flush_before;		/* sk_sndbuf before the flush */
+	int flush_after;		/* sk_sndbuf after the flush */
+	bool flush_acked;		/* snd_una moved in the owned section */
+	u32 leg_una;			/* snd_una at the leg's first send */
+	/* K9: the state a case set, put back after the leg's hand-off */
+	u16 k9_srcport;
+	unsigned char k9_reuseport;
+	struct mem_cgroup *k9_memcg;
+	/* K11: the second, non-TCP transport and where it was reached */
+	struct rpc_xprt *udp;
+	const struct rpc_xprt_ops *udp_real;
+	struct rpc_xprt_ops udp_ops;
+	struct task_struct *prep_task;
+	struct task_struct *slot_task; struct rpc_xprt *slot_xprt;
+	bool slot_worker;
+	/* the largest record body: one frag page, 64K with 64K pages */
+	u8 buf[PAGE_SIZE > SZ_32K ? PAGE_SIZE : SZ_32K];
+};
+
+static struct xk_ctx *xk_cur;
+
+#define xk_wait_for(cond)						\
+({									\
+	unsigned long __end = jiffies + msecs_to_jiffies(XK_WAIT_MS);	\
+	bool __ok;							\
+									\
+	while (!(__ok = (cond)) && time_before(jiffies, __end))		\
+		usleep_range(1000, 2000);				\
+	__ok;								\
+})
+
+static u32 xk_unsent(struct rpc_xprt *xprt)
+{
+	const struct tcp_sock *tp =
+		tcp_sk(container_of(xprt, struct sock_xprt, xprt)->inet);
+
+	return READ_ONCE(tp->write_seq) - READ_ONCE(tp->snd_nxt);
+}
+
+static int xk_send_request(struct rpc_rqst *req)
+{
+	struct xk_ctx *ctx = xk_cur;
+	struct rpc_xprt *xprt = req->rq_xprt;
+	struct xk_send *s = &ctx->send[min(ctx->nsend, XK_MAX_SENDS - 1)];
+	struct sock_xprt *transport = container_of(xprt, struct sock_xprt, xprt);
+	struct sock *sk = transport->inet;
+	bool nomem __maybe_unused = READ_ONCE(ctx->nomem);
+	gfp_t allocation __maybe_unused = 0;
+	int sndbuf __maybe_unused = 0;
+
+	s->qlen = atomic_long_read(&xprt->xmit_queuelen);
+	s->more = xs_tcp_xmit_more(xprt);
+	s->xid = be32_to_cpu(req->rq_xid);
+	s->slen = req->rq_slen;
+	s->leg = rpc_task_in_nowait_leg(xprt->snd_task);
+	s->allocation = READ_ONCE(sk->sk_allocation);
+	if (s->leg && !transport->leg_owned)
+		ctx->leg_una = READ_ONCE(tcp_sk(sk)->snd_una);
+#ifdef CONFIG_FAILSLAB
+	/*
+	 * Sustained failure: the send's first failslab-eligible allocation
+	 * fails on whichever thread sends.  failslab skips reclaim-capable
+	 * masks, so a send outside the leg gets a NOWAIT sk_allocation for
+	 * the attempt (the leg sets its own and restores it at the flush).
+	 */
+	if (nomem) {
+		if (!s->leg) {
+			allocation = sk->sk_allocation;
+			sndbuf = sk->sk_sndbuf;
+			WRITE_ONCE(sk->sk_allocation, GFP_NOWAIT | __GFP_NOWARN);
+		}
+		WRITE_ONCE(current->fail_nth, 1);
+	}
+#endif
+	if (++ctx->ncall == ctx->inject_at)
+		s->status = -ENOTCONN;
+	else
+		s->status = ctx->real->send_request(req);
+#ifdef CONFIG_FAILSLAB
+	if (nomem) {
+		WRITE_ONCE(current->fail_nth, 0);
+		if (!s->leg) {
+			WRITE_ONCE(sk->sk_allocation, allocation);
+			/* undo sk_stream_moderate_sndbuf() on the miss */
+			WRITE_ONCE(sk->sk_sndbuf, sndbuf);
+		}
+	}
+#endif
+	s->handoff = test_bit(RPC_TASK_LEG_HANDOFF, &xprt->snd_task->tk_runstate);
+	s->owned = transport->leg_owned;
+	s->bytes_sent = req->rq_bytes_sent;
+	s->unsent = xk_unsent(xprt);
+	s->cork = tcp_sk(container_of(xprt, struct sock_xprt, xprt)->inet)->nonagle &
+		  TCP_NAGLE_CORK;
+	s->pending = xprt->xmit_more_pending;
+	ctx->last_pending = s->pending;
+	ctx->sess_sends++;
+	if (ctx->nsend < XK_MAX_SENDS)
+		ctx->nsend++;
+	if (ctx->after_send)
+		ctx->after_send(ctx, req);
+	return s->status;
+}
+
+static void xk_flush_send(struct rpc_xprt *xprt)
+{
+	struct xk_ctx *ctx = xk_cur;
+	struct sock_xprt *transport = container_of(xprt, struct sock_xprt, xprt);
+	struct sock *sk = transport->inet;
+	bool leg = transport->leg_owned;
+	int saved = transport->leg_sndbuf;
+	int before = sk ? READ_ONCE(sk->sk_sndbuf) : 0;
+
+	ctx->sess_flushes++;
+	ctx->real->flush_send(xprt);
+	if (leg) {
+		/* an ACK the owned section held back is processed by now */
+		ctx->flush_after = READ_ONCE(sk->sk_sndbuf);
+		ctx->flush_acked = READ_ONCE(tcp_sk(sk)->snd_una) != ctx->leg_una;
+		ctx->flush_saved = saved;
+		ctx->flush_before = before;
+		ctx->flush_leg = true;
+	}
+}
+
+static void xk_release_xprt(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	struct xk_ctx *ctx = xk_cur;
+
+	if (task && xprt->snd_task == task && ctx->nsess < XK_MAX_SESS) {
+		struct xk_sess *s = &ctx->sess[ctx->nsess];
+
+		s->sends = ctx->sess_sends;
+		s->flushes = ctx->sess_flushes;
+		s->last_pending = ctx->last_pending;
+		s->unsent = xk_unsent(xprt);
+		s->pending = xprt->xmit_more_pending;
+		ctx->sess_sends = 0;
+		ctx->sess_flushes = 0;
+		ctx->last_pending = false;
+		/* Publish the record before the count the test waits on */
+		smp_store_release(&ctx->nsess, ctx->nsess + 1);
+	}
+	ctx->real->release_xprt(xprt, task);
+}
+
+static void xk_enc_void(struct rpc_rqst *req, struct xdr_stream *xdr,
+			const void *obj)
+{
+}
+
+static void xk_enc_pages(struct rpc_rqst *req, struct xdr_stream *xdr,
+			 const void *obj)
+{
+	const struct xk_pages *args = obj;
+
+	xdr_write_pages(xdr, args->pages, 0, args->len);
+}
+
+static int xk_dec_void(struct rpc_rqst *req, struct xdr_stream *xdr,
+		       void *obj)
+{
+	return 0;
+}
+
+static const struct rpc_procinfo xk_procs[] = {
+	[XK_PROC_NULL] = {
+		.p_proc		= XK_PROC_NULL,
+		.p_encode	= xk_enc_void,
+		.p_decode	= xk_dec_void,
+		.p_statidx	= XK_PROC_NULL,
+		.p_name		= "NULL",
+	},
+	[XK_PROC_PAGES] = {
+		.p_proc		= XK_PROC_PAGES,
+		.p_encode	= xk_enc_pages,
+		.p_decode	= xk_dec_void,
+		.p_statidx	= XK_PROC_PAGES,
+		.p_name		= "PAGES",
+	},
+};
+
+static unsigned int xk_counts[ARRAY_SIZE(xk_procs)];
+
+static const struct rpc_version xk_version1 = {
+	.number		= 1,
+	.nrprocs	= ARRAY_SIZE(xk_procs),
+	.procs		= xk_procs,
+	.counts		= xk_counts,
+};
+
+static const struct rpc_version *xk_versions[] = {
+	[1] = &xk_version1,
+};
+
+static struct rpc_stat xk_stats;
+
+static const struct rpc_program xk_program = {
+	.name		= "xprt_kunit",
+	.number		= 0x40000000,
+	.nrvers		= ARRAY_SIZE(xk_versions),
+	.version	= xk_versions,
+	.stats		= &xk_stats,
+};
+
+static const struct rpc_timeout xk_timeout = {
+	.to_initval	= 10 * HZ,
+	.to_maxval	= 10 * HZ,
+};
+
+static const struct rpc_call_ops xk_call_ops = {};
+
+static int xk_start(struct xk_ctx *ctx, u32 proc, struct xk_pages *args)
+{
+	struct rpc_message msg = {
+		.rpc_proc	= &xk_procs[proc],
+		.rpc_argp	= args,
+	};
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_call_ops,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task;
+
+	if (ctx->ntask == XK_MAX_TASKS)
+		return -ENOSPC;
+	if (ctx->nowait) {
+		if (!rpc_inline_ok(&setup, RPC_INLINE_NOWAIT, NULL))
+			return -EPERM;
+		setup.flags |= RPC_TASK_INLINE_OK;
+	}
+	task = rpc_run_task(&setup);
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	ctx->task[ctx->ntask++] = task;
+	return 0;
+}
+
+/* Wait for every started task, keep its status and drop it */
+static bool xk_was_sent(const struct xk_ctx *ctx, u32 xid, u32 len)
+{
+	unsigned int i;
+
+	for (i = 0; i < ctx->nsend; i++)
+		if (!ctx->send[i].status && ctx->send[i].xid == xid &&
+		    ctx->send[i].slen == len)
+			return true;
+	return false;
+}
+
+/*
+ * Wait for every task, then match each record the peer read to a logged
+ * send.  The peer can read a record before the sender logs its send, so
+ * the match is made only once every task is done and the log is complete.
+ */
+static void xk_finish(struct kunit *test, struct xk_ctx *ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ctx->ntask; i++) {
+		rpc_wait_for_completion_task(ctx->task[i]);
+		ctx->status[i] = ctx->task[i]->tk_status;
+		rpc_put_task(ctx->task[i]);
+	}
+	for (i = 0; i < ctx->nrec; i++)
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      xk_was_sent(ctx, ctx->rec[i].xid, ctx->rec[i].len),
+				      "record %u xid %#x length %u", i,
+				      ctx->rec[i].xid, ctx->rec[i].len);
+	ctx->nrec = 0;
+}
+
+static int xk_recv(struct xk_ctx *ctx, void *buf, size_t len)
+{
+	struct kvec iov = { .iov_base = buf, .iov_len = len };
+	struct msghdr msg = {};
+
+	return kernel_recvmsg(ctx->peer, &msg, &iov, 1, len,
+			      MSG_WAITALL) == len ? 0 : -EIO;
+}
+
+/*
+ * Read @n records from the peer, log each by xid and length for
+ * xk_finish() to match to a completed send, and reply to each one the
+ * test did not already complete.
+ */
+static void xk_serve(struct kunit *test, struct xk_ctx *ctx, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		__be32 *call = (__be32 *)ctx->buf;
+		__be32 reply[7];
+		struct kvec iov = { .iov_base = reply, .iov_len = sizeof(reply) };
+		struct msghdr msg = {};
+		__be32 rm;
+		u32 len;
+
+		if (xk_recv(ctx, &rm, sizeof(rm))) {
+			KUNIT_FAIL(test, "record %u: no record marker", i);
+			return;
+		}
+		KUNIT_EXPECT_TRUE(test, be32_to_cpu(rm) & RPC_LAST_STREAM_FRAGMENT);
+		len = be32_to_cpu(rm) & RPC_FRAGMENT_SIZE_MASK;
+		if (len < sizeof(*call) || len > sizeof(ctx->buf) ||
+		    xk_recv(ctx, ctx->buf, len)) {
+			KUNIT_FAIL(test, "record %u: bad body, length %u", i, len);
+			return;
+		}
+		if (ctx->nrec < XK_MAX_SENDS) {
+			ctx->rec[ctx->nrec].xid = be32_to_cpu(call[0]);
+			ctx->rec[ctx->nrec].len = len;
+			ctx->nrec++;
+		}
+		if (ctx->skip && be32_to_cpu(call[0]) == ctx->skip_xid)
+			continue;
+		reply[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | 24);
+		reply[1] = call[0];
+		reply[2] = cpu_to_be32(RPC_REPLY);
+		reply[3] = cpu_to_be32(RPC_MSG_ACCEPTED);
+		reply[4] = cpu_to_be32(RPC_AUTH_NULL);
+		reply[5] = 0;
+		reply[6] = cpu_to_be32(RPC_SUCCESS);
+		KUNIT_EXPECT_EQ(test, kernel_sendmsg(ctx->peer, &msg, &iov, 1,
+						     sizeof(reply)),
+				(int)sizeof(reply));
+	}
+}
+
+/*
+ * Queue @n requests behind a send lock the test holds, one at a time so
+ * the first becomes the holder and its request leads the queue, then
+ * release the lock and wait until @want_sess lock holds have ended in all.
+ * No assertion may fire between taking XPRT_LOCKED and releasing it.  The
+ * caller holds the peer socket, so no ACK frees a held tail.
+ */
+static void xk_queue(struct kunit *test, struct xk_ctx *ctx, unsigned int n,
+		     struct xk_pages *args, unsigned int want_sess)
+{
+	struct rpc_xprt *xprt = ctx->xprt;
+	unsigned int i;
+
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(!test_and_set_bit(XPRT_LOCKED,
+							      &xprt->state)));
+	xprt->snd_task = NULL;
+	for (i = 0; i < n; i++) {
+		if (xk_start(ctx, args ? XK_PROC_PAGES : XK_PROC_NULL,
+			     args ? &args[i] : NULL) ||
+		    !xk_wait_for(READ_ONCE(xprt->sending.qlen) == i + 1)) {
+			KUNIT_FAIL(test, "request %u did not queue", i);
+			break;
+		}
+	}
+	xprt_release_xprt(xprt, NULL);
+	/* Pairs with the release in xk_release_xprt(): the records are complete */
+	KUNIT_EXPECT_TRUE(test, xk_wait_for(smp_load_acquire(&ctx->nsess) >=
+					    want_sess));
+}
+
+/* Clear the logs, then hold the peer socket until the caller releases it */
+static void xk_hold_peer(struct xk_ctx *ctx)
+{
+	ctx->ncall = 0;
+	ctx->nsend = 0;
+	ctx->nsess = 0;
+	ctx->sess_sends = 0;
+	ctx->sess_flushes = 0;
+	ctx->last_pending = false;
+	ctx->ntask = 0;
+	ctx->nrec = 0;
+	lock_sock(ctx->peer->sk);
+}
+
+static void xk_batch(struct kunit *test, struct xk_ctx *ctx, unsigned int n,
+		     struct xk_pages *args, unsigned int want_sess)
+{
+	xk_hold_peer(ctx);
+	xk_queue(test, ctx, n, args, want_sess);
+	release_sock(ctx->peer->sk);
+}
+
+/* Every completed send: no persistent cork; held bytes iff another was queued */
+static void xk_expect_sends(struct kunit *test, const struct xk_ctx *ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ctx->nsend; i++) {
+		const struct xk_send *s = &ctx->send[i];
+
+		if (s->status)
+			continue;
+		KUNIT_EXPECT_FALSE_MSG(test, s->cork, "send %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, s->more, s->qlen > 1, "send %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, s->unsent > 0, s->qlen > 1,
+				    "send %u: qlen %ld unsent %u", i, s->qlen,
+				    s->unsent);
+		KUNIT_EXPECT_EQ_MSG(test, s->pending, s->qlen > 1, "send %u", i);
+	}
+}
+
+/* Invariant I at every lock release; flush iff the last send left more */
+static void xk_expect_sessions(struct kunit *test, const struct xk_ctx *ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ctx->nsess; i++) {
+		const struct xk_sess *s = &ctx->sess[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, s->unsent, 0, "session %u", i);
+		KUNIT_EXPECT_FALSE_MSG(test, s->pending, "session %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, s->flushes, s->last_pending ? 1U : 0U,
+				    "session %u", i);
+	}
+}
+
+static void xk_expect_status(struct kunit *test, const struct xk_ctx *ctx,
+			     unsigned int from)
+{
+	unsigned int i;
+
+	for (i = from; i < ctx->ntask; i++)
+		KUNIT_EXPECT_EQ_MSG(test, ctx->status[i], 0, "task %u", i);
+}
+
+static void xk_loopback_down(void *dev)
+{
+	rtnl_lock();
+	dev_close(dev);
+	rtnl_unlock();
+}
+
+/* A built-in KUnit run starts before anything brings up lo. */
+static void xk_loopback_up(struct kunit *test)
+{
+	struct net_device *lo = init_net.loopback_dev;
+	int err;
+
+	if (netif_running(lo))
+		return;
+	rtnl_lock();
+	err = dev_open(lo, NULL);
+	rtnl_unlock();
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_loopback_down,
+							lo), 0);
+}
+
+static void xk_sock_release(void *sock)
+{
+	sock_release(sock);
+}
+
+static void xk_shutdown_client(void *clnt)
+{
+	rpc_shutdown_client(clnt);
+}
+
+static void xk_restore_ops(void *data)
+{
+	struct xk_ctx *ctx = data;
+
+	ctx->xprt->ops = ctx->real;
+}
+
+static void xk_restore_frags(void *frags)
+{
+	WRITE_ONCE(net_hotdata.sysctl_max_skb_frags, (int)(long)frags);
+}
+
+static void xk_put_page(void *page)
+{
+	put_page(page);
+}
+
+/*
+ * Make the next record start at offset 0 of the socket's page frag.
+ * skb_page_frag_refill() restarts sk_frag at 0 only once the socket holds
+ * its page alone, and an ACK does not show that: the peer's copy of the
+ * data shares the page, and skb_attempt_defer_free() can leave it on the
+ * allocating CPU's defer list for any time.  With one CPU it is freed at
+ * once; with more the next record goes on where the last one ended.  Give
+ * the socket a page of @size (what a refill allocates, which the row
+ * captures once: a failed order-3 refill leaves PAGE_SIZE behind) that
+ * nothing else holds, as the refill does when the old page has no room.
+ * Call it before any peer hold: it may abort the test.
+ */
+static void xk_fresh_frag(struct kunit *test, struct sock *sk, u32 size)
+{
+	struct page *page;
+
+	page = alloc_pages(GFP_KERNEL | __GFP_COMP, get_order(size));
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	lock_sock(sk);
+	if (sk->sk_frag.page)
+		put_page(sk->sk_frag.page);
+	sk->sk_frag.page = page;
+	sk->sk_frag.offset = 0;
+	sk->sk_frag.size = size;
+	release_sock(sk);
+}
+
+/* A connected TCP client whose transport ops are observed */
+static int xk_init(struct kunit *test)
+{
+	struct sockaddr_in sin = {
+		.sin_family	= AF_INET,
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct rpc_create_args args = {
+		.net		= &init_net,
+		.protocol	= XPRT_TRANSPORT_TCP,
+		.address	= (struct sockaddr *)&sin,
+		.addrsize	= sizeof(sin),
+		.servername	= "localhost",
+		.timeout	= &xk_timeout,
+		.program	= &xk_program,
+		.version	= 1,
+		.authflavor	= RPC_AUTH_NULL,
+		.flags		= RPC_CLNT_CREATE_NOPING,
+	};
+	struct xk_ctx *ctx;
+	struct socket *lsock;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	test->priv = ctx;
+	xk_cur = ctx;
+	xk_loopback_up(test);
+
+	KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET, SOCK_STREAM,
+					       IPPROTO_TCP, &lsock), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_sock_release,
+							lsock), 0);
+	lsock->sk->sk_rcvtimeo = 10 * HZ;
+	KUNIT_ASSERT_EQ(test, kernel_bind(lsock, (struct sockaddr_unsized *)&sin,
+					  sizeof(sin)), 0);
+	KUNIT_ASSERT_EQ(test, kernel_listen(lsock, 1), 0);
+	KUNIT_ASSERT_GE(test, kernel_getsockname(lsock, (struct sockaddr *)&sin), 0);
+	ctx->lsock = lsock;
+
+	ctx->clnt = rpc_create(&args);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->clnt));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_shutdown_client,
+							ctx->clnt), 0);
+	ctx->xprt = rcu_access_pointer(ctx->clnt->cl_xprt);
+	ctx->real = ctx->xprt->ops;
+	ctx->ops = *ctx->real;
+	ctx->ops.send_request = xk_send_request;
+	ctx->ops.flush_send = xk_flush_send;
+	ctx->ops.release_xprt = xk_release_xprt;
+	ctx->xprt->ops = &ctx->ops;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_restore_ops,
+							ctx), 0);
+
+	/* One call connects the transport and completes */
+	KUNIT_ASSERT_EQ(test, xk_start(ctx, XK_PROC_NULL, NULL), 0);
+	KUNIT_ASSERT_EQ(test, kernel_accept(lsock, &ctx->peer, 0), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_sock_release,
+							ctx->peer), 0);
+	ctx->peer->sk->sk_rcvtimeo = 10 * HZ;
+	ctx->sk = container_of(ctx->xprt, struct sock_xprt, xprt)->inet;
+	KUNIT_ASSERT_NOT_NULL(test, ctx->sk);
+	xk_serve(test, ctx, 1);
+	xk_finish(test, ctx);
+	KUNIT_ASSERT_EQ(test, ctx->status[0], 0);
+	return 0;
+}
+
+static const unsigned int xk_queue_rows[] = { 1, 2, 4, 20 };
+
+static void xk_queue_desc(const unsigned int *n, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "queue %u", *n);
+}
+
+KUNIT_ARRAY_PARAM(xk_queue, xk_queue_rows, xk_queue_desc);
+
+/*
+ * n requests queued.  The holder sends its own and at most
+ * XPRT_XMIT_BATCH_REQS more, flushes once, and the next holder sends
+ * the rest.
+ */
+static void xk_tcp_queue(struct kunit *test)
+{
+	const unsigned int n = *(const unsigned int *)test->param_value;
+	const unsigned int first = min(n, 1U + XPRT_XMIT_BATCH_REQS);
+	const unsigned int want = n > first ? 2 : 1;
+	struct xk_ctx *ctx = test->priv;
+
+	xk_batch(test, ctx, n, NULL, want);
+	xk_serve(test, ctx, n);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, n);
+	xk_expect_sends(test, ctx);
+	xk_expect_sessions(test, ctx);
+	KUNIT_ASSERT_EQ(test, ctx->nsess, want);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].sends, first);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, n > first ? 1U : 0U);
+	if (want == 2)
+		KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, n - first);
+}
+
+/*
+ * A record's head goes out with MSG_MORE and its page piece then returns
+ * -EAGAIN with nothing queued.  A first transmission copies the head into
+ * the socket's page frag and splices the pages (MSG_SPLICE_PAGES), each
+ * page a frag of its own.  A pad record P, sent alone and unacknowledged,
+ * holds stream memory; the sndbuf is then locked one byte above what is
+ * queued and an skb may hold one frag.  B alone: its head takes a new skb
+ * and one frag of the page frag (a fresh frag has room for it), its first
+ * page needs another skb, which the sndbuf refuses.  Only the partial
+ * record can leave the head held, so the exit flush must come from it.
+ */
+static void xk_tcp_eagain_head(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock *sk = ctx->sk;
+	const struct tcp_sock *tp = tcp_sk(sk);
+	const u32 head = 44;	/* record marker and call header */
+	struct page *pages[SZ_16K / PAGE_SIZE ?: 1];
+	struct xk_pages pad, rec;
+	u32 room;
+	int frags;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pages[i]);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_put_page,
+								pages[i]), 0);
+	}
+	pad = (struct xk_pages){ .pages = pages, .len = SZ_16K };
+	rec = (struct xk_pages){ .pages = pages, .len = SZ_4K };
+
+	frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_restore_frags,
+							(void *)(long)frags), 0);
+	/* An empty write queue: P is all of the socket's traffic */
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(tp->snd_una) ==
+					    READ_ONCE(tp->write_seq)));
+	xk_fresh_frag(test, sk, PAGE_SIZE << SKB_FRAG_PAGE_ORDER);
+	xk_hold_peer(ctx);
+	xk_queue(test, ctx, 1, &pad, 1);
+	/* P's pages were spliced, and B's head fits the frag's room */
+	room = sk->sk_frag.size - sk->sk_frag.offset;
+	KUNIT_EXPECT_TRUE_MSG(test, sk->sk_frag.offset < pad.len && room >= head,
+			      "page frag layout: offset %u, room %u",
+			      sk->sk_frag.offset, room);
+	lock_sock(sk);
+	sk->sk_userlocks |= SOCK_SNDBUF_LOCK;
+	WRITE_ONCE(sk->sk_sndbuf, READ_ONCE(sk->sk_wmem_queued) + 1);
+	release_sock(sk);
+	WRITE_ONCE(net_hotdata.sysctl_max_skb_frags, 1);
+	xk_queue(test, ctx, 1, &rec, 2);
+	xk_restore_frags((void *)(long)frags);
+	release_sock(ctx->peer->sk);
+
+	xk_serve(test, ctx, ctx->ntask);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	xk_expect_sessions(test, ctx);
+	KUNIT_ASSERT_GE(test, ctx->nsend, 2U);
+	KUNIT_ASSERT_GE(test, ctx->nsess, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx->send[0].pending);
+	KUNIT_EXPECT_EQ(test, ctx->send[1].status, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ctx->send[1].bytes_sent, head);
+	KUNIT_EXPECT_FALSE(test, ctx->send[1].more);
+	KUNIT_EXPECT_TRUE(test, ctx->send[1].pending);
+	KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[1].flushes, 1U);
+}
+
+/* A send fails mid-batch after a record was held by MSG_MORE */
+static void xk_tcp_enotconn(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	ctx->inject_at = 3;
+	xk_batch(test, ctx, 4, NULL, 2);
+	ctx->inject_at = 0;
+	xk_serve(test, ctx, 4);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	xk_expect_sends(test, ctx);
+	xk_expect_sessions(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->send[2].status, -ENOTCONN);
+	KUNIT_EXPECT_TRUE(test, ctx->send[1].pending);
+	KUNIT_ASSERT_EQ(test, ctx->nsess, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].sends, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, 2U);
+}
+
+static void xk_restore_policy(void *xprt)
+{
+	((struct rpc_xprt *)xprt)->xprtsec.policy = RPC_XPRTSEC_NONE;
+}
+
+/* kTLS records never carry MSG_MORE */
+static void xk_tcp_tls(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	unsigned int i;
+
+	ctx->xprt->xprtsec.policy = RPC_XPRTSEC_TLS_ANON;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_restore_policy,
+							ctx->xprt), 0);
+	xk_batch(test, ctx, 4, NULL, 1);
+	ctx->xprt->xprtsec.policy = RPC_XPRTSEC_NONE;
+	xk_serve(test, ctx, 4);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	KUNIT_ASSERT_EQ(test, ctx->nsend, 4U);
+	for (i = 0; i < ctx->nsend; i++) {
+		KUNIT_EXPECT_GT(test, ctx->send[i].qlen, 4L - 1 - i);
+		KUNIT_EXPECT_FALSE(test, ctx->send[i].more);
+		KUNIT_EXPECT_EQ(test, ctx->send[i].unsent, 0);
+		KUNIT_EXPECT_FALSE(test, ctx->send[i].pending);
+	}
+	xk_expect_sessions(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, 0U);
+}
+
+static void xk_signal_successor(struct xk_ctx *ctx, struct rpc_rqst *req)
+{
+	if (ctx->ncall == 1)
+		rpc_signal_task(ctx->task[1]);
+}
+
+/* The only successor is signalled after the holder sent with more */
+static void xk_tcp_successor_signalled(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	ctx->after_send = xk_signal_successor;
+	xk_batch(test, ctx, 2, NULL, 1);
+	ctx->after_send = NULL;
+	xk_serve(test, ctx, 1);
+	xk_finish(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->status[0], 0);
+	KUNIT_EXPECT_LT(test, ctx->status[1], 0);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].pending);
+	xk_expect_sessions(test, ctx);
+	KUNIT_ASSERT_EQ(test, ctx->nsess, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, 1U);
+}
+
+/* Complete the holder's call as if its reply arrived during the send */
+static void xk_reply_early(struct xk_ctx *ctx, struct rpc_rqst *req)
+{
+	struct rpc_xprt *xprt = req->rq_xprt;
+	__be32 *p = req->rq_private_buf.head[0].iov_base;
+
+	if (ctx->ncall != 1)
+		return;
+	ctx->skip = true;
+	ctx->skip_xid = be32_to_cpu(req->rq_xid);
+	p[0] = req->rq_xid;
+	p[1] = cpu_to_be32(RPC_REPLY);
+	p[2] = cpu_to_be32(RPC_MSG_ACCEPTED);
+	p[3] = cpu_to_be32(RPC_AUTH_NULL);
+	p[4] = 0;
+	p[5] = cpu_to_be32(RPC_SUCCESS);
+	spin_lock(&xprt->queue_lock);
+	xprt_complete_rqst(req->rq_task, 24);
+	spin_unlock(&xprt->queue_lock);
+}
+
+/* The holder's reply lands before it sends anyone else's request */
+static void xk_tcp_reply_early(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	ctx->after_send = xk_reply_early;
+	xk_batch(test, ctx, 3, NULL, 2);
+	ctx->after_send = NULL;
+	xk_serve(test, ctx, 3);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	xk_expect_sends(test, ctx);
+	xk_expect_sessions(test, ctx);
+	KUNIT_ASSERT_EQ(test, ctx->nsess, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].sends, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, 2U);
+}
+
+/*
+ * NOWAIT legs (design C (ii), rows K1-K3).  The test thread is the
+ * submitter: a send it makes is in the leg, one rpciod makes is not.
+ */
+static struct sock_xprt *xk_nowait_ready(struct kunit *test, struct xk_ctx *ctx)
+{
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	KUNIT_ASSERT_TRUE(test, xprt_connected(ctx->xprt));
+	/* Either would hand off before the socket, not at the cases' sites */
+	KUNIT_ASSERT_FALSE(test, test_bit(XPRT_SOCK_UPD_TIMEOUT,
+					   &transport->sock_state));
+	KUNIT_ASSERT_FALSE(test, !transport->srcport && ctx->xprt->reuseport);
+	ctx->nowait = true;
+	ctx->ntask = 0;
+	ctx->nsend = 0;
+	return transport;
+}
+
+/* Successful sends of @xid: a record reaches the wire once */
+static unsigned int xk_sends_ok(const struct xk_ctx *ctx, u32 xid)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ctx->nsend; i++)
+		n += !ctx->send[i].status && ctx->send[i].xid == xid;
+	return n;
+}
+
+static unsigned int xk_handoffs(const struct xk_ctx *ctx)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ctx->nsend; i++)
+		n += ctx->send[i].leg && ctx->send[i].handoff;
+	return n;
+}
+
+/*
+ * Hand-offs at the socket allocation (tcp_stream_alloc_skb()): -EAGAIN
+ * from a send that had taken the socket by lock_sock_try().  A slot or
+ * bvec miss hands off before the send; lock_sock_try() leaves !owned.
+ */
+static unsigned int __maybe_unused xk_sock_handoffs(const struct xk_ctx *ctx)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ctx->nsend; i++)
+		n += ctx->send[i].leg && ctx->send[i].handoff &&
+		     ctx->send[i].owned && ctx->send[i].status == -EAGAIN;
+	return n;
+}
+
+/* Serve the one started task, then check it was sent once and completed */
+static void xk_nowait_complete(struct kunit *test, struct xk_ctx *ctx)
+{
+	u32 xid;
+
+	xk_serve(test, ctx, 1);
+	xk_finish(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->status[0], 0);
+	KUNIT_ASSERT_GE(test, ctx->nsend, 1U);
+	xid = ctx->send[ctx->nsend - 1].xid;
+	KUNIT_EXPECT_EQ(test, xk_sends_ok(ctx, xid), 1U);
+	KUNIT_EXPECT_TRUE(test,
+			  skb_queue_empty_lockless(&ctx->peer->sk->sk_receive_queue));
+}
+
+/* K1: a free socket: the leg sends from the test thread, no hand-off */
+static void xk_tcp_nowait_free(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	unsigned long nvcsw = current->nvcsw;
+
+	KUNIT_ASSERT_EQ_MSG(test, xk_start(ctx, XK_PROC_NULL, NULL), 0,
+			    "NOWAIT leg not admitted");
+	KUNIT_EXPECT_EQ(test, current->nvcsw, nvcsw);
+	KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+	KUNIT_ASSERT_EQ(test, ctx->nsend, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].leg);
+	KUNIT_EXPECT_FALSE(test, ctx->send[0].handoff);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].status, 0);
+	xk_nowait_complete(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 1U);
+}
+
+struct xk_owner {
+	struct sock *sk;
+	struct completion held;
+	struct completion release;
+	struct completion done;
+};
+
+static int xk_owner_fn(void *data)
+{
+	struct xk_owner *o = data;
+
+	lock_sock(o->sk);
+	complete(&o->held);
+	wait_for_completion(&o->release);
+	release_sock(o->sk);
+	complete(&o->done);
+	return 0;
+}
+
+/* K2: another thread owns the socket: miss, hand-off, sent once by rpciod */
+static void xk_tcp_nowait_owned(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	struct xk_owner o = { .sk = ctx->sk };
+	struct task_struct *owner;
+	unsigned long nvcsw;
+	int err;
+
+	init_completion(&o.held);
+	init_completion(&o.release);
+	init_completion(&o.done);
+	owner = kthread_run(xk_owner_fn, &o, "xk_sock_owner");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(owner));
+	wait_for_completion(&o.held);
+
+	nvcsw = current->nvcsw;
+	err = xk_start(ctx, XK_PROC_NULL, NULL);
+	nvcsw = current->nvcsw - nvcsw;
+	complete(&o.release);
+	wait_for_completion(&o.done);
+	KUNIT_ASSERT_EQ_MSG(test, err, 0, "NOWAIT leg not admitted");
+	KUNIT_EXPECT_EQ(test, nvcsw, 0UL);
+	KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+
+	xk_nowait_complete(test, ctx);
+	KUNIT_ASSERT_EQ(test, ctx->nsend, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].leg);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].handoff);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].status, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].bytes_sent, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->send[1].leg);
+	KUNIT_EXPECT_EQ(test, ctx->send[1].status, 0);
+}
+
+/*
+ * K3: the leg thread fails its i-th failslab-eligible allocation (failslab
+ * skips reclaim-capable masks, so only NOWAIT ones count) for i = 1.. until
+ * one is left unconsumed.  Each I/O completes, sent once, with at most one
+ * hand-off; the skb allocation in the send hands off at least once
+ * (m5: attributed to that site, not any hand-off).
+ */
+static void xk_tcp_nowait_nomem(struct kunit *test)
+{
+#ifdef CONFIG_FAILSLAB
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	struct page *page = alloc_page(GFP_KERNEL);
+	struct xk_pages arg = { .pages = &page, .len = PAGE_SIZE };
+	unsigned int i, left, sock_handoffs = 0;
+	unsigned long nvcsw;
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_put_page,
+							page), 0);
+	for (i = 1; ; i++) {
+		KUNIT_ASSERT_LT_MSG(test, i, 256U, "fail_nth never left over");
+		ctx->ntask = 0;
+		ctx->nsend = 0;
+		nvcsw = current->nvcsw;
+		WRITE_ONCE(current->fail_nth, i);
+		err = xk_start(ctx, XK_PROC_PAGES, &arg);
+		left = READ_ONCE(current->fail_nth);
+		WRITE_ONCE(current->fail_nth, 0);
+		nvcsw = current->nvcsw - nvcsw;
+		KUNIT_ASSERT_EQ_MSG(test, err, 0, "i=%u: start %d", i, err);
+		KUNIT_EXPECT_EQ_MSG(test, nvcsw, 0UL, "i=%u", i);
+		KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+		xk_nowait_complete(test, ctx);
+		KUNIT_EXPECT_LE_MSG(test, xk_handoffs(ctx), 1U, "i=%u", i);
+		sock_handoffs += xk_sock_handoffs(ctx);
+		if (left)
+			break;
+	}
+	KUNIT_EXPECT_GE_MSG(test, sock_handoffs, 1U,
+			    "no hand-off at the socket allocation site");
+#else
+	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+#endif
+}
+
+/*
+ * K3b (MO 172422): every allocation for the socket fails for XK_NOMEM_MS.
+ * Each record makes one inline attempt and one hand-off; rpciod's retries
+ * take the blocking leg, whose -ENOBUFS backs off by rpc_delay(), so the
+ * attempts while the failure lasts are bounded (no hot loop).  After
+ * recovery the record is sent once.
+ */
+#define XK_NOMEM_MS	1000
+#define XK_NOMEM_ROUNDS	2
+
+static void xk_tcp_nowait_nomem_repeat(struct kunit *test)
+{
+#ifdef CONFIG_FAILSLAB
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	struct page *page = alloc_page(GFP_KERNEL);
+	struct xk_pages arg = { .pages = &page, .len = PAGE_SIZE };
+	/* rpc_delay(HZ >> 2) per blocking miss, plus the edges of the window */
+	unsigned int bound = 2 + msecs_to_jiffies(XK_NOMEM_MS) / (HZ >> 2);
+	gfp_t allocation = ctx->sk->sk_allocation;
+	unsigned int r, i, n, ncall, legs, retries;
+	unsigned long nvcsw;
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_put_page,
+							page), 0);
+	KUNIT_ASSERT_TRUE(test, gfpflags_allow_blocking(allocation));
+	for (r = 0; r < XK_NOMEM_ROUNDS; r++) {
+		ctx->ntask = 0;
+		ctx->nsend = 0;
+		ncall = ctx->ncall;
+		WRITE_ONCE(ctx->nomem, true);
+		nvcsw = current->nvcsw;
+		err = xk_start(ctx, XK_PROC_PAGES, &arg);
+		nvcsw = current->nvcsw - nvcsw;
+		KUNIT_ASSERT_EQ_MSG(test, err, 0, "r=%u: start %d", r, err);
+		KUNIT_EXPECT_EQ_MSG(test, nvcsw, 0UL, "r=%u", r);
+		KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+		msleep(XK_NOMEM_MS);
+		/* every send below n started, and ended, under the failure */
+		n = READ_ONCE(ctx->nsend);
+		retries = READ_ONCE(ctx->ncall) - ncall - 1;
+		WRITE_ONCE(ctx->nomem, false);
+
+		/* the leg: one attempt, an allocation miss, one hand-off */
+		KUNIT_ASSERT_GE_MSG(test, n, 2U, "r=%u: no retry", r);
+		KUNIT_EXPECT_TRUE(test, ctx->send[0].leg);
+		KUNIT_EXPECT_TRUE(test, ctx->send[0].handoff);
+		KUNIT_EXPECT_EQ(test, ctx->send[0].status, -EAGAIN);
+		KUNIT_EXPECT_EQ(test, ctx->send[0].bytes_sent, 0U);
+		/* rpciod: the blocking leg, still failing, backed off */
+		for (legs = 0, i = 0; i < n; i++) {
+			legs += ctx->send[i].leg;
+			KUNIT_EXPECT_NE_MSG(test, ctx->send[i].status, 0,
+					    "r=%u: sent during the failure", r);
+			/* m6: rpciod's sends start with the reclaim-capable mask */
+			if (!ctx->send[i].leg)
+				KUNIT_EXPECT_EQ_MSG(test, ctx->send[i].allocation,
+						    allocation,
+						    "r=%u send %u: rpciod sk_allocation",
+						    r, i);
+		}
+		KUNIT_EXPECT_EQ_MSG(test, legs, 1U, "r=%u", r);
+		KUNIT_EXPECT_EQ_MSG(test, ctx->send[1].status, -ENOBUFS,
+				    "r=%u", r);
+		KUNIT_EXPECT_LE_MSG(test, retries, bound,
+				    "r=%u: hot retry loop", r);
+		kunit_info(test, "r=%u: %u blocking retries in %u ms, bound %u\n",
+			   r, retries, XK_NOMEM_MS, bound);
+
+		/* recovery: the record goes once, with no further hand-off */
+		xk_nowait_complete(test, ctx);
+		KUNIT_EXPECT_EQ_MSG(test, xk_handoffs(ctx), 1U, "r=%u", r);
+		KUNIT_EXPECT_FALSE(test, ctx->send[ctx->nsend - 1].leg);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->sk->sk_allocation, allocation);
+#else
+	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+#endif
+}
+
+/* The leg's one send: a would-block hand-off before the socket was taken */
+static void xk_expect_early_handoff(struct kunit *test, const struct xk_ctx *ctx)
+{
+	KUNIT_ASSERT_GE(test, ctx->nsend, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].leg);
+	KUNIT_EXPECT_TRUE(test, ctx->send[0].handoff);
+	KUNIT_EXPECT_FALSE(test, ctx->send[0].owned);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].status, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].bytes_sent, 0U);
+}
+
+/*
+ * K7: a foreign record leads the queue and its send misses (another thread
+ * owns the socket).  HANDOFF goes on snd_task, the leg's own task, never on
+ * the foreign record's; both records then go once from rpciod.
+ */
+static void xk_tcp_nowait_foreign(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	struct rpc_xprt *xprt = ctx->xprt;
+	struct xk_owner o = { .sk = ctx->sk };
+	struct task_struct *owner;
+	unsigned long nvcsw;
+	unsigned int i;
+	int ferr, err;
+	bool queued;
+	u32 own;
+
+	init_completion(&o.held);
+	init_completion(&o.release);
+	init_completion(&o.done);
+	owner = kthread_run(xk_owner_fn, &o, "xk_sock_owner");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(owner));
+	wait_for_completion(&o.held);
+
+	/* The foreign task queues its record and sleeps on the send lock */
+	ctx->nowait = false;
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(!test_and_set_bit(XPRT_LOCKED,
+							      &xprt->state)));
+	xprt->snd_task = NULL;
+	ferr = xk_start(ctx, XK_PROC_NULL, NULL);
+	queued = !ferr && xk_wait_for(READ_ONCE(xprt->sending.qlen) == 1);
+	/* Free the lock without waking it, so the leg takes the lock */
+	smp_mb__before_atomic();
+	clear_bit(XPRT_LOCKED, &xprt->state);
+	smp_mb__after_atomic();
+	ctx->nowait = true;
+	nvcsw = current->nvcsw;
+	err = queued ? xk_start(ctx, XK_PROC_NULL, NULL) : -EINVAL;
+	nvcsw = current->nvcsw - nvcsw;
+	own = err ? 0 : be32_to_cpu(READ_ONCE(ctx->task[1]->tk_rqstp)->rq_xid);
+	complete(&o.release);
+	wait_for_completion(&o.done);
+	KUNIT_ASSERT_EQ(test, ferr, 0);
+	KUNIT_ASSERT_TRUE(test, queued);
+	KUNIT_ASSERT_EQ_MSG(test, err, 0, "NOWAIT leg not admitted");
+	KUNIT_EXPECT_EQ(test, nvcsw, 0UL);
+	KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+	xk_expect_early_handoff(test, ctx);
+	KUNIT_EXPECT_NE_MSG(test, ctx->send[0].xid, own,
+			    "the leg's first send was not the foreign record");
+	KUNIT_EXPECT_FALSE_MSG(test, test_bit(RPC_TASK_LEG_HANDOFF,
+					      &ctx->task[0]->tk_runstate),
+			       "stale HANDOFF on the foreign task");
+
+	xk_serve(test, ctx, 2);
+	xk_finish(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->status[0], 0);
+	KUNIT_EXPECT_EQ(test, ctx->status[1], 0);
+	KUNIT_EXPECT_EQ(test, xk_sends_ok(ctx, ctx->send[0].xid), 1U);
+	KUNIT_EXPECT_EQ(test, xk_sends_ok(ctx, own), 1U);
+	KUNIT_EXPECT_EQ(test, xk_handoffs(ctx), 1U);
+	for (i = 1; i < ctx->nsend; i++)
+		KUNIT_EXPECT_FALSE_MSG(test, ctx->send[i].leg, "send %u", i);
+}
+
+/* K9: the hand-offs before the socket, one case per branch */
+enum xk_k9 {
+	XK_K9_ABORTED, XK_K9_UPD_TIMEOUT, XK_K9_SRCPORT, XK_K9_MEMCG,
+};
+static const enum xk_k9 xk_k9_rows[] = {
+	XK_K9_ABORTED, XK_K9_UPD_TIMEOUT, XK_K9_SRCPORT, XK_K9_MEMCG,
+};
+
+static void xk_k9_desc(const enum xk_k9 *k, char *desc)
+{
+	static const char * const names[] = {
+		"aborted stream", "UPD_TIMEOUT", "srcport 0 with reuseport",
+		"socket with a memcg",
+	};
+
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", names[*k]);
+}
+
+KUNIT_ARRAY_PARAM(xk_k9, xk_k9_rows, xk_k9_desc);
+
+/* After the leg's hand-off, under its send lock: undo the case's state */
+static void xk_k9_restore_memcg(void *data)
+{
+#ifdef CONFIG_MEMCG
+	struct xk_ctx *ctx = data;
+
+	WRITE_ONCE(ctx->sk->sk_memcg, ctx->k9_memcg);
+#endif
+}
+
+static void xk_k9_undo(struct xk_ctx *ctx, struct rpc_rqst *req)
+{
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+
+	if (!ctx->send[ctx->nsend - 1].handoff)
+		return;
+	transport->xmit.offset = 0;
+#ifdef CONFIG_MEMCG
+	WRITE_ONCE(ctx->sk->sk_memcg, ctx->k9_memcg);
+#endif
+	ctx->after_send = NULL;
+}
+
+static void xk_tcp_nowait_k9(struct kunit *test)
+{
+	const enum xk_k9 *k = test->param_value;
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	unsigned long nvcsw;
+	int err;
+
+	ctx->k9_srcport = transport->srcport;
+	ctx->k9_reuseport = ctx->xprt->reuseport;
+	switch (*k) {
+	case XK_K9_ABORTED:
+		/* a record was cut short: xmit.offset with no byte of this one */
+		transport->xmit.offset = 4;
+		break;
+	case XK_K9_UPD_TIMEOUT:
+		set_bit(XPRT_SOCK_UPD_TIMEOUT, &transport->sock_state);
+		break;
+	case XK_K9_SRCPORT:
+		transport->srcport = 0;
+		ctx->xprt->reuseport = 1;
+		break;
+	case XK_K9_MEMCG:
+		/*
+		 * Nobody owns the socket, so only the memcg test can refuse
+		 * the leg: lock_sock_try() would succeed.
+		 */
+#ifdef CONFIG_MEMCG
+		KUNIT_ASSERT_NOT_NULL(test, root_mem_cgroup);
+		KUNIT_ASSERT_NULL(test, ctx->sk->sk_memcg);
+		KUNIT_ASSERT_FALSE(test, sock_owned_by_user_nocheck(ctx->sk));
+		ctx->k9_memcg = ctx->sk->sk_memcg;
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				xk_k9_restore_memcg, ctx), 0);
+		WRITE_ONCE(ctx->sk->sk_memcg, root_mem_cgroup);
+#else
+		KUNIT_FAIL_AND_ABORT(test, "needs CONFIG_MEMCG");
+#endif
+		break;
+	}
+	ctx->after_send = xk_k9_undo;
+	nvcsw = current->nvcsw;
+	err = xk_start(ctx, XK_PROC_NULL, NULL);
+	nvcsw = current->nvcsw - nvcsw;
+	KUNIT_ASSERT_EQ_MSG(test, err, 0, "NOWAIT leg not admitted");
+	KUNIT_EXPECT_EQ(test, nvcsw, 0UL);
+	KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+	xk_expect_early_handoff(test, ctx);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->after_send, NULL);
+
+	xk_nowait_complete(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx->send[1].leg);
+	KUNIT_EXPECT_EQ(test, xk_handoffs(ctx), 1U);
+	/* rpciod made the call the leg avoided */
+	KUNIT_EXPECT_FALSE(test, test_bit(XPRT_SOCK_UPD_TIMEOUT,
+					   &transport->sock_state));
+	if (*k == XK_K9_SRCPORT)
+		KUNIT_EXPECT_NE(test, transport->srcport, 0);
+	transport->srcport = ctx->k9_srcport;
+	ctx->xprt->reuseport = ctx->k9_reuseport;
+#ifdef CONFIG_MEMCG
+	if (*k == XK_K9_MEMCG) {
+		KUNIT_EXPECT_PTR_EQ(test, ctx->sk->sk_memcg, ctx->k9_memcg);
+		WRITE_ONCE(ctx->sk->sk_memcg, ctx->k9_memcg);
+	}
+#endif
+	ctx->after_send = NULL;
+}
+
+/*
+ * K10: an owned miss at tcp_stream_alloc_skb() moderates sk_sndbuf; the
+ * hand-off is one leg send and one rpciod send, and the flush gives
+ * sk_sndbuf back: at least the leg's saved value, exactly it when no ACK
+ * came in (the peer is held, so none can grow it).  A miss after a
+ * partial send is K10c: the client copies into the page frag, so the
+ * record needs a second skb only when the frag rolls over, and the retry
+ * then misses for the stream memory the first miss moderated away.
+ *
+ * K10b raises sk_sndbuf in the owned section, as an ACK's tcp_sndbuf_expand()
+ * can, and expects the flush to keep the raised value.
+ */
+#define XK_RAISE	SZ_4K
+
+static void __maybe_unused xk_raise_sndbuf(struct xk_ctx *ctx, struct rpc_rqst *req)
+{
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	const struct xk_send *s = &ctx->send[ctx->nsend - 1];
+
+	if (s->leg && s->owned)
+		WRITE_ONCE(ctx->sk->sk_sndbuf, transport->leg_sndbuf + XK_RAISE);
+}
+
+static void xk_restore_sweep(struct kunit *test, bool raise)
+{
+#ifdef CONFIG_FAILSLAB
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	unsigned int i, left, misses = 0, shrunk = 0, exact = 0;
+	int err;
+
+	for (i = 1; ; i++) {
+		KUNIT_ASSERT_LT_MSG(test, i, 256U, "fail_nth never left over");
+		ctx->ntask = 0;
+		ctx->nsend = 0;
+		ctx->flush_leg = false;
+		ctx->after_send = raise ? xk_raise_sndbuf : NULL;
+		lock_sock(ctx->peer->sk);
+		WRITE_ONCE(current->fail_nth, i);
+		err = xk_start(ctx, XK_PROC_NULL, NULL);
+		left = READ_ONCE(current->fail_nth);
+		WRITE_ONCE(current->fail_nth, 0);
+		release_sock(ctx->peer->sk);
+		KUNIT_ASSERT_EQ_MSG(test, err, 0, "i=%u: start %d", i, err);
+		KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+		xk_nowait_complete(test, ctx);
+		ctx->after_send = NULL;
+		if (ctx->send[0].leg && ctx->send[0].handoff &&
+		    ctx->send[0].owned && ctx->send[0].status == -EAGAIN) {
+			misses++;
+			/* no loop: one leg send, one rpciod send */
+			KUNIT_EXPECT_EQ_MSG(test, ctx->nsend, 2U, "i=%u", i);
+			KUNIT_EXPECT_FALSE_MSG(test, ctx->send[1].leg, "i=%u", i);
+			KUNIT_EXPECT_EQ_MSG(test, xk_handoffs(ctx), 1U, "i=%u", i);
+			KUNIT_ASSERT_TRUE_MSG(test, ctx->flush_leg, "i=%u", i);
+			KUNIT_EXPECT_GE_MSG(test, ctx->flush_after,
+					    ctx->flush_saved,
+					    "i=%u: sk_sndbuf not restored", i);
+			if (!ctx->flush_acked) {
+				exact++;
+				KUNIT_EXPECT_EQ_MSG(test, ctx->flush_after,
+						    ctx->flush_saved +
+						    (raise ? XK_RAISE : 0),
+						    "i=%u: sk_sndbuf not exact", i);
+			}
+			shrunk += ctx->flush_before < ctx->flush_saved;
+		}
+		if (left)
+			break;
+	}
+	KUNIT_EXPECT_GE_MSG(test, misses, 1U, "no owned miss");
+	KUNIT_EXPECT_GE(test, exact, 1U);
+	/* the restore was exercised: the miss moderated sk_sndbuf */
+	if (!raise)
+		KUNIT_EXPECT_GE(test, shrunk, 1U);
+#else
+	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+#endif
+}
+
+static void xk_tcp_nowait_restore(struct kunit *test)
+{
+	xk_restore_sweep(test, false);
+}
+
+/* K10b: growth inside the owned section survives the restore */
+static void xk_tcp_nowait_grow(struct kunit *test)
+{
+	xk_restore_sweep(test, true);
+}
+
+/*
+ * K10c: a miss after a partial send.  A first transmission copies the
+ * record's head into the socket's page frag and splices its pages
+ * (MSG_SPLICE_PAGES), so with an skb limited to one frag the head takes
+ * one skb (a fresh frag has room for it) and the spliced pages at least
+ * one more.  An rpciod pad, unacknowledged (the peer is held), holds stream
+ * memory.  The leg's record spans XK_PAGES pages; fail_nth fails one of
+ * its skbs after the head's: sendmsg returns the partial count (the head
+ * and the whole pages before the failed skb) and moderates sk_sndbuf below
+ * what is queued, so the retry misses for stream memory with data queued.
+ * The leg must wait for write space (xs_nospace, not a hand-off), the
+ * flush must give sk_sndbuf back, and once the peer reads, rpciod finishes
+ * the record where it stopped.
+ */
+#define XK_PAGES	3
+
+static void xk_tcp_nowait_partial(struct kunit *test)
+{
+#ifdef CONFIG_FAILSLAB
+	struct xk_ctx *ctx = test->priv;
+	struct sock *sk = ctx->sk;
+	const struct tcp_sock *tp = tcp_sk(sk);
+	struct sock_xprt *transport = xk_nowait_ready(test, ctx);
+	const u32 head = 44;	/* record marker and call header */
+	const u32 fsz = PAGE_SIZE << SKB_FRAG_PAGE_ORDER;
+	struct page *pages[XK_PAGES];
+	struct xk_pages pad, rec;
+	const struct xk_send *s;
+	u32 pad_slen, room, xid, queued;
+	unsigned int i, n, b, left, legs, partial = 0;
+	bool layout, nospace;
+	int frags, err, wmem;
+
+	ctx->nowait = false;
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pages[i]);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_put_page,
+								pages[i]), 0);
+	}
+	/* The record is a byte pattern; the pad's contents do not matter */
+	rec = (struct xk_pages){
+		.pages = pages,
+		.len = min_t(size_t, (XK_PAGES - 1) * PAGE_SIZE + SZ_4K,
+			     sizeof(ctx->buf) - head),
+	};
+	for (i = 0; i < rec.len; i++)
+		((u8 *)page_address(rec.pages[i / PAGE_SIZE]))[i % PAGE_SIZE] =
+			i * 7 + 1;
+	/* Queued stream memory that moderation goes below */
+	pad = (struct xk_pages){ .pages = pages, .len = rec.len };
+
+	frags = READ_ONCE(net_hotdata.sysctl_max_skb_frags);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_restore_frags,
+							(void *)(long)frags), 0);
+	for (i = 1; ; i++) {
+		KUNIT_ASSERT_LT_MSG(test, i, 256U, "fail_nth never left over");
+		/* The last round's records (or xk_init()'s call) are acked */
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(tp->snd_una) ==
+						    READ_ONCE(tp->write_seq)));
+		ctx->nowait = false;
+		xk_fresh_frag(test, sk, fsz);
+		xk_hold_peer(ctx);
+		xk_queue(test, ctx, 1, &pad, 1);
+		KUNIT_ASSERT_GE(test, ctx->nsend, 1U);
+		pad_slen = ctx->send[0].slen;	/* the pad's rq_slen, no record marker */
+		/* The pad's pages were spliced, and the leg's head fits the frag */
+		room = sk->sk_frag.size - sk->sk_frag.offset;
+		layout = sk->sk_frag.offset < pad.len && room >= head;
+		/* Stream memory for the whole record, moderation left free */
+		lock_sock(sk);
+		WRITE_ONCE(sk->sk_sndbuf, max(sk->sk_sndbuf,
+					      READ_ONCE(sk->sk_wmem_queued) + SZ_64K));
+		release_sock(sk);
+		ctx->nowait = true;
+		ctx->flush_leg = false;
+		b = ctx->nsend;
+		WRITE_ONCE(net_hotdata.sysctl_max_skb_frags, 1);
+		WRITE_ONCE(current->fail_nth, i);
+		err = xk_start(ctx, XK_PROC_PAGES, &rec);
+		left = READ_ONCE(current->fail_nth);
+		WRITE_ONCE(current->fail_nth, 0);
+		xk_restore_frags((void *)(long)frags);
+		/* Still held: no ACK can free stream memory or move snd_una */
+		nospace = test_bit(XPRT_SOCK_NOSPACE, &transport->sock_state);
+		wmem = READ_ONCE(sk->sk_wmem_queued);
+		queued = READ_ONCE(tp->write_seq) - READ_ONCE(tp->snd_una);
+		release_sock(ctx->peer->sk);
+		KUNIT_ASSERT_TRUE_MSG(test, layout, "i=%u: page frag layout: room %u",
+				      i, room);
+		KUNIT_ASSERT_EQ_MSG(test, err, 0, "i=%u: start %d", i, err);
+		KUNIT_EXPECT_FALSE(test, transport->leg_owned);
+		KUNIT_ASSERT_GT(test, ctx->nsend, b);
+		s = &ctx->send[b];
+		/* Both records reach the peer whole and in order */
+		xk_serve(test, ctx, 2);
+		xk_finish(test, ctx);
+		xk_expect_status(test, ctx, 0);
+		KUNIT_EXPECT_EQ(test, ctx->ntask, 2U);
+		xid = s->xid;
+		KUNIT_EXPECT_EQ_MSG(test, xk_sends_ok(ctx, xid), 1U, "i=%u", i);
+		KUNIT_EXPECT_EQ_MSG(test, be32_to_cpu(((__be32 *)ctx->buf)[0]), xid,
+				    "i=%u: last record not the leg's", i);
+		for (n = 0; n < rec.len; n++)
+			if (ctx->buf[head - 4 + n] != (u8)(n * 7 + 1))
+				break;
+		KUNIT_EXPECT_EQ_MSG(test, n, rec.len, "i=%u: payload byte %u", i, n);
+		if (s->leg && s->owned && s->status == -EAGAIN &&
+		    s->bytes_sent > 0) {
+			partial++;
+			/* the skbs before the failed one: the head, whole pages */
+			KUNIT_EXPECT_TRUE_MSG(test, s->bytes_sent >= head &&
+					      s->bytes_sent < head + rec.len &&
+					      !((s->bytes_sent - head) % PAGE_SIZE),
+					      "i=%u: sent %u", i, s->bytes_sent);
+			KUNIT_EXPECT_FALSE_MSG(test, s->handoff, "i=%u", i);
+			KUNIT_EXPECT_EQ_MSG(test, xk_handoffs(ctx), 0U, "i=%u", i);
+			KUNIT_EXPECT_TRUE_MSG(test, s->pending, "i=%u", i);
+			KUNIT_EXPECT_TRUE_MSG(test, nospace, "i=%u: no xs_nospace", i);
+			KUNIT_ASSERT_TRUE_MSG(test, ctx->flush_leg, "i=%u", i);
+			/* the retry missed for stream memory, data queued */
+			KUNIT_EXPECT_GE_MSG(test, wmem, ctx->flush_before,
+					    "i=%u: stream memory free", i);
+			KUNIT_EXPECT_EQ_MSG(test, queued,
+					    pad_slen + sizeof(rpc_fraghdr) +
+					    s->bytes_sent,
+					    "i=%u: bytes queued", i);
+			KUNIT_EXPECT_LT_MSG(test, ctx->flush_before,
+					    ctx->flush_saved,
+					    "i=%u: sk_sndbuf not moderated", i);
+			KUNIT_EXPECT_FALSE_MSG(test, ctx->flush_acked, "i=%u", i);
+			KUNIT_EXPECT_EQ_MSG(test, ctx->flush_after,
+					    ctx->flush_saved,
+					    "i=%u: sk_sndbuf not restored", i);
+			for (legs = 0, n = b; n < ctx->nsend; n++)
+				legs += ctx->send[n].leg;
+			KUNIT_EXPECT_EQ_MSG(test, legs, 1U, "i=%u: second leg", i);
+			/* rpciod resumed the record where the leg stopped */
+			s = &ctx->send[ctx->nsend - 1];
+			KUNIT_EXPECT_EQ_MSG(test, s->xid, xid, "i=%u", i);
+			KUNIT_EXPECT_FALSE_MSG(test, s->leg, "i=%u", i);
+			KUNIT_EXPECT_EQ_MSG(test, s->status, 0, "i=%u", i);
+		}
+		if (left)
+			break;
+	}
+	KUNIT_EXPECT_GE_MSG(test, partial, 1U, "no miss after a partial send");
+#else
+	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+#endif
+}
+
+/*
+ * K4: the minimum SO_SNDBUF.  An rpciod record waits unacked (the peer is
+ * held) and fills it, so the leg's first sendmsg finds no stream memory:
+ * -EAGAIN there is a queued wait for write space inside the owned
+ * section, not a hand-off, and both records complete once.
+ */
+static void xk_tcp_nowait_sndbuf(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock *sk = ctx->sk;
+	struct page *pages[4];
+	struct xk_pages arg = {
+		.pages = pages, .len = ARRAY_SIZE(pages) * PAGE_SIZE,
+	};
+	unsigned long nvcsw;
+	unsigned int i;
+	bool sent;
+	int err;
+
+	xk_nowait_ready(test, ctx);
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, pages[i]);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_put_page,
+								pages[i]), 0);
+	}
+	lock_sock(ctx->peer->sk);
+	ctx->nowait = false;
+	err = xk_start(ctx, XK_PROC_PAGES, &arg);
+	sent = !err && xk_wait_for(READ_ONCE(ctx->nsend) == 1 &&
+				   !READ_ONCE(ctx->xprt->snd_task));
+	lock_sock(sk);
+	sk->sk_userlocks |= SOCK_SNDBUF_LOCK;
+	WRITE_ONCE(sk->sk_sndbuf, SOCK_MIN_SNDBUF);
+	release_sock(sk);
+	ctx->nowait = true;
+	nvcsw = current->nvcsw;
+	if (sent)
+		err = xk_start(ctx, XK_PROC_NULL, NULL);
+	nvcsw = current->nvcsw - nvcsw;
+	release_sock(ctx->peer->sk);
+	KUNIT_ASSERT_TRUE(test, sent);
+	KUNIT_ASSERT_EQ_MSG(test, err, 0, "NOWAIT leg not admitted");
+	KUNIT_EXPECT_EQ(test, nvcsw, 0UL);
+	KUNIT_ASSERT_GE(test, ctx->nsend, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->send[0].status, 0);
+	KUNIT_EXPECT_TRUE(test, ctx->send[1].leg);
+	KUNIT_EXPECT_TRUE(test, ctx->send[1].owned);
+	KUNIT_EXPECT_EQ(test, ctx->send[1].status, -EAGAIN);
+	KUNIT_EXPECT_FALSE_MSG(test, ctx->send[1].handoff,
+			       "a full sndbuf handed off instead of waiting");
+	xk_serve(test, ctx, 2);
+	xk_finish(test, ctx);
+	KUNIT_EXPECT_EQ(test, ctx->status[0], 0);
+	KUNIT_EXPECT_EQ(test, ctx->status[1], 0);
+	KUNIT_EXPECT_EQ(test, xk_sends_ok(ctx, ctx->send[1].xid), 1U);
+	KUNIT_EXPECT_EQ(test, xk_handoffs(ctx), 0U);
+}
+
+/*
+ * K11 (call_start backstop): a MOVEABLE NOWAIT task admitted on the TCP
+ * transport finds it offline at call_start and moves to a UDP transport
+ * added to the client.  The leg hands off there, so call_reserve, and the
+ * UDP transport's alloc_slot, run on rpciod.  The hook fails the slot
+ * (-EIO): the UDP transport is never connected or sent on.
+ */
+static void xk_udp_alloc_slot(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	struct xk_ctx *ctx = xk_cur;
+
+	ctx->slot_task = current;
+	ctx->slot_xprt = xprt;
+	ctx->slot_worker = current->flags & PF_WQ_WORKER;
+	task->tk_status = -EIO;
+}
+
+static int xk_add_udp(struct rpc_clnt *clnt, struct rpc_xprt_switch *xps,
+		      struct rpc_xprt *xprt, void *data)
+{
+	struct xk_ctx *ctx = data;
+
+	ctx->udp = xprt_get(xprt);
+	ctx->udp_real = xprt->ops;
+	ctx->udp_ops = *xprt->ops;
+	ctx->udp_ops.alloc_slot = xk_udp_alloc_slot;
+	xprt->ops = &ctx->udp_ops;
+	return 0;
+}
+
+static void xk_restore_udp(void *data)
+{
+	struct xk_ctx *ctx = data;
+
+	clear_bit(XPRT_OFFLINE, &ctx->xprt->state);
+	ctx->udp->ops = ctx->udp_real;
+	xprt_put(ctx->udp);
+}
+
+static void xk_moveable_prepare(struct rpc_task *task, void *data)
+{
+	struct xk_ctx *ctx = data;
+
+	ctx->prep_task = current;
+	/* xprt_is_active() is false: the round-robin choice skips it */
+	set_bit(XPRT_OFFLINE, &ctx->xprt->state);
+	rpc_call_start(task);
+}
+
+static const struct rpc_call_ops xk_moveable_ops = {
+	.rpc_call_prepare = xk_moveable_prepare,
+};
+
+static void xk_tcp_nowait_moved(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sockaddr_in sin = {
+		.sin_family	= AF_INET,
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+		.sin_port	= htons(9),
+	};
+	struct xprt_create args = {
+		.ident		= XPRT_TRANSPORT_UDP,
+		.net		= &init_net,
+		.dstaddr	= (struct sockaddr *)&sin,
+		.addrlen	= sizeof(sin),
+		.servername	= "localhost",
+	};
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_xprt	= ctx->xprt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_moveable_ops,
+		.callback_data	= ctx,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT |
+				  RPC_TASK_MOVEABLE,
+	};
+	struct rpc_task *task;
+
+	xk_nowait_ready(test, ctx);
+	KUNIT_ASSERT_EQ(test, rpc_clnt_add_xprt(ctx->clnt, &args, xk_add_udp,
+						ctx), 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->udp);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_restore_udp,
+							ctx), 0);
+	KUNIT_ASSERT_TRUE(test, rpc_inline_ok(&setup, RPC_INLINE_NOWAIT, NULL));
+	setup.flags |= RPC_TASK_INLINE_OK;
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_EQ(test, task->tk_status, -EIO);
+	rpc_put_task(task);
+	/* the leg ran call_start; what follows on UDP ran on rpciod */
+	KUNIT_EXPECT_PTR_EQ(test, ctx->prep_task, current);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->slot_task);
+	KUNIT_EXPECT_PTR_NE_MSG(test, ctx->slot_task, current,
+				"call_reserve on UDP ran in the leg");
+	KUNIT_EXPECT_PTR_EQ_MSG(test, ctx->slot_xprt, ctx->udp, "not moved");
+	KUNIT_EXPECT_TRUE(test, ctx->slot_worker);
+}
+
+static struct kunit_case xk_cases[] = {
+	KUNIT_CASE_PARAM(xk_tcp_queue, xk_queue_gen_params),
+	KUNIT_CASE(xk_tcp_eagain_head),
+	KUNIT_CASE(xk_tcp_enotconn),
+	KUNIT_CASE(xk_tcp_tls),
+	KUNIT_CASE(xk_tcp_successor_signalled),
+	KUNIT_CASE(xk_tcp_reply_early),
+	KUNIT_CASE(xk_tcp_nowait_free),
+	KUNIT_CASE(xk_tcp_nowait_owned),
+	KUNIT_CASE(xk_tcp_nowait_nomem),
+	KUNIT_CASE(xk_tcp_nowait_nomem_repeat),
+	KUNIT_CASE(xk_tcp_nowait_foreign),
+	KUNIT_CASE_PARAM(xk_tcp_nowait_k9, xk_k9_gen_params),
+	KUNIT_CASE(xk_tcp_nowait_restore),
+	KUNIT_CASE(xk_tcp_nowait_grow),
+	KUNIT_CASE(xk_tcp_nowait_partial),
+	KUNIT_CASE(xk_tcp_nowait_sndbuf),
+	KUNIT_CASE(xk_tcp_nowait_moved),
+	{}
+};
+
+static struct kunit_suite xk_suite = {
+	.name		= "sunrpc_xprt_tcp_send",
+	.init		= xk_init,
+	.test_cases	= xk_cases,
+};
+
+kunit_test_suite(xk_suite);
+
+#define INL_XPRT_IDENT	0x4b55		/* private to this test module */
+#define INL_WAIT	(10 * HZ)
+
+/* What the recording transport does in the call it is handed. */
+enum inl_send { INL_SEND_KEEP, INL_SEND_REPLY };
+enum inl_prepare { INL_PREPARE_START, INL_PREPARE_EXIT, INL_PREPARE_SIGNAL };
+
+/* Where one callback ran. */
+struct inl_where {
+	struct task_struct	*task;
+	bool			worker;
+	bool			memalloc;
+};
+
+struct inl_call {
+	enum inl_prepare	prepare_action;
+	enum inl_send		send_action;
+	struct inl_where	prepare, send, done, release;
+	__be32			xid;
+	struct completion	sent;
+	struct completion	released;
+};
+
+struct inl_fixture {
+	struct rpc_clnt		*clnt;
+	struct rpc_xprt		*xprt;
+	bool			connect_called;
+};
+
+static struct inl_fixture *inl_fx;	/* the running case's fixture */
+/* Outlives the fixture: the xprt is destroyed from a work item. */
+static DECLARE_COMPLETION(inl_destroyed);
+
+static void inl_record(struct inl_where *w)
+{
+	w->task = current;
+	w->worker = current->flags & PF_WQ_WORKER;
+	w->memalloc = current->flags & PF_MEMALLOC;
+}
+
+/* Complete @req with an accepted, successful, AUTH_NULL reply. */
+static void inl_reply(struct rpc_xprt *xprt, struct rpc_rqst *req)
+{
+	__be32 *p = req->rq_rcv_buf.head[0].iov_base;
+
+	p[0] = req->rq_xid;
+	p[1] = cpu_to_be32(RPC_REPLY);
+	p[2] = cpu_to_be32(RPC_MSG_ACCEPTED);
+	p[3] = cpu_to_be32(RPC_AUTH_NULL);
+	p[4] = 0;
+	p[5] = cpu_to_be32(RPC_SUCCESS);
+	spin_lock(&xprt->queue_lock);
+	xprt_complete_rqst(req->rq_task, 6 * sizeof(*p));
+	spin_unlock(&xprt->queue_lock);
+}
+
+/*
+ * As a receive path would: complete the reply for @call from this thread.
+ * The caller has already consumed @call->sent, which completes once.
+ */
+static void inl_reply_sent_xid(struct kunit *test, struct inl_call *call)
+{
+	struct rpc_xprt *xprt = inl_fx->xprt;
+	struct rpc_rqst *req;
+
+	spin_lock(&xprt->queue_lock);
+	req = xprt_lookup_rqst(xprt, call->xid);
+	if (req)
+		xprt_pin_rqst(req);
+	spin_unlock(&xprt->queue_lock);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	inl_reply(xprt, req);
+	spin_lock(&xprt->queue_lock);
+	xprt_unpin_rqst(req);
+	spin_unlock(&xprt->queue_lock);
+}
+
+/* Wait for @call's send, then reply to it */
+static void inl_reply_xid(struct kunit *test, struct inl_call *call)
+{
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&call->sent, INL_WAIT), 0);
+	inl_reply_sent_xid(test, call);
+}
+
+static int inl_send_request(struct rpc_rqst *req)
+{
+	struct inl_call *call = req->rq_task->tk_calldata;
+
+	inl_record(&call->send);
+	call->xid = req->rq_xid;
+	req->rq_xmit_bytes_sent += req->rq_snd_buf.len;
+	if (call->send_action == INL_SEND_REPLY)
+		inl_reply(req->rq_xprt, req);
+	complete(&call->sent);
+	return 0;
+}
+
+static int inl_buf_alloc(struct rpc_task *task)
+{
+	struct rpc_rqst *rqst = task->tk_rqstp;
+	char *buf = kmalloc(rqst->rq_callsize + rqst->rq_rcvsize,
+			    rpc_task_gfp_mask());
+
+	if (!buf)
+		return -ENOMEM;
+	rqst->rq_buffer = buf;
+	rqst->rq_rbuffer = buf + rqst->rq_callsize;
+	return 0;
+}
+
+static void inl_buf_free(struct rpc_task *task)
+{
+	kfree(task->tk_rqstp->rq_buffer);
+}
+
+/* Connecting completes when the test says so (inl_connect_now()). */
+static void inl_connect(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	inl_fx->connect_called = true;
+}
+
+static void inl_connect_now(struct rpc_xprt *xprt)
+{
+	xprt_set_connected(xprt);
+	xprt_clear_connecting(xprt);
+	xprt_wake_pending_tasks(xprt, 0);
+}
+
+static void inl_close(struct rpc_xprt *xprt)
+{
+	xprt_disconnect_done(xprt);
+}
+
+static void inl_destroy(struct rpc_xprt *xprt)
+{
+	xprt_free(xprt);
+	complete(&inl_destroyed);
+}
+
+static const struct rpc_xprt_ops inl_xprt_ops = {
+	.reserve_xprt		= xprt_reserve_xprt,
+	.release_xprt		= xprt_release_xprt,
+	.alloc_slot		= xprt_alloc_slot,
+	.free_slot		= xprt_free_slot,
+	.connect		= inl_connect,
+	.buf_alloc		= inl_buf_alloc,
+	.buf_free		= inl_buf_free,
+	.send_request		= inl_send_request,
+	.wait_for_reply_request	= xprt_wait_for_reply_request_def,
+	.close			= inl_close,
+	.destroy		= inl_destroy,
+};
+
+static const struct rpc_timeout inl_timeout = {
+	.to_initval	= 60 * HZ,
+	.to_maxval	= 60 * HZ,
+	.to_retries	= 2,
+};
+
+static struct xprt_class inl_xprt_class;
+
+/* One slot: a second task waits for the first one's (slot-table row). */
+static struct rpc_xprt *inl_xprt_setup(struct xprt_create *args)
+{
+	struct rpc_xprt *xprt = xprt_alloc(args->net, sizeof(*xprt), 1, 1);
+	int i;
+
+	if (!xprt)
+		return ERR_PTR(-ENOMEM);
+	xprt->xprt_class = &inl_xprt_class;
+	xprt->ops = &inl_xprt_ops;
+	xprt->timeout = &inl_timeout;
+	xprt->max_payload = PAGE_SIZE;
+	memcpy(&xprt->addr, args->dstaddr, args->addrlen);
+	xprt->addrlen = args->addrlen;
+	for (i = 0; i < RPC_DISPLAY_MAX; i++)
+		xprt->address_strings[i] = "kunit";
+	xprt_set_bound(xprt);
+	xprt_set_connected(xprt);
+	inl_fx->xprt = xprt;
+	return xprt;
+}
+
+static struct xprt_class inl_xprt_class = {
+	.list	= LIST_HEAD_INIT(inl_xprt_class.list),
+	.ident	= INL_XPRT_IDENT,
+	.setup	= inl_xprt_setup,
+	.owner	= THIS_MODULE,
+	.name	= "kunit-inline",
+	.netid	= { "" },
+};
+
+static void inl_encode(struct rpc_rqst *req, struct xdr_stream *xdr,
+		       const void *obj)
+{
+}
+
+static int inl_decode(struct rpc_rqst *req, struct xdr_stream *xdr, void *obj)
+{
+	return 0;
+}
+
+static const struct rpc_procinfo inl_procs[] = {
+	{ .p_proc = 1, .p_encode = inl_encode, .p_decode = inl_decode,
+	  .p_replen = 1, .p_name = "KUNIT" },
+};
+static unsigned int inl_counts[ARRAY_SIZE(inl_procs)];
+static const struct rpc_version inl_version = {
+	.number = 1, .nrprocs = ARRAY_SIZE(inl_procs),
+	.procs = inl_procs, .counts = inl_counts,
+};
+static const struct rpc_version *inl_versions[] = { [1] = &inl_version };
+static const struct rpc_program inl_program;
+static struct rpc_stat inl_stats = { .program = &inl_program };
+static const struct rpc_program inl_program = {
+	.name = "kunit-inline", .number = 0x20000997,
+	.nrvers = ARRAY_SIZE(inl_versions), .version = inl_versions,
+	.stats = &inl_stats,
+};
+
+static void inl_prepare(struct rpc_task *task, void *data)
+{
+	struct inl_call *call = data;
+
+	inl_record(&call->prepare);
+	switch (call->prepare_action) {
+	case INL_PREPARE_EXIT:
+		rpc_exit(task, -EIO);
+		return;
+	case INL_PREPARE_SIGNAL:
+		rpc_signal_task(task);
+		break;
+	case INL_PREPARE_START:
+		break;
+	}
+	rpc_call_start(task);
+}
+
+static void inl_done(struct rpc_task *task, void *data)
+{
+	inl_record(&((struct inl_call *)data)->done);
+}
+
+static void inl_release(void *data)
+{
+	struct inl_call *call = data;
+
+	inl_record(&call->release);
+	complete(&call->released);
+}
+
+static const struct rpc_call_ops inl_call_ops = {
+	.rpc_call_prepare	= inl_prepare,
+	.rpc_call_done		= inl_done,
+	.rpc_release		= inl_release,
+};
+
+static int inl_init(struct kunit *test)
+{
+	struct sockaddr_in sin = {
+		.sin_family = AF_INET,
+		.sin_port = htons(9),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct rpc_create_args args = {
+		.net = &init_net,
+		.protocol = INL_XPRT_IDENT,
+		.address = (struct sockaddr *)&sin,
+		.addrsize = sizeof(sin),
+		.servername = "kunit-inline",
+		.program = &inl_program,
+		.version = 1,
+		.authflavor = RPC_AUTH_NULL,
+		.cred = current_cred(),
+		.flags = RPC_CLNT_CREATE_NOPING | RPC_CLNT_CREATE_NONPRIVPORT |
+			 RPC_CLNT_CREATE_NO_IDLE_TIMEOUT,
+	};
+	struct rpc_clnt *clnt;
+
+	inl_fx = kunit_kzalloc(test, sizeof(*inl_fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, inl_fx);
+	reinit_completion(&inl_destroyed);
+	clnt = rpc_create(&args);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(clnt));
+	inl_fx->clnt = clnt;
+	return 0;
+}
+
+static void inl_exit(struct kunit *test)
+{
+	if (!inl_fx || !inl_fx->clnt)
+		return;
+	rpc_shutdown_client(inl_fx->clnt);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&inl_destroyed,
+							  INL_WAIT), 0);
+	inl_fx = NULL;
+}
+
+static struct inl_call *inl_new_call(struct kunit *test)
+{
+	struct inl_call *call = kunit_kzalloc(test, sizeof(*call), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, call);
+	init_completion(&call->sent);
+	init_completion(&call->released);
+	return call;
+}
+
+static void inl_setup(struct rpc_task_setup *setup, struct rpc_message *msg,
+		      struct inl_call *call)
+{
+	*msg = (struct rpc_message){ .rpc_proc = &inl_procs[0] };
+	*setup = (struct rpc_task_setup){
+		.rpc_client = inl_fx->clnt,
+		.rpc_message = msg,
+		.callback_ops = &inl_call_ops,
+		.callback_data = call,
+		.workqueue = rpciod_workqueue,
+		.flags = RPC_TASK_ASYNC,
+	};
+}
+
+/*
+ * Submit as an NFS site does: decide with the predicate, then run.  Returns
+ * true if the test thread made no voluntary context switch in rpc_run_task().
+ */
+static bool inl_submit(struct kunit *test, struct inl_call *call,
+		       enum rpc_inline_class class,
+		       struct rw_semaphore *inval, struct rw_semaphore *mmap)
+{
+	struct rpc_task_setup setup;
+	struct rpc_message msg;
+	struct rpc_task *task;
+	unsigned long nvcsw;
+
+	inl_setup(&setup, &msg, call);
+	if (__rpc_inline_ok(&setup, class, inval, mmap))
+		setup.flags |= RPC_TASK_INLINE_OK;
+	nvcsw = current->nvcsw;
+	task = rpc_run_task(&setup);
+	nvcsw = current->nvcsw - nvcsw;
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	rpc_put_task_async(task);
+	return nvcsw == 0;
+}
+
+static void inl_wait_released(struct kunit *test, struct inl_call *call)
+{
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&call->released,
+							  INL_WAIT), 0);
+}
+
+static void inl_expect_here(struct kunit *test, const struct inl_where *w)
+{
+	KUNIT_EXPECT_PTR_EQ(test, w->task, current);
+	KUNIT_EXPECT_FALSE(test, w->worker);
+}
+
+/* rpc_call_done (if it ran) and rpc_release ran on a workqueue worker. */
+static void inl_expect_ended_on_worker(struct kunit *test,
+				       const struct inl_call *call, bool done)
+{
+	if (done)
+		KUNIT_EXPECT_TRUE(test, call->done.worker);
+	KUNIT_EXPECT_TRUE(test, call->release.worker);
+}
+
+static void inl_skip_unless_preemptible(struct kunit *test)
+{
+	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT))
+		kunit_skip(test, "no task runs inline without CONFIG_PREEMPT_COUNT");
+}
+
+/* K1: page-cache writeback/commit context (B4/W1/C1) runs the leg inline. */
+static void inl_k1_pagecache(struct kunit *test)
+{
+	struct rw_semaphore i_rwsem, inval, mmap;
+	struct inl_call *call = inl_new_call(test);
+	struct folio *folio;
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&i_rwsem);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	folio = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, folio);
+	down_write(&i_rwsem);
+	folio_lock(folio);
+	KUNIT_EXPECT_TRUE(test, inl_submit(test, call, RPC_INLINE_PAGECACHE,
+					   &inval, &mmap));
+	folio_unlock(folio);
+	up_write(&i_rwsem);
+	folio_put(folio);
+	inl_expect_here(test, &call->prepare);
+	inl_expect_here(test, &call->send);
+	inl_reply_xid(test, call);
+	inl_wait_released(test, call);
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+/* K1: O_DIRECT (overlay 72's row) runs inline whatever the page-cache locks. */
+static void inl_k1_direct(struct kunit *test)
+{
+	struct rw_semaphore inval, mmap;
+	struct inl_call *call = inl_new_call(test);
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	down_read(&inval);
+	down_read(&mmap);
+	KUNIT_EXPECT_TRUE(test, inl_submit(test, call, RPC_INLINE_DIRECT,
+					   &inval, &mmap));
+	up_read(&mmap);
+	up_read(&inval);
+	inl_expect_here(test, &call->prepare);
+	inl_expect_here(test, &call->send);
+	inl_reply_xid(test, call);
+	inl_wait_released(test, call);
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+/*
+ * K2.  Each row takes the decision inside its context, exactly as an NFS
+ * site does; a refused task carries no RPC_TASK_INLINE_OK, and the N1 row
+ * shows where such a task runs.
+ */
+struct inl_ctx {
+	struct rpc_task_setup	setup;
+	struct rpc_message	msg;
+	struct rpc_clnt		clnt;
+	struct rpc_auth		auth;
+	struct rw_semaphore	inval, mmap;
+	enum rpc_inline_class	class;
+};
+
+static struct inl_ctx *inl_new_ctx(struct kunit *test)
+{
+	struct inl_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->auth.au_flavor = RPC_AUTH_NULL;
+	ctx->clnt.cl_auth = &ctx->auth;
+	ctx->clnt.cl_xprtsec.policy = RPC_XPRTSEC_NONE;
+	ctx->setup.rpc_client = &ctx->clnt;
+	ctx->setup.flags = RPC_TASK_ASYNC;
+	init_rwsem(&ctx->inval);
+	init_rwsem(&ctx->mmap);
+	ctx->class = RPC_INLINE_PAGECACHE;
+	return ctx;
+}
+
+static bool inl_ctx_ok(struct inl_ctx *ctx)
+{
+	return __rpc_inline_ok(&ctx->setup, ctx->class, &ctx->inval, &ctx->mmap);
+}
+
+/* The stand-in context itself is admitted: every refusal below is its row's. */
+static void inl_k2_control(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	inl_skip_unless_preemptible(test);
+	KUNIT_EXPECT_TRUE(test, inl_ctx_ok(ctx));
+	ctx->auth.au_flavor = RPC_AUTH_UNIX;
+	KUNIT_EXPECT_TRUE(test, inl_ctx_ok(ctx));
+}
+
+/* B1-B3: the submitter holds the invalidate lock (fault, page-cache read). */
+static void inl_k2_inval_own(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	down_read(&ctx->inval);
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+	up_read(&ctx->inval);
+}
+
+struct inl_holder {
+	struct rw_semaphore	*sem;
+	struct completion	held, release, done;
+};
+
+static int inl_holder_fn(void *data)
+{
+	struct inl_holder *h = data;
+
+	down_read(h->sem);
+	complete(&h->held);
+	wait_for_completion(&h->release);
+	up_read(h->sem);
+	complete(&h->done);
+	return 0;
+}
+
+/* Another task holds it: a false positive, never a missed holder. */
+static void inl_k2_inval_other(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+	struct inl_holder h = { .sem = &ctx->inval };
+	struct task_struct *t;
+
+	init_completion(&h.held);
+	init_completion(&h.release);
+	init_completion(&h.done);
+	t = kthread_run(inl_holder_fn, &h, "inl-holder");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	wait_for_completion(&h.held);
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+	complete(&h.release);
+	wait_for_completion(&h.done);
+}
+
+/* W6: mmap_lock held (mmap/munmap, VMA work). */
+static void inl_k2_mmap(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	down_write(&ctx->mmap);
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+	up_write(&ctx->mmap);
+}
+
+/* Readahead, W2, W5, release_folio, VMA-lock faults: an NFS NOFS scope. */
+static void inl_k2_nofs(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+	unsigned int flags = memalloc_nofs_save();
+
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+	memalloc_nofs_restore(flags);
+}
+
+/* W4: reclaim. */
+static void inl_k2_memalloc(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+	unsigned int flags = memalloc_noreclaim_save();
+
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+	memalloc_noreclaim_restore(flags);
+}
+
+static void inl_k2_rcu(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+	bool ok;
+
+	rcu_read_lock();
+	ok = inl_ctx_ok(ctx);
+	rcu_read_unlock();
+	KUNIT_EXPECT_FALSE(test, ok);
+}
+
+static void inl_k2_preempt(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+	bool ok;
+
+	preempt_disable();
+	ok = inl_ctx_ok(ctx);
+	preempt_enable();
+	KUNIT_EXPECT_FALSE(test, ok);
+}
+
+struct inl_work {
+	struct work_struct	work;
+	struct inl_ctx		*ctx;
+	bool			ok;
+};
+
+static void inl_work_fn(struct work_struct *work)
+{
+	struct inl_work *w = container_of(work, struct inl_work, work);
+
+	w->ok = inl_ctx_ok(w->ctx);
+}
+
+/* W3/N2: a work item (nfsiod, writeback worker, rpciod itself). */
+static void inl_k2_work(struct kunit *test)
+{
+	struct inl_work w = { .ctx = inl_new_ctx(test), .ok = true };
+
+	INIT_WORK_ONSTACK(&w.work, inl_work_fn);
+	queue_work(system_wq, &w.work);
+	flush_work(&w.work);
+	destroy_work_on_stack(&w.work);
+	KUNIT_EXPECT_FALSE(test, w.ok);
+}
+
+static void inl_k2_tls(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	ctx->clnt.cl_xprtsec.policy = RPC_XPRTSEC_TLS_ANON;
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+}
+
+static void inl_k2_gss(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	ctx->auth.au_flavor = RPC_AUTH_GSS;
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+}
+
+static void inl_k2_swapper(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	ctx->setup.flags |= RPC_TASK_SWAPPER;
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+}
+
+/*
+ * N1 (design C (ii-a)): a NOWAIT submitter is admitted by the context
+ * checks alone, with no transport (the stand-in client has none): the
+ * TCP check is on the task's own tk_xprt, in rpc_init_task().  It skips
+ * the lock checks, and the context checks still refuse it.
+ */
+static void inl_k2_nowait(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	inl_skip_unless_preemptible(test);
+	ctx->class = RPC_INLINE_NOWAIT;
+	down_read(&ctx->inval);
+	KUNIT_EXPECT_TRUE(test, inl_ctx_ok(ctx));
+	up_read(&ctx->inval);
+	ctx->auth.au_flavor = RPC_AUTH_GSS;
+	KUNIT_EXPECT_FALSE(test, inl_ctx_ok(ctx));
+}
+
+/* Recurse until less than RPC_INLINE_STACK_MIN is left, then decide. */
+static noinline bool inl_ok_low_stack(struct inl_ctx *ctx)
+{
+	volatile char pad[256];
+	unsigned long left = (unsigned long)__builtin_frame_address(0) -
+			     (unsigned long)task_stack_page(current);
+	bool ok;
+
+	pad[0] = 1;
+	if (left >= RPC_INLINE_STACK_MIN)
+		ok = inl_ok_low_stack(ctx);
+	else
+		ok = inl_ctx_ok(ctx);
+	pad[1] = ok;
+	return pad[0] && pad[1];
+}
+
+static void inl_k2_low_stack(struct kunit *test)
+{
+	struct inl_ctx *ctx = inl_new_ctx(test);
+
+	ctx->class = RPC_INLINE_DIRECT;
+	KUNIT_EXPECT_FALSE(test, inl_ok_low_stack(ctx));
+}
+
+/* N1 and every refused row: no INLINE_OK -> the whole task runs on rpciod. */
+static void inl_k2_unflagged_on_rpciod(struct kunit *test)
+{
+	struct rw_semaphore inval, mmap;
+	struct inl_call *call = inl_new_call(test);
+
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	down_read(&inval);
+	KUNIT_EXPECT_TRUE(test, inl_submit(test, call, RPC_INLINE_PAGECACHE,
+					   &inval, &mmap));
+	up_read(&inval);
+	inl_reply_xid(test, call);
+	inl_wait_released(test, call);
+	KUNIT_EXPECT_TRUE(test, call->prepare.worker);
+	KUNIT_EXPECT_TRUE(test, call->send.worker);
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+/* K3: an admitted leg that would block parks the task and returns. */
+static void inl_expect_parked(struct kunit *test, struct inl_call *call,
+			      bool quiet)
+{
+	KUNIT_EXPECT_TRUE(test, quiet);
+	inl_expect_here(test, &call->prepare);
+	KUNIT_EXPECT_FALSE(test, completion_done(&call->sent));
+}
+
+static void inl_expect_sent_later(struct kunit *test, struct inl_call *call)
+{
+	inl_reply_xid(test, call);
+	inl_wait_released(test, call);
+	KUNIT_EXPECT_TRUE(test, call->send.worker);
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+static void inl_k3_xprt_locked(struct kunit *test)
+{
+	struct rw_semaphore inval, mmap;
+	struct rpc_xprt *xprt = inl_fx->xprt;
+	struct inl_call *call = inl_new_call(test);
+	bool quiet;
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	KUNIT_ASSERT_FALSE(test, test_and_set_bit(XPRT_LOCKED, &xprt->state));
+	quiet = inl_submit(test, call, RPC_INLINE_PAGECACHE, &inval, &mmap);
+	inl_expect_parked(test, call, quiet);
+	spin_lock(&xprt->transport_lock);
+	xprt_release_xprt(xprt, NULL);
+	spin_unlock(&xprt->transport_lock);
+	inl_expect_sent_later(test, call);
+}
+
+static void inl_k3_slots_full(struct kunit *test)
+{
+	struct rw_semaphore inval, mmap;
+	struct inl_call *holder = inl_new_call(test);
+	struct inl_call *call = inl_new_call(test);
+	bool quiet;
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	/* The holder takes the only slot and waits for its reply. */
+	inl_submit(test, holder, RPC_INLINE_PAGECACHE, &inval, &mmap);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&holder->sent,
+							  INL_WAIT), 0);
+	quiet = inl_submit(test, call, RPC_INLINE_PAGECACHE, &inval, &mmap);
+	inl_expect_parked(test, call, quiet);
+	/* The wait above consumed holder->sent; do not wait on it again */
+	inl_reply_sent_xid(test, holder);
+	inl_wait_released(test, holder);
+	inl_expect_sent_later(test, call);
+}
+
+static void inl_k3_not_connected(struct kunit *test)
+{
+	struct rw_semaphore inval, mmap;
+	struct rpc_xprt *xprt = inl_fx->xprt;
+	struct inl_call *call = inl_new_call(test);
+	bool quiet;
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	xprt_clear_connected(xprt);
+	quiet = inl_submit(test, call, RPC_INLINE_PAGECACHE, &inval, &mmap);
+	inl_expect_parked(test, call, quiet);
+	KUNIT_EXPECT_TRUE(test, inl_fx->connect_called);
+	inl_connect_now(xprt);
+	inl_expect_sent_later(test, call);
+}
+
+/* K4: the leg ends before the task exits or decodes a reply. */
+static void inl_k4_row(struct kunit *test, enum inl_prepare prepare,
+		       enum inl_send send, bool swapper)
+{
+	struct rw_semaphore inval, mmap;
+	struct rpc_xprt *xprt = inl_fx->xprt;
+	struct inl_call *call = inl_new_call(test);
+
+	inl_skip_unless_preemptible(test);
+	init_rwsem(&inval);
+	init_rwsem(&mmap);
+	call->prepare_action = prepare;
+	call->send_action = send;
+	if (swapper)
+		atomic_inc(&xprt->swapper);
+	KUNIT_EXPECT_TRUE(test, inl_submit(test, call, RPC_INLINE_PAGECACHE,
+					   &inval, &mmap));
+	KUNIT_EXPECT_FALSE(test, current->flags & PF_MEMALLOC);
+	if (swapper)
+		atomic_dec(&xprt->swapper);
+	inl_wait_released(test, call);
+	inl_expect_here(test, &call->prepare);
+	if (send == INL_SEND_REPLY) {
+		inl_expect_here(test, &call->send);
+		KUNIT_EXPECT_EQ(test, call->send.memalloc, swapper);
+	} else {
+		KUNIT_EXPECT_FALSE(test, completion_done(&call->sent));
+	}
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+static void inl_k4_reply_in_send(struct kunit *test)
+{
+	inl_k4_row(test, INL_PREPARE_START, INL_SEND_REPLY, false);
+}
+
+static void inl_k4_prepare_exit(struct kunit *test)
+{
+	inl_k4_row(test, INL_PREPARE_EXIT, INL_SEND_KEEP, false);
+}
+
+static void inl_k4_prepare_signal(struct kunit *test)
+{
+	inl_k4_row(test, INL_PREPARE_SIGNAL, INL_SEND_KEEP, false);
+}
+
+/* xprt_prepare_transmit() sets PF_MEMALLOC; the hand-off must clear it. */
+static void inl_k4_memalloc_cleared(struct kunit *test)
+{
+	inl_k4_row(test, INL_PREPARE_START, INL_SEND_REPLY, true);
+}
+
+/*
+ * K11 (rpc_run_task): the stand-in transport is not TCP, so a task the
+ * predicate admitted as NOWAIT loses RPC_TASK_INLINE_OK once its tk_xprt
+ * is chosen and runs every step on rpciod.
+ */
+static void inl_k11_nontcp(struct kunit *test)
+{
+	struct inl_call *call = inl_new_call(test);
+	struct rpc_task_setup setup;
+	struct rpc_message msg;
+	struct rpc_task *task;
+
+	inl_skip_unless_preemptible(test);
+	inl_setup(&setup, &msg, call);
+	KUNIT_ASSERT_TRUE(test, rpc_inline_ok(&setup, RPC_INLINE_NOWAIT, NULL));
+	setup.flags |= RPC_TASK_INLINE_OK;
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_EXPECT_FALSE(test, task->tk_flags & RPC_TASK_INLINE_OK);
+	rpc_put_task_async(task);
+	inl_reply_xid(test, call);
+	inl_wait_released(test, call);
+	KUNIT_EXPECT_TRUE_MSG(test, call->prepare.worker,
+			      "a non-TCP NOWAIT task ran its leg inline");
+	KUNIT_EXPECT_TRUE(test, call->send.worker);
+	inl_expect_ended_on_worker(test, call, true);
+}
+
+static int inl_suite_init(struct kunit_suite *suite)
+{
+	return xprt_register_transport(&inl_xprt_class);
+}
+
+static void inl_suite_exit(struct kunit_suite *suite)
+{
+	xprt_unregister_transport(&inl_xprt_class);
+}
+
+static struct kunit_case inl_cases[] = {
+	KUNIT_CASE(inl_k1_pagecache),
+	KUNIT_CASE(inl_k1_direct),
+	KUNIT_CASE(inl_k2_control),
+	KUNIT_CASE(inl_k2_inval_own),
+	KUNIT_CASE(inl_k2_inval_other),
+	KUNIT_CASE(inl_k2_mmap),
+	KUNIT_CASE(inl_k2_nofs),
+	KUNIT_CASE(inl_k2_memalloc),
+	KUNIT_CASE(inl_k2_rcu),
+	KUNIT_CASE(inl_k2_preempt),
+	KUNIT_CASE(inl_k2_work),
+	KUNIT_CASE(inl_k2_tls),
+	KUNIT_CASE(inl_k2_gss),
+	KUNIT_CASE(inl_k2_swapper),
+	KUNIT_CASE(inl_k2_nowait),
+	KUNIT_CASE(inl_k2_low_stack),
+	KUNIT_CASE(inl_k2_unflagged_on_rpciod),
+	KUNIT_CASE(inl_k3_xprt_locked),
+	KUNIT_CASE(inl_k3_slots_full),
+	KUNIT_CASE(inl_k3_not_connected),
+	KUNIT_CASE(inl_k4_reply_in_send),
+	KUNIT_CASE(inl_k4_prepare_exit),
+	KUNIT_CASE(inl_k4_prepare_signal),
+	KUNIT_CASE(inl_k4_memalloc_cleared),
+	KUNIT_CASE(inl_k11_nontcp),
+	{}
+};
+
+static struct kunit_suite inl_suite = {
+	.name = "sunrpc_inline_first_leg",
+	.suite_init = inl_suite_init,
+	.suite_exit = inl_suite_exit,
+	.init = inl_init,
+	.exit = inl_exit,
+	.test_cases = inl_cases,
+};
+
+kunit_test_suite(inl_suite);
+
+MODULE_DESCRIPTION("KUnit tests for the SUNRPC client transmit path");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
+MODULE_LICENSE("GPL");

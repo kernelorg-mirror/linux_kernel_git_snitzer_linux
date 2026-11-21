@@ -2913,8 +2913,8 @@ static int nfsiod_start(void)
 		return ret;
 	}
 	/*
-	 * The issue of a NOWAIT direct write over RPC (see
-	 * nfs_direct_write_nowait_issue()) may wait for a page cache folio
+	 * The page cache invalidation of a NOWAIT direct write (see
+	 * nfs_direct_write_nowait_invalidate()) may wait for a page cache folio
 	 * that only an nfsiod work item (an RPC's release) unlocks, so it
 	 * needs a workqueue, and a rescuer, of its own.
 	 */

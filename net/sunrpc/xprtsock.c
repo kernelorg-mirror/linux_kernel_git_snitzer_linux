@@ -47,6 +47,7 @@
 #include <net/checksum.h>
 #include <net/udp.h>
 #include <net/tcp.h>
+#include <net/rps.h>
 #include <net/tls_prot.h>
 #include <net/handshake.h>
 
@@ -55,6 +56,7 @@
 #include <linux/uio.h>
 #include <linux/sched/mm.h>
 
+#include <kunit/visibility.h>
 #include <trace/events/sock.h>
 #include <trace/events/sunrpc.h>
 
@@ -981,7 +983,7 @@ static int xs_stream_nospace(struct rpc_rqst *req, bool vm_wait)
 
 static int xs_stream_prepare_request(struct rpc_rqst *req, struct xdr_buf *buf)
 {
-	return xdr_alloc_bvec(buf, rpc_task_gfp_mask());
+	return xdr_alloc_bvec(buf, rpc_task_leg_gfp(req->rq_task));
 }
 
 static void xs_stream_abort_send_request(struct rpc_rqst *req)
@@ -1055,7 +1057,8 @@ static int xs_local_send_request(struct rpc_rqst *req)
 
 	req->rq_xtime = ktime_get();
 	status = xprt_sock_sendmsg(transport->sock, &msg, xdr,
-				   transport->xmit.offset, rm, &sent);
+				   transport->xmit.offset, rm, false, false,
+				   &sent);
 	dprintk("RPC:       %s(%u) = %d\n",
 			__func__, xdr->len - transport->xmit.offset, status);
 
@@ -1125,7 +1128,8 @@ static int xs_udp_send_request(struct rpc_rqst *req)
 	if (status < 0)
 		return status;
 	req->rq_xtime = ktime_get();
-	status = xprt_sock_sendmsg(transport->sock, &msg, xdr, 0, 0, &sent);
+	status = xprt_sock_sendmsg(transport->sock, &msg, xdr, 0, 0, false, false,
+				   &sent);
 
 	dprintk("RPC:       xs_udp_send_request(%u) = %d\n",
 			xdr->len, status);
@@ -1171,6 +1175,56 @@ process_status:
 }
 
 /**
+ * xs_tcp_xmit_more - may this record's last byte carry MSG_MORE?
+ * @xprt: transport whose send lock the caller holds
+ *
+ * Only when another request is already queued: the last record sent before
+ * the queue drains is pushed at once.  kTLS closes a record only without
+ * MSG_MORE, so a TLS transport never holds one back.
+ */
+VISIBLE_IF_KUNIT bool xs_tcp_xmit_more(const struct rpc_xprt *xprt)
+{
+	return xprt->xprtsec.policy == RPC_XPRTSEC_NONE &&
+	       atomic_long_read(&xprt->xmit_queuelen) > 1;
+}
+EXPORT_SYMBOL_IF_KUNIT(xs_tcp_xmit_more);
+
+/*
+ * A NOWAIT leg would block: mark the task that drives the drain for rpciod
+ * (RPC_TASK_LEG_HANDOFF, acted on at its leg end) and stop the drain.
+ */
+static int xs_tcp_leg_handoff(struct rpc_xprt *xprt)
+{
+	set_bit(RPC_TASK_LEG_HANDOFF, &xprt->snd_task->tk_runstate);
+	return -EAGAIN;
+}
+
+/*
+ * Start a NOWAIT leg's owned section: own the socket without waiting and
+ * keep its allocations off reclaim until xs_tcp_flush_send() ends it.
+ * A memcg charge (tcp_wmem_schedule) can reclaim whatever sk_allocation
+ * says, so a socket with a memcg (fixed at creation) is a miss like a
+ * contended one.
+ * tcp_sendmsg_locked() skips inet_sendmsg(), so record the flow here.
+ */
+static bool xs_tcp_leg_begin(struct sock_xprt *transport)
+{
+	struct sock *sk = transport->inet;
+
+	if (mem_cgroup_from_sk(sk) || !lock_sock_try(sk))
+		return false;
+	transport->leg_owned = true;
+	transport->leg_allocation = sk->sk_allocation;
+	transport->leg_sndbuf = sk->sk_sndbuf;
+	WRITE_ONCE(sk->sk_allocation, GFP_NOWAIT | __GFP_NOWARN |
+		   (transport->leg_allocation & __GFP_MEMALLOC));
+	sock_rps_record_flow(sk);
+	/* xprt_transmit() ends the section through the flush */
+	transport->xprt.xmit_more_pending = true;
+	return true;
+}
+
+/**
  * xs_tcp_send_request - write an RPC request to a TCP socket
  * @req: pointer to RPC request
  *
@@ -1194,18 +1248,27 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 	struct msghdr msg = {
 		.msg_flags	= XS_SENDMSG_FLAGS,
 	};
-	bool vm_wait;
+	bool leg = rpc_task_in_nowait_leg(xprt->snd_task);
+	bool vm_wait, more;
 	unsigned int sent;
 	int status;
 
 	/* Close the stream if the previous transmission was incomplete */
 	if (xs_send_request_was_aborted(transport, req)) {
+		if (leg)
+			return xs_tcp_leg_handoff(xprt);
 		if (transport->sock != NULL)
 			kernel_sock_shutdown(transport->sock, SHUT_RDWR);
 		return -ENOTCONN;
 	}
 	if (!transport->inet)
 		return -ENOTCONN;
+	/* A NOWAIT leg makes no call below that takes lock_sock() */
+	if (leg &&
+	    (test_bit(XPRT_SOCK_UPD_TIMEOUT, &transport->sock_state) ||
+	     (transport->srcport == 0 && xprt->reuseport) ||
+	     (!transport->leg_owned && !xs_tcp_leg_begin(transport))))
+		return xs_tcp_leg_handoff(xprt);
 
 	xs_pktdump("packet data:",
 				req->rq_svec->iov_base,
@@ -1229,13 +1292,14 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 	 * to cope with writespace callbacks arriving _after_ we have
 	 * called sendmsg(). */
 	req->rq_xtime = ktime_get();
-	tcp_sock_set_cork(transport->inet, true);
+	more = xs_tcp_xmit_more(xprt);
 
 	vm_wait = sk_stream_is_writeable(transport->inet) ? true : false;
 
 	do {
 		status = xprt_sock_sendmsg(transport->sock, &msg, xdr,
-					   transport->xmit.offset, rm, &sent);
+					   transport->xmit.offset, rm, more,
+					   transport->leg_owned, &sent);
 
 		dprintk("RPC:       xs_tcp_send_request(%u) = %d\n",
 				xdr->len - transport->xmit.offset, status);
@@ -1247,8 +1311,7 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 		if (likely(req->rq_bytes_sent >= msglen)) {
 			req->rq_xmit_bytes_sent += transport->xmit.offset;
 			transport->xmit.offset = 0;
-			if (atomic_long_read(&xprt->xmit_queuelen) == 1)
-				tcp_sock_set_cork(transport->inet, false);
+			xprt->xmit_more_pending = more || transport->leg_owned;
 			return 0;
 		}
 
@@ -1258,6 +1321,27 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 			vm_wait = false;
 
 	} while (status == 0);
+
+	/* An earlier piece of this record may be held back by MSG_MORE */
+	if (transport->xmit.offset > 0)
+		xprt->xmit_more_pending = true;
+
+	/*
+	 * In a NOWAIT leg -EAGAIN with stream memory free is an allocation
+	 * miss: rpciod retries with reclaim.  Without it, wait for write
+	 * space as usual; the owned section already excludes the socket.
+	 */
+	if (leg) {
+		switch (status) {
+		case -EAGAIN:
+			if (!sk_stream_memory_free(transport->inet))
+				return xs_nospace(req, transport);
+			fallthrough;
+		case -ENOBUFS:
+		case -ENOMEM:
+			return xs_tcp_leg_handoff(xprt);
+		}
+	}
 
 	switch (status) {
 	case -ENOTSOCK:
@@ -1280,6 +1364,39 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 	}
 
 	return status;
+}
+
+/**
+ * xs_tcp_flush_send - push the records held back by MSG_MORE
+ * @xprt: transport whose send lock the caller holds
+ *
+ * Called by xprt_transmit() before it returns, so before the send lock is
+ * released; xs_reset_transport() needs that lock, so @inet is stable here.
+ * It also ends a NOWAIT leg's owned section, which it never has to wait for.
+ */
+static void xs_tcp_flush_send(struct rpc_xprt *xprt)
+{
+	struct sock_xprt *transport = container_of(xprt, struct sock_xprt, xprt);
+	struct sock *sk = transport->inet;
+
+	xprt->xmit_more_pending = false;
+	if (transport->leg_owned) {
+		transport->leg_owned = false;
+		__tcp_sock_set_cork(sk, false);
+		WRITE_ONCE(sk->sk_allocation, transport->leg_allocation);
+		/*
+		 * Undo sk_stream_moderate_sndbuf() on a NOWAIT miss, but keep
+		 * growth: sk_flush_backlog() can run tcp_sndbuf_expand() here.
+		 */
+		WRITE_ONCE(sk->sk_sndbuf, max(sk->sk_sndbuf,
+					      transport->leg_sndbuf));
+		/* __release_sock() may cond_resched(): suspend P1 */
+		non_block_end();
+		release_sock(sk);
+		non_block_start();
+	} else if (sk) {
+		tcp_sock_set_cork(sk, false);
+	}
 }
 
 static void xs_save_old_callbacks(struct sock_xprt *transport, struct sock *sk)
@@ -3203,6 +3320,7 @@ static const struct rpc_xprt_ops xs_tcp_ops = {
 	.prepare_request	= xs_stream_prepare_request,
 	.send_request		= xs_tcp_send_request,
 	.abort_send_request	= xs_stream_abort_send_request,
+	.flush_send		= xs_tcp_flush_send,
 	.wait_for_reply_request	= xprt_wait_for_reply_request_def,
 	.close			= xs_tcp_shutdown,
 	.destroy		= xs_destroy,
