@@ -79,3 +79,55 @@ the settled setting, the stage table and the network stages), then
 161's `profile-client.sh 1333`, the client's side in a run of its own
 as round 171 did, so that neither host's perf is in the other's
 figure.  Read together to choose round 175's target.
+
+## The second IOPS run and the profiles (21 November, 17:23 to 17:35)
+
+| run | what | IOPS | a / b M | p99 ms a / b | server busy | client busy | µs a READ (mpstat) |
+|---|---|---|---|---|---|---|---|
+| `t2-r1331` | IOPS | 3.77 M | 1.91 / 1.86 | 2.97 / 2.97 | 77% (100%) | 82% (97%) | server 13.07, client 10.44 |
+| `t2-r1332` | server profiled | 3.76 M | 1.89 / 1.87 | 2.87 / 3.00 | 79% (100%) | 81% (92%) | |
+| `t2-r1333` | client profiled | 3.73 M | 1.87 / 1.86 | 2.97 / 2.93 | 78% (100%) | 81% (98%) | |
+
+No new kernel warning; the settled setting after each.  `t2-r1331`:
+3.24 replies a pass, budget_exhausted 976280, send_nospace 0.  Build
+546's three IOPS runs are 3.69 to 3.77 M.
+
+**The server (`t2-r1332`, `profile-net.sh`):** 15.91 µs a READ from
+samples (nfsd's CPUs 13.06, the rings' 2.85), against build 545's
+16.22 at Y (`t2-r1325`); every stage within 0.1 µs of it.  Left under
+`svc_tcp_flush_pages`: its own frame (the guard), 0.019 µs a READ;
+nothing under `flush_dcache_*`.  The stages: sunrpc (rtc, dispatch)
+1.89, nfsd READ and XDR 1.78, TCP/IP receive 1.52, RPC receive 1.51,
+TCP/IP send 1.47, softirq (other) 1.38, XFS 1.21, xeu 1.13, block,
+NVMe and iomap 1.05, skb and page free 1.03.
+
+**The client (`t2-r1333`, `profile-client.sh`):** 10.58 µs a READ
+(fio 2.69, kworkers 7.33), against round 171's 11.07 (`t2-r1284`):
+sunrpc client 2.92, NFS client 1.44, TCP/IP receive 1.11, TCP/IP
+send 1.00, scheduler 0.98, workqueue 0.70, mlx5 0.63.  Spin locks are
+as in round 171: `release_sock` 0.26, `xprt_alloc_slot` 0.22,
+`sch_direct_xmit` 0.14, `rpc_count_iostats_metrics` 0.12,
+`xprt_request_enqueue_receive` 0.10; contended (the slow path) 0.26
+in all, the workqueue pool's lock the most of it (0.06).
+
+## Choosing round 175
+
+What is left, by what was done before:
+
+| candidate | µs a READ | before |
+|---|---|---|
+| server: XFS's inode locks, `xfs_ilock_nowait` shared twice a READ (the IOLOCK in `xfs_file_dio_read`, the ILOCK in `xfs_read_iomap_begin`), `up_read` from `xfs_iunlock`, the spin lock in `xfs_read_iomap_begin`: atomics on one inode's lines from every nfsd CPU | **0.70** | named in rounds 133, 150 (c2c: L2 and LL misses) and 171; never a round |
+| client: `nfs_fattr_init` and `nfs_pgheader_init` on fio's CPU (clearing a READ's attributes and header) | 0.43 | never a round |
+| server: per-CPU counters | 0.31 | round 171, not pursued (Mike: "Not worth it") |
+| client: `rpc_count_iostats_metrics` | 0.12 | round 138, per-CPU iostats dropped (round 139) |
+| client: `xprt_alloc_slot`'s `reserve_lock` | 0.22 | round 162, preallocated slots gained nothing |
+| client: `release_sock`, the backlog | 0.26 | round 172 |
+
+**Selected: XFS's inode locks on the server**, the largest cost
+never given a round (0.70 µs, 5.4% of nfsd's CPUs a READ), on the
+busier host (13.06 µs against the client's 10.58, its busiest CPU at
+100%).  First a look before any code: `perf annotate` and c2c on the
+three sites, to tell the lines' moves from the atomics' own cost, and
+what a direct READ of a file with its extents in memory needs the two
+locks for.  The client's attribute and header clearing (0.43) is next
+after it.
