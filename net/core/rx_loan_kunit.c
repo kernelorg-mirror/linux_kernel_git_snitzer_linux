@@ -9,6 +9,7 @@
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma_evict.h>
 #include <linux/delay.h>
 #include <linux/gfp.h>
 #include <linux/kthread.h>
@@ -3692,7 +3693,192 @@ static void rx_loan_region_first_read_carve_test(struct kunit *test)
 	page_pool_rx_region_kunit_remove(true);
 }
 
+#ifdef CONFIG_UML
+/*
+ * dma_evict() on UML records each call (page_pool_dma_evict_kunit_record());
+ * the um value is 3 (F1|F2) under KUnit, so these run the shipped gates.
+ * The sites are DMA_EVICT_F1 (rx pool returns) and DMA_EVICT_F2
+ * (rx_region_give).  An eviction is looked up by the page address.
+ */
+static unsigned int rx_loan_kunit_evicts(struct page *page,
+					 unsigned int *sites)
+{
+	return page_pool_dma_evict_kunit_find(page_address(page), sites);
+}
+
+/* A page of a starved pool: its put goes straight to the region (G1, F1). */
+static struct page *rx_loan_kunit_evict_page(struct kunit *test,
+					     struct rx_loan_kunit_pp *pp)
+{
+	const unsigned long low = RX_LOAN_KUNIT_LOW(
+					rx_loan_kunit_pp_shard().cap);
+	struct page *page;
+
+	rx_loan_kunit_pp_level(test, pp, low);
+	page = page_pool_alloc_pages(pp->pool, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_TRUE(test, rx_loan_kunit_pp_in_region(pp, page));
+	return page;
+}
+
+/*
+ * Case 1: exactly one eviction per returned page on each gate: G1 with F1
+ * (a pool put, no slot), G2 (a slotted pool's page on its way back), G1
+ * with F2 (a give of fewer than a batch) and G3 (a bulk give).
+ */
+static void rx_loan_dma_evict_once_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "rx-loan-evict");
+	struct rx_loan_kunit_pp *pp;
+	unsigned int n, sites, i;
+	struct page *page, *pg[40];
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev,
+							   DMA_BIT_MASK(64)), 0);
+	pp = rx_loan_kunit_pp_order(test, RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+
+	page = rx_loan_kunit_evict_page(test, pp);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F1);
+
+	/* G2: a slotted pool parks the page; it is evicted on its way out. */
+	rx_loan_kunit_pp_repool(test, pp, dev);
+	KUNIT_ASSERT_NE(test, pp->pool->rx_region_dev, 0);
+	page = page_pool_alloc_pages(pp->pool, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_TRUE(test, rx_loan_kunit_pp_in_region(pp, page));
+	/* Direct put: the page parks in the alloc cache with its slot live. */
+	page_pool_put_full_page(pp->pool, page, true);
+	page_pool_dma_evict_kunit_reset();
+	/* Destroy returns the cache first (G2), then the slot walk. */
+	rx_loan_kunit_pp_repool(test, pp, NULL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F1);
+
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false, pg,
+							     1), 1U);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_rx_region_give_pages(pg, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[0], &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+
+	n = 40;
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false, pg,
+							     n), n);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_rx_region_give_pages(pg, n);
+	for (i = 0; i < n; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[i],
+							   &sites), 1U);
+		KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+	}
+}
+
+/*
+ * Case 3: tiles lent to a pending write (taken, not given) give no
+ * eviction; giving them back through rx_loan_tile_give(), as
+ * svc_tcp_rx_bounce_done() does, gives one each.
+ */
+static void rx_loan_dma_evict_tile_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	struct bio_vec *tiles = kunit_kcalloc(test, 4, sizeof(*tiles),
+					      GFP_KERNEL);
+	struct page *page[4];
+	unsigned int i, sites;
+
+	KUNIT_ASSERT_NOT_NULL(test, tiles);
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	page_pool_dma_evict_kunit_reset();
+	KUNIT_ASSERT_TRUE(test, rx_loan_tile_take(tiles, 4));
+	for (i = 0; i < 4; i++) {
+		page[i] = tiles[i].bv_page;
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				0U);
+	}
+	/* Giving two leaves the other two lent and unevicted. */
+	rx_loan_tile_give(tiles, 2);
+	for (i = 0; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				i < 2 ? 1U : 0U);
+		if (i < 2)
+			KUNIT_EXPECT_EQ(test, sites,
+					(unsigned int)DMA_EVICT_F2);
+	}
+	rx_loan_tile_give(tiles + 2, 2);
+	for (i = 2; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				1U);
+		KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+	}
+}
+
+/*
+ * Case 4: a frag-shared pool page (pp_ref_count 2) gives no eviction on the
+ * first put and one on the last.
+ */
+static void rx_loan_dma_evict_frag_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	struct page *page = rx_loan_kunit_evict_page(test, pp);
+	unsigned int sites;
+
+	page_pool_fragment_page(page, 2);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 0U);
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+}
+
+/*
+ * Case 5: a page another holder references (ref != 1) escapes with no
+ * eviction, in a small give and in a bulk one; the rest of a bulk give is
+ * evicted.
+ */
+static void rx_loan_dma_evict_escaped_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	unsigned long part[4], escaped;
+	unsigned int n, i, sites;
+	struct page *pg[40];
+
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	for (n = 1; n <= 40; n += 39) {
+		KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false,
+				pg, n), n);
+		get_page(pg[0]);
+		page_pool_rx_region_kunit_part(false, part);
+		escaped = part[3];
+		page_pool_dma_evict_kunit_reset();
+		page_pool_rx_region_give_pages(pg, n);
+		page_pool_rx_region_kunit_part(false, part);
+		KUNIT_EXPECT_EQ(test, part[3], escaped + 1);
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[0],
+							   &sites), 0U);
+		put_page(pg[0]);
+		for (i = 1; i < n; i++)
+			KUNIT_EXPECT_EQ(test,
+					rx_loan_kunit_evicts(pg[i],
+							     &sites), 1U);
+	}
+}
+#endif /* CONFIG_UML */
+
 static struct kunit_case rx_loan_test_cases[] = {
+#ifdef CONFIG_UML
+	KUNIT_CASE(rx_loan_dma_evict_once_test),
+	KUNIT_CASE(rx_loan_dma_evict_tile_test),
+	KUNIT_CASE(rx_loan_dma_evict_frag_test),
+	KUNIT_CASE(rx_loan_dma_evict_escaped_test),
+#endif
 	KUNIT_CASE(rx_loan_region_write_rings_test),
 	KUNIT_CASE(rx_loan_region_write_rings_attach_test),
 	KUNIT_CASE(rx_loan_region_write_rings_park_test),

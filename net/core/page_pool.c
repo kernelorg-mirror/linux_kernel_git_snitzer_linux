@@ -25,6 +25,7 @@
 #include <net/xdp.h>
 
 #include <linux/dma-direction.h>
+#include <linux/dma_evict.h>
 #include <linux/dma-mapping.h>
 #include <linux/page-flags.h>
 #include <linux/mm.h> /* for put_page() */
@@ -1532,7 +1533,7 @@ static unsigned int rx_region_pop(struct page_pool_rx_region_part *p,
  * region, counted here, and the caller puts it).
  */
 static bool page_pool_rx_region_put(struct page_pool_rx_region_part *p,
-				    struct page *page)
+				    struct page *page, unsigned int site)
 {
 	unsigned long pfn = page_to_pfn(page), flags;
 	struct rx_region_pcp *c;
@@ -1543,6 +1544,8 @@ static bool page_pool_rx_region_put(struct page_pool_rx_region_part *p,
 		atomic_long_inc(&p->escaped);
 		return false;
 	}
+	if (DMA_EVICT_ON_FREE & site)
+		dma_evict(page_address(page), PAGE_SIZE, site);
 	migrate_disable();
 	c = this_cpu_ptr(p->pcp);
 	spin_lock_irqsave(&c->lock, flags);
@@ -1748,13 +1751,18 @@ static void rx_region_give(struct page_pool_rx_region_part *p,
 
 	if (n < RX_REGION_PCP_BATCH) {
 		for (i = 0; i < n; i++)
-			if (!page_pool_rx_region_put(p, pages[i]))
+			if (!page_pool_rx_region_put(p, pages[i],
+						 DMA_EVICT_F2))
 				put_page(pages[i]);
 		return;
 	}
 	for (i = 0; i < n; i++) {
-		if (likely(page_ref_count(pages[i]) == 1))
+		if (likely(page_ref_count(pages[i]) == 1)) {
+			if (DMA_EVICT_ON_FREE & DMA_EVICT_F2)
+				dma_evict(page_address(pages[i]), PAGE_SIZE,
+					  DMA_EVICT_F2);
 			continue;
+		}
 		rx_region_push(p, pages + start, i - start, false);
 		atomic_long_inc(&p->escaped);
 		put_page(pages[i]);
@@ -1872,10 +1880,16 @@ static bool rx_region_page_put(struct page_pool_rx_region *r,
 			atomic_long_inc(&r->part[RX_REGION_WRITE].escaped);
 			return false;
 		}
+		if (DMA_EVICT_ON_FREE & DMA_EVICT_F1)
+			dma_evict(page_address(page), PAGE_SIZE, DMA_EVICT_F1);
 		if (rx_region_slot_put(r, o, page))
 			return true;
+		/* G2 already evicted this page: evict once per page. */
+		return page_pool_rx_region_put(&r->part[RX_REGION_WRITE],
+					       page, 0);
 	}
-	return page_pool_rx_region_put(&r->part[RX_REGION_WRITE], page);
+	return page_pool_rx_region_put(&r->part[RX_REGION_WRITE], page,
+				       DMA_EVICT_F1);
 }
 
 /* Up to @n pages still mapped for slot @s: this CPU's cache, then its list. */
@@ -2211,7 +2225,8 @@ EXPORT_SYMBOL_GPL(page_pool_rx_region_take_pages);
  * back twice is found when it reaches its owner shard already full (at once
  * in a bulk run, else when its CPU cache spills or is drained): it warns and
  * is counted escaped without being put again.  A page from outside the region warns
- * and is put.  Process or BH context.
+ * and is put.  Callers give only pages whose device access is complete.
+ * Process or BH context.
  */
 void page_pool_rx_region_give_pages(struct page **pages, unsigned int n)
 {
@@ -2290,6 +2305,46 @@ unsigned long page_pool_rx_region_capacity(bool read)
 EXPORT_SYMBOL_GPL(page_pool_rx_region_capacity);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+#ifdef CONFIG_UML
+/* dma_evict() on UML records (addr, site) here; 64 entries, oldest overwritten. */
+#define RX_REGION_EVICT_RING	64
+static struct { void *addr; unsigned int site; } rx_region_evict_ring[RX_REGION_EVICT_RING];
+static atomic_t rx_region_evict_n;
+
+void page_pool_dma_evict_kunit_record(void *addr, unsigned int site)
+{
+	unsigned int i = atomic_fetch_inc(&rx_region_evict_n) %
+			 RX_REGION_EVICT_RING;
+
+	WRITE_ONCE(rx_region_evict_ring[i].site, site);
+	WRITE_ONCE(rx_region_evict_ring[i].addr, addr);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_dma_evict_kunit_record);
+
+/* Forget every record. */
+void page_pool_dma_evict_kunit_reset(void)
+{
+	memset(rx_region_evict_ring, 0, sizeof(rx_region_evict_ring));
+	atomic_set(&rx_region_evict_n, 0);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_dma_evict_kunit_reset);
+
+/* Records for @addr; *@sites gets the OR of their sites. */
+unsigned int page_pool_dma_evict_kunit_find(void *addr, unsigned int *sites)
+{
+	unsigned int i, n = 0;
+
+	*sites = 0;
+	for (i = 0; i < RX_REGION_EVICT_RING; i++)
+		if (READ_ONCE(rx_region_evict_ring[i].addr) == addr) {
+			*sites |= rx_region_evict_ring[i].site;
+			n++;
+		}
+	return n;
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_dma_evict_kunit_find);
+#endif /* CONFIG_UML */
+
 static int rx_region_read_pages_dbg_set(void *data, u64 val);
 
 /* Set rx_region_read_pages as its debugfs file read_pages does. */
@@ -3439,14 +3494,14 @@ static noinline netmem_ref page_pool_rx_region_alloc(struct page_pool *pool,
 						      pool->p.max_len);
 		} else if (s) {
 			if (unlikely(!page_pool_rx_region_map(pool, netmem))) {
-				page_pool_rx_region_put(r, pages[i]);
+				page_pool_rx_region_put(r, pages[i], 0);
 				continue;
 			}
 			/* The page is this pool's alone: no lock needed. */
 			WRITE_ONCE(*rx_region_owner(region, pages[i]), s);
 		} else if (pool->dma_map &&
 			   unlikely(!page_pool_dma_map(pool, netmem, gfp))) {
-			page_pool_rx_region_put(r, pages[i]);
+			page_pool_rx_region_put(r, pages[i], 0);
 			continue;
 		}
 		page_pool_set_pp_info(pool, netmem);
