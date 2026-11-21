@@ -77,6 +77,40 @@ struct nfsd_exp_slot_ent {
 #define NFSD_FH_SLOT_WORDS	6
 
 /*
+ * A list of things for the nfsd threads to release, as the open file
+ * cache's closes and the file handle borrow's unlinked dentries are: a
+ * producer queues an item and wakes a thread; a thread, between
+ * requests, takes a few and wakes another when more are left.
+ */
+
+/* Queue @item at the tail of @head, under @lock, and wake a thread of @serv. */
+static inline void nfsd_dispose_queue(spinlock_t *lock, struct list_head *head,
+				      struct list_head *item,
+				      struct svc_serv *serv)
+{
+	spin_lock(lock);
+	list_move_tail(item, head);
+	spin_unlock(lock);
+	if (serv)
+		svc_wake_up(serv);
+}
+
+/* Move up to @max items of @head to @batch under @lock; any left? */
+static inline bool nfsd_dispose_take(spinlock_t *lock, struct list_head *head,
+				     struct list_head *batch, unsigned int max)
+{
+	unsigned int i;
+	bool more;
+
+	spin_lock(lock);
+	for (i = 0; i < max && !list_empty(head); i++)
+		list_move_tail(head->next, batch);
+	more = !list_empty(head);
+	spin_unlock(lock);
+	return more;
+}
+
+/*
  * One decoded file handle: the dentry that file id @fid of type
  * @fileid_type resolved to under @exp, one of the slot's exports, and
  * the slot's own reference on it.  Only regular files are kept.
