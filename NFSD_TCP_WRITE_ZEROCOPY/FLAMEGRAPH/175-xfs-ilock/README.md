@@ -685,6 +685,26 @@ to 2.92 at 13.11 to 13.75 us.  `t2-r1358` has the widest
 spread of connections yet (489 MB, max/min 5.2 to 5.5) at 3.72 M:
 the slowest connection is no predictor of the rate on this boot.
 
+**The profile at Y, `t2-r1359` (21:19):** 3.78 M IOPS (1.89 / 1.89),
+p99 2.83 / 2.93 ms, no new kernel warning; slowest connection 1008 /
+1041 MB, max/min 2.62 / 2.36.  `ili_lock` samples: 0.0000 us a READ,
+against 0.102 at N in round 174: the change does what it says.  Its
+stages beside round 174's `t2-r1332` (rpm XFS, another nfsd):
+
+| stage | t2-r1332 nfsd / rings us | t2-r1359 nfsd / rings us |
+|---|---|---|
+| all | 13.06 / 2.85 (15.91) | 12.88 / 2.73 (15.61) |
+| XFS | 1.03 / 0.18 | 0.92 / 0.00 |
+| block, NVMe, iomap | 1.05 / 0.00 | 1.01 / 0.00 |
+| TCP/IP send | 1.47 / 0.00 | 1.52 / 0.00 |
+| sunrpc (rtc, dispatch) | 1.89 / 0.00 | 1.86 / 0.00 |
+
+XFS on nfsd's CPUs is 0.11 us less, the lock's 0.10; XFS on the ring
+CPUs is gone (0.18 to 0.00), the fh hand-off keeping inodegc off the
+rings, which `t2-r1332` did not have.  The 0.10 us a READ is real but
+under 1% of 13 us, well inside the 4% between runs, which is why the
+eight runs cannot see it.
+
 So far the switch shows nothing: each arm has fast and slow runs, and
 the two arms are within the spread.  What the rate follows is the
 replies a pass: 3.02 and 3.22 on the fast runs (3.78 and 3.79 M,
