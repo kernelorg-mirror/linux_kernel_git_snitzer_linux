@@ -673,6 +673,7 @@ The slowest connection and max/min are from `run/ss-server.txt`
 | t2-r1354 | N | 3.69 | 1.81 / 1.88 | 3.23 / 3.06 | 13.18 | 10.28 | 2.60 | 905 / 908 | 2.91 / 2.70 |
 | t2-r1355 | Y | 3.49 | 1.80 / 1.68 | 3.23 / 3.36 | 13.75 | 10.73 | 2.20 | 968 / 967 | 2.81 / 2.79 |
 | t2-r1356 | N | 3.59 | 1.77 / 1.82 | 3.29 / 3.19 | 13.37 | 10.56 | 2.80 | 874 / 926 | 2.67 / 2.93 |
+| t2-r1357 | Y | 3.66 | 1.78 / 1.87 | 3.13 / 3.06 | 13.11 | 10.49 | 2.67 | 883 / 882 | 2.80 / 2.95 |
 
 So far the switch shows nothing: each arm has fast and slow runs, and
 the two arms are within the spread.  What the rate follows is the
