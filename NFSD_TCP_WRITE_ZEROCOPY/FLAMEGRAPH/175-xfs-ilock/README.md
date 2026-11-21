@@ -674,6 +674,16 @@ The slowest connection and max/min are from `run/ss-server.txt`
 | t2-r1355 | Y | 3.49 | 1.80 / 1.68 | 3.23 / 3.36 | 13.75 | 10.73 | 2.20 | 968 / 967 | 2.81 / 2.79 |
 | t2-r1356 | N | 3.59 | 1.77 / 1.82 | 3.29 / 3.19 | 13.37 | 10.56 | 2.80 | 874 / 926 | 2.67 / 2.93 |
 | t2-r1357 | Y | 3.66 | 1.78 / 1.87 | 3.13 / 3.06 | 13.11 | 10.49 | 2.67 | 883 / 882 | 2.80 / 2.95 |
+| t2-r1358 | N | 3.72 | 1.89 / 1.83 | 3.19 / 3.39 | 13.08 | 10.45 | 3.08 | 489 / 491 | 5.24 / 5.53 |
+
+The eight runs: Y 3.68, 3.79, 3.49, 3.66 (mean 3.655 M, 13.19 us a
+READ), N 3.78, 3.69, 3.59, 3.72 (mean 3.695 M, 13.08 us).  The switch
+is lost in the spread; if anything N is ahead, by less than one
+run's spread.  Replies a pass and the server's CPU a READ move
+together across both arms: 3.02 to 3.22 at 12.66 to 13.08 us, 2.20
+to 2.92 at 13.11 to 13.75 us.  `t2-r1358` has the widest
+spread of connections yet (489 MB, max/min 5.2 to 5.5) at 3.72 M:
+the slowest connection is no predictor of the rate on this boot.
 
 So far the switch shows nothing: each arm has fast and slow runs, and
 the two arms are within the spread.  What the rate follows is the
