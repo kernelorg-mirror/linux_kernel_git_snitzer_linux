@@ -2336,6 +2336,24 @@ static DEFINE_PER_CPU(struct nfsd_exp_borrow_counts, nfsd_exp_borrow_pcpu);
 static void nfsd_fh_slots_age(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nfsd_fh_age_work, nfsd_fh_slots_age);
 
+/*
+ * An unlinked file's kept dentry that the sweep finds is handed to the
+ * nfsd threads to drop, as the open file cache hands them its closes
+ * (nfsd_file_dispose_list_delayed()): its last reference starts the
+ * file system's freeing of the file (XFS queues the inode's inactivation
+ * on the CPU that drops it), which belongs on nfsd's CPUs, spread over
+ * its threads, and not in one worker that may run anywhere.  Each holds
+ * the export's mount, which the slot no longer pins once the entry is
+ * gone.  A drain drops what is left.
+ */
+struct nfsd_fh_dispose {
+	struct list_head	list;
+	struct path		path;
+};
+
+static LIST_HEAD(nfsd_fh_dispose_list);
+static DEFINE_SPINLOCK(nfsd_fh_dispose_lock);
+
 static unsigned int nfsd_fh_ttl(void)
 {
 	return max(READ_ONCE(fh_borrow_ttl), 1U);
@@ -2367,6 +2385,7 @@ void nfsd_exp_borrow_read_counts(struct nfsd_exp_borrow_counts *c)
 		c->fh_evict += READ_ONCE(p->fh_evict);
 		c->fh_stale += READ_ONCE(p->fh_stale);
 		c->fh_aged += READ_ONCE(p->fh_aged);
+		c->fh_handed += READ_ONCE(p->fh_handed);
 	}
 }
 
@@ -2404,6 +2423,80 @@ static void nfsd_fh_ent_put(struct nfsd_fh_slot_ent *f)
 	if (f->dentry)
 		dput(f->dentry);
 	memset(f, 0, sizeof(*f));
+}
+
+/*
+ * Hand one kept file handle's dentry to the nfsd threads, with a
+ * reference on its export's mount, and empty the entry.  Returns false,
+ * leaving the entry as it was, if no memory is to be had.  The slot is
+ * held, so its export, and the service of a thread that owns the slot,
+ * are alive.
+ */
+static bool nfsd_fh_ent_dispose(struct nfsd_fh_slot_ent *f)
+{
+	struct nfsd_net *nn = net_generic(f->exp->cd->net, nfsd_net_id);
+	struct nfsd_fh_dispose *d;
+	struct svc_serv *serv;
+
+	d = kmalloc(sizeof(*d), GFP_KERNEL | __GFP_NOWARN);
+	if (!d)
+		return false;
+	d->path.mnt = mntget(f->exp->ex_path.mnt);
+	d->path.dentry = f->dentry;
+	memset(f, 0, sizeof(*f));
+	spin_lock(&nfsd_fh_dispose_lock);
+	list_add_tail(&d->list, &nfsd_fh_dispose_list);
+	spin_unlock(&nfsd_fh_dispose_lock);
+	serv = READ_ONCE(nn->nfsd_serv);
+	if (serv)
+		svc_wake_up(serv);
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_handed);
+	return true;
+}
+
+/* Move up to @max handed-over dentries to @batch; whether more are left. */
+static bool nfsd_fh_dispose_take(struct list_head *batch, unsigned int max)
+{
+	unsigned int i;
+	bool more;
+
+	spin_lock(&nfsd_fh_dispose_lock);
+	for (i = 0; i < max && !list_empty(&nfsd_fh_dispose_list); i++)
+		list_move_tail(nfsd_fh_dispose_list.next, batch);
+	more = !list_empty(&nfsd_fh_dispose_list);
+	spin_unlock(&nfsd_fh_dispose_lock);
+	return more;
+}
+
+/* Drop the dentries and mounts on @batch.  May sleep. */
+static void nfsd_fh_dispose_put(struct list_head *batch)
+{
+	struct nfsd_fh_dispose *d, *n;
+
+	list_for_each_entry_safe(d, n, batch, list) {
+		list_del(&d->list);
+		path_put(&d->path);
+		kfree(d);
+	}
+}
+
+/**
+ * nfsd_fh_dispose - drop unlinked files' dentries the sweep handed over
+ * @nn: the calling nfsd thread's nfsd_net
+ *
+ * Called by an nfsd thread between requests, as nfsd_file_net_dispose()
+ * is.  Takes eight at a time, waking another thread first when more are
+ * left, so that a sweep's batch is shared out.
+ */
+void nfsd_fh_dispose(struct nfsd_net *nn)
+{
+	LIST_HEAD(batch);
+
+	if (list_empty(&nfsd_fh_dispose_list))
+		return;
+	if (nfsd_fh_dispose_take(&batch, 8) && nn->nfsd_serv)
+		svc_wake_up(nn->nfsd_serv);
+	nfsd_fh_dispose_put(&batch);
 }
 
 /* Drop the kept file handles under @exp, or every one for NULL. */
@@ -2723,11 +2816,13 @@ void nfsd_exp_slot_exit(struct nfsd_exp_slot *s)
  * An idle slot's references are dropped here, with the slot claimed so
  * that its owner takes rqst_exp_find() meanwhile; a slot with a borrow
  * out is marked dead and its owner drops them when the borrow is
- * returned.  May be called with or without nn->nfsd_mutex held.
+ * returned.  The unlinked files' dentries handed to the nfsd threads are
+ * dropped too.  May be called with or without nn->nfsd_mutex held.
  */
 void nfsd_exp_slots_drain(void)
 {
 	struct nfsd_exp_slot *s;
+	LIST_HEAD(batch);
 
 	this_cpu_inc(nfsd_exp_borrow_pcpu.drain);
 	mutex_lock(&nfsd_exp_slots_mutex);
@@ -2746,6 +2841,9 @@ void nfsd_exp_slots_drain(void)
 		spin_unlock(&s->lock);
 	}
 	mutex_unlock(&nfsd_exp_slots_mutex);
+	/* and the dentries handed to the threads, with their mounts */
+	nfsd_fh_dispose_take(&batch, UINT_MAX);
+	nfsd_fh_dispose_put(&batch);
 }
 
 static __always_inline bool
@@ -2859,9 +2957,10 @@ void nfsd_fh_borrow_fill(struct nfsd_exp_slot *s, struct svc_export *exp,
  * The sweep: every fh_borrow_ttl seconds while any slot is registered,
  * each idle slot is claimed as a drain claims it, and its kept file
  * handles unused for @ttl seconds at @now, or whose file is unlinked, are
- * dropped.  A slot in use is left to the next sweep.  Under
- * nfsd_exp_slots_mutex, so it never runs beside a drain.  Returns whether
- * any slot is still registered.
+ * dropped: an unlinked file's dentry is handed to the nfsd threads.  A
+ * slot in use is left to the next sweep.  Under nfsd_exp_slots_mutex, so
+ * it never runs beside a drain.  Returns whether any slot is still
+ * registered.
  */
 VISIBLE_IF_KUNIT bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl)
 {
@@ -2885,7 +2984,9 @@ VISIBLE_IF_KUNIT bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl)
 			f = &s->fh[i];
 			if (f->dentry && (now - f->last >= ttl ||
 					  !d_inode(f->dentry)->i_nlink)) {
-				nfsd_fh_ent_put(f);
+				if (d_inode(f->dentry)->i_nlink ||
+				    !nfsd_fh_ent_dispose(f))
+					nfsd_fh_ent_put(f);
 				this_cpu_inc(nfsd_exp_borrow_pcpu.fh_aged);
 			}
 		}
