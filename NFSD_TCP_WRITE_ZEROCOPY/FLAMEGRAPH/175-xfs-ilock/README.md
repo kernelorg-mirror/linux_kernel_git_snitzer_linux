@@ -583,3 +583,20 @@ ring CPUs and its connections' spread (`ss-server.txt`) beside its
 rate.  The runs delete nothing, so the hand-off itself is not reached:
 they show the spread with everything else in place.  `ab-ili.sh`
 moves to `t2-r1348` to r1358.
+
+**The three runs (20:02 to 20:12):** no new kernel warning, the
+settled setting after each; busiest ring CPU 24 to 25%, all softirq.
+
+| run | M IOPS | a / b | p99 ms a / b | server us a READ | replies a pass | slowest conn a / b MB | max/min a / b |
+|---|---|---|---|---|---|---|---|
+| t2-r1345 | 3.73 | 1.85 / 1.87 | 2.97 / 2.80 | 13.21 | 3.24 | 1300 / 1306 | 1.59 / 1.38 |
+| t2-r1346 | 3.62 | 1.80 / 1.82 | 3.10 / 3.10 | 13.44 | 3.04 | 880 / 885 | 2.76 / 3.17 |
+| t2-r1347 | 3.57 | 1.83 / 1.74 | 3.13 / 3.13 | 13.45 | 2.58 | 821 / 822 | 2.98 / 3.30 |
+
+Mean 3.64 M, spread 3.57 to 3.73 (4.4%), against t2-r1341 to r1343's
+3.39 to 3.74 (10%) before the workqueue mask: no run as slow as
+t2-r1343 (slowest connection 495 MB, p99 4.3 to 4.6 ms).  The rate
+still follows the slowest connections: r1345, with every connection
+within 1.6x, is the fast one, and r1346 and r1347 have a tail at a
+little over half the median.  Three runs a side do not settle that the
+spread narrowed.  Not reached: the hand-off (no file is deleted).
