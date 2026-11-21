@@ -558,6 +558,12 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**If tardis2 went down or the borrow suite failed while it ran with
+the raised-cred cases (21 November, `FLAMEGRAPH/175-xfs-ilock/kunit-fhcred.sh`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-fhcred.md`:** what the
+two cases test, where the run's record is, what each failure means
+and how to bring the host back.
+
 **After tardis2's reboot of 21 November into the kernel built at
 `ee747d2be4576` (the cleaned-up tip: round 172's batch and round 173's
 flush commits in the kernel, no A/B switch, nothing in `updates/`),
