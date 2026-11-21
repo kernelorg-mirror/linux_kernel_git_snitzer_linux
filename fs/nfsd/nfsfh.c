@@ -127,14 +127,27 @@ static __be32 nfsd_setuser_and_check_port(struct svc_rqst *rqstp,
  * copied from: nfsd_setuser() installs the same cred again for the same
  * user, so the next decode installs the same copy instead of building
  * another.
+ *
+ * A copy raised from a task's real cred also serves any other task's
+ * real cred.  The tasks that run an svc_rqst with thread-local info are
+ * nfsd threads and the kworkers of the run-to-completion path, kernel
+ * threads whose real creds are all copies of kthreadd's; nfsd_setuser()
+ * already installs one cred across them.  A run-to-completion rqst goes
+ * back to the real cred after each request and runs on whichever
+ * kworker takes it next, so matching that base by pointer would build
+ * and free a cred each time the rqst changes kworkers, every one taking
+ * and dropping references every CPU shares (the user, its groups and
+ * namespace).
  */
 static int nfsd_raise_fh_creds(struct svc_rqst *rqstp)
 {
 	struct nfsd_thread_local_info *ntli = rqstp ? rqstp->rq_private : NULL;
 	const struct cred *base = current_cred();
+	bool real = base == current_real_cred();
 	struct cred *new;
 
-	if (ntli && ntli->ntli_fh_cred && ntli->ntli_fh_base == base) {
+	if (ntli && ntli->ntli_fh_cred &&
+	    (ntli->ntli_fh_base == base || (real && ntli->ntli_fh_real))) {
 		put_cred(override_creds(get_cred(ntli->ntli_fh_cred)));
 		return 0;
 	}
@@ -149,6 +162,7 @@ static int nfsd_raise_fh_creds(struct svc_rqst *rqstp)
 		put_cred(ntli->ntli_fh_cred);
 		ntli->ntli_fh_base = base;
 		ntli->ntli_fh_cred = get_cred(new);
+		ntli->ntli_fh_real = real;
 	}
 	put_cred(override_creds(new));
 	return 0;
