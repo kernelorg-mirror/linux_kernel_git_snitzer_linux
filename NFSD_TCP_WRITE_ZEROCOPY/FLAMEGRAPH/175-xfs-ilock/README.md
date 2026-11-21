@@ -144,8 +144,9 @@ boot, flipped between runs.
   `updates/` is empty again and `/lib/modules` resolves `xfs` to the
   rpm's.
 - `/boot/loader/entries/ofp-rocky-546-xfs175.conf`: build 546's kernel
-  and command line with that initramfs.  **Not yet set as the
-  one-shot.**  The default entry and its initramfs are untouched, so a
+  and command line with that initramfs, **set as the one-shot at
+  18:40** (`bootctl status`: `OneShot Entry:
+  ofp-rocky-546-xfs175.conf`).  The default entry and its initramfs are untouched, so a
   boot that falls back, or a power cycle after the one-shot is spent,
   runs the rpm's XFS.
 
@@ -163,3 +164,26 @@ each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
 (`t2-r1343`), with what is left under `ili_lock`; the WRITE and READ
 passes at Y (`t2-r1344`, r1345).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
+
+## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
+
+Mike: "there is no reason to do the DIV_ROUND_UP if
+!flush_dcache_needed() ... OR ... move that test out to the single
+svc_tcp_recvfrom() caller".  `perf annotate` of `t2-r1332`: the
+compiler already does the division after the test (the branch at
+`+0x1c`); every sample of the function's 0.019 µs a READ is in its
+prologue (the ftrace site, `paciasp`, the frame), the cost of calling
+a function that returns at once.  A static key would cost what the
+test does: `flush_dcache_needed()` is `cache_is_idc_dic()`,
+`alternative_has_cap_unlikely()` patched once at boot or module load,
+with no load from memory.
+
+`90dc57ab3a9b7` "SUNRPC: Test flush_dcache_needed() before calling
+svc_tcp_flush_pages()" (code) moves the test to the caller.  Built
+with `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-175-flushcall/`
+(465 exports, none with another version): in `svc_tcp_recvfrom()` the
+patched site (a `nop`, a branch on these CPUs) now jumps over the
+`bl svc_tcp_flush_pages`.  Not installed: the xfs boot above runs the
+rpm's sunrpc, so its A/B is against round 174; a later profile
+(`profile-net.sh`) with this `sunrpc.ko` in `updates/` should show
+nothing under `svc_tcp_flush_pages`.
