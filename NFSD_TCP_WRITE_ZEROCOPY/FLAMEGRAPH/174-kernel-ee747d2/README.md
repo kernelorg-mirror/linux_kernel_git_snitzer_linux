@@ -34,3 +34,37 @@ READ `t2-r1327` 82.75.
   passes"): `iops.sh`, one 4 KiB random-READ run at `settled-iops.sh`
   (`nfs4k.sh`, iodepth 96, nconnect 12), `t2-r1330`, against round
   173's `ab-loops.sh` Y on build 545 (3.60 to 3.76 M, mean 3.71).
+
+## Results
+
+Build 546's own modules (sunrpc `C3BB561BFF5B361D9077BFC`, nfsd
+`23C5A706EC192748630B902`), nothing in `updates/`; the client on build
+545 with its `updates/`.  The settled setting before and after each.
+
+- **WRITE `t2-r1328`: 78.07 GB/s, PASS** (mark 77.6; build 545 at Y
+  77.90), no drive stepped down, no new kernel warning.  Port a 39.08
+  (wire 39.48), b 38.99 (wire 39.33); each drive 9.7 to 9.8 GB/s.
+- **READ `t2-r1329`: 83.11 GB/s, PASS** (mark 77.6; build 545 at Y
+  82.75), no new kernel warning.  Port a 41.54, b 41.57; each drive
+  reading 10.3 to 10.5 GB/s, the busiest 100% busy.  Against fio and
+  iperf3: 79% of the drives' 104.58 GB/s, 85% of the wire's 98.31.
+- **IOPS `t2-r1330`: 3.69 M** (ports 1.76 / 1.93 M), completion
+  1.51 / 3.36 ms mean / p99 on a, 1.38 / 2.97 on b; server 13.01 µs,
+  client 10.41 µs of CPU a READ; 2.49 replies a pass,
+  budget_exhausted 2.5% of passes, send_nospace 0; no new kernel
+  warning.
+
+| run | kernel | IOPS | a / b M | replies a pass | server µs a READ | client µs |
+|---|---|---|---|---|---|---|
+| `t2-r1317` | 545, Y | 3.60 M | 1.75 / 1.85 | 2.43 | 13.87 | 10.40 |
+| `t2-r1319` | 545, Y | 3.76 M | 1.92 / 1.84 | 3.21 | 13.45 | 10.34 |
+| `t2-r1321` | 545, Y | 3.72 M | 1.89 / 1.84 | 3.24 | 13.42 | 10.45 |
+| `t2-r1323` | 545, Y | 3.74 M | 1.88 / 1.86 | 3.30 | 13.35 | 10.40 |
+| `t2-r1330` | 546 | 3.69 M | 1.76 / 1.93 | 2.49 | 13.01 | 10.41 |
+
+What it says: build 546 carries what round 173's Y carried on build
+545 by swapping in modules.  Both passes are at or above 545's, and
+the one IOPS run is inside 545's Y spread (3.60 to 3.76, mean 3.71),
+at 0.3 to 0.9 µs less server CPU a READ than any of them.  One run
+says nothing about the slow runs of round 172: its 2.49 replies a
+pass and the uneven ports are like `t2-r1317`, 545's slowest Y.
