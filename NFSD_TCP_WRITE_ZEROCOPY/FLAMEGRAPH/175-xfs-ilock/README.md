@@ -59,10 +59,14 @@ Round 150's `breakdown.sh` as `t2-r1334`: one IOPS run at
 c2c), to confirm from the misses that the three sites' lines move
 between CPUs.  Then what each lock could give up:
 
-- `ili_lock` on a read: `IOMAP_F_DIRTY` is read only by the direct
-  write's completion, so a read's mapping needs neither the lock nor
-  the flag (`!(flags & IOMAP_WRITE)`, or a lockless read of the
-  sequence).  The smallest change and the likeliest upstream.
+- `ili_lock` on a read: `IOMAP_F_DIRTY` is read by a direct write's
+  FUA choice (`fs/iomap/direct-io.c`), a DAX write fault
+  (`fs/dax.c`, `IOMAP_WRITE`) and swapfile activation, which maps
+  through `xfs_read_iomap_ops` (`fs/xfs/xfs_aops.c:677`) and refuses a
+  dirty extent (`fs/iomap/swapfile.c:110`).  So a plain read, neither
+  `IOMAP_WRITE` nor `IOMAP_REPORT`, needs neither the lock nor the
+  flag; a lockless read of the sequence is the other way.  The
+  smallest change and the likeliest upstream.
 - the ILOCK: needed for the extent list unless the lookup can be done
   under the fork's sequence counter.
 - the IOLOCK: what keeps out truncate and exclusive writes; the
