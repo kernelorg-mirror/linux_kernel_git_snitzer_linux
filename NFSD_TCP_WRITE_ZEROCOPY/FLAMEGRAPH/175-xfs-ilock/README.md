@@ -734,3 +734,53 @@ here: `t2-r1353`, the fastest, has the lowest.
 the difference is between slow and fast"):** after `ab-ili.sh` ends,
 more `profile-net.sh` runs at Y, each with its replies a pass beside
 its profile, to set a fast run's stages against a slow one's.
+
+## Fast against slow: `profile-y.sh`'s six profiles at Y (21:33 to 22:01)
+
+Mike: "we should do more profile runs with Y to catch whatever the
+difference is between slow and fast".  `profile-y.sh`, `t2-r1362` to
+r1367, each a `profile-net.sh` run at Y; `t2-r1359` (`ab-ili.sh`'s
+profile) beside them, though it has no rtc counters of its own.  No
+new kernel warning, the settled setting at the end.  us a READ from
+the samples, all CPUs; `put_cred_rcu` is every sample under it on
+nfsd's CPUs.
+
+| run | M IOPS | a / b | server us (mpstat) | profile all us | replies a pass | TCP/IP send | auth and creds | softirq (other) | `put_cred_rcu` |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1359 | 3.78 | 1.89 / 1.89 | | 15.61 | | 1.52 | 0.67 | 1.40 | 0.041 |
+| t2-r1366 | 3.73 | 1.89 / 1.84 | 13.04 | 15.77 | 3.09 | 1.54 | 0.71 | 1.43 | 0.058 |
+| t2-r1367 | 3.69 | 1.84 / 1.85 | 13.18 | 16.22 | 2.83 | 1.69 | 0.70 | 1.46 | 0.045 |
+| t2-r1363 | 3.60 | 1.77 / 1.83 | 13.51 | 16.33 | 2.66 | 1.72 | 0.70 | 1.47 | 0.044 |
+| t2-r1362 | 3.47 | 1.78 / 1.69 | 14.02 | 17.20 | 1.97 | 2.07 | 0.71 | 1.51 | 0.044 |
+| t2-r1365 | 3.43 | 1.76 / 1.67 | 14.37 | 17.55 | 2.63 | 1.79 | 1.06 | 1.61 | 0.292 |
+| t2-r1364 | 3.40 | 1.79 / 1.61 | 14.31 | 17.38 | 2.40 | 1.89 | 0.89 | 1.57 | 0.167 |
+
+nfsd's CPUs are 96 to 98% busy in every run of this boot, so the rate
+is what the CPU a READ allows: whatever a slow run pays more, it pays
+in IOPS.  The two fast profiles (`t2-r1359`, r1366) differ by no
+stage or network path by 0.05 us or more.  The slow ones pay 1.6 to
+1.9 us more a READ, in two ways that do not come together:
+
+- **Fewer replies a pass (`t2-r1362`, 1.97):** TCP/IP send +0.55,
+  most of it the reply's `tcp_sendmsg` (+0.33) and the RX on the nfsd
+  CPU that comes back (+0.36), TX completion +0.13.  Through the
+  middle runs it falls in line: 3.09, 2.83, 2.66 replies a pass at
+  1.54, 1.69, 1.72 us of TCP/IP send.
+- **`put_cred_rcu` (`t2-r1364`, r1365):** 0.04 to 0.06 us in the
+  other five, 0.17 and 0.29 here, all of it `free_uid` ->
+  `refcount_dec_not_one`, the RCU callback freeing a request's cred
+  and dropping its `user_struct`'s count, from rcu softirq on nfsd's
+  CPUs (at an idle exit or at `release_sock()` in `svc_rtc_work`).
+  Every nfsd CPU drops the same uid's count, so the line moves between
+  them; auth and creds +0.22 and +0.39, softirq (other) +0.17 and
+  +0.21.  Their replies a pass, 2.40 and 2.63, are not the worst.
+
+Beside either, the slow runs pay 0.05 to 0.15 more in most other
+stages (block, XFS, RPC receive, nfsd READ, xeu): the cost of a run
+that is behind.  Ring drops (1 to 5428 a port) and the client's
+retransmits (214 to 621) are as high in fast runs as in slow, and the
+slowest connection does not tell them apart.
+
+What this leaves to find: why a run's replies a pass settle low, and
+why the cred frees come together in some runs (when the callbacks
+run, and whether one `user_struct` is shared by every request).
