@@ -46,6 +46,8 @@ rig script sets them.
   round 175's `xfs.ko` and its A/B switch `xfs.read_skip_ili_ab`
   (root is on XFS, so the module is the boot's).  Start at "The boot"
   in `FLAMEGRAPH/175-xfs-ilock/README.md`, then its `ab-ili.sh`.
+  `updates/` holds round 175's `sunrpc.ko` (`90dc57ab3a9b7`, srcversion
+  `37B9A8B49BA729DC4DCCB16`), loaded by every boot of build 546.
 
 ## The new session's job
 
