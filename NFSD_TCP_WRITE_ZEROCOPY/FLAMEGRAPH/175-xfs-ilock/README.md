@@ -111,3 +111,55 @@ would not.
 The first is self-contained and goes in `updates/` as an `xfs.ko`
 (the module only), so it can be A/B'd on this boot.  It waits on
 Mike's word.
+
+## The change and its A/B (Mike, 21 November: "write the ili_lock change and A/B it")
+
+- `bc8ddcfc26ffc` "xfs: do not take the inode log item's lock to map
+  a read" (code): `xfs_bmbt_to_iomap()` takes `ili_lock` and sets
+  `IOMAP_F_DIRTY` only for `IOMAP_WRITE` or `IOMAP_REPORT`.  The
+  callers that pass neither are the read paths, writeback and pNFS's
+  layout, none of which reads the flag.
+- `8e8d6257f331b` "DROP: xfs: A/B switch for FLAMEGRAPH round 175"
+  (Mike: "add an explicit _ab modparam that can be changed at
+  runtime"): `xfs.read_skip_ili_ab`, default Y, 0644.  N takes the
+  lock as before.
+
+**Why it needs a boot (Mike):** root is on XFS, so `xfs.ko` is loaded
+from the initramfs and never unloaded; a module in `updates/` alone
+would not be the one that runs.  With the switch the A/B is on one
+boot, flipped between runs.
+
+**What is installed (21 November, 18:15), nothing else changed:**
+
+- `xfs.ko` built from the tree against build 546's `build/` (as
+  `build-sunrpc.sh` builds), srcversion `9A7D8BF14466BCC1EC7D5E9`
+  against the rpm's `09A967D5C61D501EFEFCC73`; its imports and their
+  versions are the rpm module's, plus `param_ops_bool`, whose version
+  is the kernel's; debug info stripped, `.BTF` kept.  In
+  `/var/tmp/zc-run-logs/xfs-175/ko/`.
+- `/boot/ofp-rocky/7.3.3-16.hs.546.canary.el10.aarch64+16k/initrd-xfs175`:
+  dracut's initramfs for build 546 with that `xfs.ko` in its
+  `updates/fs/xfs/` (`modules.dep` resolves `xfs` there).  It was made
+  with the module in the host's `updates/` for the dracut run only;
+  `updates/` is empty again and `/lib/modules` resolves `xfs` to the
+  rpm's.
+- `/boot/loader/entries/ofp-rocky-546-xfs175.conf`: build 546's kernel
+  and command line with that initramfs.  **Not yet set as the
+  one-shot.**  The default entry and its initramfs are untouched, so a
+  boot that falls back, or a power cycle after the one-shot is spent,
+  runs the rpm's XFS.
+
+**The boot:** `bootctl set-oneshot ofp-rocky-546-xfs175.conf`, check
+`bootctl status` shows it, reboot.  Then as every boot: ping both
+ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
+256` (kdump), `settled.sh apply`, and check
+`/sys/module/xfs/srcversion` reads `9A7D8BF14466BCC1EC7D5E9` and
+`/sys/module/xfs/parameters/read_skip_ili_ab` exists; if not, the boot
+fell back to the rpm's XFS: say so and stop.  Commit the boot's
+outcome, then `ab-ili.sh`.
+
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1335` to r1342, one IOPS run
+each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
+(`t2-r1343`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1344`, r1345).  Against round 174 on the rpm's XFS:
+3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
