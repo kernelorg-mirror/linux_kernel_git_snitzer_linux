@@ -582,7 +582,7 @@ workqueues on nfsd's CPUs, the `bal-*` files kept; each with its
 ring CPUs and its connections' spread (`ss-server.txt`) beside its
 rate.  The runs delete nothing, so the hand-off itself is not reached:
 they show the spread with everything else in place.  `ab-ili.sh`
-moves to `t2-r1348` to r1358.
+moves to `t2-r1348` to r1358 (then to `t2-r1351` to r1361, below).
 
 **The three runs (20:02 to 20:12):** no new kernel warning, the
 settled setting after each; busiest ring CPU 24 to 25%, all softirq.
@@ -600,3 +600,13 @@ still follows the slowest connections: r1345, with every connection
 within 1.6x, is the fast one, and r1346 and r1347 have a tail at a
 little over half the median.  Three runs a side do not settle that the
 spread narrowed.  Not reached: the hand-off (no file is deleted).
+
+**Three IOPS runs that delete files (Mike: "do runs that do trigger
+delete of files, so that hand-off code is exercised.. hopefully the
+spread is consistent with that workload too"):** `iops-delete.sh 1348`,
+`t2-r1348` to r1350: `trace-inodegc.sh`'s run (`BAL_RM=1`, bpftrace on
+`xfs_inodegc_queue`), with `fh_handed` before and after and where
+inodegc was queued, ring CPUs or nfsd's.  t2-r1344, the run that found
+the sweep, had it queued from `kworker`s on the ring CPUs; with the
+hand-off it should be `nfsd` on 8-55.  `ab-ili.sh` moves to `t2-r1351`
+to r1361.
