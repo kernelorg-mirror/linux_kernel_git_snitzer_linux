@@ -29,3 +29,7 @@ READ `t2-r1327` 82.75.
 
 - WRITE: `write-check.sh 1328`.
 - READ: `read-check.sh 1329`.
+- IOPS (Mike, 21 November: "IOPS run should be included in 'passes'
+  too"): `iops.sh`, four 4 KiB random-READ runs at `settled-iops.sh`
+  (`nfs4k.sh`, iodepth 96, nconnect 12), `t2-r1330` to r1333, against
+  round 173's `ab-loops.sh` Y on build 545 (3.60 to 3.76 M, mean 3.71).
