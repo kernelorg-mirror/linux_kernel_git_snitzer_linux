@@ -17,6 +17,21 @@ static inline void flush_dcache_folio(struct folio *folio)
 #define flush_dcache_folio flush_dcache_folio
 #endif /* ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE */
 
+/**
+ * flush_dcache_needed - Does flush_dcache_page() have anything to do?
+ *
+ * A loop whose only work is flush_dcache_page() or flush_dcache_folio()
+ * can test this once and skip the walk.  True wherever the architecture
+ * implements them, unless it can tell at run time that they do nothing.
+ */
+#ifndef flush_dcache_needed
+static inline bool flush_dcache_needed(void)
+{
+	return ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE;
+}
+#define flush_dcache_needed flush_dcache_needed
+#endif
+
 #ifndef flush_icache_pages
 static inline void flush_icache_pages(struct vm_area_struct *vma,
 				     struct page *page, unsigned int nr)
