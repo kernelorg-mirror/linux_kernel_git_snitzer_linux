@@ -399,3 +399,42 @@ for this run only), and through it bpftrace: each
 `xfs_inodegc_queue()` by CPU, task and kernel stack, and each
 `xfs_inodegc_worker` and `xfs_inactive()` by CPU.  `ab-ili.sh` moves to
 `t2-r1345` to r1355.
+
+## What the records say of the slow runs `t2-r1342` and r1343
+
+Mike: "do you have traces that you can review for t2-r1342 and r1343
+to see why they were slower?"  No profile was taken; what each run
+keeps (`run/`: the wire and drives a second, fio's JSON, both hosts'
+mpstat, `ss` at the end, the rtc counters), against `t2-r1341`, the
+fast run before them:
+
+- **Slow from the second second to the last, at an even rate** (port a
+  0.34 GB/s of calls a second in both, against 0.38 in r1341): fixed
+  at the start of the run, not an event in it.
+- **The rings are even in every run** (12 connections on each of a
+  port's four, fast runs and slow alike, `place-*.txt`).
+- **The server is the limit:** nfsd's CPUs 97.6 to 98.1% busy in all
+  three; the client less busy in the slow ones (81.5, 78.4, 75.7%).
+  The server's CPU a READ goes up (13.01, 13.74, 14.16 µs) with more
+  send passes for the same replies: 319, 449 and 455 a thousand
+  replies (2.23 replies a pass against 3.14).  Every other rtc counter
+  is within a few a thousand.
+- **A tail of slow connections** (`ss-server.txt`, bytes sent each):
+
+| run | port | min MB | p10 | p50 | p90 | max | max / min |
+|---|---|---|---|---|---|---|---|
+| `t2-r1341` | a | 997 | 1405 | 1651 | 1795 | 2503 | 2.51 |
+| `t2-r1341` | b | 1236 | 1323 | 1580 | 1740 | 1844 | 1.49 |
+| `t2-r1342` | a | 636 | 860 | 1481 | 1644 | 2624 | 4.13 |
+| `t2-r1342` | b | 635 | 1304 | 1487 | 1778 | 2898 | 4.56 |
+| `t2-r1343` | a | 495 | 907 | 1430 | 1600 | 2816 | 5.69 |
+| `t2-r1343` | b | 491 | 881 | 1454 | 1711 | 2874 | 5.85 |
+
+  fio's requests go round the connections, so the slow ones hold its
+  queue depth and the job's rate falls with them.
+
+**Not recorded: which CPU each connection runs on**, on the server
+(the rtc placement; `svc_rtc_balance` places by count, so the counts
+should be even) or on the client (where its receive and rpciod work
+run).  That is the next measurement: a run with both recorded a
+connection, to set the slow ones against their CPUs.
