@@ -47,7 +47,10 @@ rig script sets them.
   (root is on XFS, so the module is the boot's).  Start at "The boot"
   in `FLAMEGRAPH/175-xfs-ilock/README.md`, then its `ab-ili.sh`.
   `updates/` holds round 175's `sunrpc.ko` (`90dc57ab3a9b7`, srcversion
-  `37B9A8B49BA729DC4DCCB16`), loaded by every boot of build 546.
+  `37B9A8B49BA729DC4DCCB16`, since rebuilt with gcc 14.4.1 as
+  `AAC8D247BDF5AB573764F3A` with `0a4bf91a050b1`) and `nfsd.ko`
+  (`f5aaf9ce1908c` to `c1a42d25c553a`, `9D4F20021EC42BD62FA30DF`), loaded
+  by every boot of build 546.
 
 ## The new session's job
 
