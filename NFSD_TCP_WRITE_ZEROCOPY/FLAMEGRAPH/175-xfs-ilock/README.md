@@ -482,3 +482,45 @@ out.)
    deleted file is not held up to 4 s by a slot either.
 3. Both: (2) for the deletes, (1) for whatever else unbound work
    releases.
+
+## Keeping XFS's freeing off the rings: what was done (21 November)
+
+Mike: "yes, do both (1) and (2)", then option (c) for (2), its helpers
+shared with the file cache as a follow-up ("if 1 is dropped we also
+drop 2"), and the test in a commit of its own.
+
+- `276a834b5b657` (docs): `settled.sh` holds
+  `/sys/devices/virtual/workqueue/cpumask` at nfsd's CPUs on tardis2
+  (`00ffffff,ffffff00`), sets it in `apply` and audits it
+  (`EXP_WQ_CPUS` for another list or `all`).  Applied on this boot:
+  "the settled setting".
+- `f5aaf9ce1908c` (code) "NFSD: Hand the sweep's unlinked file handles
+  to the nfsd threads": the sweep puts an unlinked file's kept dentry,
+  with a reference on its export's mount, on a list and wakes a
+  thread; each nfsd thread, beside `nfsd_file_net_dispose()`, takes
+  eight and wakes another when more are left.  The list is global,
+  as the slots and their drain are, and `nfsd_exp_slots_drain()` empties
+  it, so a handed dentry never outlives an export flush or nfsd.  On
+  no memory the sweep drops the dentry itself.  debugfs's
+  `export_borrow` counts them as `fh_handed`.  Only
+  `nfsd_fh_dispose()` is not static (nfsd's thread loop calls it).
+- `7ab1e327db30c` (code) "NFSD: Share the dispose list helpers of the
+  file cache and fh borrow": `nfsd_dispose_queue()` and
+  `nfsd_dispose_take()` in `nfsd.h`, used by both; the file cache's
+  batch of eight is now released in queue order (it was reversed).
+  Dropped with `f5aaf9ce1908c`.
+- No KUnit interface commit: the test needs only
+  `nfsd_fh_slots_sweep()` (already `VISIBLE_IF_KUNIT`) and
+  `nfsd_fh_dispose()`.
+- `c1a42d25c553a` (KUnit tests): `ebt_fh_sweep_unlinked_handed`, and
+  the fixture's teardown drains the slots before the inode and mounts
+  go, which test 41 now needs too.
+- `70f4f5e4765ad` (docs): AGENTS.md's hard rule "One change to a
+  commit, within a group too".
+
+**Built, not run:** `build-nfsd.sh` at the tip
+(`/var/tmp/zc-run-logs/nfsd-175-fhdispose3/`): no warning, 630
+imports all versioned, the suite linked in.  Not installed: `updates/`
+holds `sunrpc.ko` alone, and the xfs boot's `initrd-xfs175` carries
+the rpm's nfsd.  The borrow suite is to be run on the host as on 18
+November (round 111's README), each step through `step.sh`.
