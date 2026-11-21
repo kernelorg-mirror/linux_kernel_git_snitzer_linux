@@ -1,0 +1,76 @@
+# Handoff (21 November): tardis2's reboot into the kernel built at `ee747d2`
+
+Mike pushed the cleaned-up tip, built the kernel on gitlab and is
+installing it on tardis2 (server, aarch64 16 KiB).  The client
+(106, x86_64) is not rebooted; it stays on build 545 with its
+`updates/` as `AGENTS.md` says.
+
+## What the kernel carries
+
+The tip `ee747d2be4576` (`kernel-7.3/canary`).  Its code since build
+545's source, all in the kernel (FLAMEGRAPH round 173's README,
+"Cleaned up for the gitlab build"):
+
+| commit | what |
+|---|---|
+| `2b90adb0e871a` | SUNRPC: Send an rtc drain's replies in one sendmsg (round 172, always on) |
+| `df587446572da` | mm: Add flush_dcache_needed() |
+| `c30f7b2619cc2` | arm64: mm: Make flush_dcache_page() free when I/D caches are coherent |
+| `a7b247c54df4a` | SUNRPC: Skip the receive loops that only flush when flushing is free |
+
+No A/B switch is left: `sunrpc.svc_rtc_send_batch_ab` and
+`sunrpc.rpc_flush_dcache_skip_ab` do not exist on this kernel, and no
+rig script sets them.
+
+## The new session's job
+
+**Nothing is built or swapped in: the new kernel's own modules are the
+code to measure.**  Its `updates/` must be empty.  Build 545's
+`updates/` (round 173's stack, sunrpc `4E70F5DB493C8E09EB11127`) stays
+where it is, for build 545 only.
+
+1. **Which kernel booted.**  `uname -r` must be a build newer than
+   545.  If it is 545 again, the new kernel did not boot: say so and
+   stop.  Check the code is in it:
+   - `grep -w __flush_dcache_folio /proc/kallsyms` finds it, and
+     `grep -wE 'flush_dcache_(page|folio)' /proc/kallsyms` finds no
+     exported function of those names;
+   - `ls /sys/module/sunrpc/parameters/ | grep -E 'batch_ab|skip_ab'`
+     prints nothing;
+   - `ls /lib/modules/$(uname -r)/updates/` is empty or absent.
+2. **Bring-up**, as "2. Bring-up" of `HANDOFF-reboot-5dff696.md`:
+   ping both ports before anything (`PORT-DEAD-AFTER-BOOT.md`, and
+   record the outcome there), `xeu-rig/bringup.sh` (kdump armed,
+   `kexec_crash_loaded` 1, the kernel copied to `/var/lib/kdump/boot/`),
+   the eight drives mounted, kmod-xsight Release 17 for the new kernel
+   (`xeu-rig/build-kmod.sh` if the rpm set has no `extra/xsight/xeu.ko`;
+   tell Mike before loading it), `./settled.sh apply` ending in "the
+   settled setting".  Commit the boot's outcome before any run.
+3. **Runs, each committed before it runs** (round 174's README, a new
+   `FLAMEGRAPH/174-kernel-ee747d2/`):
+   - an IOPS run at `settled-iops.sh` (`../FLAMEGRAPH/108-4k-randread/nfs4k.sh`,
+     iodepth 96, nconnect 12), several of them, against round 173's
+     `ab-loops.sh` Y on build 545 (3.60 to 3.76 M, mean 3.71;
+     `t2-r1317` to `r1324`);
+   - a profile (`profile-net.sh` as `t2-r1325`): nothing under
+     `flush_dcache_*` or `svc_tcp_flush_pages` (0.0077 µs a READ at Y
+     on build 545, 0.075 without), and none in NFS's or iomap's frames;
+   - the WRITE pass (`write-check.sh`, 77.6 GB/s) and the READ pass
+     (`read-check.sh`, 77.6 GB/s), framed against fio's 104.58 and
+     iperf3's 98.31.  Build 545 at Y: 77.90 and 82.75.
+4. **Open, after that:** the slow X runs (round 172: a slow run moves
+   every connection down, so something they share, most likely the
+   client); incremental gains for X (a larger send budget:
+   budget_exhausted is about 3% of passes).
+
+The next run number is `t2-r1328`.
+
+## Rules that bite here
+
+- Never `pgrep -f`/`pkill -f` a pattern your own command contains.
+- Never compile on tardis2 while a run is going; never edit a rig
+  script during a run.
+- `svc_rtc_kunit` is not run on tardis2.
+- Commit at the tip, `git commit -s`, one Signed-off-by and no other
+  trailer, 72 columns; `sync` after every commit.
+- Mike does every push; never push.
