@@ -390,6 +390,33 @@ RTC_CPUS=
 [ $HOST = tardis2 ] && RTC_CPUS=$NFSD_CPUSET
 RTC_CPUS_SETTLED=$RTC_CPUS
 [ -n "${EXP_RTC_CPUS:-}" ] && { [ "$EXP_RTC_CPUS" = none ] && RTC_CPUS= || RTC_CPUS=$EXP_RTC_CPUS; }
+# The unbound workqueues' CPUs (/sys/devices/virtual/workqueue/cpumask):
+# nfsd's CPUs on tardis2 since 21 November (Mike: "we need to exert
+# control such that XFS avoids ring cpus").  FLAMEGRAPH round 175's
+# t2-r1344: nfsd's file handle borrow sweep, on the unbound system_dfl_wq,
+# dropped the last references of 48 deleted files on ring CPU 1, and XFS,
+# which queues an inode's inactivation on the releasing CPU, freed them
+# all there beside the ring.  Every unbound worker (that sweep, the file
+# cache's laundrette, the export stats reaper and any other subsystem's)
+# then runs off the rings; per-CPU work still runs where it is queued.
+# EXP_WQ_CPUS holds a run to another cpulist, "all" to every CPU (the
+# kernel's default); elsewhere it is not held.
+WQ_CPUS=
+[ $HOST = tardis2 ] && WQ_CPUS=$NFSD_CPUSET
+[ -n "${EXP_WQ_CPUS:-}" ] && WQ_CPUS=$EXP_WQ_CPUS
+WQM=/sys/devices/virtual/workqueue/cpumask
+wq_mask() {	# wq_mask <cpulist|all>: the mask as the kernel prints it
+	python3 -I -c '
+import sys
+n = int(open("/sys/devices/system/cpu/possible").read().split("-")[-1]) + 1
+m = 0
+for r in sys.argv[1].split(","):
+    if r == "all": m = (1 << n) - 1; continue
+    a, _, b = r.partition("-"); b = b or a
+    for c in range(int(a), int(b) + 1): m |= 1 << c
+w = (n + 31) // 32
+print(",".join("%08x" % ((m >> (32 * i)) & 0xffffffff) for i in reversed(range(w))))' "$1"
+}
 # sunrpc's svc_rtc_spill_cpus and svc_rtc_spill_weight ("SUNRPC: Let the
 # rtc balance spill onto other CPUs as a last resort", 219a15abdd219;
 # FLAMEGRAPH round 116): CPUs the balance places work items on after
@@ -945,6 +972,14 @@ audit_irqbalance() {
 	want "irqbalance kept off nfsd's CPUs" "$(tr '\0' '\n' < /proc/$p/environ | sed -n 's/^IRQBALANCE_BANNED_CPULIST=//p')" "$NFSD_CPUSET"
 }
 
+audit_wq() {
+	if [ -n "$WQ_CPUS" ]; then
+		want "unbound workqueues on CPUs $WQ_CPUS" "$(cat $WQM)" "$(wq_mask $WQ_CPUS)"
+	else
+		printf '  --   %-34s %s\n' "unbound workqueue CPUs" "$(cat $WQM) (not held on $HOST)"
+	fi
+}
+
 srv_qdisc() {	# srv_qdisc <dev>: the qdiscs under the port's mq, one name if all alike
 	tc qdisc show dev $1 | awk '$1 == "qdisc" && $2 != "mq" {print $2}' | sort -u | paste -sd,
 }
@@ -1018,6 +1053,7 @@ audit() {
 	fi
 	audit_nfsd
 	audit_irqbalance
+	audit_wq
 	audit_netfilter
 	audit_sysctl
 	audit_client
@@ -1236,6 +1272,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		[ "$(sysctl -n $k | tr -s ' \t' '  ')" = "${SYSCTL[$k]}" ] || sysctl -qw "$k=${SYSCTL[$k]}"
 	done
 	[ -w /proc/sys/net/core/skb_tx_defer_max ] && echo $TX_DEFER > /proc/sys/net/core/skb_tx_defer_max
+	[ -n "$WQ_CPUS" ] && [ "$(cat $WQM)" != "$(wq_mask $WQ_CPUS)" ] && echo "$(wq_mask $WQ_CPUS)" > $WQM
 	for k in $PORTS; do [ "$(srv_qdisc ${PDEV[$k]})" = "$SRV_QDISC" ] || set_srv_qdisc ${PDEV[$k]} $SRV_QDISC; done
 	for k in $PORTS; do [ "$(gro_max ${PDEV[$k]})" = "$GRO_MAX" ] || set_gro_max ${PDEV[$k]} $GRO_MAX; done
 	k=${EXP_XEU_rx_prefetch:-${XEU[rx_prefetch]}}
