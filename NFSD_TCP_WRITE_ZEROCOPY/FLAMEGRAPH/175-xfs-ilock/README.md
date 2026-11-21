@@ -705,6 +705,16 @@ rings, which `t2-r1332` did not have.  The 0.10 us a READ is real but
 under 1% of 13 us, well inside the 4% between runs, which is why the
 eight runs cannot see it.
 
+**Kept, the switch dropped (Mike, 21 November, 21:25: "keep the
+ili_lock change, drop the ab switch via rebase"):** `bc8ddcfc26ffc`
+stays; "DROP: xfs: A/B switch for FLAMEGRAPH round 175"
+(`8e8d6257f331b`) is gone from `kernel-7.3/canary` by `git rebase
+--onto 8e8d6257f331b~1 8e8d6257f331b`, with no conflict.  The tree
+differs from the tip before by exactly that commit's reverse; the tip
+before is kept as `kernel-7.3/canary.pre-drop-ili-ab`.  The running
+boot's `xfs.ko` still has `read_skip_ili_ab` (left at Y), so the runs
+of this boot, `profile-y.sh`'s included, are unchanged by it.
+
 So far the switch shows nothing: each arm has fast and slow runs, and
 the two arms are within the spread.  What the rate follows is the
 replies a pass: 3.02 and 3.22 on the fast runs (3.78 and 3.79 M,
