@@ -160,6 +160,8 @@ struct nfsd_thread_local_info {
 	/* the decode's raised copy of ntli_fh_base (nfsd_set_fh_dentry()) */
 	const struct cred	*ntli_fh_base;
 	const struct cred	*ntli_fh_cred;
+	/* ntli_fh_base was its task's real cred */
+	bool			ntli_fh_real;
 	struct nfsd_exp_slot	ntli_exp_slot;
 };
 
