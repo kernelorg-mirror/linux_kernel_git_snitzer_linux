@@ -467,16 +467,9 @@ xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
 	};
 	struct bio_vec bv;
 
-	if (!flush_dcache_needed())
-		return;
 	bvec_iter_advance(bvec, &bi, seek & PAGE_MASK);
 	for_each_bvec(bv, bvec, bi, bi)
 		flush_dcache_page(bv.bv_page);
-}
-#else
-static inline void
-xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
-{
 }
 #endif
 
@@ -513,7 +506,10 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
 				seek + buf->page_base);
 		if (ret <= 0)
 			goto sock_err;
-		xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
+#if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE
+		if (flush_dcache_needed())
+			xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
+#endif
 		ret -= buf->page_base;
 		offset += ret;
 		if (offset == count || msg->msg_flags & (MSG_EOR|MSG_TRUNC))
