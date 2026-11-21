@@ -8,6 +8,9 @@
 # sunrpc.ko from updates/ with 90dc57ab3a9b7 and 0a4bf91a050b1 (srcversion
 # AAC8D247BDF5AB573764F3A, Mike: "yes, put it in updates/"), the same on
 # both arms.
+# And nfsd.ko from updates/ with f5aaf9ce1908c, 7ab1e327db30c and
+# c1a42d25c553a (srcversion 9D4F20021EC42BD62FA30DF, Mike: "install the
+# new nfsd.ko in updates/"), both arms too.
 # Y skips ili_lock on a read, N takes it as before.  Y N Y N Y N Y N,
 # t2-r1345 to r1352, one IOPS run each at settled-iops.sh (nfs4k.sh,
 # iodepth 96); profile-net.sh at Y (t2-r1353); the WRITE and READ passes
@@ -24,6 +27,8 @@ for n in $(seq 1345 1355); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1;
 	{ say "not round 175's xfs.ko: xfs $(cat /sys/module/xfs/srcversion)"; exit 1; }
 [ "$(cat /sys/module/sunrpc/srcversion)" = AAC8D247BDF5AB573764F3A ] ||
 	{ say "not round 175's sunrpc.ko from updates/: sunrpc $(cat /sys/module/sunrpc/srcversion)"; exit 1; }
+[ "$(cat /sys/module/nfsd/srcversion)" = 9D4F20021EC42BD62FA30DF ] ||
+	{ say "not round 175's nfsd.ko from updates/: nfsd $(cat /sys/module/nfsd/srcversion)"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 say "running: $(uname -r), xfs $(cat /sys/module/xfs/srcversion), sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"
 say "$(./settled.sh apply 2>&1 | tail -1)"
