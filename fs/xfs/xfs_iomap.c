@@ -156,7 +156,15 @@ xfs_bmbt_to_iomap(
 	/*
 	 * If the inode is dirty for datasync purposes, let iomap know so it
 	 * doesn't elide the IO completion journal flushes on O_DSYNC IO.
+	 *
+	 * Only writes (the FUA choice of an O_DSYNC direct write, a DAX
+	 * write fault) and extent reports (swapfile activation) look at
+	 * IOMAP_F_DIRTY.  A mapping for a read needs neither the flag nor
+	 * the log item's lock, which every reader of a file would otherwise
+	 * take on every mapping.
 	 */
+	if (!(mapping_flags & (IOMAP_WRITE | IOMAP_REPORT)))
+		goto out;
 	iip = smp_load_acquire(&ip->i_itemp);
 	if (iip) {
 		spin_lock(&iip->ili_lock);
@@ -164,7 +172,7 @@ xfs_bmbt_to_iomap(
 			iomap->flags |= IOMAP_F_DIRTY;
 		spin_unlock(&iip->ili_lock);
 	}
-
+out:
 	iomap->validity_cookie = sequence_cookie;
 	return 0;
 }
