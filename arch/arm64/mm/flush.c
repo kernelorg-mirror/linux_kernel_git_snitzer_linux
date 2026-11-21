@@ -53,7 +53,7 @@ void __sync_icache_dcache(pte_t pte)
 {
 	struct folio *folio = page_folio(pte_page(pte));
 
-	if (!test_bit(PG_dcache_clean, &folio->flags.f)) {
+	if (cache_is_idc_dic() || !test_bit(PG_dcache_clean, &folio->flags.f)) {
 		sync_icache_aliases((unsigned long)folio_address(folio),
 				    (unsigned long)folio_address(folio) +
 					    folio_size(folio));
@@ -67,18 +67,12 @@ EXPORT_SYMBOL_GPL(__sync_icache_dcache);
  * it as dirty for later flushing when mapped in user space (if executable,
  * see __sync_icache_dcache).
  */
-void flush_dcache_folio(struct folio *folio)
+void __flush_dcache_folio(struct folio *folio)
 {
 	if (test_bit(PG_dcache_clean, &folio->flags.f))
 		clear_bit(PG_dcache_clean, &folio->flags.f);
 }
-EXPORT_SYMBOL(flush_dcache_folio);
-
-void flush_dcache_page(struct page *page)
-{
-	flush_dcache_folio(page_folio(page));
-}
-EXPORT_SYMBOL(flush_dcache_page);
+EXPORT_SYMBOL(__flush_dcache_folio);
 
 /*
  * Additional functions defined in assembly.
