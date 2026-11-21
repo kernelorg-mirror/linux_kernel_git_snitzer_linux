@@ -446,7 +446,12 @@ if [ "${PLACE:-1}" != 0 ]; then
 	# November: "yes, keep the bal files"): deleted, their extents were
 	# freed by XFS's inodegc on a ring CPU of the server, into the load
 	# (FLAMEGRAPH round 175, "Why the runs spread").
-	for p in $PORTS; do cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1" & done
+	# BAL_RM=1 deletes them after the placement load as before, for a run
+	# that is to show where their inodegc goes (round 175's trace).
+	for p in $PORTS; do
+		brm=; [ "${BAL_RM:-0}" = 1 ] && brm="; rm -f /mnt/rxr-$p[0-9]*/bal-*"
+		cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1$brm" &
+	done
 	sleep 3
 	for p in $PORTS; do
 		d=${DEV[$p]}
