@@ -41,8 +41,9 @@ rig script sets them.
   PASS, and one IOPS run, `t2-r1330`, 3.69 M
   (`FLAMEGRAPH/174-kernel-ee747d2/`).  The next run number is
   `t2-r1331`.
-- **Next boot (round 175):** the one-shot entry
-  `ofp-rocky-546-xfs175.conf`, build 546 with an initramfs carrying
+- **Next boot (round 175):** the default entry since 21 November,
+  19:55 (no longer a one-shot: a boot that loses a port is booted
+  again into it) `ofp-rocky-546-xfs175.conf`, build 546 with an initramfs carrying
   round 175's `xfs.ko` and its A/B switch `xfs.read_skip_ili_ab`
   (root is on XFS, so the module is the boot's).  Start at "The boot"
   in `FLAMEGRAPH/175-xfs-ilock/README.md`, then its `ab-ili.sh`.
