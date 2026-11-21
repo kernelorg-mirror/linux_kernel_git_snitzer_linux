@@ -74,5 +74,8 @@ pass and the uneven ports are like `t2-r1317`, 545's slowest Y.
 Mike, 21 November: "do another IOPS run, then do the profile run after
 to select next round".  `iops.sh 1331`, then round 165's
 `profile-net.sh 1332` (8 s of `perf record -a -g` in an IOPS run at
-the settled setting, the stage table and the network stages), read to
-choose round 175's target.
+the settled setting, the stage table and the network stages), then
+(Mike: "profile run needs to be of both server and client") round
+161's `profile-client.sh 1333`, the client's side in a run of its own
+as round 171 did, so that neither host's perf is in the other's
+figure.  Read together to choose round 175's target.
