@@ -219,3 +219,30 @@ M, the slowest of its Y runs) was.
 
 Then (Mike: "yes, do two more IOPS runs") `iops.sh 1336` and `iops.sh
 1337` on the same sunrpc, one after the other.
+
+**The three runs on the swapped-in sunrpc (18:23 to 18:34):**
+
+| run | IOPS | a / b M | p99 ms a / b | server µs a READ | client µs | replies a pass |
+|---|---|---|---|---|---|---|
+| `t2-r1335` | 3.57 M | 1.74 / 1.83 | 3.39 / 3.42 | 13.80 | 10.62 | 2.63 |
+| `t2-r1336` | 3.66 M | 1.84 / 1.82 | 3.39 / 3.46 | 13.64 | 10.49 | 3.04 |
+| `t2-r1337` | 3.68 M | 1.83 / 1.85 | 3.00 / 2.90 | 13.74 | 10.57 | 3.26 |
+| round 174, build 546's own sunrpc | 3.69 to 3.77 M | | | 13.01 to 13.07 | 10.41 to 10.44 | 2.49 to 3.24 |
+
+No new kernel warning; the settled setting after each.  All three are
+about 0.6 to 0.8 µs of the server's CPU a READ above round 174, and
+the rate 1 to 4% below it, with the client the same: not the first
+run's settling, and not the change, which only takes away a call that
+returned at once (0.019 µs).
+
+**What else differs:** the module was built here, with gcc 14.3.1
+(`Red Hat 14.3.1-4`), where the kernel and its rpm modules were built
+with gcc 14.4.1 (`/proc/version`; `build-sunrpc.sh`'s "the compiler
+differs" warning); the text is 377 bytes smaller (600445 against
+600822).  And a reload itself: nfsd's threads, the pools and the rtc
+state are made again.  Round 173's Y, on a stack built here and
+swapped in on build 545, ran 13.35 to 13.87 µs; build 546's own
+modules ran 13.01 to 13.07.  Which of the two it is is not known: the
+rpm's `sunrpc.ko` swapped back in the same way would tell (`SUNRPC_KO`
+the rpm's module), and so does whether the xfs boot's A/B is to be
+read against round 174 at all.
