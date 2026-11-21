@@ -159,10 +159,10 @@ ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
 fell back to the rpm's XFS: say so and stop.  Commit the boot's
 outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1344` to r1351, one IOPS run
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1345` to r1352, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1352`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1353`, r1354).  Against round 174 on the rpm's XFS:
+(`t2-r1353`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1354`, r1355).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
@@ -195,7 +195,7 @@ sunrpc loads from the root's `/lib/modules` after the switch, and so
 does every boot of build 546 from here, the default entry's too.
 `ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
 it, and against round 174 the boot differs in this commit and the xfs
-change at Y; the profile at Y (`t2-r1352`) is to show nothing under
+change at Y; the profile at Y (`t2-r1353`) is to show nothing under
 `svc_tcp_flush_pages`.
 
 **First, on this boot (Mike, 21 November: "I would like to test this
@@ -364,3 +364,38 @@ is left for inodegc.  Then three IOPS runs on the same gcc 14.4.1
 sunrpc, `iops.sh 1341` to 1343 (the first makes the files afresh; it
 deletes nothing either), each read for its busiest ring CPU beside
 its rate.  `ab-ili.sh` moves to `t2-r1344` to r1354.
+
+**The three runs with the `bal-*` files kept (18:57 to 19:07), gcc
+14.4.1 sunrpc:**
+
+| run | IOPS | a / b M | p99 ms a / b | server µs a READ | client µs | replies a pass | busiest ring CPU |
+|---|---|---|---|---|---|---|---|
+| `t2-r1341` | 3.74 M | 1.90 / 1.84 | 2.97 / 3.13 | 13.01 | 10.52 | 3.14 | 21%, softirq |
+| `t2-r1342` | 3.54 M | 1.69 / 1.85 | 3.69 / 3.26 | 13.74 | 10.58 | 2.23 | 19%, softirq |
+| `t2-r1343` | 3.39 M | 1.71 / 1.69 | 4.29 / 4.55 | 14.16 | 10.76 | 2.20 | 17%, softirq |
+
+No new kernel warning; the settled setting after each.  **No ring CPU
+is held by XFS any more** (none above 21%, all of it softirq), so the
+inodegc is gone from the runs.  `t2-r1341` is round 174's fresh-boot
+run again (3.74 M at 13.01 µs) on the gcc 14.4.1 build.  But
+`t2-r1342` and r1343 are slow without it, few replies a pass and the
+server's CPU a READ up, r1343 on both ports and with the p99 at 4.3 to
+4.6 ms: round 172's slow runs have another cause besides the inodegc,
+still to be found.
+
+## The trace: who hands a deleted file to inodegc on a ring CPU
+
+Mike: "in general, this bleeding of XFS work onto ring CPUs needs to
+be addressed ... we need to exert control such that XFS avoids ring
+cpus somehow", then "yes, do the trace after the runs finish".
+
+nfsd closes its cached files with `__fput_sync()` in an nfsd thread
+(`nfsd_filp_close()`, `fs/nfsd/vfs.c`), on CPUs 8 to 55; the unbound
+workqueue mask is all 64 CPUs and nothing is isolated.  So some other
+holder drops the deleted inode's last reference on a ring CPU.
+`trace-inodegc.sh` (`t2-r1344`): one IOPS run with the old deletion of
+the `bal-*` files after the placement load (`twoport.sh`'s `BAL_RM=1`,
+for this run only), and through it bpftrace: each
+`xfs_inodegc_queue()` by CPU, task and kernel stack, and each
+`xfs_inodegc_worker` and `xfs_inactive()` by CPU.  `ab-ili.sh` moves to
+`t2-r1345` to r1355.
