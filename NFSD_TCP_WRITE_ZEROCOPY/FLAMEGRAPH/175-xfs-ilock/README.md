@@ -866,3 +866,17 @@ Mike's word: the borrow suite on the host as on 18 November (no client
 connected, through `step.sh`, committed first), then an nfsd built
 without the suites in `updates/` and IOPS runs, with `prepare_creds`
 and `put_cred_rcu` in a profile beside the rate.
+
+**The suite passes with the new cases (22:17):** `kunit-fhcred.sh`
+(`HANDOFF-kunit-fhcred.md` was the plan for a failure), test nfsd
+`BF0F0086B928309413CBB9F` built from `c9ce7360ff527` (its one build
+warning the "compiler differs"): **`sunrpc-nfsd-export-borrow` 45 of
+45, no fail, no skip, no `WARNING:`, `BUG:` or `Oops` in its run**;
+`ok 44 ebt_fh_cred_other_real`, `ok 45 ebt_fh_cred_override`, and
+`ok 1` to `ok 43` as at 20:00.  The host stayed up; the stack back
+from `updates/` (sunrpc `AAC8D247BDF5AB573764F3A`, nfsd
+`9D4F20021EC42BD62FA30DF`, without the fix), `settled.sh audit rest:
+the settled setting`, both ports answer, kdump armed, no client
+connected.  Logs in `/var/tmp/zc-run-logs/kunit-fhcred-175/`.  Next,
+on Mike's word: an nfsd from the tip without the suites in `updates/`
+and IOPS runs with the profile beside each rate.
