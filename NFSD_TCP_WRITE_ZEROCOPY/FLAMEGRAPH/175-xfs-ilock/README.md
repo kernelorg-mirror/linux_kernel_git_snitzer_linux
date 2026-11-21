@@ -346,7 +346,12 @@ arms of any A/B, at random, so it widens the spread of every
 comparison, `ab-ili.sh`'s included.
 
 **Not changed yet:** a fix belongs in `twoport.sh` (the rig), so it
-waits on Mike: wait for the inactivation before the warm-up (`sync -f`
-on each exported XFS pushes and waits for its inodegc), or keep the
-`bal-*` files and write them in place each run, as `KEEP_FILES` does
-for `f-*`.
+waits on Mike: wait for the inactivation before the warm-up, or keep
+the `bal-*` files and write them in place each run, as `KEEP_FILES`
+does for `f-*`.  `sync -f` would not do: on this kernel
+`xfs_fs_sync_fs()` only forces the log, and `statfs` pushes inodegc
+without waiting (`xfs_super.c`, "We do not want to block here waiting
+hours").  What waits is `XFS_IOC_FREE_EOFBLOCKS`:
+`xfs_blockgc_free_space()` ends in `xfs_inodegc_flush()`; from the
+shell, `xfs_spaceman -c 'prealloc -s' /hs/nvmeN`, after nfsd's file
+cache has let the deleted files go (it closes them in its own time).
