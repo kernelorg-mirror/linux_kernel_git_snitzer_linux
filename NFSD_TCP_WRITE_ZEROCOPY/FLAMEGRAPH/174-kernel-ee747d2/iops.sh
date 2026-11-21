@@ -1,19 +1,20 @@
 #!/bin/bash
-# iops.sh: FLAMEGRAPH round 174, the IOPS runs on build 546 (Mike, 21
-# November: "IOPS run should be included in 'passes' too").  Four
-# 4 KiB random-READ runs at settled-iops.sh (nfs4k.sh, iodepth 96,
-# nconnect 12), t2-r1330 to r1333, as round 173's ab-loops.sh ran them
-# but with no A/B switch: build 546 has none.  Each prints IOPS, the
+# iops.sh: FLAMEGRAPH round 174, the IOPS run on build 546 (Mike, 21
+# November: "just do a single IOPS run at 96 as part of the current
+# round at the end, after WRITE and READ passes").  One
+# 4 KiB random-READ run at settled-iops.sh (nfs4k.sh, iodepth 96,
+# nconnect 12), t2-r1330, as round 173's ab-loops.sh ran each
+# but with no A/B switch: build 546 has none.  It prints IOPS, the
 # CPU a READ on each end and the rtc send counters.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 RS=/sys/kernel/debug/nfsd/rtc_stats
 say() { echo "$(date +%T) $*"; }
-for n in $(seq 1330 1333); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+for n in $(seq 1330 1330); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "NFS connections are up"; exit 1; }
 say "running: $(uname -r), sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"
-for n in $(seq 1330 1333); do
+for n in $(seq 1330 1330); do
 	say "t2-r$n"
 	cat $RS > /dev/shm/zc-rs.0 2>/dev/null
 	line=$(./settled-iops.sh run ../FLAMEGRAPH/108-4k-randread/nfs4k.sh $n:96 2>&1 | grep -E "t2-r$n 4k" | tail -1)
@@ -25,4 +26,4 @@ for n in $(seq 1330 1333); do
 	awk '{v[$1]=$2} END{if (v["send_batches"]) printf "  replies/pass %.2f budget_exhausted %d send_nospace %d\n", v["sends"]/v["send_batches"], v["budget_exhausted"], v["send_nospace"]}' $L/t2-r$n/conn/rtc_stats.delta
 done
 say "after: $(./settled.sh audit rest 2>&1 | tail -1)"
-say "iops all done"
+say "iops done"
