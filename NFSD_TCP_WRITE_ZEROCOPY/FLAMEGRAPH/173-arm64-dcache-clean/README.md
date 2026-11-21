@@ -304,3 +304,33 @@ compiled here, then Mike's kernel build.
   `flush_dcache_needed()`, built with `build-svcstack.sh`; the profile
   (nothing under `flush_dcache_*`, and none in NFS's or iomap's
   frames), IOPS runs and the passes against `ab-loops.sh`'s Y.
+
+## Folded into one arm64 patch (21 November; Mike: "one arm64 patch")
+
+The kernel side is now two commits, the history from round 173's
+first commit on rebased (tips before: `kernel-7.3/canary.pre-reword-1121`
+and `.pre-fold-arm64-1121`):
+
+| was | now |
+|---|---|
+| `aed76972e027f`, `af078d5f66c66`, arm64 half of `bc041bec697eb` | `b080c88ab9ae9` arm64: mm: Make flush_dcache_page() free when I/D caches are coherent |
+| generic half of `bc041bec697eb` | `71df4a13fc0f9` mm: Add flush_dcache_needed() (first) |
+| `bcfe43b0cf3e1` DROP (the wrapper) | `089ebd8d2e74b` |
+| `9d709b4963d15` DROP (the loop skip) | `06590bffac8f4` |
+
+The SHAs above this section are the old ones; the source of every
+DROP commit is unchanged, so the stack in build 545's `updates/` is
+still what `06590bffac8f4` builds.
+
+What changed in the code: one export instead of two.
+`flush_dcache_page()` is an inline call of `flush_dcache_folio()` on
+the page's folio, so only `__flush_dcache_folio()` is exported (as
+MIPS exports what its inline `flush_dcache_folio()` calls).  The arm64
+commit's message now says why the test is I/D coherence and not
+aliasing: arm64's data cache does not alias, so the flush only keeps
+`PG_dcache_clean` for `__sync_icache_dcache()`.
+
+**Built:** the tip's whole kernel and modules (build 545's config,
+`CONFIG_WERROR=y`, signing off in the check tree), no error or warning,
+and `Module.symvers` exports `__flush_dcache_folio` only; the arm64
+commit alone, its flush and caller objects, also clean.
