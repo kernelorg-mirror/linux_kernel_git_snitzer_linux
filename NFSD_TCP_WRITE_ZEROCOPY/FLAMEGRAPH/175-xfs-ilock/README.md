@@ -289,3 +289,64 @@ gcc"):** `swap-sunrpc.sh` with the gcc 14.4.1 `sunrpc.ko`
 (`AAC8D247BDF5AB573764F3A`), through `step.sh`, `settled.sh apply`,
 then three IOPS runs, `iops.sh 1338` to 1340, as `t2-r1335` to r1337
 on the 14.3.1 build.  `ab-ili.sh` moves to `t2-r1341` to r1351.
+
+**The three runs on the gcc 14.4.1 sunrpc (18:41 to 18:53):**
+
+| run | IOPS | a / b M | server µs a READ | client µs | replies a pass | busiest ring CPU |
+|---|---|---|---|---|---|---|
+| `t2-r1338` | 3.73 M | 1.85 / 1.88 | 13.38 | 10.42 | 3.11 | 56, 100% |
+| `t2-r1339` | 3.42 M | 1.62 / 1.80 | 14.60 | 10.67 | 2.26 | 0, 100% |
+| `t2-r1340` | 3.68 M | 1.87 / 1.80 | 13.57 | 10.43 | 3.19 | |
+
+No new kernel warning; the settled setting after each.
+
+## Why the runs spread: XFS's inode GC on a ring CPU
+
+Mike: "round 174 was after a fresh boot.  Could it be that the balance
+is unfavorable on subsequent runs since the initial 174 runs?"  The
+nfsd CPUs (8-55) are 96 to 99% busy in every run; what differs is the
+ring CPUs (0-7, 56-63).  Busy on each, from the 10 s mpstat window:
+
+| run | ring CPUs, % busy | |
+|---|---|---|
+| `t2-r1330` (fresh boot) | 20 11 13 7 13 12 15 9 12 9 11 6 9 6 11 11 | none above 20 |
+| `t2-r1331` (fresh boot) | 22 8 13 10 9 7 11 7 11 8 9 **74** 12 6 11 14 | |
+| `t2-r1332` (fresh boot) | 29 9 10 10 **100** 9 16 16 9 4 12 10 15 9 13 14 | |
+| `t2-r1333` (fresh boot) | 25 8 12 9 15 9 14 13 11 11 11 10 10 8 **100** 11 | |
+| `t2-r1334` (fresh boot) | 29 12 13 **97** 15 8 16 14 17 11 13 6 10 12 15 14 | |
+| `t2-r1335` | 27 10 **100** 9 16 12 16 13 12 8 12 8 12 9 21 14 | |
+| `t2-r1336` | 22 8 21 11 18 9 15 16 13 10 14 **72** 8 9 20 13 | |
+| `t2-r1337` | 27 13 **100** 10 16 20 14 12 12 9 14 8 12 7 15 12 | |
+| `t2-r1338` | 24 11 13 10 10 11 13 10 **100** 7 13 7 12 11 16 11 | |
+| `t2-r1339` | **100** 9 13 9 12 9 21 11 11 5 12 7 11 10 15 12 | |
+
+So not the reload: one ring CPU, a different one each run, is at 72
+to 100% in every run but the first after the boot, fresh boot or not.
+It is in sys (60 to 75%), not softirq: in `t2-r1332`'s profile, CPU 4's
+samples are eight `kworker/4:N+xfs` in `xfs_inodegc_worker` →
+`xfs_inactive` → `xfs_inactive_truncate` → `xfs_bunmapi_range` (rmap
+and defer-finish): XFS freeing the extents of deleted files, on that
+CPU's per-CPU inodegc queue, beside the ring it serves (its softirq
+another 25 to 30%).
+
+**What is deleted:** `twoport.sh`'s placement step (`PLACE`, line 445)
+writes `bal-*` files with 16 writers a port, places the flows, then
+`rm -f /mnt/rxr-*/bal-*` on the client, just before the warm-up.  The
+inodes are released on the server later, off the nfsd CPUs, and their
+inactivation runs into the load.  `t2-r1330` was the first run after
+the passes, with nothing deleted before it (an assumption, not yet
+checked).
+
+**What it does to a run:** a ring CPU with a long XFS truncate has
+little left for its ring, so that ring's connections fall behind:
+`t2-r1339`, with CPU 0 at 100%, has port a at 1.62 M against b's
+1.80, 2.26 replies a pass, and 14.60 µs a READ.  Round 172's slow
+runs, where every connection moved down, may be this.  It is in both
+arms of any A/B, at random, so it widens the spread of every
+comparison, `ab-ili.sh`'s included.
+
+**Not changed yet:** a fix belongs in `twoport.sh` (the rig), so it
+waits on Mike: wait for the inactivation before the warm-up (`sync -f`
+on each exported XFS pushes and waits for its inodegc), or keep the
+`bal-*` files and write them in place each run, as `KEEP_FILES` does
+for `f-*`.
