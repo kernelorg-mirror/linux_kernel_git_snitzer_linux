@@ -985,3 +985,34 @@ iodepth 96), no `perf record` and no cache counters (twoport's own
 count of cycles and instructions stays, as in every run since
 `t2-r1345`), with the slowest connections from `ss-server.txt`
 beside each rate.  Into `/var/tmp/zc-run-logs/546/iops6-fhreal.log`.
+
+**The six runs without the counters (`t2-r1382` to r1387, 23:27 to
+23:47):** `iops.sh` on the fixed nfsd, no new kernel warning.
+
+| run | M IOPS | a / b | p99 ms a / b | server us a READ | client us a READ | replies a pass | slowest conn a / b MB |
+|---|---|---|---|---|---|---|---|
+| t2-r1382 | 3.72 | 1.85 / 1.87 | 3.23 / 3.00 | 12.90 | 10.45 | 3.11 | 947 / 949 |
+| t2-r1383 | 3.76 | 1.86 / 1.90 | 2.90 / 2.93 | 12.94 | 10.47 | 3.19 | 909 / 868 |
+| t2-r1384 | 3.80 | 1.86 / 1.94 | 3.00 / 2.87 | 12.97 | 10.36 | 3.20 | 945 / 1315 |
+| t2-r1385 | 3.72 | 1.88 / 1.83 | 2.93 / 3.00 | 13.08 | 10.32 | 2.93 | 905 / 905 |
+| t2-r1386 | 3.77 | 1.91 / 1.86 | 3.03 / 3.10 | 12.90 | 10.44 | 3.10 | 1008 / 989 |
+| t2-r1387 | 3.81 | 1.92 / 1.89 | 2.93 / 2.97 | 12.77 | 10.33 | 3.19 | 903 / 900 |
+
+**No slow run without the counters either:** 3.72 to 3.81 M (mean
+3.76), 12.77 to 13.08 us of the server's CPU a READ.  So the counters
+were not what kept slow runs away.  On the fixed nfsd, 16 of 18 runs
+are at 3.68 M or more (mean 3.72); `t2-r1370` and r1372, at 3.54 and
+3.52, are the only slow ones, against 4 of 6 profile runs on
+`9D4F…` at 3.47 or less.
+
+**What stands out in the fast profiles (`t2-r1376` to r1381, for the
+next round):** XFS's IOLOCK, `down_read_trylock()` from
+`xfs_ilock_nowait()` and `up_read()` from `xfs_iunlock()`, 0.41 us a
+READ, the largest single item (48 files, each read through 12
+connections on many CPUs, so each file's `i_rwsem` line moves between
+them); 140 LLC read misses and 320 L2 refills a READ, about 9 KB from
+memory for each 4 KiB READ, 30% of nfsd's cycles stalled on memory;
+`nfsd_fh_borrow()` 0.18 and `nfsd_exp_borrow()` 0.14 us, our own
+lookups; `ktime_get()` for the block layer's I/O accounting, 0.13 us
+(`iostats`).  First, on Mike's word: a profile sampled on
+`ll_cache_miss_rd`, to see which code and structures miss.
