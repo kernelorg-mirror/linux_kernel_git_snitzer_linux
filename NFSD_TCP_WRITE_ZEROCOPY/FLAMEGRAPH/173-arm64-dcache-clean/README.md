@@ -334,3 +334,50 @@ aliasing: arm64's data cache does not alias, so the flush only keeps
 `CONFIG_WERROR=y`, signing off in the check tree), no error or warning,
 and `Module.symvers` exports `__flush_dcache_folio` only; the arm64
 commit alone, its flush and caller objects, also clean.
+
+## Cleaned up for the gitlab build (21 November; Mike: "cleanup the code and fold commits, DROP commits, etc so that I can then build a new kernel with gitlab and then you don't have to do any hacks after the new kernel is built")
+
+Since build 545's source, the history from `f8c0cca821dde` on is
+rebased (tip before: `kernel-7.3/canary.pre-cleanup-1121`), so that the
+kernel built from the tip carries the final code and nothing goes into
+`updates/` after the boot.  Four code commits are left:
+
+| commit | what | was |
+|---|---|---|
+| `2b90adb0e871a` | SUNRPC: Send an rtc drain's replies in one sendmsg | `f77381d3d4b47` with `aa2a02abf7a4e` folded in (region pages kept out, release first) |
+| `df587446572da` | mm: Add flush_dcache_needed() | `71df4a13fc0f9` |
+| `c30f7b2619cc2` | arm64: mm: Make flush_dcache_page() free when I/D caches are coherent | `b080c88ab9ae9` |
+| `a7b247c54df4a` | SUNRPC: Skip the receive loops that only flush when flushing is free | the loop skips of `089ebd8d2e74b` and `06590bffac8f4` |
+
+Dropped:
+
+- the three SUNRPC commits of round 166 and their reverts
+  (`46182fd957c09`, `ccf3e222ae4ec`, `b9fed9cc38938`; `2b17ea965a0da`,
+  `dd7c28fae664d`, `2b788db940c45`): the pairs cancel, and none was in
+  build 545;
+- `9a6f06f62a5f8` (DROP: round 172's `svc_rtc_send_batch_ab`): the
+  batch is always on, as it was by default;
+- `089ebd8d2e74b` and `06590bffac8f4` (DROP: round 173's
+  `rpc_flush_dcache_skip_ab`, `rpc_flush_dcache_needed()` and
+  `rpc_flush_dcache_page()`): with the arm64 commit a coherent CPU makes
+  no call for `flush_dcache_page()`, so SUNRPC's call sites are plain
+  `flush_dcache_page()` again, and only the two loops that only flush
+  (`svc_tcp_flush_pages()`, `xs_flush_bvec()`) test
+  `flush_dcache_needed()`.
+
+The docs commits are as they were, with new SHAs; the SHAs above this
+section are the old ones.
+
+**After the boot into that kernel** nothing is built or swapped: the
+boot's checks, kmod-xsight for the new kernel, `settled.sh apply`
+(neither `svc_rtc_send_batch_ab` nor `rpc_flush_dcache_skip_ab` exists
+any more, so neither may be audited or set), then the profile (nothing
+under `flush_dcache_*`, in SUNRPC, NFS or iomap), IOPS runs against
+`ab-loops.sh`'s Y (3.60 to 3.76 M), and the WRITE and READ passes.
+
+**Built:** the tip's whole kernel and modules (build 545's config,
+`CONFIG_WERROR=y`, signing off in the check tree): no error or warning,
+nothing undefined, and of the flushes only `__flush_dcache_folio` is
+exported.  `net/sunrpc/`, `arch/arm64/mm/flush.o` and `mm/highmem.o` at
+each of the other three code commits: clean.  The mm and arm64 commits
+stay two (Mike: "just leave it").
