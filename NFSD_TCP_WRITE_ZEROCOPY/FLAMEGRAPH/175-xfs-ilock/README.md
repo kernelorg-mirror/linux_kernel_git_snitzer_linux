@@ -851,12 +851,12 @@ word.
   by pointer.  `Fixes: 0b97ed479dbbc` (the rtc READ path, whose
   `nfsd3_rtc_rqst_done()` reverts to the kworker's real cred).
 - `3a57c3ea595b7` "NFSD: test the raised decode cred across real creds
-  in the borrow suite" (KUnit tests): case 43, `ebt_fh_cred_other_real`,
+  in the borrow suite" (KUnit tests): `ebt_fh_cred_other_real` (TAP 44),
   an rtc rqst whose task gets another real cred (`commit_creds()` of a
-  copy) between two requests keeps its raised copy; case 44,
-  `ebt_fh_cred_override`, a base that is not the real cred builds a new
-  copy, and the same base again installs it.  No interface commit: the
-  suite reaches all it needs already.
+  copy) between two requests keeps its raised copy;
+  `ebt_fh_cred_override` (TAP 45), a base that is not the real cred
+  builds a new copy, and the same base again installs it.  No interface
+  commit: the suite reaches all it needs already.
 
 **Built, not run:** `build-nfsd.sh` against build 546, with the suites
 (`/var/tmp/zc-run-logs/nfsd-fhreal-kunit/`): no warning, every import
