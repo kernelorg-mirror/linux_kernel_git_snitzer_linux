@@ -159,10 +159,10 @@ ports before anything (`PORT-DEAD-AFTER-BOOT.md`), `bringup.sh 32768
 fell back to the rpm's XFS: say so and stop.  Commit the boot's
 outcome, then `ab-ili.sh`.
 
-**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1341` to r1348, one IOPS run
+**`ab-ili.sh`:** Y N Y N Y N Y N, `t2-r1344` to r1351, one IOPS run
 each (`settled-iops.sh`, `nfs4k.sh`, iodepth 96); `profile-net.sh` at Y
-(`t2-r1349`), with what is left under `ili_lock`; the WRITE and READ
-passes at Y (`t2-r1350`, r1351).  Against round 174 on the rpm's XFS:
+(`t2-r1352`), with what is left under `ili_lock`; the WRITE and READ
+passes at Y (`t2-r1353`, r1354).  Against round 174 on the rpm's XFS:
 3.69 to 3.77 M, 13.01 to 13.07 µs of the server's CPU a READ.
 
 ## Aside: the call to `svc_tcp_flush_pages()` (Mike, 21 November)
@@ -195,7 +195,7 @@ sunrpc loads from the root's `/lib/modules` after the switch, and so
 does every boot of build 546 from here, the default entry's too.
 `ab-ili.sh` refuses to run without it.  So both arms of the A/B carry
 it, and against round 174 the boot differs in this commit and the xfs
-change at Y; the profile at Y (`t2-r1349`) is to show nothing under
+change at Y; the profile at Y (`t2-r1352`) is to show nothing under
 `svc_tcp_flush_pages`.
 
 **First, on this boot (Mike, 21 November: "I would like to test this
@@ -355,3 +355,12 @@ hours").  What waits is `XFS_IOC_FREE_EOFBLOCKS`:
 `xfs_blockgc_free_space()` ends in `xfs_inodegc_flush()`; from the
 shell, `xfs_spaceman -c 'prealloc -s' /hs/nvmeN`, after nfsd's file
 cache has let the deleted files go (it closes them in its own time).
+
+**The `bal-*` files kept (Mike, 21 November: "yes, keep the bal files
+and rerun the IOPS"):** `twoport.sh` no longer deletes them, neither
+after the placement load (line 445) nor at a run's end (with or
+without `KEEP_FILES`); fio writes them in place each run, so nothing
+is left for inodegc.  Then three IOPS runs on the same gcc 14.4.1
+sunrpc, `iops.sh 1341` to 1343 (the first makes the files afresh; it
+deletes nothing either), each read for its busiest ring CPU beside
+its rate.  `ab-ili.sh` moves to `t2-r1344` to r1354.
