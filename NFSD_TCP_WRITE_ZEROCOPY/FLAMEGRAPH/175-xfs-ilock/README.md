@@ -531,3 +531,34 @@ carries the same suites and depends on `kunit` as this one does; the
 kernel boots with KUnit disabled (`kunit: disabled` at each load), so
 loading it runs no suite.  `ab-ili.sh` checks for it.  The borrow suite is to be run on the host as on 18
 November (round 111's README), each step through `step.sh`.
+
+## The xfs entry made the default; the borrow suite run (21 November, 19:55)
+
+Mike: "run the borrow KUnit suite through step.sh -- but there is risk
+that the kernel could crash ... please don't make it a one shot.  Just
+make it the default.. because sometimes it requires multiple boots to
+get both ports up".
+
+- **The boot entry:** `bootctl set-default ofp-rocky-546-xfs175.conf`,
+  the one-shot cleared (`bootctl set-oneshot ''`), its title now "546
+  with round 175's xfs.ko".  `bootctl status`: `Default Entry:
+  ofp-rocky-546-xfs175.conf`, no `OneShot Entry`.  Its initramfs is
+  `initrd-xfs175`, the gcc 14.4.1 `xfs.ko` (checked byte for byte
+  against `/var/tmp/zc-run-logs/xfs-175-gcc1441/initrd-xfs175`).  Every
+  boot from now, and every power reset, boots it, with `updates/`'s
+  `sunrpc.ko` (`AAC8…`) and `nfsd.ko` (`9D4F…`).  To go back to the
+  rpm's XFS: `bootctl set-default
+  ofp-rocky-7.3.3-16.hs.546.canary.el10.aarch64+16k.conf`, or that
+  entry from the console.
+- **The suite:** `kunit-export.sh` (this directory; round 111's,
+  adapted): builds a test nfsd from the tree with the rtc and bvec
+  suites left out (`CONFIG_NFSD_RTC_KUNIT_TEST=` on make's command
+  line; the rtc suite's hooks in `nfscache.c` stay, unused), refuses
+  one that links `nfsd_rtc_suite` or lacks the new case, then through
+  `step.sh`: nfs units stopped, nfsd unloaded, `kunit` reloaded
+  `enable=1 filter_glob=sunrpc-nfsd-export-borrow`, the test nfsd
+  loaded (the suite runs) and unloaded, `kunit` unloaded, and the stack
+  put back from `updates/` with `swap-sunrpc.sh STACK=` and `settled.sh
+  apply`.  So after it this boot runs `updates/`'s nfsd (`9D4F…`), the
+  fh hand-off included.  Logs in `/var/tmp/zc-run-logs/kunit-export-175/`.
+  No client connected, kdump armed.
