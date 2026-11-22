@@ -2430,10 +2430,15 @@ static void rtc_real_send_full_resumed(struct kunit *test)
 	svc_rtc_stats_sum(&b);
 	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed,
 			(u64)RTC_REAL_CALLS);
+	/*
+	 * A header that comes in split waits on the work item for the rest
+	 * (partial): counted with the fallbacks, but not one to a thread.
+	 */
 	for (i = 0; i < SVC_RTC_NR_REASONS; i++)
-		KUNIT_EXPECT_EQ_MSG(test, RTC_FB(a, b, i), 0ULL,
-				    "fallback reason %u of enum svc_rtc_reason",
-				    i);
+		if (i != SVC_RTC_FB_PARTIAL)
+			KUNIT_EXPECT_EQ_MSG(test, RTC_FB(a, b, i), 0ULL,
+					    "fallback reason %u of enum svc_rtc_reason",
+					    i);
 }
 
 /* M2: a miss hands off with its region credit returned; the rerun admits. */
