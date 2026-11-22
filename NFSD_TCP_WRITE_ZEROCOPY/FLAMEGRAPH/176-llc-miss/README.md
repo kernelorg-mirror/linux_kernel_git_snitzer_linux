@@ -79,3 +79,16 @@ slow runs are on the boot of 01:12, the fast ones on the boot before.
 (`AAC8…`) and B (`AE79…`) in turns, each after its own swap of that
 sunrpc with nfsd `FDC9…` and `settled.sh apply`, so both arms come
 from a fresh load.  B is left in `updates/`.
+
+**Stopped after one run (Mike, 22 November: "ok, stop runs now so I
+can install debuginfo"):** `ab-parked.sh` was stopped at 04:20, before
+its second swap, and `t2-r1396` (A, sunrpc `AAC8…`) ran to its end
+and restored the settled setting: **3.70 M IOPS** (ports 1.82 / 1.88),
+13.15 µs of the server's CPU a READ, replies a pass 3.12, budget
+exhausted 948k, no new kernel warning.  That is the fast runs'
+signature (replies a pass 2.93 to 3.20 in `t2-r1382` to r1387), on
+this boot, so the boot alone does not make a run slow; one run cannot
+say more.  AAC8 is left in `updates/` (AE79 is in
+`/var/tmp/zc-run-logs/sunrpc-parked-fix/`).  To finish the A/B, run
+`t2-r1397` to r1401 from B.  Mike installs kernel-debuginfo for build
+546 next, for a `vmlinux` to annotate the kernel's own leaves.
