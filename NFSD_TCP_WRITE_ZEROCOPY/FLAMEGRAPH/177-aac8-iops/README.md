@@ -642,3 +642,47 @@ So what sets a mount's state is on the server: where its drive's
 completions are taken, and how soon.  The next step is to find which
 CPUs take each drive's completion interrupts during an NFS run, how
 busy they are, and how long a completion waits, in both states.
+
+## A drive's completion interrupts
+
+`iops-irq.sh`: three runs as `iops-disk.sh`'s, on the same B350 and
+FDC9, with each drive's interrupts CPU by CPU and `/proc/softirqs` a
+second into `conn/irq.txt`.  Each drive has one queue a CPU
+(`nvme<d>q1` to `q64`, q0 the admin queue, not counted), so a read
+completes on the CPU that submitted it.  Seconds 9 to 17 of the load
+(interrupts per read is the drive's interrupts over its reads
+completed):
+
+| run | IOPS | drives at 138 us | their interrupts per read | drives at 55 us | their interrupts per read |
+|---|---|---|---|---|---|
+| t2-r1426 | 3.46 M | nvme1, 2, 4, 5 | 0.15 to 0.16 | nvme3, 6, 7 | 1.00 |
+| t2-r1427 | 3.39 M | nvme0, 5, 6 | 0.14 to 0.15 | nvme1, 2, 3, 4, 7 | 1.00 |
+| t2-r1428 | 3.36 M | nvme0, 2, 4 | 0.14 to 0.16 | nvme1, 3, 5, 6, 7 | 1.00 |
+
+nvme0 in r1426 changed state in the window (0.75).  Its seconds, and
+those of nvme5 in r1427 (us a read / interrupts a read):
+
+    t2-r1426 nvme0: 55/1.00 ... 56/1.00 72/0.81 138/0.17 138/0.17 ...
+    t2-r1427 nvme5: 56/1.00 56/0.99 56/1.00 56/0.99 136/0.17 138/0.15 ...
+
+- **The two states are one interrupt a read and one for six or seven
+  reads.**  The drives do not coalesce (feature 0x08 is 0), so in the
+  138 us state completions wait in the completion queue until an
+  interrupt is taken, and one interrupt ends six or seven reads.  That
+  is the 80 us a read the drive's figures show over NFS and not alone.
+- **It is the batching:** six or seven reads ended together are six
+  or seven replies ready together, the about five replies a pass of a
+  batching mount's drain.  The latency, the interrupts and the replies
+  a pass change in the same second, and do not change back.
+- **Not which CPUs, nor how busy:** in both states a drive's
+  interrupts are spread over 10 to 12 CPUs at about 9% each, every one
+  of them 98 to 100% busy (`srv-mpstat-w.txt`).  The BLOCK softirq
+  counted nothing: completions end in the hard interrupt.
+- nvme3 and nvme7 were at one interrupt a read in all three runs, as
+  in every run before.
+
+Open: why an interrupt is taken late, or once for several completions,
+in one state and on time in the other, and why the late state holds
+once in.  The next measure is how long a completion waits for its
+interrupt, and what the CPU is doing meanwhile (with interrupts off,
+or in another interrupt), in both states.
