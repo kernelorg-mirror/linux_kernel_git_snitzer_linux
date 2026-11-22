@@ -258,3 +258,50 @@ every work item's run is counted too in each window, to check the
 filter.  `iops-hist.sh`: three plain runs, `t2-r1406` to r1408, on the
 modules left loaded (sunrpc `1A35…`, nfsd `FDC9…`), with the rtc_stats
 snapshots as before; no passes.
+
+### The three runs (`t2-r1406` to r1408, 06:16 to 06:26): all slow
+
+| run | M IOPS | server us | replies a pass (rtc_stats, run) |
+|---|---|---|---|
+| t2-r1406 | 3.23 | 15.06 | 2.05 |
+| t2-r1407 | 3.15 | 15.44 | 1.85 |
+| t2-r1408 | 3.12 | 15.59 | 1.80 |
+
+No new kernel warning.  **The tracing pushes runs slow**, where perf
+kept them fast: its probes are attached from the load's fifth second
+to its seventeenth and cost something at every hit, the windows' own
+2.58 to 2.93 M replies a second against about 3.6 M untraced.  So the
+histograms show the slow state, with no fast run to set them against.
+What they show (`$L/t2-r140[678]/conn/rtc-hist.txt`):
+
+| run, window | replies a second | drain calls empty | replies a non-empty pass | passes of 1 / 2-3 / 4-6 / 7+ |
+|---|---|---|---|---|
+| t2-r1406, 1 / 2 / 3 | 2.87 / 2.80 / 2.81 M | 51 / 44 / 44% | 2.04 / 1.79 / 1.79 | 63/17/17/2, 69/17/12/2, 69/17/12/2% |
+| t2-r1407, 1 / 2 / 3 | 2.93 / 2.74 / 2.58 M | 58 / 40 / 21% | 2.39 / 1.67 / 1.26 | 54/17/26/2, 70/18/11/1, 81/17/2/0% |
+| t2-r1408, 1 / 2 / 3 | 2.92 / 2.78 / 2.64 M | 57 / 43 / 27% | 2.32 / 1.74 / 1.36 | 56/18/23/3, 69/19/11/2, 78/18/3/1% |
+
+- **The replies a pass come in two modes:** a pass sends one reply,
+  or 4 to 6; 2 and 3 are fewer than either (17 to 19% together).  Less
+  batching is the 4-to-6 mode going away: 23 to 26% of passes in the
+  first windows, 2 to 3% in the last, the single-reply passes rising
+  from 54-56% to 78-81%.
+- **Half of all drain calls find nothing to send** in the first
+  windows (51 to 58%), a quarter in the last: a call returns 0 when
+  its connection's queue is empty; the fewer the replies a pass, the
+  fewer such empty calls.
+- **A connection's work waits about 30 µs from queued to run** (the
+  median in the 16-32 µs bucket) **and runs about 16 µs**, both a
+  little longer as the batching falls (to about 34 and 18 µs); a work
+  item runs once a READ (2.6 to 2.9 M runs a second for as many
+  replies).
+- **Within a traced run the batching decays window by window**, to
+  1.26 to 1.36 replies a pass; the untraced `t2-r1405` went the other
+  way (2.35, then 2.68).  The decay may be the tracing's.
+
+So the slow state is the loss of the passes that send 4 to 6 replies
+together.  That is the next thing to count in fast and slow runs both,
+and a trace too costly for them to stay fast cannot: the cheaper way
+is a counter like `send_batches` itself, a per-CPU count of the passes
+by replies sent (1, 2-3, 4-6, 7 and more) and of empty drain calls in
+rtc_stats, which costs one per-CPU add a pass, as `send_batches` does,
+and is read in the snapshots of every plain run.
