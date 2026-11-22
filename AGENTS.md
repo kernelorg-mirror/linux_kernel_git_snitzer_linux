@@ -575,6 +575,12 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's power reset of 22 November, late (the host crashed
+at 22:26 on a full root volume, and the boot after it lost both
+ports), start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-after-crash-1122.md`:**
+what was repaired in `.git`, the boot's checks, then round 177's
+coalescing A/B and the counters-reverted A/B.
+
 **If tardis2 went down or a suite failed during the run of every
 KUnit suite (22 November, `FLAMEGRAPH/175-xfs-ilock/kunit-all.sh`),
 start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-all.md`.**  Mike
