@@ -401,6 +401,23 @@ beside those rows: the frame is in
 `FLAMEGRAPH/106-pending-base/README.md`, "The frame".  A rate alone is
 not a result.
 
+## No git worktrees on tardis2 (hard rule)
+
+**Mike, 22 November: "Until I say otherwise, do not use git worktrees
+on this project."**  tardis2's root volume (`/dev/nvme8n1p2`, 60G,
+the kernel tree and `/var/tmp/zc-run-logs` both on it) runs within a
+few GB of full, and an agent's worktree filled it and crashed the
+host more than once, the last on 22 November, which also left
+`.git/index` empty.  On tardis2, until Mike lifts this: no `git
+worktree add`, no worktree tool, no agent run in a worktree.
+
+- **To build or test another commit**, use the main checkout (commit
+  or stash first), or take the files needed with `git show` or `git
+  archive` into a directory of their own, and say what it holds.
+- **Check `df -h /` before anything that writes much to root**, and
+  remove a build's objects (`*.o`, `.*.cmd`) once its modules are
+  installed.
+
 ## Never find a process by a pattern your own command contains (hard rule)
 
 **Mike, 18 November: agents keep making this mistake, in every
