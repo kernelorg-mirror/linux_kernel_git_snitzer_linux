@@ -10,7 +10,8 @@
 # rate.  Runs t2-r<first> on, <count> of them: 1362 and 6 when not
 # given.  The switch is left at Y.  NFSD_SV= names the nfsd srcversion
 # to run on (updates/'s 9D4F... when not given); each run also prints
-# prepare_creds() and put_cred_rcu() a READ from its profile.
+# prepare_creds() and put_cred_rcu() a READ from its profile.  SUNRPC_SV=
+# names the sunrpc srcversion (round 175's AAC8... when not given).
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 F=${1:-1362}; C=${2:-6}
@@ -22,8 +23,9 @@ for n in $(seq $F $((F + C - 1))); do [ -e $L/t2-r$n ] && { say "t2-r$n exists";
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(cat /sys/module/xfs/srcversion)" = 9A7D8BF14466BCC1EC7D5E9 ] && [ -e $PRM ] ||
 	{ say "not round 175's xfs.ko: xfs $(cat /sys/module/xfs/srcversion)"; exit 1; }
-[ "$(cat /sys/module/sunrpc/srcversion)" = AAC8D247BDF5AB573764F3A ] ||
-	{ say "not round 175's sunrpc.ko: sunrpc $(cat /sys/module/sunrpc/srcversion)"; exit 1; }
+SUNRPC_SV=${SUNRPC_SV:-AAC8D247BDF5AB573764F3A}
+[ "$(cat /sys/module/sunrpc/srcversion)" = $SUNRPC_SV ] ||
+	{ say "not the sunrpc.ko asked for ($SUNRPC_SV): sunrpc $(cat /sys/module/sunrpc/srcversion)"; exit 1; }
 NFSD_SV=${NFSD_SV:-9D4F20021EC42BD62FA30DF}
 [ "$(cat /sys/module/nfsd/srcversion)" = $NFSD_SV ] ||
 	{ say "not round 175's nfsd.ko: nfsd $(cat /sys/module/nfsd/srcversion)"; exit 1; }
