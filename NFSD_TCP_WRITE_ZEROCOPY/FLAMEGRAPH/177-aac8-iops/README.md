@@ -549,3 +549,49 @@ Next: what each drive does in a run, which the runs do not record
 (`twoport.sh` keeps only sectors and busy time a drive): the reads
 completed and their time from `/proc/diskstats` a second, for each
 drive's read latency beside its mount's batching.
+
+## Each drive's reads a second (`iops-disk.sh`, `t2-r1423` to r1425)
+
+Mike: "yes, add the per-drive diskstats and run 3".  The drives in their
+usual order (nvme3 and nvme7 from .234), on B350; beside the
+per-connection counts, each data drive's `/proc/diskstats` line once a
+second for 24 s from the load's second second (`conn/diskstats.txt`):
+reads completed, their time, in flight.  Seconds 8 to 16:
+
+| run | IOPS | drive (mount) | batching | drive's k reads/s | mean read latency | in flight |
+|---|---|---|---|---|---|---|
+| t2-r1423 | 3.59 M | nvme1, 2, 4, 5, 6 | 61 to 94% | 429 to 481 | 138 to 139 us | 62 to 68 |
+| | | nvme0 (1.231) | 3% | 409 | 55 us, 139 from s15 | 24 |
+| | | nvme3, nvme7 | 1% | 384, 396 | 55 us | 20, 21 |
+| t2-r1424 | 3.39 M | nvme2, 4, 6 | 71 to 88% | 464 to 503 | 137 to 138 us | 60 to 66 |
+| | | nvme0, 1, 3, 5, 7 | 1 to 2% | 373 to 428 | 55 us | 20 to 25 |
+| t2-r1425 | 3.40 M | nvme0, 2, 4, 6 | 70 to 93% | 458 to 488 | 138 us | 63 to 68 |
+| | | nvme1, 3, 5, 7 | 1 to 6% | 384 to 395 | 55 us | 21 to 28 |
+
+- **A drive is in one of two states, and its mount batches in the
+  slower one:** a mean read of 55 us with about 20 reads in flight, or
+  137 to 139 us with 60 to 68, nothing between, second by second.  In
+  the second a drive completes more reads (430 to 500 thousand a
+  second against 370 to 430), and every drive in it is a batching
+  mount's, every drive at 55 us a mount that does not batch.
+- **A drive's change is its mount's:** nvme6 went from 56 to 140 us in
+  `t2-r1423`'s fifth second as its mount went from 1 to 46 to 94%;
+  nvme4 from 56 to 91 to 138 in r1425's third to fifth as its mount
+  went from 1 to 55 to 93%; nvme0 to 139 in r1423's fifteenth second,
+  after the window its batching is counted in.  No drive came back.
+- **nvme3 and nvme7 were at 55 us throughout all three runs,** as
+  their mounts never batched.
+
+So the fast state is one in which more of a mount's READs wait at its
+drive (three times as many) and complete together: its replies are
+ready together and go out in one pass, and the server's CPUs carry
+more READs.  A drive at 55 us with 20 in flight is not at its limit
+(the same drives give 500 thousand a second at 138 us), so in that
+state the mount's other READs (each mount keeps 576 outstanding, six
+fio jobs at 96) wait somewhere before the drive: on the server, in its
+receive path, or in the client.
+
+Next: each drive alone, with fio on the server reading its kept files
+at a range of queue depths (16 to 96), for its read latency against
+reads in flight: whether nvme3 and nvme7 have a 138 us state at a
+depth of 64 as the others do, or are different drives under load.
