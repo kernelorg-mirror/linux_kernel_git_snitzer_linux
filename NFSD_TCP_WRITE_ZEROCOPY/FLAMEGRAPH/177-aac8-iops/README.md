@@ -77,3 +77,63 @@ busy share (`srv-mpstat-w.txt`), the connections' bytes
 (`run/ss-server.txt`), the rtc counters and the per-second wire rate.
 `t2-r1396` to r1399 are two slow and two fast on the same boot and
 modules.
+
+## The plain runs, slow against fast (Mike: "yes, compare the plain slow and fast runs")
+
+From what every plain run records (`rw.tsv`, `run/window.txt`,
+`run/summary.txt`, `run/ss-server.txt`, `run/wire-sec.tsv`,
+`srv-mpstat-w.txt`, `conn/rtc_stats.delta`), the boot before's six
+(`t2-r1382` to r1387, all fast), AE79's three (`t2-r1390` to r1392)
+and AAC8's four on this boot (`t2-r1396` to r1399):
+
+| run | sunrpc | M IOPS | replies a pass | send passes a READ | slowest conn a / b MB | max/min a / b | wire GB/s a second (s 10-25) | ring drops a / b | retransmits | nfsd CPUs at 99%+ |
+|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1382 | AAC8 | 3.72 | 3.11 | | 947 / 949 | 2.46 / 2.01 | 0.71-0.74 | 1356 / 391 | 281 | 20 |
+| t2-r1383 | AAC8 | 3.76 | 3.19 | | 909 / 868 | 2.36 / 3.02 | 0.73-0.76 | 1111 / 4085 | 382 | 31 |
+| t2-r1384 | AAC8 | 3.80 | 3.20 | | 945 / 1315 | 2.13 / 2.02 | 0.73-0.76 | 1357 / 4811 | 458 | 30 |
+| t2-r1385 | AAC8 | 3.72 | 2.93 | | 905 / 905 | 2.94 / 2.11 | 0.72-0.76 | 549 / 5938 | 519 | 31 |
+| t2-r1386 | AAC8 | 3.77 | 3.10 | 0.322 | 1008 / 989 | 2.71 / 2.27 | 0.73-0.75 | 398 / 6803 | 461 | 19 |
+| t2-r1387 | AAC8 | 3.81 | 3.19 | 0.313 | 903 / 900 | 2.77 / 2.22 | 0.74-0.77 | 643 / 4817 | 430 | 24 |
+| t2-r1390 | AE79 | 3.44 | 2.04 | 0.491 | 841 / 811 | 3.62 / 3.63 | 0.68-0.71 | 2102 / 4022 | 555 | 37 |
+| t2-r1391 | AE79 | 3.64 | 2.67 | | 811 / 817 | 2.92 / 3.68 | 0.71-0.73 | 1218 / 5169 | 539 | 30 |
+| t2-r1392 | AE79 | 3.54 | 2.29 | | 835 / 837 | 3.11 / 3.09 | 0.69-0.71 | 4705 / 800 | 467 | 34 |
+| t2-r1396 | AAC8 | 3.70 | 3.12 | 0.321 | 904 / 912 | 2.81 / 2.91 | 0.71-0.74 | 0 / 733 | 480 | 27 |
+| t2-r1397 | AAC8 | 3.37 | 1.80 | 0.555 | 816 / 820 | 3.19 / 3.10 | 0.66-0.68 | 1229 / 5870 | 738 | 26 |
+| t2-r1398 | AAC8 | 3.70 | 3.16 | 0.316 | 925 / 1022 | 3.01 / 1.78 | 0.71-0.74 | 1775 / 642 | 233 | 32 |
+| t2-r1399 | AAC8 | 3.44 | 2.69 | 0.372 | 604 / 604 | 4.39 / 4.52 | 0.69-0.69 | 938 / 3975 | 376 | 40 |
+
+- **A slow run is slow from start to end:** its wire rate a second
+  sits in as narrow a band as a fast run's, only lower.  No dips, no
+  stall; the state is set early in the run and holds.
+- **Every connection is slower, not a few starved:** in every run 83
+  to 88 of the 96 connections are within 25% of the median, and the
+  median is about 10% lower in slow runs (1419 to 1425 MB in
+  `t2-r1397` and r1399 against 1569 to 1622 in r1398 and r1387).  The
+  wider max/min of slow runs is a few more connections at either end.
+- **Ring drops and retransmits do not follow it:** `t2-r1385`, fast,
+  has 5938 drops and 519 retransmits; `t2-r1399`, slow, 3975 and 376.
+- **nfsd's CPUs are saturated in both** (97 to 99% busy on average),
+  so the IOPS is the server's CPU a READ: 12.77 to 13.15 µs fast,
+  14.14 to 14.24 slow, about 1 µs more.
+- **Where the µs goes, in two runs of three: more send passes.**  Each
+  READ is one reply sent (`sends` a READ 1.000 in every run), but
+  `send_batches` a READ, one `tcp_sendmsg()` pass of `svc_rtc_drain_sends()`
+  each (round 172), is 0.313 to 0.322 in the fast runs and 0.491
+  (`t2-r1390`) and 0.555 (`t2-r1397`) in the slow ones: 1.5 to 1.8
+  times as many passes.  At round 175's 1.57 µs of reply TX a READ
+  over about 0.32 passes, a pass is some 5 µs, so 0.17 to 0.24 more
+  passes a READ is 0.8 to 1.2 µs, the whole of the difference.
+  `t2-r1399` is the exception: 0.372 passes, only 0.05 more, and still
+  1 µs dearer and slow.  It has the widest spread of the set, 7
+  connections below 0.75 of the median and its slowest at 604 MB, so
+  something else, in its connections, is at work there.
+
+So the slow state is mostly less batching of replies: once the work
+items drain their sends with fewer replies ready a pass, each READ
+pays for more of `tcp_sendmsg()`, the CPUs (already saturated) fall
+behind further, and the run stays there.  Under `perf`, whose
+interrupts delay every CPU's work items a little, more replies wait
+a pass and the runs stay fast, which fits 9 profiled runs of 9 being
+fast.  What decides the state at a run's start, and what `t2-r1399`'s
+connections were doing, the plain runs do not record: rtc_stats'
+placement and the rtc pool's size are only taken in profile runs.
