@@ -1905,10 +1905,11 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
  * @rx_cpu: CPU of the receive
  * @softirq: the receive was taken in the RX softirq
  *
- * Only a receive taken in the RX softirq marks or places.  Enqueues
+ * Only a receive taken in the RX softirq marks or moves.  Enqueues
  * from process context (svc_xprt_received() after a recvfrom, socket
  * backlog processing, svc_reserve(), write space) run on the work CPUs
- * themselves; they leave the rx mask and the connection's CPU alone.
+ * themselves; they leave the rx mask alone and keep the connection's
+ * CPU, placing only a connection not yet placed.
  *
  * Marks @rx_cpu in @serv's rx mask, testing first so that the steady
  * state stores nothing, unless svc_rtc_cpus names it: a receive on a work
@@ -1922,8 +1923,7 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
  * receive arrives on another CPU.  The rx mask never clears, so CPUs
  * that stop taking receives (IRQs moved) stay excluded.
  *
- * Return: the connection's work CPU, or -1 when a process-context
- * enqueue comes before its first softirq receive.
+ * Return: the connection's work CPU.
  */
 VISIBLE_IF_KUNIT int svc_rtc_place(struct svc_serv *serv,
 				   struct svc_rtc_conn *conn, int rx_cpu,
