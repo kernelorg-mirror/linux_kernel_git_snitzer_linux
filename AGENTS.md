@@ -558,6 +558,12 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**If tardis2 went down or a suite failed during the run of every
+KUnit suite (22 November, `FLAMEGRAPH/175-xfs-ilock/kunit-all.sh`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-all.md`.**  Mike
+asked for every suite on 22 November, `svc_rtc_kunit` included, after
+its teardown's call to address 0 was fixed (`c029c67a3f285`).
+
 **If tardis2 went down or the borrow suite failed while it ran with
 the raised-cred cases (21 November, `FLAMEGRAPH/175-xfs-ilock/kunit-fhcred.sh`),
 start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-fhcred.md`:** what the
