@@ -878,3 +878,74 @@ is handed: nvme7 in t2-r1450 did 308 thousand a second at 89 us with
 Next (proposed): rebalance by connections when the busy saturates (of
 the CPUs at the highest busy, the one with the most connections; move
 when it holds two more than the least loaded), to two a CPU.
+
+## Rebalancing by count: the A/B, the passes, the new defaults
+
+`8d133a8f23603` "SUNRPC: Rebalance rtc connections by count when busy
+cannot tell" adds `svc_rtc_rebalance_count`: each rebalance pass first
+moves one connection from the eligible CPU holding the most to the one
+holding the fewest when they differ by two or more.  Built into
+`$L/sunrpc-177-rbcount` (sunrpc F1BC30107C68CFF14BCCBAF, every export
+the same, nfsd FDC9 loaded as it is) and in `updates/`.
+`iops-rbcount.sh` at settled-iops.sh (coalescing at 3, the rebalancer
+every 250 ms):
+
+| run | count | IOPS | ports a / b | p99 ms | CPUs holding 1 / 2 / 3 / 4 / 5, load s16 |
+|---|---|---|---|---|---|
+| t2-r1455 | N | 3.44 M | 1.83 / 1.61 | 3.36 / 3.82 | 12 / 26 / 8 / 2 / 0 |
+| t2-r1456 | Y | **3.64 M** | 1.81 / 1.82 | 2.97 / 3.06 | 0 / 48 / 0 / 0 / 0 |
+| t2-r1457 | N | 3.49 M | 1.75 / 1.74 | 3.69 / 3.56 | 14 / 23 / 8 / 3 / 0 |
+| t2-r1458 | Y | **3.66 M** | 1.81 / 1.84 | 2.97 / 2.93 | 0 / 48 / 0 / 0 / 0 |
+| t2-r1459 | N | 3.46 M | 1.84 / 1.63 | 3.85 / 4.49 | 16 / 21 / 7 / 3 / 1 |
+| t2-r1460 | Y | **3.68 M** | 1.84 / 1.84 | 2.97 / 2.83 | 0 / 48 / 0 / 0 / 0 |
+
+With it every CPU held two connections by the load's fourth second
+(50 to 61 moves after the clients connect) and every drive read 450 to
+477 thousand a second; 3.66 M on average against 3.46, the two sets
+apart, the ports even and the p99 lower.
+
+The passes (`iops-rbcount.sh`, then `passes-rbcount.sh` with the
+rebalancer at 250 ms and the count on, so that both run in them):
+
+| run | pass | rebalancer / count | result |
+|---|---|---|---|
+| t2-r1461 | WRITE | 0 / N | PASS, 77.87 GB/s, no drive stepped down, no new warnings |
+| t2-r1462 | READ | 0 / N | PASS, 82.56 GB/s, no new warnings |
+| t2-r1463 | WRITE | 250 ms / Y | PASS, 77.72 GB/s, no drive stepped down, no new warnings |
+| t2-r1464 | READ | 250 ms / Y | PASS, 82.72 GB/s, no new warnings |
+
+So `settled.sh` holds both for every mode since `e9c355385f49e` (Mike:
+"having the rebalancer on (250ms) and rebalance_count Y is suitable
+for settled.sh, so for all test modes it would default to one: WRITE,
+READ and IOPS"), and `settled-iops.sh` no longer sets the rebalancer
+itself (`fa56889c74972`).  A sunrpc without `8d133a8f23603` now audits
+BAD.
+
+At the new defaults (`iops-rbdefault.sh`): t2-r1465 3.64 M, r1466
+3.65, r1467 3.64, and the profile run r1468 3.63 (all at two
+connections a CPU, 2.73 to 2.88 replies a pass, p99 2.83 to 3.10 ms).
+The spread from run to run is 0.02 M.
+
+## What is left to 3.8 M
+
+The server's CPU a READ.  Against t2-r1376 (3.77 M, round 175's
+profile on sunrpc AAC8, coalescing 0, its drives in the batch state by
+themselves): 13.88 us a READ (nfsd CPUs 11.44, rings 2.44) against
+r1468's 14.52 (12.00, 2.52); replies a pass the same (2.91, 2.88).
+Matched stage for stage (r1468's profile has no xeu symbols, so the
+NIC driver and TX completion stages of r1376's are in other frames
+there, and the rings cannot be compared):
+
+| stage | t2-r1376 | t2-r1468 |
+|---|---|---|
+| TX of the reply (tcp_sendmsg) | 1.25 us | 1.50 (qdisc and device queue 0.17 to 0.35) |
+| RFS/RPS hand-off, IPI | 0.18 | 0.43 |
+| RX on the nfsd CPU (process_backlog) | 1.76 | 1.92 |
+| skb and page free | 0.92 | 1.03 |
+| nfsd READ and XDR, with XFS | 2.40 | 2.37 |
+| sunrpc (rtc, dispatch) | 1.64 | 1.60 |
+| block, NVMe, iomap | 0.91 | 0.96 |
+
+Candidates: the coalescing threshold again now that the placement is
+even (3, 6, 0); the server's qdisc, whose cost a READ doubled; and the
+profile's missing xeu symbols, before the rings are compared.
