@@ -305,3 +305,44 @@ is a counter like `send_batches` itself, a per-CPU count of the passes
 by replies sent (1, 2-3, 4-6, 7 and more) and of empty drain calls in
 rtc_stats, which costs one per-CPU add a pass, as `send_batches` does,
 and is read in the snapshots of every plain run.
+
+## The drain passes counted in plain runs (`iops-drain.sh`)
+
+Mike: "yes, add the pass counters and run 3".  `8be1170c5b9cd`
+("SUNRPC: Count the rtc drain passes by replies sent") counts every
+call of `svc_rtc_drain_sends()` per CPU in one of five buckets by the
+replies it sent, `drain_0` (the queue was empty, which `send_batches`
+does not count), `drain_1`, `drain_2_3`, `drain_4_6` and `drain_7_up`,
+kept outside `struct svc_rtc_stats` so nfsd FDC9 loads unchanged
+(sunrpc `B531D540C3A541B00082DC1`, the build refused on any export's
+version changing).  No passes: it only counts, as the pool counts
+did.  The three runs are round 174's `iops.sh`, with rtc_stats copied
+at the load's eighth second and 4 s and 8 s later; the figures are
+from second 8 to 16 (each 4 s half within 0.6 points of it).
+
+| run | IOPS | replies a pass | passes of 1 / 2-3 / 4-6 / 7+ | drain calls empty |
+|---|---|---|---|---|
+| t2-r1409 | 3.39 M | 2.31 | 56 / 23 / 14 / 7% | 57% |
+| t2-r1410 | 3.56 M | 2.88 | 48 / 21 / 18 / 13% | 66% |
+| t2-r1411 | 3.41 M | 2.31 | 57 / 23 / 13 / 7% | 58% |
+
+- **The counters cost nothing seen:** the runs read 3.39 to 3.56 M,
+  inside this boot's spread of plain runs (3.37 to 3.70), and the
+  replies a pass (2.31 to 2.88) fall where the plain runs' did
+  (slow 1.8 to 2.7, fast 3.0 to 3.2).  No run of the three was one of
+  this boot's fast ones (3.64 and more).
+- **The faster run is the one with more large passes:** `t2-r1410`'s
+  passes of 4 and more are 31% against 20 to 21%, and its single
+  replies 48% against 56 to 57%, with 2-3 about the same.  Untraced,
+  there are passes of 7 and more too (7 to 13%), which the trace
+  scarcely saw (0 to 3%).
+- **The share is fixed for the whole run:** each run's two 4 s halves
+  agree to within 0.6 points, so a run settles in one state early and
+  stays in it, as the plain runs' per-second rates said.
+- **Empty drain calls go with batching, not against it:** 66% in the
+  faster run, 57 to 58% in the other two, as in the trace (fewer
+  empty calls as the batching fell).
+
+So the counters show the state in plain runs at no cost.  What sets a
+run's state early and keeps it there is still open; a fast run's
+figures (3.64 and more) are still to be seen with these counters.
