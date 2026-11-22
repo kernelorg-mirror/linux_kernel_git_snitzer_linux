@@ -1225,3 +1225,8 @@ into `/var/tmp/zc-run-logs/sunrpc-kunit-fix3/` (sunrpc
 `829A2B23CC2EEAC17096740`), and the script loads that build.  Next:
 `bringup.sh` and `settled.sh apply` on this boot (build 546, 01:14),
 then `kunit-svcrtc.sh`.
+
+The boot after it (build 546, 22 November, 01:14): kdump armed, both
+ports answer the client, netconsole on, `bringup.sh 32768 256` and
+`settled.sh apply` ending in "the settled setting".  Next is
+`kunit-svcrtc.sh` with `sunrpc-kunit-fix3`.
