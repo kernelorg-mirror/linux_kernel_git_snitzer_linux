@@ -137,3 +137,17 @@ a pass and the runs stay fast, which fits 9 profiled runs of 9 being
 fast.  What decides the state at a run's start, and what `t2-r1399`'s
 connections were doing, the plain runs do not record: rtc_stats'
 placement and the rtc pool's size are only taken in profile runs.
+
+## Placement and the pool's size in plain runs (`iops-placed.sh`)
+
+Mike: "yes, add the placement snapshot and pool counts, then run 3".
+`e42662bb92768` "SUNRPC: Report the rtc pools' size in the rtc
+counters" (code) adds `pool_rqsts`, `pool_peak`, `pool_grown` and
+`pool_shrunk` to rtc_stats, counted where a pool is sized (under
+`svc_rtc_mutex`) and freed, nothing on the call path.  `iops-placed.sh`
+builds sunrpc from the tip (AE79's code with the counts; round 177
+found AAC8 and AE79 slow alike), swaps it in with nfsd `FDC9…`, then
+three plain IOPS runs, `t2-r1403` to r1405, each with the whole of
+rtc_stats copied at the load's eighth second and 4 s and 8 s on
+(`conn/rtc-t0.txt`, `-t4`, `-t8`: reads of debugfs only, no perf),
+then the WRITE and READ passes, `t2-r1406` and r1407.
