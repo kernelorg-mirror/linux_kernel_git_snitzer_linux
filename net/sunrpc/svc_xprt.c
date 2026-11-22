@@ -3981,6 +3981,21 @@ static unsigned int svc_rtc_rebalance_gap __read_mostly = 10;
 module_param(svc_rtc_rebalance_gap, uint, 0644);
 MODULE_PARM_DESC(svc_rtc_rebalance_gap,
 		 "Points of busy past a connection's share before a connection is moved (default 10)");
+/*
+ * svc_rtc_rebalance_count: when every CPU holding two or more connections
+ * reads fully busy, busy cannot tell a CPU with five from one with two.
+ * With it set, each pass first compares the eligible CPUs by how many
+ * connections they hold, and moves one from the CPU holding the most
+ * (the busiest of those) to the CPU holding the fewest (the least busy of
+ * those) when the two differ by two or more, so that the counts settle
+ * within one of each other.  Only when they already do is the busy rule
+ * above applied.
+ */
+static bool svc_rtc_rebalance_count __read_mostly;
+module_param(svc_rtc_rebalance_count, bool, 0644);
+MODULE_PARM_DESC(svc_rtc_rebalance_count,
+		 "Rebalance run-to-completion connections by count first, to within one a CPU (default N)");
+
 static u64 svc_rtc_cpu_busy_ns(int cpu)
 {
 	struct kernel_cpustat kcs;
@@ -4000,7 +4015,10 @@ static void svc_rtc_rebalance(struct work_struct *work)
 	const struct cpumask *allowed = svc_rtc_allowed();
 	struct svc_serv *serv = pool->serv;
 	unsigned int hi_pct = 0, lo_pct = UINT_MAX, share;
+	unsigned int most_pct = 0, fewest_pct = UINT_MAX;
 	int cpu, hi = -1, lo = -1, placed;
+	int most = -1, fewest = -1, most_n = -1, fewest_n = INT_MAX;
+	bool by_count = READ_ONCE(svc_rtc_rebalance_count);
 	u64 now = ktime_get_ns(), wall = now - pool->rb_when;
 	struct svc_xprt *xprt;
 	bool first = !pool->rb_when;
@@ -4026,6 +4044,27 @@ static void svc_rtc_rebalance(struct work_struct *work)
 			lo_pct = pct;
 			lo = cpu;
 		}
+		if (!by_count)
+			continue;
+		if (!svc_rtc_cpu_eligible(cpu, serv->sv_rtc_rxcpus,
+					  cpu_online_mask, allowed))
+			continue;
+		if (placed > most_n || (placed == most_n && pct > most_pct)) {
+			most_n = placed;
+			most_pct = pct;
+			most = cpu;
+		}
+		if (placed < fewest_n ||
+		    (placed == fewest_n && pct < fewest_pct)) {
+			fewest_n = placed;
+			fewest_pct = pct;
+			fewest = cpu;
+		}
+	}
+	if (most >= 0 && fewest >= 0 && most_n - fewest_n >= 2) {
+		hi = most;
+		lo = fewest;
+		goto move;
 	}
 	if (hi < 0 || lo < 0 || hi == lo)
 		goto out;
@@ -4033,6 +4072,7 @@ static void svc_rtc_rebalance(struct work_struct *work)
 	share = hi_pct / max(placed, 1);
 	if (hi_pct - lo_pct <= share + READ_ONCE(svc_rtc_rebalance_gap))
 		goto out;
+move:
 	spin_lock_bh(&serv->sv_lock);
 	list_for_each_entry(xprt, &serv->sv_tempsocks, xpt_list) {
 		struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
