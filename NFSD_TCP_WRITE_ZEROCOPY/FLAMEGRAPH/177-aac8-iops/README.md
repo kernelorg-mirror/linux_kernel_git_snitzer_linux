@@ -346,3 +346,68 @@ from second 8 to 16 (each 4 s half within 0.6 points of it).
 So the counters show the state in plain runs at no cost.  What sets a
 run's state early and keeps it there is still open; a fast run's
 figures (3.64 and more) are still to be seen with these counters.
+
+## The drain passes per connection (`iops-conn.sh`)
+
+Mike: "split the counts per connection and run 3".  `bf7f6b82e238d`
+("SUNRPC: Count the rtc drain passes per connection") keeps the same
+five counts in each connection's work item, in a wrapper private to
+`svc_xprt.c` (no export changed, nfsd FDC9 loads as it is), and
+rtc_stats prints a `conn <peer> cpu <n> drain <0> <1> <2-3> <4-6>
+<7+>` line for each.  sunrpc `B350AFBFD6369962FC33880`; the figures
+are from the load's second 8 to 16.  A connection is matched to its
+mount by its local address in the run's `ss-server.txt` (each mount
+has its own server address, .231 to .234 on each port); `ss` names
+the peers' ports by service and a client port can appear on two
+mounts, so a mount's count of connections reads 10 to 14 for 12.
+
+| run | IOPS | replies a pass | connections batching (4+ in 10% of passes or more) | mounts seen batching (of 8) |
+|---|---|---|---|---|
+| t2-r1412 | 3.21 M | 1.56 | 24 | 2, partly (23%, 38%) |
+| t2-r1413 | 3.36 M | 1.97 | 36 | 3 (76 to 94%) |
+| t2-r1414 | 3.54 M | 2.64 | 60 | 4 (65 to 95%) and one at 17% |
+
+Share of each mount's passes that send 4 replies or more:
+
+| mount | t2-r1412 | t2-r1413 | t2-r1414 |
+|---|---|---|---|
+| 192.168.0.231 | 23% | 1% | 17% |
+| 192.168.0.232 | 1% | 1% | 65% |
+| 192.168.0.233 | 0% | 76% | 94% |
+| 192.168.0.234 | 1% | 1% | 1% |
+| 192.168.1.231 | 38% | 5% | 1% |
+| 192.168.1.232 | 1% | 94% | 95% |
+| 192.168.1.233 | 2% | 90% | 93% |
+| 192.168.1.234 | 3% | 4% | 1% |
+
+- **Batching goes by mount.** Nothing is configured per mount: every
+  mount is the same, and "batching" here is what a mount is seen to
+  do in a run.  A mount's twelve connections batch together or not
+  at all: a batching mount sends 4 replies or
+  more in 65 to 95% of its passes (about 5 replies a pass), the
+  others in about 1% (1.4 a pass).  Which mounts batch differs from
+  run to run, and it holds for the run (`t2-r1413`'s 96 connections
+  are in the same state in both 4 s halves; 12 flip in each of the
+  other two).
+- **The run's rate follows how many mounts batch:** about 2, 3 and 4
+  to 5 of the eight, for 3.21, 3.36 and 3.54 M.  A batching mount
+  carries about the READs the others do (the replies estimated from
+  the buckets are 2.6 to 4.6 M a mount in the 8 s either way): the
+  saving is the server's, whose nfsd CPUs are saturated, in a fifth
+  to a third of the passes for the same replies.
+- **A batching connection's drain calls are mostly empty** (66 to 83%
+  against 24 to 26%).
+- **A CPU's two connections are not tied:** with more mounts batching
+  there are more CPUs with both connections batching (1, 8, 19).
+- **The cost of the counts:** these runs sit on the line the plain
+  runs without counters made between rate and replies a pass
+  (`t2-r1397`, 3.37 at 1.80; `t2-r1390`, 3.44 at 2.04): what made
+  `t2-r1412` slow is the fewest batching mounts yet.
+
+So what makes a run fast or slow is how many mounts fall into
+batching, which each does or does not early in a run and keeps to,
+though all eight are set up alike.  The server's side of a mount is its twelve
+connections, which nothing on the server ties together; the client's
+side is the mount's own RPC client and its fio jobs.  That is where
+to look next: what differs on the client between a mount whose
+requests arrive in bursts and one whose requests arrive one by one.
