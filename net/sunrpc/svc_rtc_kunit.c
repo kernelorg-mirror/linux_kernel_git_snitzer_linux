@@ -2147,6 +2147,8 @@ static struct svc_program rtc_real_program = {
 	.pg_class		= "rtctest",
 	.pg_authenticate	= rtc_authenticate,
 	.pg_init_request	= svc_generic_init_request,
+	/* the listener's teardown unregisters; the version is hidden */
+	.pg_rpcbind_set		= svc_generic_rpcbind_set,
 };
 
 /* Calls each test pipelines: more replies than the client's window holds. */
