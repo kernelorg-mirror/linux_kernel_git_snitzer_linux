@@ -1232,6 +1232,15 @@ static DEFINE_PER_CPU(u64, svc_rtc_send_more_n);
 static DEFINE_PER_CPU(atomic_t, svc_rtc_placed);
 /* connections svc_rtc_rebalance() moved */
 static atomic_long_t svc_rtc_rebalanced;
+/*
+ * The rtc pools' rqsts, over every service: allocated now and at most,
+ * and how many each resize added and freed.  Changed only as a pool is
+ * sized (under svc_rtc_mutex) or freed.
+ */
+static atomic_t svc_rtc_pool_rqsts;
+static unsigned int svc_rtc_pool_peak;
+static atomic_long_t svc_rtc_pool_grown;
+static atomic_long_t svc_rtc_pool_shrunk;
 
 #define svc_rtc_stat_inc(field)	this_cpu_inc(svc_rtc_stats.field)
 #define svc_rtc_stat_add(field, n) this_cpu_add(svc_rtc_stats.field, (n))
@@ -1324,6 +1333,12 @@ void svc_rtc_stats_show(struct seq_file *m)
 		seq_printf(m, "send_more %llu\n", undiverted);
 		seq_printf(m, "rebalanced %ld\n",
 			   atomic_long_read(&svc_rtc_rebalanced));
+		seq_printf(m, "pool_rqsts %d\npool_peak %u\n"
+			   "pool_grown %ld\npool_shrunk %ld\n",
+			   atomic_read(&svc_rtc_pool_rqsts),
+			   READ_ONCE(svc_rtc_pool_peak),
+			   atomic_long_read(&svc_rtc_pool_grown),
+			   atomic_long_read(&svc_rtc_pool_shrunk));
 		seq_puts(m, "placed");
 		for_each_possible_cpu(cpu) {
 			int n = atomic_read(per_cpu_ptr(&svc_rtc_placed, cpu));
@@ -3655,6 +3670,7 @@ static void svc_rtc_pool_free(struct svc_rtc_pool *pool)
 {
 	struct svc_rtc_rqst *r, *t;
 
+	atomic_sub(pool->nr, &svc_rtc_pool_rqsts);
 	list_for_each_entry_safe(r, t, &pool->all, all) {
 		list_del(&r->all);
 		svc_rtc_rqst_destroy(pool->ops, r);
@@ -3673,6 +3689,7 @@ static void svc_rtc_pool_free(struct svc_rtc_pool *pool)
 static int svc_rtc_pool_set_locked(struct svc_serv *serv,
 				   struct svc_rtc_pool *pool, unsigned int nr)
 {
+	unsigned int was = pool->nr;
 	struct svc_rtc_rqst *r;
 	int ret = 0;
 
@@ -3699,6 +3716,17 @@ static int svc_rtc_pool_set_locked(struct svc_serv *serv,
 		svc_rtc_rqst_destroy(pool->ops, r);
 	}
 	WRITE_ONCE(serv->sv_rtc_nr, pool->nr);
+	if (pool->nr > was) {
+		unsigned int now = atomic_add_return(pool->nr - was,
+						     &svc_rtc_pool_rqsts);
+
+		atomic_long_add(pool->nr - was, &svc_rtc_pool_grown);
+		if (now > svc_rtc_pool_peak)
+			WRITE_ONCE(svc_rtc_pool_peak, now);
+	} else if (pool->nr < was) {
+		atomic_sub(was - pool->nr, &svc_rtc_pool_rqsts);
+		atomic_long_add(was - pool->nr, &svc_rtc_pool_shrunk);
+	}
 	return ret;
 }
 
