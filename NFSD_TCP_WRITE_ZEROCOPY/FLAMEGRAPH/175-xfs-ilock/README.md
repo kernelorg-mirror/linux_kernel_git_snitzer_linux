@@ -1338,3 +1338,52 @@ Next (Mike: "then run 3 IOPS passes, and another IOPS pass with
 profiling so that we can select the next round"): round 174's
 `iops.sh 1390` to 1392, then round 165's `profile-net.sh 1393` and
 round 161's `profile-client.sh 1394`, as round 174 did.
+
+### Three IOPS runs and the profiles on sunrpc `AE79…` (22 November, 01:40 to 02:01)
+
+Round 174's `iops.sh` (`settled-iops.sh`, `nfs4k.sh`, iodepth 96,
+nconnect 12), then round 165's `profile-net.sh` and round 161's
+`profile-client.sh`, each in a run of its own.  No new kernel warning
+in any; the settled setting after each.
+
+| run | what | IOPS | a / b M | server µs a READ | client µs a READ | replies a pass |
+|---|---|---|---|---|---|---|
+| `t2-r1390` | IOPS | 3.44 M | 1.65 / 1.79 | 14.14 | 10.60 | 2.04 |
+| `t2-r1391` | IOPS | 3.64 M | 1.83 / 1.81 | 13.19 | 10.42 | 2.67 |
+| `t2-r1392` | IOPS | 3.54 M | 1.80 / 1.75 | 13.56 | 10.58 | 2.29 |
+| `t2-r1393` | server profiled | 3.62 M | 1.90 / 1.72 | | | |
+| `t2-r1394` | client profiled | 3.65 M | 1.82 / 1.83 | | | |
+
+The spread is this round's on build 546 before (3.39 to 3.74 M,
+`t2-r1335` to r1343): the parked-count fix costs nothing seen.
+
+**The server (`t2-r1393`):** 16.38 µs a READ from samples (nfsd's CPUs
+13.53, the rings' 2.85), against round 174's 15.91 (`t2-r1332`):
+sunrpc (rtc, dispatch) 1.94, nfsd READ and XDR 1.83, TCP/IP send 1.70
+(1.47 in `t2-r1332`), TCP/IP receive 1.61, RPC receive 1.58, softirq
+(other) 1.47, xeu 1.20, block, NVMe and iomap 1.08, skb and page free
+1.06, XFS 0.89 (1.21), auth and creds 0.63, fh_verify, export and DRC
+0.61.  By path: RX on the nfsd CPU (`process_backlog`) 2.11, the
+reply's TX 1.57, the call's socket read 0.94, TX completion 0.91, RX on
+the ring CPU 0.88.
+
+The top leaves on nfsd's CPUs: `handle_softirqs` 0.44, then
+**`percpu_counter_add_batch` 0.31 µs a READ (2.3%)**, `_raw_spin_lock`
+0.27, `_raw_spin_unlock_irq` 0.27, `arch_counter_get_cntpct` 0.25,
+`down_read_trylock` 0.24 and `__up_read` 0.21 (the ilock), and
+`xfs_iext_lookup_extent` 0.21.  `percpu_counter_add_batch`'s callers:
+`nfsd_finish_read` 34% (nfsd's and the export's read bytes),
+`svc_xprt_recv_call` 29%, `nfsd_cache_lookup` 13% (the DRC's nocache
+count), `svc_rtc_after_process` 11% and `svc_rtc_unpark` 11% (the
+pool's parked count, `1b95494477f45`).  On arm64 every call is a
+`this_cpu_try_cmpxchg()` loop, about 40 ns each at some eight a READ.
+
+**The client (`t2-r1394`):** 10.63 µs a READ (fio 2.67, kworkers 7.38),
+against round 174's 10.58: sunrpc client 2.93, NFS client 1.43, TCP/IP
+receive 1.11, TCP/IP send 1.01, scheduler 1.00, workqueue 0.73, mlx5
+0.62.  Unchanged.
+
+Candidates for round 176, for Mike to choose: the per-call
+percpu_counters (0.31 µs; a plain per-CPU add, summed where read, has
+no cmpxchg), the TX of the reply (1.57, up 0.23 on round 174), RX on
+the nfsd CPU (2.11), the clock reads (0.25), the ilock's rwsem (0.45).
