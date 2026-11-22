@@ -686,3 +686,74 @@ in one state and on time in the other, and why the late state holds
 once in.  The next measure is how long a completion waits for its
 interrupt, and what the CPU is doing meanwhile (with interrupts off,
 or in another interrupt), in both states.
+
+## The completion trace, stopped
+
+`cq-wait.bt` (`iops-wait.sh`, t2-r1429) traced every command and every
+completion, about 7 million events a second on CPUs already busy: the
+run fell to 3.00 M, each drive to about 250 thousand reads a second
+while it was on, and the four drives at 138 us left that state in its
+first window and stayed out (the first drive seen to leave it).  With
+it on, every drive was at one interrupt a read and a read's age about
+50 us; an interrupt's handler was about 2 us at the median, and it
+found a kworker running in 80% of cases (18% a kworker in the NET_RX
+softirq).  The trace changes what it measures, so t2-r1430 ran without
+it (the tracer stopped before it attached, 3.54 M) and r1431 was not
+run as a traced run (Mike: "stop the trace runs").
+
+## Interrupt coalescing: the batch state on every drive
+
+Mike, 22 November: "imposing backpressure could be a way to induce
+'batch mode' on each NVMe ... implement that cheaply with an A/B".  The
+cheapest is the drives' own interrupt coalescing, NVMe feature 0x08
+(changeable, not saveable): `iops-coal.sh` A/B, A at 0 as at rest, B at
+`0x0105` (an interrupt at 6 completions or 100 us), set on all eight
+data drives before a B run and back to 0 after it.  Then
+`iops-coal-sweep.sh` at a threshold of 3, 4 and 6 (`0x0102`, `0x0103`,
+`0x0105`), each at 100 us, twice in turns.  nvme-cli 2.16 sends 0 for
+`-v`, so the first A/B stopped after t2-r1431 (its read-back refused
+the B) and ran again from r1432 with `--value`.  The drives in their
+usual order, B350 and FDC9, per-second diskstats and interrupts:
+
+| run | feature 0x08 | IOPS | each drive, k reads/s | read | interrupts a read |
+|---|---|---|---|---|---|
+| t2-r1431 | 0 | 3.17 M | 353 to 427 | 55 to 56 us | 1.00 |
+| t2-r1432 | 0 | 3.13 M | 351 to 447 | 55 to 56 us | 1.00 |
+| t2-r1433 | 6 / 100 us | 3.43 M | 317 to 531 | 106 to 128 us | 0.18 to 0.23 |
+| t2-r1434 | 0 | 3.14 M | 362 to 432 | 55 to 56 us | 1.00 |
+| t2-r1435 | 6 / 100 us | **3.70 M** | 354 to 568 | 107 to 122 us | 0.18 to 0.21 |
+| t2-r1436 | 0 | 3.15 M | 346 to 439 | 55 to 56 us | 1.00 |
+| t2-r1437 | 6 / 100 us | 3.46 M | 392 to 506 | 110 to 123 us | 0.18 to 0.20 |
+| t2-r1438 | 3 / 100 us | 3.49 M | 412 to 512 | 79 to 84 us | 0.33 to 0.34 |
+| t2-r1439 | 4 / 100 us | 3.45 M | 358 to 479 | 90 to 106 us | 0.26 to 0.27 |
+| t2-r1440 | 6 / 100 us | 3.48 M | 394 to 498 | 108 to 120 us | 0.18 to 0.20 |
+| t2-r1441 | 3 / 100 us | 3.49 M | 385 to 505 | 78 to 87 us | 0.33 to 0.34 |
+| t2-r1442 | 4 / 100 us | 3.44 M | 339 to 494 | 89 to 99 us | 0.25 to 0.27 |
+| t2-r1443 | 6 / 100 us | 3.43 M | 342 to 512 | 109 to 130 us | 0.19 to 0.22 |
+
+- **Coalescing holds every drive in the batch state, nvme3 and nvme7
+  included, from the first second to the last:** a coalesced drive's
+  latency is flat second by second, and no drive went back.  At 0 no
+  drive entered it in any of the four A runs, where in the runs before
+  the trace two to five did; why is not known (nothing was attached:
+  no BPF program but systemd's, no tracepoint, no kprobe, tracer nop).
+- **The rate:** A 3.13 to 3.17 M (3.15 on average, four runs); a
+  threshold of 6, 3.43 to 3.70 (3.50, five runs); 3, 3.49 both times;
+  4, 3.44 and 3.45.  Coalescing at any of the three is 9 to 17% above
+  A; between the three, the difference is within the spread from run
+  to run.
+- **The interrupts are the threshold:** one for 3 reads at 3, 4 at 4;
+  at 6 about 5.3, the 100 us timer ending some batches first.  The
+  latency a read is the threshold's: 78 to 87 us at 3, 89 to 106 at 4,
+  106 to 130 at 6, against 138 in the state reached by itself.  So at
+  3 the drives give the same rate with 30 us less a read.
+- **It is not the natural state's whole gain.**  The fastest runs of
+  the round (3.64 to 3.81 M) had their batching mounts' drives at 430
+  to 500 thousand reads a second; coalesced, the drives are 317 to 568
+  thousand, and the slowest of a run is often a port b drive (nvme7 in
+  r1433, the port at 1.62 to 1.81 M either way).
+
+Nothing in the kernel changed, and coalescing is back at 0 after every
+run (the audit after each script reads the settled setting).  A
+setting kept from this would be in `settled.sh` (or `settled-iops.sh`),
+and needs Mike's word and the WRITE and READ passes first.
