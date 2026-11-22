@@ -1173,3 +1173,55 @@ The boot after it (build 546, 22 November, 00:57): kdump armed, both
 ports answer the client, netconsole on, `bringup.sh 32768 256` and
 `settled.sh apply` ending in "the settled setting".  Next is
 `kunit-svcrtc.sh` with the fixed suite.
+
+### `svc_rtc_kunit`: down again, in case 21 (22 November, 01:03)
+
+`kunit-svcrtc.sh` with the fixed suite (`sunrpc-kunit-fix2`) went
+further: cases 1 to 20 ran, 7 to 12 among them, so `4b9f23fcc42ea`
+fixed the crash of 00:51.  Case 18, `rtc_place_conn_stable`, failed
+(`Expected i != target`, both 32), and in case 21,
+`rtc_e2e_read_reply_identical`, the first case on `rtc_e2e_new()`'s
+transport, the host went down:
+
+    Unable to handle kernel paging request at virtual address 0000004c00000179
+    FSC = 0x04: level 0 translation fault
+    Internal error: Oops: 0000000096000004 [#1]  SMP
+
+and again nothing after it, no dump and nothing in pstore.  netconsole
+stopped at case 13; the journal on disk has the rest.  The record is
+`/var/tmp/zc-run-logs/kunit-svcrtc-175.crash2/` (`journal-k.txt` is
+that boot's kernel journal from the first step).
+
+The address says what it was.  The settled setting on tardis2 has
+`svc_rtc_send_max` at 1572864, and with a bound `svc_rtc_sk_full()`
+takes the transport as a `struct svc_sock`.  The e2e fixture's
+`svc_xprt` sits at offset 8 of `struct rtc_e2e`, so the `sk_sk` it reads
+(offset 544 of `svc_sock`) is the fixture's `capture` (1) and
+`reply_len[0]` (76, 0x4c): 0x4c00000001, and `sk_wmem_queued` is at
+0x178 in `struct sock`, so the load was at 0x4c00000179 (pahole on
+the fix2 build).  On 17 November the bound was not yet set.  The code
+is right as it is: only TCP transports have a work item.
+
+Case 18 is the settled setting too: with `svc_rtc_cpus` 8-55 a receive
+on the target (CPU 32) is not marked, as a receive steered to a work
+CPU is not, so the re-pick finds the same CPU.  The suite assumes
+sunrpc's defaults.
+
+David Flynn's report of the same evening (KR's run under UML: the
+batch send's `xpt_ops->xpo_sendto_batch` read without a check on a
+transport with no ops, 62 of 62 with a check added) is the crash of
+00:51, case 7, which `4b9f23fcc42ea` fixed in the fixture instead.
+Under UML `svc_rtc_send_max` is 0, so this one did not show there.
+
+`09e7cad64e9c7` (KUnit tests) sets `svc_rtc_send_max` to 0 in the
+suite's `suite_init` and back in `suite_exit`; `rtc_real_new()` saves
+and restores it on the real connection as before.  `kunit-svcrtc.sh`
+now also puts `svc_rtc_cpus`, `svc_rtc_balance`, `svc_rtc_spill_cpus`,
+`svc_rtc_send_more`, `svc_rtc_rebalance_ms` and `svc_rtc_send_max` at
+sunrpc's defaults, one step each, before the suite loads; its restore
+ends in `settled.sh apply` as before.  Built with `build-sunrpc.sh`
+into `/var/tmp/zc-run-logs/sunrpc-kunit-fix3/` (sunrpc
+`AAC8D247BDF5AB573764F3A`, the running one; suite
+`829A2B23CC2EEAC17096740`), and the script loads that build.  Next:
+`bringup.sh` and `settled.sh apply` on this boot (build 546, 01:14),
+then `kunit-svcrtc.sh`.
