@@ -592,6 +592,53 @@ fio jobs at 96) wait somewhere before the drive: on the server, in its
 receive path, or in the client.
 
 Next: each drive alone, with fio on the server reading its kept files
-at a range of queue depths (16 to 96), for its read latency against
-reads in flight: whether nvme3 and nvme7 have a 138 us state at a
-depth of 64 as the others do, or are different drives under load.
+at the same set depths (16 to 128), for its read latency against reads
+in flight: whether nvme3 and nvme7 answer as the other drives do when
+given the same depth (below: they do).
+
+## Each drive alone, at set depths
+
+The depth at a drive is not set by anything: every mount has the same
+576 READs outstanding from the client, and a drive's reads in flight
+are what the server has handed it (its reads a second times its
+latency).  `iops-local.sh` gives every drive the same depths: local
+fio on the server, no client connected, each drive alone, 4 jobs
+reading its kept f-* files (those the NFS runs read) at 4 KiB, total
+depth 16 to 128, ramp 2 s and 8 s counted, with the drive's diskstats
+read as `disk.sh` reads them over NFS.  Results in
+`/var/tmp/zc-run-logs/r177-local/`.
+
+All eight drives give the same figures, nvme3 and nvme7 included
+(the range over the eight):
+
+| depth | k reads/s | read, diskstats | in flight | fio clat mean / p99 |
+|---|---|---|---|---|
+| 16 | 278 to 280 | 53 us | 14.8 to 14.9 | 55 / 82 to 83 us |
+| 24 | 510 to 512 | 55 us | 27.9 to 28.0 | 57 / 92 to 93 us |
+| 32 | 537 to 539 | 55 us | 29.5 | 57 / 93 us |
+| 48 | 883 to 887 | 57 us | 50.5 to 50.8 | 62 to 63 / 104 to 105 us |
+| 64 | 989 to 993 | 58 us | 57.2 to 57.4 | 62 / 105 to 106 us |
+| 96 | 1206 to 1359 | 61 to 71 us | 82.5 to 87.7 | 81 to 92 / 134 to 153 us |
+| 128 | 1330 to 1398 | 61 to 62 us | 80.9 to 86.1 | 89 to 93 / 142 to 144 us |
+
+- **nvme3 and nvme7 are no different from the other drives.**  Given
+  the depth, they answer as the rest do.
+- **The 138 us state over NFS is not the drive's latency at that
+  depth.**  At 57 in flight every drive reads in 58 us and does about
+  990 thousand a second; over NFS, at 60 to 68 in flight, a drive read
+  in 138 us and did 430 to 500 thousand.  diskstats counts a read from
+  its submission to the block layer's completion of it, so the other
+  80 us are on the server's side of the drive: between the drive
+  posting the completion and the CPU that takes its interrupt finishing
+  the request (the interrupt or its softirq waiting on a busy CPU, say).
+  Not yet measured.
+- **The 55 us state is the drive's own latency** at about 20 in flight.
+- The in flight figures are near, not at, the set depth (27.9 at 24,
+  29.5 at 32, 81 to 88 at 96 and 128); four jobs at depth/4 do not
+  keep every slot full.  The figures stand as a drive's latency
+  against what it held.
+
+So what sets a mount's state is on the server: where its drive's
+completions are taken, and how soon.  The next step is to find which
+CPUs take each drive's completion interrupts during an NFS run, how
+busy they are, and how long a completion waits, in both states.
