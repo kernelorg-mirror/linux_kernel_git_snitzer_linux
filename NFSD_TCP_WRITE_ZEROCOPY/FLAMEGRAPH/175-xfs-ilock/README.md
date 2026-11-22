@@ -1168,3 +1168,8 @@ to fail on reading are unchanged.
 The oops stopped printing after its first line, under
 `panic_on_oops=1`, and kdump saved nothing, as on 17 November and on
 build 506: why is still open.
+
+The boot after it (build 546, 22 November, 00:57): kdump armed, both
+ports answer the client, netconsole on, `bringup.sh 32768 256` and
+`settled.sh apply` ending in "the settled setting".  Next is
+`kunit-svcrtc.sh` with the fixed suite.
