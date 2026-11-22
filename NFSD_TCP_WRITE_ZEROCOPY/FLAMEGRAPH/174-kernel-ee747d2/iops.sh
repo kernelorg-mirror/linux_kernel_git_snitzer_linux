@@ -27,5 +27,7 @@ for n in $(seq $N $N); do
 	echo "$line" | awk -v n=$n '{ for (i = 1; i <= NF; i++) { if ($i == "IOPS") m = $(i - 2); if ($i == "busy") { k++; if (k == 1) s = $(i + 1); if (k == 2) c = $(i + 1) } } sub("%", "", s); sub("%", "", c); if (m) printf "t2-r%s: server %.2f us, client %.2f us of CPU a READ\n", n, s / 100 * 64 / m, c / 100 * 48 / m }'
 	awk '{v[$1]=$2} END{if (v["send_batches"]) printf "  replies/pass %.2f budget_exhausted %d send_nospace %d\n", v["sends"]/v["send_batches"], v["budget_exhausted"], v["send_nospace"]}' $L/t2-r$n/conn/rtc_stats.delta
 done
-say "after: $(./settled.sh audit rest 2>&1 | tail -1)"
+# The audit is of the host at rest, so no EXP_ override a caller passed
+# in (EXP_NVME_COAL for a run, say) is to reach it.
+say "after: $(env $(env | sed -n 's/^\(EXP_[A-Za-z0-9_]*\)=.*/-u \1/p') ./settled.sh audit rest 2>&1 | tail -1)"
 say "iops done"
