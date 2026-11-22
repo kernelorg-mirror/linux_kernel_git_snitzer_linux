@@ -2654,8 +2654,30 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	{}
 };
 
+/*
+ * The suite runs on a host's live sunrpc, whose settings may bound the
+ * send queue.  svc_rtc_sk_full() reads the transport as a struct
+ * svc_sock, which only rtc_real_new()'s connection is, so the bound is
+ * off for the whole suite (rtc_real_new() and the cases that raise it
+ * put back what they found) and restored after it.
+ */
+static unsigned int rtc_send_max_saved;
+
+static int rtc_suite_init(struct kunit_suite *suite)
+{
+	rtc_send_max_saved = svc_rtc_kunit_send_max(0);
+	return 0;
+}
+
+static void rtc_suite_exit(struct kunit_suite *suite)
+{
+	svc_rtc_kunit_send_max(rtc_send_max_saved);
+}
+
 static struct kunit_suite svc_rtc_test_suite = {
 	.name = "sunrpc_svc_rtc",
+	.suite_init = rtc_suite_init,
+	.suite_exit = rtc_suite_exit,
 	.init = rtc_test_init,
 	.test_cases = svc_rtc_test_cases,
 };
