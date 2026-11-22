@@ -10,8 +10,10 @@
 # the smallest time), A is 0, as at rest.  Not saved (the feature is
 # changeable, not saveable), set back to 0 after each B run and by a
 # trap on any exit, and every drive's value printed before each run.
-# Runs as iops-irq.sh's, A B A B A B for t2-r1431 to r1436, on the
-# running sunrpc B350 and nfsd FDC9, the drives in their usual order,
+# Runs as iops-irq.sh's, A B A B A B for t2-r<N0> on (N0 1432, as
+# t2-r1431 ran as A before the set failed: nvme-cli 2.16's -v is not
+# --value), on the running sunrpc B350 and nfsd FDC9, the drives in
+# their usual order,
 # rtc_stats at the load's fourth, eighth and sixteenth seconds and
 # conn/diskstats.txt and conn/irq.txt a second.  Nothing in the kernel
 # changes; a kept setting would need the WRITE and READ passes.
@@ -21,7 +23,9 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 SV=B350AFBFD6369962FC33880 NSV=FDC929E3275B75DD934AAAC
 RS=/sys/kernel/debug/nfsd/rtc_stats
 say() { echo "$(date +%T) $*"; }
-for n in 1431 1432 1433 1434 1435 1436; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+N0=${N0:-1432}
+RUNS=$(seq $N0 $((N0 + 5)))
+for n in $RUNS; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "a client is connected"; exit 1; }
 [ "$(cat /sys/module/sunrpc/srcversion)" = $SV ] && [ "$(cat /sys/module/nfsd/srcversion)" = $NSV ] ||
@@ -30,8 +34,8 @@ COAL_B=${COAL_B:-0x0105}
 coal() {	# coal <value>: feature 0x08 on nvme0..7, then read back
 	local d v bad=0
 	for d in 0 1 2 3 4 5 6 7; do
-		nvme set-feature /dev/nvme$d -f 8 -v $1 > /dev/null 2>&1 || bad=1
-		v=$(nvme get-feature /dev/nvme$d -f 8 2>/dev/null | sed -n 's/.*Current value: *\([0-9a-fA-F]*\)$/\1/p')
+		nvme set-feature /dev/nvme$d --feature-id=8 --value=$1 > /dev/null 2>&1 || bad=1
+		v=$(nvme get-feature /dev/nvme$d -f 8 2>/dev/null | sed -n 's/.*Current value: *\(0x\)\{0,1\}\([0-9a-fA-F]*\)$/\2/p')
 		[ -n "$v" ] && [ $((16#$v)) = $(($1)) ] || bad=1
 		printf 'nvme%d=%s ' $d "$v"
 	done
@@ -62,8 +66,8 @@ irqs() {	# irqs <n>: a line a second of the drives' interrupts and softirqs
 		echo "t $(date +%s.%N)"; grep -E ' nvme[0-7]q[0-9]+$' /proc/interrupts; cat /proc/softirqs; sleep 1
 	done > $O/conn/irq.txt
 }
-for n in 1431 1432 1433 1434 1435 1436; do
-	if [ $(( (n - 1431) % 2 )) = 1 ]; then ab=B v=$COAL_B; else ab=A v=0; fi
+for n in $RUNS; do
+	if [ $(( (n - N0) % 2 )) = 1 ]; then ab=B v=$COAL_B; else ab=A v=0; fi
 	c=$(coal $v) || { say "t2-r$n: feature 0x08 not set to $v: $c"; exit 1; }
 	say "t2-r$n is $ab: feature 0x08 $c"
 	sampler $n & sp=$!
