@@ -3208,7 +3208,8 @@ out:
 /*
  * The pool's parked count folds a CPU's delta into the shared count past
  * this many: off by at most this times the CPUs, against a ceiling of
- * SVC_RTC_CONN_PARKED a thread.
+ * SVC_RTC_CONN_PARKED a thread, so svc_rtc_fast() sums it near the
+ * ceiling.
  */
 #define SVC_RTC_PARKED_BATCH	64
 
@@ -3557,9 +3558,15 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 		reason = SVC_RTC_FB_CONN_FULL;
 		goto thread;
 	}
-	/* Other connections park concurrently: a ceiling, not a count. */
-	if (pool && percpu_counter_read(&pool->parked) >=
-		    svc_rtc_parked_max(serv)) {
+	/*
+	 * Other connections park concurrently: a ceiling, not a count.
+	 * The shared count lags by up to the batch times the CPUs, more
+	 * than the ceiling of a service with few threads, so near the
+	 * ceiling the per-CPU counts are summed.
+	 */
+	if (pool && __percpu_counter_compare(&pool->parked,
+					     svc_rtc_parked_max(serv),
+					     SVC_RTC_PARKED_BATCH) >= 0) {
 		reason = SVC_RTC_FB_SERV_FULL;
 		goto thread;
 	}
