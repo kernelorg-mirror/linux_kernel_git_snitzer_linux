@@ -243,3 +243,18 @@ arrive, which a profile changes (9 of 9 profiled runs fast); a
 histogram of replies a drain pass and of the time from a call's
 arrival to its work item's run, from tracepoints and not from
 sampling, is the least disturbing way left to see it.
+
+## Histograms from tracepoints (`rtc-hist.bt`, `iops-hist.sh`)
+
+Mike: "yes, set up the tracepoint histograms and run 3".  `rtc-hist.bt`
+(bpftrace 0.26): from the kernel's workqueue tracepoints, for the two
+rtc work functions only (`svc_rtc_work`, `svc_rtc_work_alt`, matched by
+address), the time from a connection's work being queued to its run
+and the run's length; from an `fexit` on `svc_rtc_drain_sends()`, its
+return value, the replies each drain pass sent.  No sampling.  It is on
+only in three windows of 1 s, about the load's seconds 9, 13 and 17,
+so a run's first seconds, where its state is set, are never traced;
+every work item's run is counted too in each window, to check the
+filter.  `iops-hist.sh`: three plain runs, `t2-r1406` to r1408, on the
+modules left loaded (sunrpc `1A35…`, nfsd `FDC9…`), with the rtc_stats
+snapshots as before; no passes.
