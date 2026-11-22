@@ -464,7 +464,8 @@ static void rtc_place_conn_stable(struct kunit *test)
 
 /*
  * Enqueues from task context (recvfrom, backlog, write space) run on
- * the work CPUs: they mark no RX CPU and leave the placement alone.
+ * the work CPUs: they mark no RX CPU, place a connection not yet
+ * placed, and leave a placement alone.
  */
 static void rtc_place_task_no_mark(struct kunit *test)
 {
@@ -477,9 +478,22 @@ static void rtc_place_task_no_mark(struct kunit *test)
 		rtc_fixture_done(test, f);
 		kunit_skip(test, "needs three online CPUs on one node");
 	}
-	/* Before the first softirq receive: still unplaced. */
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], false), -1);
+	/*
+	 * Before any softirq receive: a task-context receive places the
+	 * connection, without marking its CPU as one that takes receives.
+	 */
+	target = svc_rtc_place(serv, conn, cpus[1], false);
+	KUNIT_EXPECT_GE(test, target, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
 	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(cpus[1], serv->sv_rtc_rxcpus));
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[2], false), target);
+	KUNIT_EXPECT_TRUE(test, cpumask_empty(serv->sv_rtc_rxcpus));
+	rtc_fixture_done(test, f);
+
+	/* Placed by a softirq receive, then task-context receives. */
+	f = rtc_fixture_new(test, true);
+	conn = f->xprt.xpt_rtc;
+	serv = &f->serv;
 	target = svc_rtc_place(serv, conn, cpus[0], true);
 	KUNIT_EXPECT_NE(test, target, cpus[0]);
 	/* On the work CPU itself and on another non-RX CPU. */
