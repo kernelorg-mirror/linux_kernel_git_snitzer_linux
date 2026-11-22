@@ -83,11 +83,19 @@ static void rtc_xprt_teardown(struct kunit *test, struct svc_serv *serv,
 	KUNIT_EXPECT_NULL(test, serv->sv_rtc_wq);
 }
 
+/*
+ * The bare fixture's transport sends nothing itself: no xpo_sendto_batch,
+ * so a live drain calls each reply's fn, and no xpo_send_unlock, so it
+ * drops xpt_mutex directly.
+ */
+static const struct svc_xprt_ops rtc_bare_xprt_ops = {};
+
 static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
 {
 	struct rtc_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->xprt.xpt_ops = &rtc_bare_xprt_ops;
 	rtc_xprt_setup(test, &f->serv, &f->xprt, attach);
 	return f;
 }
