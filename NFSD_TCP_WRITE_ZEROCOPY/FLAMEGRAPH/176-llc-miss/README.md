@@ -92,3 +92,12 @@ say more.  AAC8 is left in `updates/` (AE79 is in
 `/var/tmp/zc-run-logs/sunrpc-parked-fix/`).  To finish the A/B, run
 `t2-r1397` to r1401 from B.  Mike installs kernel-debuginfo for build
 546 next, for a `vmlinux` to annotate the kernel's own leaves.
+
+**tardis2's root was full (22 November, 04:30):** 264 MB free of 60 GB,
+and the debuginfo's dnf sat in `syncfs()` behind writeback.  Freed 5.2
+GB without removing a record: every text record over 20 MB and an hour
+old in `/var/tmp/zc-run-logs/` (49 files, the 4.4 GB of them mostly
+the `napi.txt` of `t2-r423` to r431) compressed with `zstd --rm`, so
+those paths now end in `.zst` (`zstdcat` to read).  Then
+kernel-16k-debuginfo for build 546 installed, its `vmlinux` (build ID
+`3f3d7e3b…`) the one `t2-r1395`'s samples name.
