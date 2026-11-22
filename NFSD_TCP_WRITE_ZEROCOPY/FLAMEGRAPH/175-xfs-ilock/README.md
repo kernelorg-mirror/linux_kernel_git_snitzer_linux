@@ -1280,3 +1280,11 @@ suite `3B98DA7D24C2696AB55F4B4`), no warning.  Not run: the suite tests
 the running sunrpc, so this needs that sunrpc loaded, and as a change
 to a path READs and WRITEs take, the WRITE and READ passes before it is
 kept.
+
+Next (Mike: "swap it in and run svc_rtc_kunit"): `swap-sunrpc.sh
+/var/tmp/zc-run-logs/sunrpc-parked-fix` puts sunrpc `AE79…` in
+build 546's `updates/` beside `updates/`'s nfsd `FDC9…` (the
+`updates/` before, sunrpc `AAC8…`, is kept in
+`/var/tmp/zc-run-logs/updates-546-before-parked-fix/`), then
+`settled.sh apply`, then `kunit-svcrtc.sh`, which now loads the suite
+from `sunrpc-parked-fix`.  No client connected.
