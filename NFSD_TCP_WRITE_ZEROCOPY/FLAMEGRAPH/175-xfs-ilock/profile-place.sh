@@ -18,6 +18,10 @@
 # memory, for nfsd's CPUs (8-55) and the rings' apart.  Runs t2-r<first>
 # on, <count> of them: 1376 and 6 when not given.  NFSD_SV is passed to
 # profile-y.sh (the fixed nfsd's FDC929E3275B75DD934AAAC when not given).
+# RTC_SNAP=1 also copies the whole of rtc_stats into $L/t2-r<n>/conn/ at
+# the load's fourth second (rtc-s4.txt, before perf), its eighth (s8),
+# 4 s on (s12) and at the end of perf stat's 8 s (s16); SUNRPC_SV is
+# passed to profile-y.sh.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 F=${1:-1376}; C=${2:-6}
@@ -28,12 +32,18 @@ say() { echo "$(date +%T) $*"; }
 for n in $(seq $F $((F + C - 1))); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 sampler() {	# sampler <n>: waits for the run's eighth second, as profile.sh
 	local n=$1 O=$L/t2-r$1 W=$L/t2-r$1/run/wire-sec.tsv i
+	if [ "${RTC_SNAP:-0}" = 1 ]; then
+		for i in $(seq 3000); do [ -f $W ] && [ $(wc -l < $W) -ge 4 ] && break; sleep 0.2; done
+		[ -f $W ] && { mkdir -p $O/conn; cat $RS > $O/conn/rtc-s4.txt; }
+	fi
 	for i in $(seq 3000); do [ -f $W ] && [ $(wc -l < $W) -ge 8 ] && break; sleep 0.2; done
 	[ -f $W ] || return
 	perf stat -a -A -x, -e $EV -o $O/cache-stat.txt -- sleep 8 > /dev/null 2>&1 &
 	local p=$!
-	{ echo "t0 $(grep '^placed' $RS)"; sleep 4; echo "t4 $(grep '^placed' $RS)"; } > $O/placed.txt
+	snap() { [ "${RTC_SNAP:-0}" = 1 ] && { mkdir -p $O/conn; cat $RS > $O/conn/rtc-$1.txt; }; }
+	{ snap s8; echo "t0 $(grep '^placed' $RS)"; sleep 4; snap s12; echo "t4 $(grep '^placed' $RS)"; } > $O/placed.txt
 	wait $p
+	snap s16
 }
 summary() {	# summary <n>
 	local O=$L/t2-r$1 R
