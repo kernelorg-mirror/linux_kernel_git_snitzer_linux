@@ -3693,6 +3693,115 @@ static void rx_loan_region_first_read_carve_test(struct kunit *test)
 	page_pool_rx_region_kunit_remove(true);
 }
 
+/* A consumer carve that starts while a READ's carve is stalled. */
+struct rx_loan_kunit_icreq {
+	struct rx_loan_kunit_stall *st;
+	struct completion done;
+	bool released, early;
+};
+
+static int rx_loan_kunit_consumer_carve(void *arg)
+{
+	struct rx_loan_kunit_icreq *rc = arg;
+
+	rx_loan_region_carve();
+	rc->early = !READ_ONCE(rc->released);
+	/* complete_all(): the case waits on it more than once. */
+	complete_all(&rc->done);
+	return 0;
+}
+
+/*
+ * A consumer that carves while another carve allocates waits for that
+ * carve, as it waited on rx_region_mutex before the allocation dropped it,
+ * and returns only once it has published or failed: nvmet-tcp decides once,
+ * at a queue's ICReq, whether that queue lends (rx_loan_region_lends()
+ * right after rx_loan_region_carve()), so a carve that returned with no
+ * region left the queue stock for its whole life.  One listed device's
+ * pool waits and nvmet-tcp has registered its demand; a first READ's carve
+ * (the READ worker) is stalled where it allocates, and nvmet-tcp's carve
+ * then runs from another thread, as at an ICReq.  It must still be in the
+ * carve when the stall is let go.  On UML the allocation itself fails (no
+ * CONTIG_ALLOC), so the case checks the wait, not a region.
+ */
+static void rx_loan_region_consumer_waits_carve_test(struct kunit *test)
+{
+	struct page_pool_params params = {
+		.order = 0,
+		.pool_size = 1024,
+		.nid = NUMA_NO_NODE,
+	};
+	struct rx_loan_kunit_icreq *rc;
+	struct rx_loan_kunit_stall *st;
+	struct rx_loan_consumer *c;
+	struct page_pool *pool;
+	struct task_struct *t;
+	bool waited;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	rx_loan_kunit_region_save(test);
+	page_pool_rx_region_kunit_config(0, 0, false);
+	params.dev = kunit_device_register(test, "rx-loan-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, params.dev);
+	rx_loan_kunit_dev_list(test, dev_name(params.dev));
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_EQ(test, rx_loan_consumer_register(c, NULL, "nvmet-tcp",
+							1), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_consumer_stop, c), 0);
+	pool = page_pool_create(&params);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_pool_destroy, pool), 0);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	rc = kunit_kzalloc(test, sizeof(*rc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_NOT_NULL(test, rc);
+	init_completion(&st->entered);
+	init_completion(&st->release);
+	init_completion(&st->done);
+	init_completion(&rc->done);
+	rc->st = st;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_alloc_off, NULL), 0);
+	page_pool_rx_region_kunit_on_alloc(rx_loan_kunit_alloc_stall, st);
+
+	t = kthread_run(rx_loan_kunit_first_read, st, "rx-loan-first-read");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	if (!wait_for_completion_timeout(&st->entered, 10 * HZ)) {
+		complete_all(&st->release);
+		wait_for_completion(&st->done);
+		page_pool_rx_region_kunit_flush();
+		KUNIT_FAIL(test, "the first READ carved no region");
+		return;
+	}
+	t = kthread_run(rx_loan_kunit_consumer_carve, rc, "rx-loan-icreq");
+	if (IS_ERR(t)) {
+		complete_all(&st->release);
+		page_pool_rx_region_kunit_flush();
+		KUNIT_FAIL(test, "no consumer thread");
+		return;
+	}
+	/* Still in the carve after 2 s (a returned one sets early). */
+	wait_for_completion_timeout(&rc->done, 2 * HZ);
+	WRITE_ONCE(rc->released, true);
+	complete_all(&st->release);
+	waited = wait_for_completion_timeout(&rc->done, 10 * HZ);
+	wait_for_completion(&st->done);
+	page_pool_rx_region_kunit_flush();
+	if (!waited)
+		/* The carve has ended: rc must outlive the thread. */
+		wait_for_completion(&rc->done);
+	KUNIT_EXPECT_TRUE_MSG(test, waited,
+			      "the consumer did not return once the carve ended");
+	KUNIT_EXPECT_FALSE_MSG(test, rc->early,
+			       "a consumer carve returned while another carve allocated");
+	page_pool_rx_region_kunit_remove(true);
+}
+
 #ifdef CONFIG_UML
 /*
  * dma_evict() on UML records each call (page_pool_dma_evict_kunit_record());
@@ -3952,6 +4061,7 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_consumer_read_cache_test),
 	KUNIT_CASE(rx_loan_region_write_cap_test),
 	KUNIT_CASE(rx_loan_region_first_read_carve_test),
+	KUNIT_CASE(rx_loan_region_consumer_waits_carve_test),
 	{}
 };
 

@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/wait_bit.h>
 #include <linux/debugfs.h>
 #include <linux/moduleparam.h>
 #include <linux/device.h>
@@ -706,7 +707,10 @@ static bool rx_region_failed;
 /*
  * A carve is allocating the region with rx_region_mutex dropped
  * (rx_region_alloc()); under the mutex.  Another carve does not start
- * meanwhile: a pool waits, a READ stays unbound.
+ * meanwhile: a pool created meanwhile waits in rx_region_waiting and is
+ * attached as the carve publishes, a consumer's carve waits for the carve
+ * with the mutex dropped (page_pool_rx_region_carve()), a READ stays
+ * unbound.
  */
 static bool rx_region_carving;
 
@@ -849,6 +853,11 @@ static void rx_region_new_free(struct rx_region_new *n)
 static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 			    int nid, const char *who)
 {
+#if IS_ENABLED(CONFIG_KUNIT)
+	void (*allocating)(void *arg) = rx_region_kunit_allocating;
+	void *allocating_arg = rx_region_kunit_allocating_arg;
+#endif
+
 	lockdep_assert_held(&rx_region_mutex);
 	memset(n, 0, sizeof(*n));
 	n->nr = nr;
@@ -870,8 +879,8 @@ static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 	if (n->free && rx_region_slots_init(n->r, nr) &&
 	    rx_region_pcp_alloc(n->pcp, n->nr_read)) {
 #if IS_ENABLED(CONFIG_KUNIT)
-		if (rx_region_kunit_allocating)
-			rx_region_kunit_allocating(rx_region_kunit_allocating_arg);
+		if (allocating)
+			allocating(allocating_arg);
 #endif
 #ifdef CONFIG_CONTIG_ALLOC
 		n->base = alloc_contig_pages(nr, GFP_KERNEL, nid, NULL);
@@ -879,7 +888,11 @@ static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 	}
 
 	mutex_lock(&rx_region_mutex);
-	WRITE_ONCE(rx_region_carving, false);
+	/*
+	 * A consumer's carve that waits for this one (page_pool_rx_region_carve())
+	 * takes the mutex next, so it sees the region published or failed.
+	 */
+	store_release_wake_up(&rx_region_carving, false);
 	if (n->base && !rx_region)
 		return true;
 	if (!n->base) {
@@ -1257,7 +1270,10 @@ EXPORT_SYMBOL_GPL(page_pool_rx_region_ring_pages);
  * waits for the allocation, which runs with rx_region_mutex dropped
  * (rx_region_alloc()), so no other thread waits for it: a consumer (an
  * nvmet-tcp queue's ICReq) decides whether it lends right after this.
- * While another carve allocates it returns without a region.
+ * While another carve allocates it waits for that carve, with the mutex
+ * dropped, and returns with the region that carve published (none when it
+ * failed): returning while the carve allocates would leave such a queue
+ * stock for good.
  *
  * Context: process context; may sleep.
  */
@@ -1268,6 +1284,13 @@ void page_pool_rx_region_carve(void)
 		return;
 	might_sleep();
 	mutex_lock(&rx_region_mutex);
+	while (rx_region_carving) {
+		mutex_unlock(&rx_region_mutex);
+		/* Pairs with store_release_wake_up() in rx_region_alloc(). */
+		wait_var_event(&rx_region_carving,
+			       !READ_ONCE(rx_region_carving));
+		mutex_lock(&rx_region_mutex);
+	}
 	if (rx_region_demand && !xa_empty(&rx_region_waiting))
 		rx_region_carve_locked(numa_mem_id(), "consumers");
 	mutex_unlock(&rx_region_mutex);
@@ -2524,6 +2547,8 @@ void page_pool_rx_region_kunit_remove(bool contig)
 {
 	struct page_pool_rx_region *r;
 
+	/* A READ's carve queued by the case publishes before, not after. */
+	flush_work(&rx_region_reads_work);
 	mutex_lock(&rx_region_mutex);
 	r = rx_region;
 	WRITE_ONCE(rx_region, NULL);
