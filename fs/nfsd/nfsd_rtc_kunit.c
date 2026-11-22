@@ -306,6 +306,14 @@ static int rtcn_init(struct kunit *test)
 	kref_init(&t->exp->h.ref);
 	t->exp->cd = &rtcn_export_cd;
 	/*
+	 * Every request has an export, READs too: nfsd_rtc_read_file()
+	 * reads its I/O mode.  No read_io= or write_io=, so the modes
+	 * follow the nfsd_io_cache_read and _write knobs the cases set.
+	 */
+	t->exp->ex_read_io = NFSD_IO_DEFAULT;
+	t->exp->ex_write_io = NFSD_IO_DEFAULT;
+	t->fh.fh_export = t->exp;
+	/*
 	 * WRITE3res wcc_data: a saved post-op attr, so both paths encode
 	 * the same bytes without fh_getattr() (this fs has no export ops).
 	 */
