@@ -1057,3 +1057,61 @@ Built: `build-sunrpc.sh` from the tip
 load against it; nfsd's from `nfsd-175-fhreal` (`FDC9…`).  The run is
 `kunit-all.sh` (this directory); what to do if a suite fails or the
 host goes down is `HANDOFF-kunit-all.md`.
+
+### The run: tardis2 went down in `sunrpc-nfsd-rtc` (22 November, 00:13)
+
+Not in `svc_rtc_kunit`: the host went down at step 3's second nfsd
+load, `modprobe nfsd` with the filter `sunrpc-nfsd-rtc`, right after
+`1..26`, in case 1 (`nfsd_rtc_sync_hit`): `Unable to handle kernel
+NULL pointer dereference at virtual address 00000000000000e8`, then
+`Oops [#1]` and the panic (`panic_on_oops=1`).  The journal on disk
+ends at the oops line; netconsole carried only the `zc-step` lines
+that boot, none of the kernel's; kdump was armed but `/var/crash` is
+empty and pstore holds nothing.  So there is no backtrace, and the
+cause below is from the code and the objects of the loaded build
+(`nfsd-175-fhreal`, `FDC9…`).
+
+**Cause: the suite's READ requests have no export.**  `rtcn_prep()`
+copies `t->fh` into the READ result, and `rtcn_init()` never sets
+`t->fh.fh_export`; only the WRITE cases set it (`rtcn_wprep()`,
+`resp->fh.fh_export = t->exp`).  Since `204bfe22d5562` ("NFSD: Apply
+per-export I/O modes to READ and WRITE"), `nfsd_rtc_read_file()`
+calls `nfsd_read_io_mode(fhp->fh_export)`, which reads `ex_read_io`
+at offset 232 (0xe8) of `struct svc_export` (pahole on that nfsd.ko);
+`vfs.o`'s `nfsd_rtc_read_file` has the two `ldrsb w0, [x0, #232]`.
+The suite last passed, 26 of 26, on build 512, before that commit.
+A test bug, not a kernel bug: nfsd's READ always has an export.
+
+Not fixed here (a failure not predicted, so Mike's to decide).  The
+fix would set `t->fh.fh_export = t->exp` in `rtcn_init()`, with
+`ex_read_io` and `ex_write_io` set to `NFSD_IO_DEFAULT` (-1): the
+`kunit_kzalloc()`'d export reads 0, `NFSD_IO_BUFFERED`, which also
+overrides the suite's `nfsd_io_cache_write = NFSD_IO_DIRECT` on the
+WRITE cases today.  Not run: `sunrpc-nfsd-rtc`'s 26 cases and step 4,
+`svc_rtc_kunit`.
+
+The suites before it (the journal of the boot that went down):
+
+| suite | pass | fail | skip |
+|---|---|---|---|
+| `sunrpc-xdr-bvec` | 10 | 0 | 0 |
+| `sunrpc_cache` | 3 | 0 | 0 |
+| `svcauth_unix_borrow` | 12 | 0 | 0 |
+| `overlong-symbol` | 1 | 0 | 0 |
+| `rx_loan` | 36 | 0 | 25 |
+| `iomap-dio-nowait` | 14 | 0 | 0 |
+| `nfs-localio-completion-cpu` | 7 | 0 | 0 |
+| `nfs-localio-copies` | 20 | 0 | 0 |
+| `nfsd-receive-bvec` | 18 | 0 | 0 |
+| `nfsd4-receive-bvec` | 9 | 1 | 0 |
+| `sunrpc-svc-pool` | 28 | 0 | 0 |
+| `sunrpc-svcauth-modref` | 2 | 0 | 0 |
+| `sunrpc-svcsock-rx` | 92 | 21 | 34 |
+| `sunrpc-nfsd-export-borrow` | 45 | 0 | 0 |
+
+`rx_loan`'s skips need to make the region, which the running xeu
+holds.  `nfsd4-receive-bvec`'s failure is case 7,
+`nfsd4_q35_session_replay_test`.  `sunrpc-svcsock-rx` fails 95, 96,
+98 to 100, 104 to 116, 118, 130 and 144, nearly all
+`svcsock_rx_region_*`; not yet read.  `svc_pool_three_node_test`
+passed, against David Flynn's report.
