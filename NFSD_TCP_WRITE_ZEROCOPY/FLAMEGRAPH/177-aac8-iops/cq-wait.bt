@@ -1,0 +1,102 @@
+// cq-wait.bt: FLAMEGRAPH round 177, a drive's completions and the
+// interrupts that end them.  For each data drive (nvme's ctrl_id, the
+// N of nvmeN): the completions each of its interrupts ends, the
+// handler's length, each read's age at its completion (from
+// nvme_setup_cmd to nvme_complete_rq, I/O queues only), the oldest and
+// youngest of each interrupt's batch, and what the interrupt found
+// running on its CPU (the task, and whether in a softirq).  Beside them,
+// for every CPU, the time in each hard interrupt and in each softirq,
+// to see what else holds the CPUs.  On only in three windows of 1 s, at
+// ticks 3, 7 and 11 from the start, each printed and cleared at its
+// end; exits at tick 12.
+config = { max_map_keys = 262144 }
+
+BEGIN { @tick = 0; @on = 0; printf("cq-wait attached\n"); }
+
+tracepoint:nvme:nvme_setup_cmd
+/@on && args.qid > 0/
+{ @s[args.ctrl_id, args.qid, (int32)args.cid] = nsecs; }
+
+tracepoint:irq:irq_handler_entry
+/@on/
+{
+	@ent[cpu] = nsecs; @irq[cpu] = args.irq; @n[cpu] = 0;
+	@old[cpu] = 0; @young[cpu] = 0xffffffffffff;
+	@ctx[cpu] = @insoft[cpu];
+}
+
+tracepoint:nvme:nvme_complete_rq
+/@on && args.qid > 0/
+{
+	$k = (args.ctrl_id, args.qid, args.cid);
+	$t = @s[$k];
+	if ($t) {
+		delete(@s[$k]);
+		$a = (nsecs - $t) / 1000;
+		@age_us[args.ctrl_id] = lhist($a, 0, 400, 10);
+		if (@ent[cpu]) {
+			@n[cpu]++; @d[cpu] = args.ctrl_id;
+			if ($a > @old[cpu]) { @old[cpu] = $a; }
+			if ($a < @young[cpu]) { @young[cpu] = $a; }
+		} else {
+			@outside_irq[args.ctrl_id] = count();
+		}
+	}
+}
+
+tracepoint:irq:irq_handler_exit
+/@on && @ent[cpu]/
+{
+	$dur = nsecs - @ent[cpu];
+	if (@n[cpu] > 0) {
+		$d = @d[cpu];
+		@cqe_a_irq[$d] = lhist(@n[cpu], 0, 24, 1);
+		@irq_ns[$d] = hist($dur);
+		@oldest_us[$d] = lhist(@old[cpu], 0, 400, 10);
+		@youngest_us[$d] = lhist(@young[cpu], 0, 400, 10);
+		@spread_us[$d] = lhist(@old[cpu] - @young[cpu], 0, 300, 10);
+		@irqs[$d] = count(); @cqes[$d] = sum(@n[cpu]);
+		@found[$d, comm, @ctx[cpu]] = count();
+	} else {
+		@hard_ns_other[@irq[cpu]] = sum($dur);
+		@hard_n_other[@irq[cpu]] = count();
+	}
+	@hard_ns_all = sum($dur);
+	@ent[cpu] = 0;
+}
+
+tracepoint:irq:softirq_entry
+/@on/
+{ @insoft[cpu] = args.vec + 1; @sent[cpu] = nsecs; }
+
+tracepoint:irq:softirq_exit
+/@on && @sent[cpu]/
+{
+	@soft_ns[args.vec] = sum(nsecs - @sent[cpu]);
+	@insoft[cpu] = 0; @sent[cpu] = 0;
+}
+
+interval:s:1
+{
+	@tick++;
+	if (@tick == 3 || @tick == 7 || @tick == 11) { @on = 1; printf("=== window from tick %d, %s\n", @tick, strftime("%H:%M:%S", nsecs)); }
+	if (@tick == 4 || @tick == 8 || @tick == 12) {
+		@on = 0;
+		print(@irqs); print(@cqes); print(@outside_irq);
+		print(@cqe_a_irq); print(@irq_ns); print(@age_us);
+		print(@oldest_us); print(@youngest_us); print(@spread_us);
+		print(@found); print(@hard_ns_all); print(@hard_ns_other, 12); print(@hard_n_other, 12);
+		print(@soft_ns);
+		clear(@irqs); clear(@cqes); clear(@outside_irq);
+		clear(@cqe_a_irq); clear(@irq_ns); clear(@age_us);
+		clear(@oldest_us); clear(@youngest_us); clear(@spread_us);
+		clear(@found); clear(@hard_ns_all); clear(@hard_ns_other); clear(@hard_n_other);
+		clear(@soft_ns); clear(@s); clear(@ent); clear(@sent); clear(@insoft);
+	}
+	if (@tick == 12) { exit(); }
+}
+
+END {
+	clear(@tick); clear(@on); clear(@s); clear(@ent); clear(@irq); clear(@n);
+	clear(@old); clear(@young); clear(@ctx); clear(@d); clear(@insoft); clear(@sent);
+}
