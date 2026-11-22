@@ -1133,3 +1133,38 @@ left no backtrace: netconsole carried the kernel's lines up to the
 step before, so the oops was most likely still unprinted when the
 panic went to the kdump kernel, which saved nothing; pstore has no
 backend (`/sys/module/pstore/parameters/backend` reads `(null)`).
+
+### `svc_rtc_kunit`: the host went down in case 7 (22 November, 00:51)
+
+`kunit-svcrtc.sh` (`b06ecefbd3879`) loaded the suite at 00:51:42 and
+the host went down at once.  This time the journal on disk has more
+than netconsole, which stops at case 4: cases 1 to 6 pass, then
+
+    Unable to handle kernel NULL pointer dereference at virtual address 0000000000000030
+    Internal error: Oops: 0000000096000004 [#1]  SMP
+
+and nothing more, no backtrace, no dump in `/var/crash`, nothing in
+pstore.  The run's steps and that boot's kernel journal from the first
+step are in `/var/tmp/zc-run-logs/kunit-svcrtc-175.crash1/`.  Case 7 is `rtc_send_fifo_budget`, the first case to drain a
+live send queue on `rtc_fixture_new()`'s bare transport, whose
+`xpt_ops` is NULL.  Since `2b90adb0e871a` (20 November, the batch
+send) `svc_rtc_drain_sends()` reads `xpt_ops->xpo_sendto_batch`, and
+pahole puts that at offset 48 (0x30) of `struct svc_xprt_ops`.  On 17
+November cases 1 to 39 passed because the batch send did not exist
+yet.  Cases 8, 9 and 12 drain the bare transport too.
+
+`4b9f23fcc42ea` (KUnit tests) gives the bare fixture an empty
+`svc_xprt_ops`: the drain then sends one reply at a time through each
+reply's `fn`, as the cases expect, and `svc_rtc_send_unlock()` drops
+`xpt_mutex` itself.  The code is unchanged: real transports always
+have ops.  Built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-kunit-fix2/` (sunrpc
+`AAC8D247BDF5AB573764F3A`, the running one; suite
+`20B275EAD22B3544105506D`), and `kunit-svcrtc.sh` now loads that
+build.  It has not run yet: next are `bringup.sh` and `settled.sh
+apply` on this boot, then `kunit-svcrtc.sh`.  The two cases expected
+to fail on reading are unchanged.
+
+The oops stopped printing after its first line, under
+`panic_on_oops=1`, and kdump saved nothing, as on 17 November and on
+build 506: why is still open.
