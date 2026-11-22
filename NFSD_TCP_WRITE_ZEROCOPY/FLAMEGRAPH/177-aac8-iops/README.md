@@ -151,3 +151,12 @@ three plain IOPS runs, `t2-r1403` to r1405, each with the whole of
 rtc_stats copied at the load's eighth second and 4 s and 8 s on
 (`conn/rtc-t0.txt`, `-t4`, `-t8`: reads of debugfs only, no perf),
 then the WRITE and READ passes, `t2-r1406` and r1407.
+
+**No passes (Mike, 22 November: "skip the passes, just the 3 runs"):**
+`iops-placed.sh` is stopped as `t2-r1405` begins, so `t2-r1406` and
+r1407 do not run.  Why none is owed: `e42662bb92768` changes only
+`svc_rtc_pool_set_locked()` and `svc_rtc_pool_free()`, which run when
+a pool is sized or freed and on no READ's or WRITE's call path, and
+WRITEs do not take the rtc path at the settled setting (`rtc_write`
+N).  The counts are for this round's diagnosis, and sunrpc
+`1A357791FEF63CF6DEB13AC` is left in `updates/` for it.
