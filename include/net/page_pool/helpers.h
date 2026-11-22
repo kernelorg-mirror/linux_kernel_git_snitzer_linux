@@ -401,6 +401,9 @@ int page_pool_rx_region_kunit_install(struct page *base, unsigned long nr,
 void page_pool_rx_region_kunit_remove(bool contig);
 void page_pool_rx_region_kunit_on_publish(void (*fn)(void *arg), void *arg);
 void page_pool_rx_region_kunit_on_carve(void (*fn)(void *arg), void *arg);
+void page_pool_rx_region_kunit_on_alloc(void (*fn)(void *arg), void *arg);
+bool page_pool_rx_region_kunit_locked(void);
+void page_pool_rx_region_kunit_flush(void);
 void page_pool_rx_region_kunit_part(bool read, unsigned long out[4]);
 unsigned long page_pool_rx_region_kunit_shards(bool read, int i,
 					       unsigned long *cap,

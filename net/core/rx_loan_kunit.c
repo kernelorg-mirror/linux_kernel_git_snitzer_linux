@@ -3609,6 +3609,89 @@ static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 			    "%lu queues: default write budget 0", *q);
 }
 
+/* A first READ's carve, stalled where it allocates the region's pages. */
+struct rx_loan_kunit_stall {
+	struct completion entered, release, done;
+	bool bound;
+};
+
+static void rx_loan_kunit_alloc_stall(void *arg)
+{
+	struct rx_loan_kunit_stall *st = arg;
+
+	complete(&st->entered);
+	wait_for_completion(&st->release);
+}
+
+static int rx_loan_kunit_first_read(void *arg)
+{
+	struct rx_loan_kunit_stall *st = arg;
+
+	st->bound = page_pool_rx_region_bind_reads();
+	complete(&st->done);
+	return 0;
+}
+
+static void rx_loan_kunit_alloc_off(void *data)
+{
+	page_pool_rx_region_kunit_on_alloc(NULL, NULL);
+}
+
+/*
+ * A first READ never waits for the region's allocation, and the allocation
+ * runs without rx_region_mutex.  alloc_contig_pages() migrates pages and
+ * can wait on a locked folio whose I/O only an nfsd thread can complete (a
+ * loopback mount, an nvmet-tcp loopback device): a kNFSd READ that carved
+ * under the mutex hung every other READ behind it (LK-117 c006).  The case
+ * stalls the allocation as that folio did, from a thread that is not the
+ * test's, so bind_reads() runs as an nfsd thread's would.  The READ returns
+ * unbound while the carve is stalled, and the mutex is free.
+ */
+static void rx_loan_region_first_read_carve_test(struct kunit *test)
+{
+	struct rx_loan_kunit_stall *st;
+	struct task_struct *t;
+	bool locked, returned;
+
+	if (page_pool_rx_region_size())
+		kunit_skip(test, "a region is carved or configured already");
+	rx_loan_kunit_region_save(test);
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	init_completion(&st->entered);
+	init_completion(&st->release);
+	init_completion(&st->done);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_alloc_off, NULL), 0);
+	page_pool_rx_region_kunit_on_alloc(rx_loan_kunit_alloc_stall, st);
+	page_pool_rx_region_kunit_config(PAGE_POOL_RX_REGION_READ_MIN, 0,
+					 false);
+
+	t = kthread_run(rx_loan_kunit_first_read, st, "rx-loan-first-read");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	if (!wait_for_completion_timeout(&st->entered, 10 * HZ)) {
+		complete_all(&st->release);
+		wait_for_completion(&st->done);
+		page_pool_rx_region_kunit_flush();
+		page_pool_rx_region_kunit_remove(true);
+		KUNIT_FAIL(test, "the first READ carved no region");
+		return;
+	}
+	locked = page_pool_rx_region_kunit_locked();
+	returned = wait_for_completion_timeout(&st->done, 2 * HZ);
+	/* Let it go before judging, so a failing case does not hang. */
+	complete_all(&st->release);
+	if (!returned)
+		wait_for_completion(&st->done);
+	page_pool_rx_region_kunit_flush();
+	KUNIT_EXPECT_FALSE_MSG(test, locked,
+			       "the region is allocated under rx_region_mutex");
+	KUNIT_EXPECT_TRUE_MSG(test, returned,
+			      "a first READ waits for the region's allocation");
+	KUNIT_EXPECT_FALSE(test, st->bound);
+	page_pool_rx_region_kunit_remove(true);
+}
+
 static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_write_rings_test),
 	KUNIT_CASE(rx_loan_region_write_rings_attach_test),
@@ -3682,6 +3765,7 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_read_pickup_test),
 	KUNIT_CASE(rx_loan_consumer_read_cache_test),
 	KUNIT_CASE(rx_loan_region_write_cap_test),
+	KUNIT_CASE(rx_loan_region_first_read_carve_test),
 	{}
 };
 
