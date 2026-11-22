@@ -1230,3 +1230,27 @@ The boot after it (build 546, 22 November, 01:14): kdump armed, both
 ports answer the client, netconsole on, `bringup.sh 32768 256` and
 `settled.sh apply` ending in "the settled setting".  Next is
 `kunit-svcrtc.sh` with `sunrpc-kunit-fix3`.
+
+### `svc_rtc_kunit` runs: 43 of 46 (22 November, 01:22)
+
+`kunit-svcrtc.sh` (`f0cc071fa9305`, suite `829A2B23CC2EEAC17096740`
+from `sunrpc-kunit-fix3`, the rtc parameters at sunrpc's defaults for
+the run): the host stayed up, **43 of 46 pass**, no kernel warning
+since the first step, and the restore ended in "the settled setting".
+Case 18 passes on the default `svc_rtc_cpus`.  The log is
+`/var/tmp/zc-run-logs/kunit-svcrtc-175/`.
+
+Failed:
+
+- `rtc_e2e_pool_serv_ceiling` (lines 1717 and 1719: the call fell back
+  as `pool_empty`, not `serv_full`) and `rtc_e2e_pool_grow_decay`
+  (line 1833, `sv_rtc_nr`): the two expected, the parked count's lag
+  (`HANDOFF-kunit-all.md`).
+- `rtc_real_send_full_resumed`, new: line 2434, one fallback reason
+  rose by 1 over the run, where the case expects none.  The message
+  does not name the reason.  Most likely `partial`
+  (`SVC_RTC_FB_PARTIAL`, `513e6b52b0d20`, 18 November, newer than the
+  case): over loopback a call header can arrive split, and the work
+  item then waits for the rest rather than going to a thread.  Not
+  confirmed; the case is otherwise as it expects (held back, the
+  transport free, every call answered).
