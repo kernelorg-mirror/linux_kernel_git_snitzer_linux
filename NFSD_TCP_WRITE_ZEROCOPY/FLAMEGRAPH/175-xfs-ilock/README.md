@@ -1383,7 +1383,19 @@ against round 174's 10.58: sunrpc client 2.93, NFS client 1.43, TCP/IP
 receive 1.11, TCP/IP send 1.01, scheduler 1.00, workqueue 0.73, mlx5
 0.62.  Unchanged.
 
-Candidates for round 176, for Mike to choose: the per-call
-percpu_counters (0.31 µs; a plain per-CPU add, summed where read, has
-no cmpxchg), the TX of the reply (1.57, up 0.23 on round 174), RX on
-the nfsd CPU (2.11), the clock reads (0.25), the ilock's rwsem (0.45).
+## Choosing round 176
+
+The list first written here put the per-CPU counters first, which
+round 171 had already taken up and Mike had turned down (20 November:
+"Not worth it"); their share has not moved since (0.30 then, 0.31
+now).  What is left, by what was done before:
+
+| candidate | µs a READ | before |
+|---|---|---|
+| server: the LLC-miss profile (`ll_cache_miss_rd`): 140 LLC read misses and 320 L2 refills a READ, about 9 KB from memory for each 4 KiB READ, 30% of nfsd's cycles stalled on memory | (a look, not a change) | asked for in this round ("What stands out in the fast profiles"), not run: the KUnit suites came first |
+| client: `nfs_fattr_init` and `nfs_pgheader_init` on fio's CPU | 0.43 | never a round; round 174 put it next after XFS's locks |
+| server: XFS's ILOCK (an extent lookup under the fork's sequence counter) and IOLOCK (a direct read without `i_rwsem`) | 0.16 and 0.30 to 0.41 | this round kept only the `ili_lock` change (0.10); both judged large, the IOLOCK least likely upstream |
+| server: the reply's TX, `tcp_sendmsg` | 1.57 | rounds 166 (autocorking 0 kept, the page copy dropped) and 172 (one sendmsg a drain pass, kept); 0.23 above round 174, not yet told from the spread between runs |
+| server: RX on nfsd's CPU, `process_backlog` | 2.11 | rounds 165 and 166 (rings on nfsd's CPUs: +5.4 µs, dropped) |
+| server: clock reads | 0.25 | round 134 (block `iostats` 0: no change) |
+| server: per-CPU counters | 0.31 | round 171, not pursued (Mike: "Not worth it"); the rtc pool's parked count, 0.07 of it, has been per CPU since round 123 |
