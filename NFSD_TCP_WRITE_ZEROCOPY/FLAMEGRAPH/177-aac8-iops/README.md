@@ -391,10 +391,10 @@ Share of each mount's passes that send 4 replies or more:
   other two).
 - **The run's rate follows how many mounts batch:** about 2, 3 and 4
   to 5 of the eight, for 3.21, 3.36 and 3.54 M.  A batching mount
-  carries about the READs the others do (the replies estimated from
-  the buckets are 2.6 to 4.6 M a mount in the 8 s either way): the
-  saving is the server's, whose nfsd CPUs are saturated, in a fifth
-  to a third of the passes for the same replies.
+  also carries more READs than the others: 15 to 25% more bytes
+  received on the client (the client's side, below; an estimate from
+  the server's buckets, 2.6 to 4.6 M replies a mount, was too coarse
+  to show it), in a fifth to a third of the server's passes.
 - **A batching connection's drain calls are mostly empty** (66 to 83%
   against 24 to 26%).
 - **A CPU's two connections are not tied:** with more mounts batching
@@ -411,3 +411,35 @@ connections, which nothing on the server ties together; the client's
 side is the mount's own RPC client and its fio jobs.  That is where
 to look next: what differs on the client between a mount whose
 requests arrive in bursts and one whose requests arrive one by one.
+
+### The client's side of the mounts
+
+From each run's `ss-client.txt` (at the end of the load; a client
+connection's peer is its mount's server address) and `cli-fio-cpu.txt`
+(each fio thread's CPU a second; the 24 threads of a port's fio are in
+its job file's order, six a mount, all free over the port's 24 CPUs,
+0-23 for port a and 24-47 for b):
+
+| | batching mounts | the others |
+|---|---|---|
+| MB received a connection | 1529 to 1719 | 1229 to 1416 |
+| KB a data segment received | 4.89 to 5.21 | 4.11 to 4.47 |
+| bytes a data segment sent | 739 to 770 | 777 to 855 |
+| a fio thread's %CPU (of it, run-queue %wait) | 18.2 to 19.8 (51 to 62) | 15.8 to 17.0 (45 to 52) |
+
+`t2-r1412`'s two partial mounts (0.231, 1.231) are among the batching
+here; `t2-r1413`'s 1.234, which the server saw batch in 4% of its
+passes, reads as batching on the client (1605 MB, 18.4%) and is left
+out; rtt, cwnd and the queues at the end of the load do not part them.
+
+- **A batching mount is a faster mount:** with every fio job at
+  iodepth 96, more READs means each one completes sooner.  Its
+  replies arrive packed (5 KB a segment against 4.2 to 4.4), as sent
+  together, and its fio threads use more CPU, in more of which they
+  wait to run: they are busier, not starved.
+- **Its requests go out in smaller segments** (750 against 830
+  bytes), so it is not the client sending them in bursts that makes
+  the server batch.
+
+What starts a mount batching, and why it keeps on, is still open: the
+two sides only show the state once it holds.
