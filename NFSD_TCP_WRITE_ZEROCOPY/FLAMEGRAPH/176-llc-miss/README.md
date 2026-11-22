@@ -23,3 +23,59 @@ rings' apart, and `perf annotate` of the five leaves that miss most.
 tardis2 has no SPE (only `armv8_pmuv3_0` and `arm_cmn_0`), so a sample
 names an instruction a few after the load that missed, not the data
 address.  The structure is read from the annotated loads.
+
+## `t2-r1395` (22 November, 04:10): spread thin
+
+3.62 M IOPS (ports 1.80 / 1.82), no new kernel warning, a slow run
+(below).  `perf stat` over the window: on nfsd's CPUs 695 LLC reads,
+**148 LLC read misses** and 372 L2 refills a READ; on the rings' 38,
+15 and 23.  Round 175's fast runs counted 140 and 320 on nfsd's CPUs,
+so this run takes about 5% more misses and 16% more refills.  The
+samples agree with the counts (137 and 343 a READ on nfsd's CPUs).
+
+LLC read misses a READ by stage, nfsd's CPUs: RPC receive (socket)
+26.3, nfsd READ and XDR 24.8, sunrpc 14.7, fh_verify, export and DRC
+12.8, TCP/IP send 11.4, TCP/IP receive 9.5, skb and page free 9.0, XFS
+7.1, auth and creds 6.8, block 5.0.  **No single leaf takes more than
+3% of them**: `handle_softirqs` 4.1 (the samples land where interrupts
+are enabled again, a PMU's skid, not a load of its own), `_raw_spin_lock`
+3.1, the dentry's lockref (`lockref_get` 3.6, `lockref_put_return`
+0.6), `percpu_counter_add_batch` 2.7, `napi_pp_put_page` 2.4,
+`rx_loan_copies_count` 3.8 and `rx_loan_table_release` 2.0 (the
+receive region's accounting), the inode's `i_rwsem` (`down_read_trylock`
+1.9, `__up_read` 1.6), `xfs_iext_lookup_extent` 1.6.  The largest L2
+refill leaf is `nfsd_fh_borrow`, 13.2 of 343.
+
+Two limits on reading it: callers two frames up are unreliable on
+arm64 for a leaf that saves no frame (some name a tracepoint's inline
+helper), and the host has no vmlinux for build 546, so only module
+functions can be annotated; for the kernel's own the samples' offsets
+are in `$L/t2-r1395/`.  What it shows: the misses are the 48 files'
+shared lines (dentry lockref, `i_rwsem`, spin locks) and the receive
+path's own structures, many places a few misses each, not one cold
+structure.  It is a slow-arm run, so the A/B below comes first.
+
+## The A/B: is it the parked-count fix or the boot? (`ab-parked.sh`)
+
+Mike: "it does concern me that the last IOPS runs weren't consistent
+with what we had been seeing more recently with 3.75 to 3.80".  They
+were not: round 175's six runs on sunrpc `AAC8…`, `t2-r1382` to r1387,
+read 3.72 to 3.81 M (mean 3.76) at 12.77 to 13.08 µs of the server's
+CPU a READ; the three on `AE79…`, `t2-r1390` to r1392, 3.44 to 3.64
+(mean 3.54) at 13.19 to 14.14, with budget exhausted a third lower
+(fewer replies a send pass), and `t2-r1395` 3.62.
+
+Two things changed between them.  The path's code: `680f709896fa2` and
+`8f01273f6cefd` in `svc_xprt.c`, 21 lines; everything else since is
+KUnit tests.  The ceiling's exact sum cannot be what costs: the
+ceiling is 32 x 768 threads, 24576, the sum runs only within 4096 of
+it, and `t2-r1393` has no sample of `percpu_counter_sum()` or
+`__percpu_counter_compare()` in 522k.  The high water from the exact
+count can change how far the rtc pool grows, which rtc_stats does not
+show.  And the boot: `svc_rtc_kunit` took tardis2 down twice, so the
+slow runs are on the boot of 01:12, the fast ones on the boot before.
+
+`ab-parked.sh`: six IOPS runs on this boot, `t2-r1396` to r1401, A
+(`AAC8…`) and B (`AE79…`) in turns, each after its own swap of that
+sunrpc with nfsd `FDC9…` and `settled.sh apply`, so both arms come
+from a fresh load.  B is left in `updates/`.
