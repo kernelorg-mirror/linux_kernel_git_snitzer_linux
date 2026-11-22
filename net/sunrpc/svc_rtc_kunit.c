@@ -1991,14 +1991,18 @@ static void rtc_e2e_pool_grow_ceiling(struct kunit *test)
 /*
  * The parked ceiling (the per-call serv_full gate) is SVC_RTC_CONN_PARKED
  * per thread of the ceiling: with a ceiling of 2 and no thread running,
- * a second connection parks the 33rd call.
+ * a second connection parks the 33rd call.  The ceiling dropped to one
+ * thread under the larger pool, the 34th goes to a thread unreceived as
+ * serv_full, though rqsts are free: near the ceiling the gate sums every
+ * CPU's parked calls, not the shared count, which 33 parks under the
+ * batch leave at 0.
  */
 static void rtc_e2e_pool_parked_ceiling(struct kunit *test)
 {
 	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
 	struct svc_rtc_pool *pool = e->serv->sv_rtc_pool;
 	struct svc_rtc_stats a, b;
-	struct svc_rqst **p;
+	struct svc_rqst **p, *p33;
 	struct rtc_e2e *e2;
 	unsigned int recvs;
 
@@ -2019,10 +2023,29 @@ static void rtc_e2e_pool_parked_ceiling(struct kunit *test)
 	e2->mode = RTC_M_SYNC;
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_SERV_FULL), 0);
 	KUNIT_EXPECT_NOT_NULL(test, e2->pending);
+	p33 = e2->pending;
+	if (!p33) {
+		rtc_e2e_expect_thread_at(test, e2, recvs);
+		goto unpark;
+	}
+
+	e->serv->sv_maxthreads = 1;
+	recvs = e2->recvs;
+	e2->mode = RTC_M_ASYNC;
+	e2->pending = NULL;
+	rtc_e2e_kick(e2, &a, &b);
+	e2->mode = RTC_M_SYNC;
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_SERV_FULL), 1);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 0);
+	KUNIT_EXPECT_NULL(test, e2->pending);
 	if (e2->pending)
 		rtc_e2e_unpark(e2, &e2->pending, 1);
 	else
 		rtc_e2e_expect_thread_at(test, e2, recvs);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			SVC_RTC_CONN_PARKED + 4);
+	rtc_e2e_unpark(e2, &p33, 1);
+unpark:
 	rtc_e2e_cur = e;
 	rtc_e2e_unpark(e, p, SVC_RTC_CONN_PARKED);
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
