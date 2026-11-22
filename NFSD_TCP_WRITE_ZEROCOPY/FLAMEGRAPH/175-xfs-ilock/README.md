@@ -1312,3 +1312,11 @@ The sunrpc in build 546's `updates/` is now `AE79…`, with
 `updates/`'s nfsd `FDC9…`; the one before, `AAC8…`, is in
 `/var/tmp/zc-run-logs/updates-546-before-parked-fix/`.  The WRITE and
 READ passes on it have not run.
+
+`5e8022d8a3f4d` (KUnit tests) leaves `SVC_RTC_FB_PARTIAL` out of
+`rtc_real_send_full_resumed`'s check.  Built into
+`/var/tmp/zc-run-logs/sunrpc-parked-fix2/` (sunrpc `AE79…`, the
+running one; suite `E1192433F929F389664F2C8`); `kunit-svcrtc.sh` loads
+it.  Next (Mike: "fix case 41 and rerun, then the passes"):
+`kunit-svcrtc.sh`, then `write-check.sh` and `read-check.sh` on
+this sunrpc.
