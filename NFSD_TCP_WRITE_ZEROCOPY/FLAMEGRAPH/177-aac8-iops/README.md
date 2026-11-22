@@ -160,3 +160,37 @@ a pool is sized or freed and on no READ's or WRITE's call path, and
 WRITEs do not take the rtc path at the settled setting (`rtc_write`
 N).  The counts are for this round's diagnosis, and sunrpc
 `1A357791FEF63CF6DEB13AC` is left in `updates/` for it.
+
+### The three runs (`t2-r1403` to r1405, 05:28 to 05:38, sunrpc `1A35…`)
+
+| run | M IOPS | a / b | server us | replies a pass | budget exhausted | pool at t0 / t4 / t8 | CPUs with 1 / 2 / 3 conns, t0 / t4 / t8 |
+|---|---|---|---|---|---|---|---|
+| t2-r1403 | 3.69 | 1.84 / 1.85 | 13.18 | 2.97 | 974k | 768 / 1108 / 1108 | 2/44/2, 2/44/2, 2/44/2 |
+| t2-r1404 | 3.69 | 1.84 / 1.85 | 13.18 | 2.99 | 846k | 1132 / 1132 / 1020 | 2/44/2, 2/44/2, 2/44/2 |
+| t2-r1405 | 3.58 | 1.82 / 1.75 | 13.59 | 2.50 | 785k | 768 / 768 / 1122 | 2/44/2, 2/44/2, 1/46/1 |
+
+No new kernel warning in any.  Between the snapshots (4 s each):
+
+| run, window | replies a pass | sends | `fallback_pool_empty` | `fallback_conn_full` |
+|---|---|---|---|---|
+| t2-r1403, t0-t4 / t4-t8 | 3.07 / 3.46 | 14.2M / 15.1M | 889 / 0 | 284 / 184 |
+| t2-r1404, t0-t4 / t4-t8 | 3.51 / 3.51 | 15.0M / 15.0M | 0 / 0 | 87 / 76 |
+| t2-r1405, t0-t4 / t4-t8 | 2.35 / 2.68 | 13.7M / 14.4M | 50 / 217 | 51 / 257 |
+
+- **Placement does not decide it:** the same 2 / 44 / 2 at the start
+  of all three runs, the slower one included; `t2-r1405`'s one move
+  (rebalance, at 250 ms in the IOPS setting) came after it was already
+  batching less.
+- **Nor the pool's size:** it carries over from run to run (768 to
+  1132 at a run's start) and grows within seconds, but a call finds it
+  empty 0 to 889 times in 4 s against 14 to 15 million replies, and
+  `t2-r1405` sat at the floor (768) with only 50 such calls.  1108 to
+  1132 rqsts is the size a fast run grows to.
+- **The batching is set from the first seconds:** `t2-r1405` sent 2.35
+  replies a pass in its first window, against 3.07 and 3.51 in the
+  others, and recovered only part of it (2.68) later.
+
+This set had no deep slow run (3.37 to 3.44 before); `t2-r1405` is a
+mild one.  What sets the replies ready a pass is when the calls
+arrive on each connection, so the next place to look is the client's
+side of the same windows.
