@@ -11,7 +11,10 @@
 # 17 November); before that an iodepth was required.
 # RUNTIME=20.  From the load's second 8, 10 s of mpstat on the server and
 # the client.  It prints IOPS in all and a port, completion latency, and
-# how busy each end was (iowait not counted).
+# how busy each end was (iowait not counted).  NFS4K_FS_A= and NFS4K_FS_B=
+# give each port's filesystems in another order (the order they are
+# mounted in, each one's server address .23<n> and fio section): the
+# four drives in turn when not given.
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh
 say() { echo "$(date +%T) $*"; }
@@ -37,7 +40,7 @@ for run in "$@"; do
 		mpstat -P ALL 1 10 > $O/srv-mpstat-w.txt 2>&1
 		wait
 	) &
-	env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \
+	env FS_A="${NFS4K_FS_A:-/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3}" FS_B="${NFS4K_FS_B:-/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7}" \
 		WARM=${WARM:-5} RUNTIME=${RUNTIME:-20} RW=randread BS=4k IODEPTH=$qd ${nc:+NCONN=$nc} RSIZE=262144 \
 		IOENGINE=io_uring FIXEDBUFS=1 KEEP_FILES=1 RWTSV=$O/rw.tsv TAG=nfs4k-$n \
 		WRITES=$TWO_WRITES BUDGET_PAGES=8198 ./twoport.sh $O/run ab > $O/run.log 2>&1
