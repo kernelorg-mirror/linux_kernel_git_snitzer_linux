@@ -2431,7 +2431,9 @@ static void rtc_real_send_full_resumed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed,
 			(u64)RTC_REAL_CALLS);
 	for (i = 0; i < SVC_RTC_NR_REASONS; i++)
-		KUNIT_EXPECT_EQ(test, RTC_FB(a, b, i), 0ULL);
+		KUNIT_EXPECT_EQ_MSG(test, RTC_FB(a, b, i), 0ULL,
+				    "fallback reason %u of enum svc_rtc_reason",
+				    i);
 }
 
 /* M2: a miss hands off with its region credit returned; the rerun admits. */
