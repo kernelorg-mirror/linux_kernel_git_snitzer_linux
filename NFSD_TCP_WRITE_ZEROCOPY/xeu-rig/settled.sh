@@ -212,6 +212,31 @@ RX_REGION_STACK=96
 # or inode writeback.  apply remounts each mounted one.  EXP_LAZYTIME=nolazytime
 # holds a run without it.
 LAZYTIME=lazytime
+# Each data drive's NVMe interrupt coalescing, feature 0x08 (changeable, not
+# saveable: a controller reset puts it back to 0): 0 at rest, an interrupt a
+# completion.  FLAMEGRAPH round 177: at 0x0102 (an interrupt at 3
+# completions, or at 100 us) every drive is held in the state its mount's
+# replies batch in, 3.49 M IOPS against 3.13 to 3.17 at 0 (t2-r1431 to
+# r1443).  EXP_NVME_COAL holds a run to another (settled-iops.sh: 0x0102);
+# apply sets it on each data drive.
+NVME_COAL=0x0000
+NVME_COAL_SETTLED=$NVME_COAL
+[ -n "${EXP_NVME_COAL:-}" ] && NVME_COAL=$(printf '0x%04x' $((EXP_NVME_COAL)))
+nvme_ctrl() { echo "${1%n[0-9]*}"; }	# nvme_ctrl nvme3n1: nvme3
+nvme_coal() {	# nvme_coal <disk>: its controller's feature 0x08, as 0x%04x
+	local v
+	v=$(nvme get-feature /dev/$(nvme_ctrl $1) --feature-id=8 2>/dev/null |
+		sed -n 's/.*Current value: *\(0x\)\{0,1\}\([0-9a-fA-F]*\)$/\2/p')
+	[ -n "$v" ] && printf '0x%04x' $((16#$v)) || echo unreadable
+}
+set_nvme_coal() {	# set_nvme_coal: NVME_COAL on each data drive that differs
+	local k drv
+	drv=$(data_drives) || return 0
+	for k in $drv; do
+		[ "$(nvme_coal $k)" = "$NVME_COAL" ] ||
+			nvme set-feature /dev/$(nvme_ctrl $k) --feature-id=8 --value=$NVME_COAL > /dev/null 2>&1
+	done
+}
 # The NFSv3 duplicate reply cache's entries (nfsd's drc_max_entries):
 # FLAMEGRAPH round 12 (25 October), nfsd -3.4 us a loaned WRITE against the
 # 262144 nfsd sizes itself to here, and the latency the same; it never hits
@@ -780,6 +805,7 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ -n "${EXP_SKB_DEFER_MAX:-}" ] && [ "$EXP_SKB_DEFER_MAX" != "${SYSCTL[net.core.skb_defer_max]}" ] && OFF="$OFF skb_defer_max=$EXP_SKB_DEFER_MAX"
 	[ -n "${EXP_TCP_LOB:-}" ] && [ "$EXP_TCP_LOB" != "$TCP_LOB_SETTLED" ] && OFF="$OFF tcp_limit_output_bytes=$EXP_TCP_LOB"
 	[ "$NFSD_THREADS" != "$NFSD_THREADS_SETTLED" ] && OFF="$OFF nfsd_threads=$NFSD_THREADS"
+	[ "$NVME_COAL" != "$NVME_COAL_SETTLED" ] && OFF="$OFF nvme_coal=$NVME_COAL"
 	for k in $(printf '%s\n' "${!SYSCTL[@]}" | sort); do
 		[ $k = net.ipv4.tcp_limit_output_bytes ] && continue
 		[ "${SYSCTL[$k]}" = "${SYSCTL_SETTLED[$k]}" ] || OFF="$OFF $k=${SYSCTL[$k]// /,}"
@@ -1101,6 +1127,7 @@ audit() {
 		want "$k cache" "$(cat /sys/block/$k/queue/write_cache)" "write through"
 		[ "$(mounted_lazytime $k)" = unmounted ] || want "$k mount" "$(mounted_lazytime $k)" "${EXP_LAZYTIME:-$LAZYTIME}"
 		want "$k PCIe MaxReadReq" "$(mrrs $(pci_of /sys/block/$k/device/device))" $MRRS
+		want "$k interrupt coalescing" "$(nvme_coal $k)" "$NVME_COAL"
 	done
 	for k in $PORTS; do
 		want "${PDEV[$k]} PCIe MaxReadReq" "$(mrrs $(pci_of /sys/class/net/${PDEV[$k]}/device))" $MRRS
@@ -1312,6 +1339,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		echo "NFS connections are up: the sunrpc settings are left as they are"
 	fi
 	set_lazytime
+	set_nvme_coal
 	audit rest
 }
 
