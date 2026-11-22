@@ -7,7 +7,7 @@
 # rtc_place_task_no_mark updated (97aadad89814a).  Expected to fail, by
 # reading: rtc_e2e_pool_serv_ceiling and rtc_e2e_pool_grow_decay (the
 # parked count's lag, HANDOFF-kunit-all.md).  The module is
-# build-sunrpc.sh's from the tip (/var/tmp/zc-run-logs/sunrpc-parked-fix,
+# build-sunrpc.sh's from the tip (/var/tmp/zc-run-logs/sunrpc-parked-fix2,
 # its sunrpc the running one), loaded with insmod under kunit enable=1
 # and filter_glob='*', with nfs units stopped and nfsd unloaded as in
 # kunit-all.sh; then nfsd and units back and settled.sh apply.  Every
@@ -17,7 +17,7 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 . ./common.sh > /dev/null 2>&1
 LD=/var/tmp/zc-run-logs/kunit-svcrtc-175; mkdir -p $LD/results
 U=/lib/modules/$(uname -r)/updates
-SR=/var/tmp/zc-run-logs/sunrpc-parked-fix/sunrpc
+SR=/var/tmp/zc-run-logs/sunrpc-parked-fix2/sunrpc
 NK=$SR/svc_rtc_kunit.ko
 FG=/sys/module/kunit/parameters/filter_glob
 UNITS="nfs-server nfs-mountd nfs-idmapd nfsdcld rpc-statd rpc-gssd gssproxy"
