@@ -1288,3 +1288,27 @@ build 546's `updates/` beside `updates/`'s nfsd `FDC9…` (the
 `/var/tmp/zc-run-logs/updates-546-before-parked-fix/`), then
 `settled.sh apply`, then `kunit-svcrtc.sh`, which now loads the suite
 from `sunrpc-parked-fix`.  No client connected.
+
+### `svc_rtc_kunit` on the parked-count fix: 45 of 46 (22 November, 01:28)
+
+`swap-sunrpc.sh` put sunrpc `AE79328B434B82A375A342A` in place (nfsd
+`FDC9…` from `updates/` loaded against it, 512 threads), `settled.sh
+apply` ended in "the settled setting", and `kunit-svcrtc.sh`
+(`339ae275e4ed9`, suite `3B98DA7D24C2696AB55F4B4`) ran: **45 of 46
+pass**, no kernel warning, the settled setting restored.
+`rtc_e2e_pool_serv_ceiling` and `rtc_e2e_pool_grow_decay` pass:
+`680f709896fa2` and `8f01273f6cefd` fixed them.  The log is
+`/var/tmp/zc-run-logs/kunit-svcrtc-175/` (its `dmesg.sunrpc_svc_rtc`
+holds the 01:22 run too, before this one); the 01:22 run's own record
+is `kunit-svcrtc-175.run0122/`.
+
+`rtc_real_send_full_resumed` still fails, and now names the reason:
+24, `SVC_RTC_FB_PARTIAL`.  Over loopback one call's header came in
+split, and the work item waited for the rest (`513e6b52b0d20`), which
+the case, older than that wait, counts as a fallback.  It is not one
+to a thread.
+
+The sunrpc in build 546's `updates/` is now `AE79…`, with
+`updates/`'s nfsd `FDC9…`; the one before, `AAC8…`, is in
+`/var/tmp/zc-run-logs/updates-546-before-parked-fix/`.  The WRITE and
+READ passes on it have not run.
