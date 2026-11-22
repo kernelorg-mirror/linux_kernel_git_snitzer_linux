@@ -789,3 +789,92 @@ has on the passes too"), then an IOPS run through `settled-iops.sh`:
 - **`settled-iops.sh` applies it:** the run's audit had every drive at
   0x0102 and the audit after its run every drive back at 0, and it read
   3.52 M, within the coalesced runs' 3.43 to 3.70.
+
+## At settled-iops.sh with coalescing: where the rest is lost
+
+`iops-coal-prof.sh` (Mike, 22 November: "run 3 IOPS runs with
+settled-iops.sh, then run 3 with profiling to see why we cannot
+consistently get 3.8M IOPS"), each drive's diskstats and interrupts a
+second beside every run, B350 and FDC9:
+
+| run | kind | IOPS | ports a / b | server CPU a READ | replies a pass |
+|---|---|---|---|---|---|
+| t2-r1449 | plain | 3.36 M | 1.79 / 1.57 | 13.71 us | 2.74 |
+| t2-r1450 | plain | 3.37 M | 1.73 / 1.64 | 13.67 us | 2.77 |
+| t2-r1451 | plain | 3.39 M | 1.78 / 1.61 | 13.59 us | 2.81 |
+| t2-r1452 | profiled | 3.48 M | 1.76 / 1.72 | 13.61 us | 2.69 |
+| t2-r1453 | profiled | 3.44 M | 1.76 / 1.68 | 13.58 us | 2.72 |
+| t2-r1454 | profiled | 3.41 M | 1.88 / 1.54 | 13.70 us | 2.68 |
+
+Every drive was at one interrupt for three reads in every run, at 76 to
+96 us a read; nfsd's IPC 1.213 to 1.221 and LLC read misses 124 to 128
+a READ in the three profiles.  What varies is how many reads a drive
+is handed: nvme7 in t2-r1450 did 308 thousand a second at 89 us with
+25.6 in flight, while nvme4 held 45 and did 549.
+
+- **The client keeps up with the slow mount.**  nvme7's mount
+  (192.168.0.234) in r1449 to r1451: 12.8 GB received a run against
+  15.7 to 22.9 for the others, its client receive queues the smallest
+  (37 to 46 KB, others up to 419), RTT 0.12 ms and retransmits like the
+  others'.  On the server its sockets held the most unread requests
+  (57 to 72 KB against 25 to 65): its READs wait for the server to read
+  them.
+- **The server's placement is uneven and stays so.**  The 96
+  connections on nfsd's 48 CPUs (rtc_stats' conn lines at the load's
+  fourth to sixteenth seconds, the same at each; `rebalanced` did not
+  move):
+
+| run | CPUs holding 1 / 2 / 3 / 4 / 5 connections |
+|---|---|
+| t2-r1452 | 13 / 26 / 6 / 2 / 1 |
+| t2-r1453 | 10 / 29 / 8 / 1 / 0 |
+| t2-r1454 | 18 / 16 / 10 / 4 / 0 |
+
+- **A drive's rate follows its mount's crowding:** over the 24 mounts
+  of the three profiled runs, a drive's reads a second against its
+  mount's mean connections a CPU correlate at -0.83, about 146 thousand
+  reads a second less for each connection a CPU more.  The three least
+  crowded mounts (1.91 to 1.92) did 483 to 506 thousand, the two most
+  (2.92, nvme7 in r1454; 3.17, nvme1 in r1452, three of its connections
+  on CPUs holding four and five) 331 to 333.  Each mount:
+
+    run       mount          drive    conns a CPU  k reads/s
+    t2-r1453 192.168.1.231  nvme0n1  1.91        483
+    t2-r1452 192.168.1.231  nvme0n1  1.92        506
+    t2-r1453 192.168.1.233  nvme2n1  1.92        502
+    t2-r1452 192.168.0.232  nvme5n1  2.17        466
+    t2-r1454 192.168.1.231  nvme0n1  2.18        446
+    t2-r1453 192.168.0.233  nvme6n1  2.20        441
+    t2-r1454 192.168.1.232  nvme1n1  2.22        469
+    t2-r1452 192.168.0.233  nvme6n1  2.25        426
+    t2-r1452 192.168.1.233  nvme2n1  2.25        491
+    t2-r1452 192.168.0.231  nvme4n1  2.30        420
+    t2-r1452 192.168.1.234  nvme3n1  2.33        457
+    t2-r1453 192.168.0.232  nvme5n1  2.33        442
+    t2-r1454 192.168.0.232  nvme5n1  2.33        462
+    t2-r1452 192.168.0.234  nvme7n1  2.36        431
+    t2-r1453 192.168.0.231  nvme4n1  2.36        394
+    t2-r1453 192.168.0.234  nvme7n1  2.36        429
+    t2-r1454 192.168.1.234  nvme3n1  2.36        501
+    t2-r1453 192.168.1.232  nvme1n1  2.42        394
+    t2-r1454 192.168.1.233  nvme2n1  2.42        492
+    t2-r1453 192.168.1.234  nvme3n1  2.50        414
+    t2-r1454 192.168.0.231  nvme4n1  2.60        382
+    t2-r1454 192.168.0.233  nvme6n1  2.60        387
+    t2-r1454 192.168.0.234  nvme7n1  2.92        333
+    t2-r1452 192.168.1.232  nvme1n1  3.17        331
+
+  At 2.0 a CPU the fit gives about 490 thousand a drive, 3.9 M in all.
+- **Why the rebalancer does not fix it:** `svc_rtc_rebalance()` (every
+  250 ms in settled-iops.sh) compares CPUs by busy, and every CPU with
+  two or more connections reads 96 to 100%: it cannot tell five from
+  two.  Its gate needs the busiest less the least busy to exceed the
+  busiest's share (its busy over its connections) plus 10: 100 - 72 =
+  28 is not more than 100 / 5 + 10 = 30, so CPU 26's five stay.  The
+  CPUs with one connection were 72 to 88% busy.  The placement itself
+  (`svc_rtc_place()`, the least loaded at a connection's first
+  receive) races as the 96 connect together.
+
+Next (proposed): rebalance by connections when the busy saturates (of
+the CPUs at the highest busy, the one with the most connections; move
+when it holds two more than the least loaded), to two a CPU.
