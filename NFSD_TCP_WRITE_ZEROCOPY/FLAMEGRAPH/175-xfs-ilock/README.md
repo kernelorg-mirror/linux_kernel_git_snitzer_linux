@@ -1254,3 +1254,29 @@ Failed:
   item then waits for the rest rather than going to a thread.  Not
   confirmed; the case is otherwise as it expects (held back, the
   transport free, every call answered).
+
+### The parked count's lag fixed in the code (22 November)
+
+Mike: the two failures are not to be left.  Both are `1b95494477f45`
+(18 November): the pool's parked count is a percpu_counter at batch
+64, read with `percpu_counter_read()`, which lags by up to 64 x 64 =
+4096 on tardis2.
+
+- `680f709896fa2` (code): `svc_rtc_fast()` compares with
+  `__percpu_counter_compare()` at that batch, so it sums the CPUs only
+  within 4096 of the ceiling.  On tardis2 (512 threads, a ceiling of
+  16384) that is past 12288 parked calls; in the suite (one thread,
+  32) always.  For `rtc_e2e_pool_serv_ceiling`.
+- `8f01273f6cefd` (code): `svc_rtc_pool_fill()` raises `pool->hw` from
+  the exact sum it already takes, so the decay after a growth sees its
+  peak.  For `rtc_e2e_pool_grow_decay`.
+- `83bc6c532a977` (KUnit tests): `rtc_real_send_full_resumed` prints
+  which fallback reason rose.
+
+Built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-parked-fix/` (sunrpc
+`AE79328B434B82A375A342A`, every export at the installed version;
+suite `3B98DA7D24C2696AB55F4B4`), no warning.  Not run: the suite tests
+the running sunrpc, so this needs that sunrpc loaded, and as a change
+to a path READs and WRITEs take, the WRITE and READ passes before it is
+kept.
