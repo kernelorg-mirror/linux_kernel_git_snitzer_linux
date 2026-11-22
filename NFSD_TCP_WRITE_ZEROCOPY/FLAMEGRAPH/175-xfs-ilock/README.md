@@ -1016,3 +1016,44 @@ memory for each 4 KiB READ, 30% of nfsd's cycles stalled on memory;
 lookups; `ktime_get()` for the block layer's I/O accounting, 0.13 us
 (`iostats`).  First, on Mike's word: a profile sampled on
 `ll_cache_miss_rd`, to see which code and structures miss.
+
+## Every KUnit suite: David Flynn's report checked (22 November)
+
+Mike: "please run all Kunit test suites.. which may cause a crash.. so
+please check this report against Kunit tests from David Flynn", then
+"fix both tests first".  His report, checked against the tree:
+
+- **`sunrpc_svc_rtc` real-service teardown calls address 0: holds,
+  fixed in the test** (`c029c67a3f285`, KUnit tests).  `rtc_real_program`
+  had no `pg_rpcbind_set`; its TCP listener carries `XPT_RPCB_UNREG`, so
+  `svc_delete_xprt()` -> `svc_register()` calls the hook unconditionally
+  at `rtc_real_free()`.  With `panic_on_oops=1` that panics tardis2:
+  very likely 17 November's crash.  Set to `svc_generic_rpcbind_set()`;
+  the version is hidden, so no rpcbind is asked.  The nfsd bvec suites'
+  programs already set it; `rtc_program` (fake transports only, never
+  `XPT_RPCB_UNREG`) is left as it is.
+- **`rtc_place_task_no_mark`: holds, the test updated**
+  (`97aadad89814a`, KUnit tests): `ad58b4c0a50b7` places a connection
+  on a task-context receive, where line 481 expected -1.
+- **The parked count's lag (`1b95494477f45`): holds by reading.**
+  Batch 64 (`svc_xprt.c:3213`), `percpu_counter_read()` for the ceiling
+  (`:3561`) and the high water (`:3228`), off by up to 4032 on 64 CPUs,
+  against a ceiling of 32 a thread; decay (`:3841`) then misses the
+  period's peak.  Not fixed here: David carries the fix in LK-117
+  unless Mike prefers it in the base.
+- **`svc_pool_three_node_test`'s far steal: the failure is to be seen,
+  the stated cause does not hold as written.**  The wake walk tests the
+  woken pool's bit in its own node's idle map, the steal walk the
+  source's bit in the source node's map; the source (node 1) has no
+  idle thread, so the steal would not skip it.  Something else stops
+  it: the far chain from the woken pool's node, or the far ranges for
+  nodes of 2, 9 and 3 pools.
+- **`lo` down in built-in runs:** not this host's case (modules, `lo`
+  up).
+
+Built: `build-sunrpc.sh` from the tip
+(`/var/tmp/zc-run-logs/sunrpc-kunit-fix/`): its `sunrpc.ko` is
+`AAC8D247BDF5AB573764F3A`, the running one, so its six suite modules
+load against it; nfsd's from `nfsd-175-fhreal` (`FDC9…`).  The run is
+`kunit-all.sh` (this directory); what to do if a suite fails or the
+host goes down is `HANDOFF-kunit-all.md`.
