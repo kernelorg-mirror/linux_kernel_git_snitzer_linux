@@ -1115,3 +1115,21 @@ holds.  `nfsd4-receive-bvec`'s failure is case 7,
 98 to 100, 104 to 116, 118, 130 and 144, nearly all
 `svcsock_rx_region_*`; not yet read.  `svc_pool_three_node_test`
 passed, against David Flynn's report.
+
+### `sunrpc-nfsd-rtc` again, with the fix (22 November, 00:50)
+
+`dd3bc06091a0f` (KUnit tests) sets `t->fh.fh_export` in `rtcn_init()`
+and gives the export `NFSD_IO_DEFAULT` for both directions.  Built
+with `build-nfsd.sh` into `/var/tmp/zc-run-logs/nfsd-175-rtcfix/`
+(nfsd `5412A4D9DDF2B6BE86CCCF3`, no warning, every import at the
+running sunrpc's version), run with `kunit-rtc.sh` after `bringup.sh
+32768 256` (both ports answer, kdump armed) and `settled.sh apply`:
+**26 of 26 pass**, no kernel warning since the first step.  Then
+`updates/`'s nfsd (`FDC9…`) back and the settled setting.  The log is
+`/var/tmp/zc-run-logs/kunit-rtc-175/`.
+
+Still not run: `svc_rtc_kunit`, kunit-all.sh's step 4.  The crash
+left no backtrace: netconsole carried the kernel's lines up to the
+step before, so the oops was most likely still unprinted when the
+panic went to the kdump kernel, which saved nothing; pstore has no
+backend (`/sys/module/pstore/parameters/backend` reads `(null)`).
