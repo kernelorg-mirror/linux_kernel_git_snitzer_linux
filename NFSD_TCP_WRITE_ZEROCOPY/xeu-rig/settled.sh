@@ -466,19 +466,27 @@ RTC_SEND_MORE=N
 RTC_SEND_MORE_SETTLED=$RTC_SEND_MORE
 [ -n "${EXP_RTC_SEND_MORE:-}" ] && RTC_SEND_MORE=$EXP_RTC_SEND_MORE
 # sunrpc's svc_rtc_rebalance_ms ("SUNRPC: Move rtc connections off the
-# busiest CPU as they run", 4c084f9754fe1; FLAMEGRAPH round 126): 0, off,
-# at rest; EXP_RTC_REBALANCE_MS holds a run to another.  A sunrpc without
-# it is not BAD while 0 is wanted.
-RTC_REBALANCE_MS=0
+# busiest CPU as they run", 4c084f9754fe1; FLAMEGRAPH round 126): 250 at
+# rest since FLAMEGRAPH round 177 (Mike, 22 November: "having the
+# rebalancer on (250ms) and rebalance_count Y is suitable for settled.sh,
+# so for all test modes it would default to one: WRITE, READ and IOPS"),
+# with svc_rtc_rebalance_count Y below: the WRITE and READ passes at both
+# read 77.72 and 82.72 GB/s (t2-r1463, r1464; 77.87 and 82.56 off,
+# r1461, r1462).  0, off, until then.  EXP_RTC_REBALANCE_MS holds a run
+# to another.  A sunrpc without it is not BAD while 0 is wanted.
+RTC_REBALANCE_MS=250
 RTC_REBALANCE_MS_SETTLED=$RTC_REBALANCE_MS
 [ -n "${EXP_RTC_REBALANCE_MS:-}" ] && RTC_REBALANCE_MS=$EXP_RTC_REBALANCE_MS
 # sunrpc's svc_rtc_rebalance_count ("SUNRPC: Rebalance rtc connections by
 # count when busy cannot tell", 8d133a8f23603; FLAMEGRAPH round 177): each
 # rebalance pass first evens the CPUs' connection counts to within one.  It
-# acts only while svc_rtc_rebalance_ms is not 0.  N at rest;
-# EXP_RTC_REBALANCE_COUNT holds a run to another.  A sunrpc without it is
-# not BAD while N is wanted.
-RTC_REBALANCE_COUNT=N
+# acts only while svc_rtc_rebalance_ms is not 0.  Y at rest since round
+# 177, with the rebalancer above: at settled-iops.sh every CPU at two of
+# the 96 connections from the load's fourth second, 3.64 to 3.68 M IOPS
+# against 3.44 to 3.49 at N (t2-r1455 to r1460).  EXP_RTC_REBALANCE_COUNT
+# holds a run to another.  A sunrpc without it is not BAD while N is
+# wanted.
+RTC_REBALANCE_COUNT=Y
 RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
 [ -n "${EXP_RTC_REBALANCE_COUNT:-}" ] && RTC_REBALANCE_COUNT=$EXP_RTC_REBALANCE_COUNT
 # sunrpc's svc_rtc_balance, placing each rtc work item on the eligible CPU
