@@ -757,3 +757,35 @@ Nothing in the kernel changed, and coalescing is back at 0 after every
 run (the audit after each script reads the settled setting).  A
 setting kept from this would be in `settled.sh` (or `settled-iops.sh`),
 and needs Mike's word and the WRITE and READ passes first.
+
+## Threshold 3 in settled-iops.sh, and the passes
+
+Mike, 22 November: "yes, add threshold 3 to settled-iops.sh and run the
+passes".  `settled.sh` has the coalescing as an item of its own since
+`50cddb0cd668c` (each data drive's feature 0x08, 0 at rest, apply sets
+and the audit reads back `EXP_NVME_COAL`), and `settled-iops.sh` holds
+it at `0x0102` since `d045e3d967cae`, put back to 0 after its run.
+`passes-coal.sh` ran the passes at 0, and again with the drives at
+`0x0102` (Mike: "would be interesting to see what impact threshold of 3
+has on the passes too"), then an IOPS run through `settled-iops.sh`:
+
+| run | pass | coalescing | result |
+|---|---|---|---|
+| t2-r1444 | WRITE | 0 | **PASS, 77.88 GB/s**, no drive stepped down, no new warnings |
+| t2-r1445 | READ | 0 | **PASS, 82.40 GB/s**, no new warnings |
+| t2-r1446 | WRITE | 0x0102 | 76.77 GB/s (below 77.6), no drive stepped down, no new warnings |
+| t2-r1447 | READ | 0x0102 | 80.99 GB/s, no new warnings |
+| t2-r1448 | IOPS, `settled-iops.sh` | 0x0102 | **3.52 M IOPS** (ports 1.83 / 1.69), 13.45 us of server CPU a READ |
+
+- **The settled setting passes:** at rest the drives stay at 0, as they
+  have run, and the passes are the round's (77.88 and 82.40 GB/s; the
+  READ pass against round 104's frame, drives 104.58 GB/s with local
+  fio and the ports 98.31 with iperf3).
+- **Threshold 3 always costs the passes:** 1.1 GB/s of WRITE (76.77,
+  below the mark; not run again: Mike, "no re-run needed with threshold
+  of 3, it was just an experiment to see if we could get away with
+  always using threshold of 3") and 1.4 GB/s of READ (80.99).  So it is
+  held for IOPS only, in `settled-iops.sh`, and not in `settled.sh`.
+- **`settled-iops.sh` applies it:** the run's audit had every drive at
+  0x0102 and the audit after its run every drive back at 0, and it read
+  3.52 M, within the coalesced runs' 3.43 to 3.70.
