@@ -1320,3 +1320,21 @@ running one; suite `E1192433F929F389664F2C8`); `kunit-svcrtc.sh` loads
 it.  Next (Mike: "fix case 41 and rerun, then the passes"):
 `kunit-svcrtc.sh`, then `write-check.sh` and `read-check.sh` on
 this sunrpc.
+
+### 46 of 46, and the passes on sunrpc `AE79…` (22 November, 01:31 to 01:40)
+
+`kunit-svcrtc.sh` (`4c5dcac74d5cf`, suite `E1192433F929F389664F2C8`):
+**46 of 46 pass**, no kernel warning, the settled setting restored.
+Then on sunrpc `AE79328B434B82A375A342A` (the parked-count fix) with
+`updates/`'s nfsd `FDC9…`, the client on build 545's stack (sunrpc
+`3CECD056E5F3BA0A42D7359`):
+
+- WRITE pass `t2-r1388`: **77.84 GB/s**, PASS (38.82 + 39.02), no
+  drive stepped down, no new kernel warning.
+- READ pass `t2-r1389`: **83.28 GB/s**, PASS (41.58 + 41.69), no new
+  kernel warning.
+
+Next (Mike: "then run 3 IOPS passes, and another IOPS pass with
+profiling so that we can select the next round"): round 174's
+`iops.sh 1390` to 1392, then round 165's `profile-net.sh 1393` and
+round 161's `profile-client.sh 1394`, as round 174 did.
