@@ -1231,11 +1231,26 @@ static DEFINE_PER_CPU(u64, svc_rtc_send_more_n);
 #define SVC_RTC_DRAIN_BUCKETS	5
 static DEFINE_PER_CPU(u64 [SVC_RTC_DRAIN_BUCKETS], svc_rtc_drain_n);
 
-static void svc_rtc_drain_count(unsigned int n)
+/*
+ * A work item with its own drain counts, on a list rtc_stats prints:
+ * written only by drain passes, which run one at a time.
+ */
+struct svc_rtc_conn_counted {
+	struct svc_rtc_conn	conn;
+	struct list_head	node;
+	u64			drain[SVC_RTC_DRAIN_BUCKETS];
+};
+static LIST_HEAD(svc_rtc_conns);
+static DEFINE_SPINLOCK(svc_rtc_conns_lock);
+
+static void svc_rtc_drain_count(struct svc_rtc_conn *conn, unsigned int n)
 {
+	struct svc_rtc_conn_counted *cc =
+		container_of(conn, struct svc_rtc_conn_counted, conn);
 	unsigned int b = n == 0 ? 0 : n == 1 ? 1 : n <= 3 ? 2 : n <= 6 ? 3 : 4;
 
 	this_cpu_inc(svc_rtc_drain_n[b]);
+	WRITE_ONCE(cc->drain[b], cc->drain[b] + 1);
 }
 /*
  * Connections whose work item is placed on each CPU, over every service:
@@ -1375,6 +1390,19 @@ void svc_rtc_stats_show(struct seq_file *m)
 				seq_printf(m, " %d:%d", cpu, n);
 		}
 		seq_putc(m, '\n');
+	}
+	{
+		struct svc_rtc_conn_counted *cc;
+
+		spin_lock_bh(&svc_rtc_conns_lock);
+		list_for_each_entry(cc, &svc_rtc_conns, node)
+			seq_printf(m, "conn %pISpc cpu %d drain %llu %llu %llu %llu %llu\n",
+				   (struct sockaddr *)&cc->conn.xprt->xpt_remote,
+				   READ_ONCE(cc->conn.cpu),
+				   READ_ONCE(cc->drain[0]), READ_ONCE(cc->drain[1]),
+				   READ_ONCE(cc->drain[2]), READ_ONCE(cc->drain[3]),
+				   READ_ONCE(cc->drain[4]));
+		spin_unlock_bh(&svc_rtc_conns_lock);
 	}
 }
 EXPORT_SYMBOL_GPL(svc_rtc_stats_show);
@@ -2143,7 +2171,7 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 	unsigned int n = 0;
 
 	if (!svc_rtc_refill(conn)) {
-		svc_rtc_drain_count(0);
+		svc_rtc_drain_count(conn, 0);
 		return 0;
 	}
 	if (!dead)
@@ -2179,7 +2207,7 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 
 	svc_rtc_stat_add(sends, n);
 	svc_rtc_stat_inc(send_batches);
-	svc_rtc_drain_count(n);
+	svc_rtc_drain_count(conn, n);
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_drain_sends);
@@ -2308,11 +2336,13 @@ static void svc_rtc_work_alt(struct work_struct *work)
  */
 VISIBLE_IF_KUNIT int svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp)
 {
+	struct svc_rtc_conn_counted *cc;
 	struct svc_rtc_conn *conn;
 
-	conn = kzalloc(sizeof(*conn), gfp);
-	if (!conn)
+	cc = kzalloc(sizeof(*cc), gfp);
+	if (!cc)
 		return -ENOMEM;
+	conn = &cc->conn;
 	INIT_WORK(&conn->work, svc_rtc_work);
 	INIT_WORK(&conn->work_alt, svc_rtc_work_alt);
 	conn->active = &conn->work;
@@ -2320,6 +2350,9 @@ VISIBLE_IF_KUNIT int svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp)
 	conn->cpu = -1;
 	init_llist_head(&conn->sendq);
 	init_llist_head(&conn->done);
+	spin_lock_bh(&svc_rtc_conns_lock);
+	list_add_tail(&cc->node, &svc_rtc_conns);
+	spin_unlock_bh(&svc_rtc_conns_lock);
 	smp_store_release(&xprt->xpt_rtc, conn);
 	return 0;
 }
@@ -2360,6 +2393,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_rtc_xprt_stop);
 VISIBLE_IF_KUNIT void svc_rtc_xprt_detach(struct svc_xprt *xprt)
 {
 	struct svc_rtc_conn *conn = xprt->xpt_rtc;
+	struct svc_rtc_conn_counted *cc;
 
 	if (!conn)
 		return;
@@ -2368,7 +2402,11 @@ VISIBLE_IF_KUNIT void svc_rtc_xprt_detach(struct svc_xprt *xprt)
 		     !llist_empty(&conn->done));
 	svc_rtc_set_cpu(conn, -1);
 	xprt->xpt_rtc = NULL;
-	kfree(conn);
+	cc = container_of(conn, struct svc_rtc_conn_counted, conn);
+	spin_lock_bh(&svc_rtc_conns_lock);
+	list_del(&cc->node);
+	spin_unlock_bh(&svc_rtc_conns_lock);
+	kfree(cc);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_xprt_detach);
 
