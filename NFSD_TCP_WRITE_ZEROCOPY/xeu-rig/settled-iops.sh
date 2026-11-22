@@ -55,6 +55,15 @@
 #                             t2-r1038 to r1041; Mike, 18 November: "set
 #                             svc_rtc_rebalance_ms to 250 in
 #                             settled-iops.sh")      EXP_RTC_REBALANCE_MS
+#   each data drive's NVMe interrupt coalescing 0x0102  an interrupt at 3
+#                             completions or at 100 us (settled: 0, one
+#                             a completion): every drive held in the
+#                             state its mount's replies batch in, 3.49 M
+#                             IOPS in both runs against 3.13 to 3.17 at
+#                             0 (FLAMEGRAPH round 177, t2-r1431 to
+#                             r1443; Mike, 22 November: "yes, add
+#                             threshold 3 to settled-iops.sh")
+#                                                        EXP_NVME_COAL
 #
 # The two borrows since 18 November (Mike: "add both to settled-iops.sh"):
 # their defaults, which settled.sh does not hold at rest; held here, a
@@ -131,6 +140,7 @@ export EXP_FH_BORROW_SLOTS=${EXP_FH_BORROW_SLOTS:-48}
 export EXP_RTC_SEND_MORE=${EXP_RTC_SEND_MORE:-Y}
 export EXP_TCP_LOB=${EXP_TCP_LOB:-1048576}
 export EXP_RTC_REBALANCE_MS=${EXP_RTC_REBALANCE_MS:-250}
+export EXP_NVME_COAL=${EXP_NVME_COAL:-0x0102}
 export EXP_SYSCTL=${EXP_SYSCTL:-"net.core.rmem_max=268435456;net.core.wmem_max=268435456;net.ipv4.tcp_rmem=4096 1048576 268435456;net.ipv4.tcp_wmem=4096 1048576 268435456;net.ipv4.tcp_autocorking=0"}
 case "${1:-}" in
 apply|audit) exec ./settled.sh "$@" ;;
@@ -143,7 +153,7 @@ run)
 	env -u EXP_NFSD_THREADS -u EXP_SYSCTL -u EXP_POOL_MODE -u EXP_SVCAUTH_BORROW \
 		-u EXP_EXPORT_BORROW_SLOTS -u EXP_FH_BORROW_SLOTS \
 		-u EXP_RTC_SEND_MORE \
-		-u EXP_TCP_LOB -u EXP_RTC_REBALANCE_MS ./settled.sh apply > /var/tmp/zc-run-logs/settled-iops-after.txt 2>&1
+		-u EXP_TCP_LOB -u EXP_RTC_REBALANCE_MS -u EXP_NVME_COAL ./settled.sh apply > /var/tmp/zc-run-logs/settled-iops-after.txt 2>&1
 	echo "settled again: $(tail -1 /var/tmp/zc-run-logs/settled-iops-after.txt)"
 	exit $rc ;;
 *) echo "settled-iops.sh apply|audit|run <command ...>"; exit 1 ;;
