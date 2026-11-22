@@ -49,7 +49,8 @@ summ() {	# summ <tag>
 		grep -E '^\s*not ok ' $f | sed 's/^/    /'
 	done
 }
-filt() { echo "$1" > $FG; }
+# no newline: filter_glob keeps it, and "*\n" matches no suite
+filt() { printf %s "$1" > $FG; }
 run_mod() {	# run_mod <tag> <insmod|modprobe> <module>
 	local tag=$1 how=$2 m=$3
 	filt '*'
