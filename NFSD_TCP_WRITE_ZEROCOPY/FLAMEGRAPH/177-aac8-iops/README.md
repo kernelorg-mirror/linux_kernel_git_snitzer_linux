@@ -949,3 +949,31 @@ there, and the rings cannot be compared):
 Candidates: the coalescing threshold again now that the placement is
 even (3, 6, 0); the server's qdisc, whose cost a READ doubled; and the
 profile's missing xeu symbols, before the rings are compared.
+
+## Coalescing at 3 and 6, with the placement even
+
+After tardis2's power reset of 22 November (both ports up), the first
+candidate above (Mike, 22 November: "do the counters-reverted A/B
+with profile runs, but after trying coalescing at 3 and 6 (A/B, twice
+each)"): `iops-coal36.sh`, plain runs through 174's `iops.sh` at the
+new defaults, on sunrpc F1BC and nfsd FDC9.  Every drive read the
+value it ran at during the load (`conn/coal.txt`) and 0 after; every
+run had 48 CPUs holding 2 connections each, no new kernel warning.
+Reads an interrupt are the drives' completions over their interrupts,
+seconds 4 to 20 of the samplers.
+
+| run | coalescing | IOPS | server us a READ | client us a READ | replies a pass | reads an interrupt |
+|---|---|---|---|---|---|---|
+| t2-r1469 | 3 (`0x0102`) | 3.62 M | 13.61 | 10.61 | 2.96 | 2.99 |
+| t2-r1470 | 6 (`0x0105`) | 3.65 M | 13.50 | 10.26 | 4.99 | 5.56 |
+| t2-r1471 | 3 | 3.61 M | 13.83 | 10.50 | 2.83 | 2.99 |
+| t2-r1472 | 6 | 3.55 M | 13.88 | 10.41 | 5.22 | 5.49 |
+
+6 takes half the drives' interrupts and batches replies near 5 a pass
+against 3, and buys nothing: 3.60 M at 6 against 3.615 at 3, the
+server's CPU a READ the same within the runs' spread.  The interrupts
+saved are not where the server's time goes.  `settled-iops.sh` stays
+at 3.  (Each run's own closing audit printed "8 item(s) BAD": `iops.sh`
+audited the host at rest with the run's `EXP_NVME_COAL` still set,
+fixed in `ea315e3d1f0e4`; `settled-iops.sh`'s apply after each run and
+the script's last audit both read the settled setting.)
