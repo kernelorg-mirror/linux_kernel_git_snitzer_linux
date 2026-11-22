@@ -101,3 +101,50 @@ the `napi.txt` of `t2-r423` to r431) compressed with `zstd --rm`, so
 those paths now end in `.zst` (`zstdcat` to read).  Then
 kernel-16k-debuginfo for build 546 installed, its `vmlinux` (build ID
 `3f3d7e3b…`) the one `t2-r1395`'s samples name.
+
+## The kernel's own leaves annotated (`t2-r1395`, with build 546's `vmlinux`)
+
+`perf annotate --vmlinux` on nfsd's CPUs (8-55), each hot instruction
+taken back to its load with `addr2line`.  The PMU's skid puts a sample
+on the instruction after the one that missed, or at the first use of
+the loaded value.  LLC read misses a READ, of 137 on nfsd's CPUs:
+
+| leaf | misses a READ | the load that misses | the line, and why it is not in this CPU's caches |
+|---|---|---|---|
+| `lockref_get`, `lockref_put_return` | 3.6 + 0.8 | the `cas` on `d_lockref` (79% of `lockref_get`'s samples), `lib/lockref.c:44`; the put at `:100` | the dentry of the file read, a reference taken in `nfsd_set_fh_dentry()` and dropped in `fh_put()` on every READ: 48 files' dentries written from every nfsd CPU, so the line comes from another CPU's cache each time |
+| `rx_loan_copies_count` | 3.8 | the four `this_cpu_add()`s, `net/core/rx_loan.c:397` to 401, about one miss each | per-CPU counters (host-wide and the consumer's own) of the receive region's copied bytes, counted once a received record; each is a line of its own that this CPU wrote last a READ before, and the READ's 9 KB pushed it out |
+| `xfs_ilock_nowait`'s `down_read_trylock`, `__up_read` | 1.9 + 1.6 | `i_rwsem`'s count | as round 175: every nfsd CPU takes the files' IOLOCK and ILOCK shared |
+| `napi_pp_put_page` | 2.4 | `compound_head()` of the page (`skbuff.c:1031`, 44%) and `pp_ref_count`'s `atomic_long_sub_return` (`page_pool/helpers.h:297`, 44%) | the received skb's page: its `struct page` written last on the ring CPU that filled it, freed on the nfsd CPU |
+| `rx_loan_table_release`, `rx_loan_table_reset_consumer` | 2.0 + (in the reset) | `t->count` (`rx_loan.c:286`) and the table's checks at `:347` | the connection's receive table, whose own lines are cold by the time its next record is published |
+| `_raw_spin_lock` | 3.1 | the lock word (94% at the `cbnz` after the `cas`) | most of it the qdisc's lock in `__dev_xmit_skb()` (1.3), shared by the connections sending on one transmit queue |
+| `handle_softirqs` | 4.1 | none: 99% on the `rbit` after interrupts are enabled again | samples held while interrupts were off, not a miss of its own |
+
+**What this round finds:** about 17 of the 137 misses a READ are in
+those six places, and two kinds of line make them: lines that every
+nfsd CPU writes (the files' dentries and `i_rwsem`, the qdisc's lock,
+the ring CPU's pages), which no cache can keep, and lines a CPU wrote
+itself a READ ago that were pushed out (the receive region's per-CPU
+copy counters, the connection's receive table).  The other 120 are
+spread over the receive path, nfsd's decode and dispatch, and XFS and
+block, a fraction of a miss a function.  No single structure stands
+out, and no change is made in this round.
+
+**To come back to (Mike: "we may need to come back to addressing any
+inefficiencies that are found"),** each a small change of its own,
+largest first:
+
+1. **The dentry reference a READ (4.4).**  The fh borrow already
+   keeps the dentry; a READ through it need not take and drop its own
+   reference on the shared `d_lockref` (the borrow's lifetime rules
+   decide whether it can).
+2. **The receive region's copy counters (3.8).**  Four per-CPU adds a
+   record, on two lines, only to report copied bytes: one line, or a
+   count kept in the connection and folded in at release.
+3. **The XFS inode locks (3.5).**  Round 175's ILOCK and IOLOCK
+   candidates, now also measured in misses.
+4. **The connection's receive table at release and reset (about 2.5).**
+   Its count and flags on one line read first, or prefetched when the
+   record is published.
+5. **The received page's free on the nfsd CPU (2.4)** and **the
+   qdisc's lock (1.3)**: the ring and the transmit queue's sharing,
+   which round 166's placement A/B already tried from another side.
