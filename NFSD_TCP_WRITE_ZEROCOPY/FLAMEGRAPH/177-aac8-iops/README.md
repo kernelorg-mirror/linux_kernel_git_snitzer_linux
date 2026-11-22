@@ -194,3 +194,52 @@ This set had no deep slow run (3.37 to 3.44 before); `t2-r1405` is a
 mild one.  What sets the replies ready a pass is when the calls
 arrive on each connection, so the next place to look is the client's
 side of the same windows.
+
+## The client's side of the same runs (Mike: "look at the client side of those windows")
+
+What a plain run keeps of the client: each connection's TCP state at
+the run's end (`run/ss-client.txt`, beside the server's
+`run/ss-server.txt`) and each client task's CPU and run-queue wait
+over the 10 s window (`run/cli-pidstat.txt`).  Neither is taken a
+4 s window, so these are whole runs, not the rtc snapshots' windows.
+Bytes a data segment sent is how many calls (or replies) a segment
+carries; fio's and the kworkers' (rpciod, xprtiod) `%CPU` and `%wait`
+are summed over their tasks:
+
+| run | M IOPS | replies a pass | client bytes a segment | client RTT ms | server bytes a segment | server RTT ms | fio %CPU / %wait | kworkers %CPU / %wait |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1384 | 3.80 | 3.20 | 765 | 0.167 | 5064 | 0.119 | 1834 / 5566 | 4936 / 13600 |
+| t2-r1386 | 3.77 | 3.10 | 771 | 0.161 | 5032 | 0.127 | 1817 / 5459 | 4922 / 13752 |
+| t2-r1387 | 3.81 | 3.19 | 762 | 0.152 | 5060 | 0.110 | 1846 / 5600 | 4949 / 13909 |
+| t2-r1396 | 3.70 | 3.12 | 753 | 0.159 | 5079 | 0.144 | 1808 / 5352 | 4879 / 13045 |
+| t2-r1398 | 3.70 | 3.16 | 767 | 0.170 | 5045 | 0.149 | 1797 / 5302 | 4804 / 12629 |
+| t2-r1403 | 3.69 | 2.97 | 777 | 0.157 | 4947 | 0.167 | 1835 / 5422 | 4908 / 13307 |
+| t2-r1404 | 3.69 | 2.99 | 773 | 0.149 | 4954 | 0.123 | 1816 / 5434 | 4849 / 13268 |
+| t2-r1390 | 3.44 | 2.04 | 1417 | 0.186 | 4801 | 0.164 | 1699 / 4889 | 4540 / 11389 |
+| t2-r1392 | 3.54 | 2.29 | 775 | 0.187 | 4933 | 0.196 | 1752 / 5011 | 4682 / 11686 |
+| t2-r1397 | 3.37 | 1.80 | 783 | 0.206 | 4810 | 0.167 | 1697 / 4617 | 4540 / 11350 |
+| t2-r1399 | 3.44 | 2.69 | 770 | 0.157 | 4923 | 0.119 | 1716 / 4927 | 4606 / 11457 |
+| t2-r1405 | 3.58 | 2.50 | 785 | 0.190 | 4830 | 0.140 | 1776 / 5296 | 4766 / 12840 |
+
+- **The client sends its calls as it always does:** 753 to 785 bytes
+  a segment, a few calls each, in fast and slow runs alike (`t2-r1390`,
+  1417, packs more, and is slow).  A slow run's calls do not come in
+  smaller bunches.
+- **The client is less busy in slow runs, and waits less for a CPU:**
+  fio 1697 to 1776% against 1797 to 1846, the kworkers 4540 to 4766%
+  against 4804 to 4949, their run-queue wait 11350 to 12840% against
+  12629 to 13909.  It is waiting on the server, not the other way.
+- **The server packs fewer bytes a reply segment** (4801 to 4933
+  against 4947 to 5079), as fewer replies a pass would, and the
+  client sees a longer RTT in four of five slow runs (0.186 to 0.206
+  ms against 0.149 to 0.170), the server answering later.
+
+So the slow state is on the server: the same calls arrive, nfsd's
+CPUs are saturated in both, and the server drains its replies with
+fewer ready a pass, which costs it about 1 µs a READ more.  The client
+neither causes it nor shows its start.  What sets it in a run's first
+seconds is in when the server's work items run against when calls
+arrive, which a profile changes (9 of 9 profiled runs fast); a
+histogram of replies a drain pass and of the time from a call's
+arrival to its work item's run, from tracepoints and not from
+sampling, is the least disturbing way left to see it.
