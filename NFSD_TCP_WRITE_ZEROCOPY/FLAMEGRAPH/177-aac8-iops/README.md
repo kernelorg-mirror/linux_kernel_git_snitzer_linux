@@ -499,3 +499,53 @@ with 4 replies or more, window by window:
 Next: what the two .234 mounts have in common that the others lack (the
 drives behind them, the order they are mounted and connected in, where
 their connections are placed, the client's side of them).
+
+## The second and fourth mounts swapped (`iops-swap.sh`, `t2-r1420` to r1422)
+
+Mike: "look at what the two .234 mounts have in common, switch .234
+order with .232?".  A mount's place in its port's list sets its server
+address (.23<n>), the order it is mounted in, its export's fsid and
+its fio section all at once.  Nothing else in the runs so far sets the
+.234 mounts apart: their connections are placed over the same CPUs as
+the others' and accepted among them, and their drives read about as
+much as the others'.  So `nfs4k.sh` takes `NFS4K_FS_A` and
+`NFS4K_FS_B` (`c52fb4729ca41`; unset, the drives in turn as before),
+and port a mounted `/hs/nvme0 /hs/nvme3 /hs/nvme2 /hs/nvme1`, b
+`/hs/nvme4 /hs/nvme7 /hs/nvme6 /hs/nvme5`: nvme3 and nvme7 from .232,
+nvme1 and nvme5 from .234.  Plain runs on B350, rtc_stats at the
+load's seconds 4, 8 and 16; the share of passes with 4 replies or
+more, seconds 8 to 16:
+
+| mount | drive | t2-r1420 (3.28 M) | t2-r1421 (3.40 M) | t2-r1422 (3.52 M) |
+|---|---|---|---|---|
+| 192.168.0.231 | nvme4 | 6% | 87% | 92% |
+| 192.168.0.232 | **nvme7** | 1% | 6% | 3% |
+| 192.168.0.233 | nvme6 | 1% | 93% | 72% |
+| 192.168.0.234 | nvme5 | 1% | 72% | 1% |
+| 192.168.1.231 | nvme0 | 1% | 85% | 2% |
+| 192.168.1.232 | **nvme3** | 1% | 1% | 1% |
+| 192.168.1.233 | nvme2 | 1% | 91% | 88% |
+| 192.168.1.234 | nvme1 | 1% | 1% | 86% |
+
+- **It is the drives, not the place:** a .234 mount batched for the
+  first time (nvme5 in `t2-r1421`, nvme1 in r1422), and nvme3 and
+  nvme7 did not at .232, the place that batched in 5 and 7 of the 8
+  runs before.  nvme3 and nvme7 have now not batched in 11 runs.
+- `t2-r1420` had no mount batching at all, 1.36 replies a pass, and
+  read 3.28 M.
+
+What sets the two drives apart is not in what can be read at rest.
+All eight are the same DapuStor model and firmware, at PCIe 32 GT/s x4
+each on a root port of its own, none NUMA-bound, with the same queue
+settings (no scheduler, 1023 requests, 256 KiB, write through), the
+same health (0% used, no media errors, 32 to 44 C), the same XFS (64
+AGs, the same mount options) and the same twelve 512 MiB files fully
+allocated.  The one count where they lead is the extents in the six
+files a mount reads: nvme3 5202 and nvme7 4781 against 3858 to 4646
+for nvme1, 2, 4, 5 and 6, but nvme0's 5039 is near nvme3's and nvme0
+batched in 4 of 11 runs.
+
+Next: what each drive does in a run, which the runs do not record
+(`twoport.sh` keeps only sectors and busy time a drive): the reads
+completed and their time from `/proc/diskstats` a second, for each
+drive's read latency beside its mount's batching.
