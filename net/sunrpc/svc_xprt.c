@@ -1225,6 +1225,19 @@ static DEFINE_PER_CPU(u64, svc_rtc_send_nospace_n);
 /* replies the FIFO sent with RQ_SEND_MORE */
 static DEFINE_PER_CPU(u64, svc_rtc_send_more_n);
 /*
+ * Drain passes by replies sent: none (the queue was empty), 1, 2-3, 4-6,
+ * and 7 or more.
+ */
+#define SVC_RTC_DRAIN_BUCKETS	5
+static DEFINE_PER_CPU(u64 [SVC_RTC_DRAIN_BUCKETS], svc_rtc_drain_n);
+
+static void svc_rtc_drain_count(unsigned int n)
+{
+	unsigned int b = n == 0 ? 0 : n == 1 ? 1 : n <= 3 ? 2 : n <= 6 ? 3 : 4;
+
+	this_cpu_inc(svc_rtc_drain_n[b]);
+}
+/*
  * Connections whose work item is placed on each CPU, over every service:
  * raised and lowered as svc_rtc_set_cpu() moves a connection, lowered
  * when its transport is freed.
@@ -1331,6 +1344,21 @@ void svc_rtc_stats_show(struct seq_file *m)
 		for_each_possible_cpu(cpu)
 			undiverted += READ_ONCE(per_cpu(svc_rtc_send_more_n, cpu));
 		seq_printf(m, "send_more %llu\n", undiverted);
+		{
+			static const char * const names[SVC_RTC_DRAIN_BUCKETS] = {
+				"0", "1", "2_3", "4_6", "7_up",
+			};
+			int b;
+
+			for (b = 0; b < SVC_RTC_DRAIN_BUCKETS; b++) {
+				undiverted = 0;
+				for_each_possible_cpu(cpu)
+					undiverted += READ_ONCE(per_cpu(svc_rtc_drain_n,
+									cpu)[b]);
+				seq_printf(m, "drain_%s %llu\n", names[b],
+					   undiverted);
+			}
+		}
 		seq_printf(m, "rebalanced %ld\n",
 			   atomic_long_read(&svc_rtc_rebalanced));
 		seq_printf(m, "pool_rqsts %d\npool_peak %u\n"
@@ -2114,8 +2142,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 	struct svc_xprt *xprt = conn->xprt;
 	unsigned int n = 0;
 
-	if (!svc_rtc_refill(conn))
+	if (!svc_rtc_refill(conn)) {
+		svc_rtc_drain_count(0);
 		return 0;
+	}
 	if (!dead)
 		mutex_lock(&xprt->xpt_mutex);
 	if (!dead && xprt->xpt_ops->xpo_sendto_batch &&
@@ -2149,6 +2179,7 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 
 	svc_rtc_stat_add(sends, n);
 	svc_rtc_stat_inc(send_batches);
+	svc_rtc_drain_count(n);
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_drain_sends);
