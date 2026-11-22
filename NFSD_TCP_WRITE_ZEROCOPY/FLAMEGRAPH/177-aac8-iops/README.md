@@ -443,3 +443,59 @@ out; rtt, cwnd and the queues at the end of the load do not part them.
 
 What starts a mount batching, and why it keeps on, is still open: the
 two sides only show the state once it holds.
+
+## Perf on the server, and the profile runs done again (`t2-r1415` to r1419)
+
+Mike: "yes, run 3 with perf on the server", then, of the first such run
+being slow, "do the exact work the earlier 9 out of 9 fast profile runs
+did!" and "you don't need to put the exact sunrpc back.. we need the
+per connection counters".  All on sunrpc `B350…` (`bf7f6b82e238d`'s
+per-connection counts) and nfsd FDC9; rtc_stats copied at the load's
+fourth second (before perf) and on.  The share of each mount's passes
+with 4 replies or more, window by window:
+
+- **`iops-perf.sh`** (`t2-r1415`, r1416): round 174's `iops.sh` with
+  the profile runs' `perf record -a -g` at 999 Hz and `perf stat -a
+  -A` from the load's eighth second for 8 s, but perf's data written to
+  the run's directory on disk, not `/dev/shm`, and without
+  `profile-y.sh`'s `settled.sh apply`; stopped after r1416 for the
+  exact runs.
+- **`profile-place.sh` as it is** (`t2-r1417` to r1419), with
+  `profile-y.sh` given `SUNRPC_SV=` and `RTC_SNAP=1` (`7f98daf1a498c`;
+  unset, both run as before).  The nine fast profile runs were all on
+  sunrpc AAC8.  On the way a swap to AAC8 (`profile-aac8.sh`, stopped
+  once Mike said the counts were wanted) had already run; B350 was put
+  back from `iops-conn.sh`'s stack before these runs.
+
+| run | how | IOPS | replies a pass before perf / with it | mounts batching before perf / with it / after |
+|---|---|---|---|---|
+| t2-r1415 | iops-perf | 3.37 M | 2.01 / 2.03 | 3 / 3 / 4 (1.231 from s16) |
+| t2-r1416 | iops-perf | 3.32 M | 1.49 / 1.81 | 1 / 1, then 4 in perf's second 4 s / 4 |
+| t2-r1417 | profile-place | 3.71 M | 2.53 / 3.49 | 4 / 6 (0.233 and 1.231 as perf began) |
+| t2-r1418 | profile-place | 3.38 M | 2.02 / 2.02 | 3 / 3 |
+| t2-r1419 | profile-place | 3.43 M | 2.13 / 2.33 | 3 / 4 (1.232 as perf began) |
+
+- **The profile runs are not fast on B350:** one of three, where the
+  same scripts on AAC8 were nine of nine (three of them on this boot,
+  `t2-r1400` to r1402, 3.64 to 3.73).  What differs is the sunrpc:
+  AE79's code and the counts against AAC8, so perf's making AAC8's
+  runs fast says nothing of B350's.
+- **Perf can tip a mount into batching, not every time:** a mount
+  joined as perf began in `t2-r1417` and r1419, three in its second
+  half in r1416, none in r1415 and r1418; a mount that batches keeps
+  on after perf stops, and no mount left batching in any window.
+- **Mounts also join mid-run without perf** (`t2-r1415`'s 1.231 after
+  it), so a mount's state is not set at the start of a run only: it
+  can fall into batching at any time and stays there.
+- **The fourth mount of each port never batches:** over the eight runs
+  with the per-connection counts (`t2-r1412` to r1419, a mount
+  batching at 40% of its passes or more in the run's last window),
+  192.168.1.232 batched in 7, 1.233 in 6, 0.232 in 5, 0.233 in 4, 0.231
+  and 1.231 in 3, and 0.234 and 1.234 in none.  Those are the mounts
+  of `/hs/nvme3` and `/hs/nvme7`, the last mounted on each port and the
+  fourth section of each port's fio job file.  The fastest runs had six
+  of eight batching: a run may be capped by the two that never do.
+
+Next: what the two .234 mounts have in common that the others lack (the
+drives behind them, the order they are mounted and connected in, where
+their connections are placed, the client's side of them).
