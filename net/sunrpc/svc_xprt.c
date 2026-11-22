@@ -3816,6 +3816,12 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	    svc_rtc_pool_empty(pool) &&
 	    pool->nr >= READ_ONCE(serv->sv_nrthreads)) {
 		parked = max_t(s64, percpu_counter_sum(&pool->parked), 0);
+		/*
+		 * svc_rtc_park()'s high water reads the shared count, which
+		 * lags: the growth's exact count is the period's peak.
+		 */
+		if (parked > READ_ONCE(pool->hw))
+			WRITE_ONCE(pool->hw, parked);
 		if (parked * 4 >= pool->nr * 3) {
 			pool->want = max(pool->want,
 					 min(svc_rtc_pool_headroom(parked),
