@@ -489,6 +489,18 @@ RTC_REBALANCE_MS_SETTLED=$RTC_REBALANCE_MS
 RTC_REBALANCE_COUNT=Y
 RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
 [ -n "${EXP_RTC_REBALANCE_COUNT:-}" ] && RTC_REBALANCE_COUNT=$EXP_RTC_REBALANCE_COUNT
+# sunrpc's svc_reply_recycle ("SUNRPC: Recycle a reply's pages on the CPU
+# that released them", 702d0bc4e9134, with its shrinker, aa8e665450a89;
+# FLAMEGRAPH round 178): the reply pages each CPU keeps for its next
+# calls once TCP lets them go.  1024 at rest since round 178 (Mike, 23
+# November: "hold it at 1024"), in every mode: 3.77 and 3.78 M IOPS at
+# settled-iops.sh against 3.62 and 3.67 at 0, 0.37 to 0.39 us less of
+# the server's CPU a READ, the WRITE and READ passes 77.92 and 82.33 GB/s
+# (t2-r1483 to r1488).  0, off, until then.  EXP_REPLY_RECYCLE holds a
+# run to another.  A sunrpc without it is not BAD while 0 is wanted.
+REPLY_RECYCLE=1024
+REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
+[ -n "${EXP_REPLY_RECYCLE:-}" ] && REPLY_RECYCLE=$EXP_REPLY_RECYCLE
 # sunrpc's svc_rtc_balance, placing each rtc work item on the eligible CPU
 # holding the fewest rather than by a hash ("SUNRPC: Optionally place each
 # rtc work item on the least-loaded CPU", fe25e474fa3de; FLAMEGRAPH round
@@ -806,6 +818,7 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ "$RTC_SEND_MORE" != "$RTC_SEND_MORE_SETTLED" ] && OFF="$OFF svc_rtc_send_more=$RTC_SEND_MORE"
 	[ "$RTC_REBALANCE_MS" != "$RTC_REBALANCE_MS_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_ms=$RTC_REBALANCE_MS"
 	[ "$RTC_REBALANCE_COUNT" != "$RTC_REBALANCE_COUNT_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_count=$RTC_REBALANCE_COUNT"
+	[ "$REPLY_RECYCLE" != "$REPLY_RECYCLE_SETTLED" ] && OFF="$OFF svc_reply_recycle=$REPLY_RECYCLE"
 	[ "$RTC_BALANCE" != "$RTC_BALANCE_SETTLED" ] && OFF="$OFF svc_rtc_balance=$RTC_BALANCE"
 	[ -n "$SVCAUTH_BORROW" ] && OFF="$OFF svcauth_borrow=$SVCAUTH_BORROW"
 	[ -n "$EXPORT_BORROW_SLOTS" ] && OFF="$OFF export_borrow_slots=$EXPORT_BORROW_SLOTS"
@@ -880,6 +893,11 @@ audit_nfsd() {
 		want "sunrpc svc_rtc_rebalance_count" "$(cat $SUNRPC/svc_rtc_rebalance_count)" "$RTC_REBALANCE_COUNT"
 	elif [ "$RTC_REBALANCE_COUNT" != N ]; then
 		bad "sunrpc svc_rtc_rebalance_count" "not in this sunrpc" "a sunrpc with 8d133a8f23603"
+	fi
+	if [ -e $SUNRPC/svc_reply_recycle ]; then
+		want "sunrpc svc_reply_recycle" "$(cat $SUNRPC/svc_reply_recycle)" "$REPLY_RECYCLE"
+	elif [ "$REPLY_RECYCLE" != 0 ]; then
+		bad "sunrpc svc_reply_recycle" "not in this sunrpc" "a sunrpc with 702d0bc4e9134"
 	fi
 	if [ -e $SUNRPC/svc_rtc_balance ]; then
 		want "sunrpc svc_rtc_balance" "$(cat $SUNRPC/svc_rtc_balance)" "$RTC_BALANCE"
@@ -1351,6 +1369,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		[ -w $SUNRPC/svc_rtc_send_more ] && [ "$(cat $SUNRPC/svc_rtc_send_more)" != "$RTC_SEND_MORE" ] && echo $RTC_SEND_MORE > $SUNRPC/svc_rtc_send_more
 		[ -w $SUNRPC/svc_rtc_rebalance_ms ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_ms)" != "$RTC_REBALANCE_MS" ] && echo $RTC_REBALANCE_MS > $SUNRPC/svc_rtc_rebalance_ms
 		[ -w $SUNRPC/svc_rtc_rebalance_count ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_count)" != "$RTC_REBALANCE_COUNT" ] && echo $RTC_REBALANCE_COUNT > $SUNRPC/svc_rtc_rebalance_count
+		[ -w $SUNRPC/svc_reply_recycle ] && [ "$(cat $SUNRPC/svc_reply_recycle)" != "$REPLY_RECYCLE" ] && echo $REPLY_RECYCLE > $SUNRPC/svc_reply_recycle
 		[ -n "$SVCAUTH_BORROW" ] && [ -w $SUNRPC/svcauth_borrow ] && [ "$(cat $SUNRPC/svcauth_borrow)" != "$SVCAUTH_BORROW" ] && echo $SVCAUTH_BORROW > $SUNRPC/svcauth_borrow
 		_ebs=/sys/module/nfsd/parameters/export_borrow_slots
 		[ -n "$EXPORT_BORROW_SLOTS" ] && [ -w $_ebs ] && [ "$(cat $_ebs)" != "$EXPORT_BORROW_SLOTS" ] && echo $EXPORT_BORROW_SLOTS > $_ebs
