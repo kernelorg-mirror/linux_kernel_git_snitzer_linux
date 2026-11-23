@@ -155,3 +155,31 @@ the WRITE and READ passes (t2-r1489, r1490), the shrinker by `echo 2 >
   script runs again on sunrpc AC4A, built from it (t2-r1493 to r1495),
   its shrinker step stopping it if the write has not returned in 120 s;
   then `kunit-recycle.sh`.
+
+### Settled on AC4A
+
+`settle-recycle.sh` again, then `kunit-recycle.sh`
+(`/var/tmp/zc-run-logs/settle-recycle-178.log`,
+`kunit-recycle-178.log`), sunrpc AC4A (`AC4AFEBE290C83ACFEC76D6`,
+built from `3efa5886d23fe`) beside nfsd FDC9, the recycle at 1024 from
+`settled.sh`:
+
+| run | what | result |
+|---|---|---|
+| t2-r1493 | WRITE pass | **PASS, 77.76 GB/s**, no drive stepped down, no new warnings; 5.21 M pages kept, none evicted |
+| t2-r1494 | READ pass | **PASS, 82.39 GB/s** (41.17 / 41.22, the wire 41.46 / 41.40), no new warnings; 270.7 M kept, none evicted, 5,766 held at its end |
+| | shrinker | `echo 2 > drop_caches` returned in about a second: all 5,766 let go (`evicted` 0 -> 5,766, `held` 0) |
+| t2-r1495 | IOPS, `settled-iops.sh` | **3.80 M IOPS** (1.91 / 1.90 M), 12.97 us of server CPU a READ, 10.48 client; mean / p99 1.40 / 2.83 ms |
+| | suite | **`sunrpc_reply_recycle` 9 of 9 pass**, no kernel warning from the first step to the last |
+
+- **The READ pass in round 104's frame:** the drives read 104.58 GB/s
+  with local fio and the ports send 98.31 with iperf3 `-Z`; NFS reads
+  82.39 at 41.46 / 41.40 GB/s on the wire, each drive 10.2 to 10.3 GB/s
+  and 100% busy (the drives are the limit), the rings 23% busy, nfsd's
+  CPUs 26%, the region at most 1,292 pages in use.
+- **Three IOPS runs at 1024 now:** 3.77, 3.78, 3.80 M, against 3.55 to
+  3.67 at 0 on this boot (six runs); the client 82 to 83% busy, its
+  busiest CPU 91 to 96%.
+- **AC4A stays in `updates/`** with nfsd FDC9, and the audit reads the
+  settled setting.  A sunrpc without the recycle (F1BC and before)
+  audits BAD now.
