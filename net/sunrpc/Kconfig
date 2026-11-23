@@ -110,6 +110,19 @@ config SUNRPC_SVC_RTC_KUNIT_TEST
 
 	  For more information, see Documentation/dev-tools/kunit/.
 
+config SUNRPC_REPLY_RECYCLE_KUNIT_TEST
+	tristate "KUnit tests for the SUNRPC reply page recycle" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SUNRPC
+	default KUNIT_ALL_TESTS
+	help
+	  Build focused tests for the server's reply page recycle: a CPU's
+	  FIFO of released reply pages, filled from in order once TCP has
+	  let them go, held to its limit and trimmed. Each test drives a
+	  FIFO of its own. These tests are intended for kernel developers
+	  and are not useful in a production kernel.
+
+	  For more information, see Documentation/dev-tools/kunit/.
+
 config SUNRPC_CACHE_KUNIT_TEST
 	tristate "KUnit tests for the SUNRPC cache refresh path" if !KUNIT_ALL_TESTS
 	depends on KUNIT && SUNRPC
