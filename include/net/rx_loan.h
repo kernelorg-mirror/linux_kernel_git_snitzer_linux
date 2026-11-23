@@ -935,6 +935,12 @@ void rx_loan_kunit_tx_region(struct page **pages, unsigned int n);
 unsigned int rx_loan_kunit_tx_free(void);
 void rx_loan_kunit_tx_escape(unsigned int n);
 void rx_loan_kunit_tx_age(struct rx_loan_tx *tx);
+struct rx_loan_tx_chain;
+bool rx_loan_txs_alloc(unsigned long nr, void **txs, u32 **links,
+		       struct rx_loan_tx_chain **chains);
+unsigned long rx_loan_kunit_txs_failures(void);
+void rx_loan_kunit_txs_retry_now(void);
+void rx_loan_kunit_txs_reset(void);
 /* The most sends one chain holds (rx_loan_tx_link_skb()). */
 #define RX_LOAN_KUNIT_TX_CHAIN_MAX	32
 void rx_loan_kunit_unlist_locked(struct rx_loan_waiter *w);

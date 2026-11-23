@@ -5,6 +5,7 @@
  * (include/net/rx_loan.h).
  */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/bitmap.h>
 #include <linux/export.h>
@@ -3031,8 +3032,16 @@ static u32 *rx_loan_tx_links;	/* each page's successor */
 static struct rx_loan_tx_chain *rx_loan_tx_chains;	/* each slot's */
 static unsigned long rx_loan_txs_pfn;
 static unsigned long rx_loan_txs_nr;	/* pages READs draw on */
-static bool rx_loan_txs_failed;
+static unsigned long rx_loan_txs_failed_at;	/* jiffies of the last failure */
+static unsigned long rx_loan_txs_bind_failures;
 static DEFINE_MUTEX(rx_loan_txs_mutex);
+
+/* A failed bind is not retried for a second. */
+static bool rx_loan_txs_backing_off(void)
+{
+	return READ_ONCE(rx_loan_txs_bind_failures) &&
+	       jiffies - READ_ONCE(rx_loan_txs_failed_at) < HZ;
+}
 
 #if IS_ENABLED(CONFIG_KUNIT)
 /*
@@ -3096,6 +3105,41 @@ void rx_loan_kunit_tx_escape(unsigned int n)
 	WRITE_ONCE(rx_loan_kunit_tx_escaped, n);
 }
 EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_tx_escape);
+
+unsigned long rx_loan_kunit_txs_failures(void)
+{
+	return READ_ONCE(rx_loan_txs_bind_failures);
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_txs_failures);
+
+/* Let the retry time pass, as a second does. */
+void rx_loan_kunit_txs_retry_now(void)
+{
+	mutex_lock(&rx_loan_txs_mutex);
+	WRITE_ONCE(rx_loan_txs_failed_at, jiffies - HZ);
+	mutex_unlock(&rx_loan_txs_mutex);
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_txs_retry_now);
+
+/* Forget the READ descriptors, boot-lifetime state a case made.  No send may be in flight. */
+void rx_loan_kunit_txs_reset(void)
+{
+	void *txs;
+
+	mutex_lock(&rx_loan_txs_mutex);
+	txs = rx_loan_txs;
+	WRITE_ONCE(rx_loan_txs, NULL);
+	WRITE_ONCE(rx_loan_txs_nr, 0);
+	kvfree(txs);
+	kvfree(rx_loan_tx_links);
+	kvfree(rx_loan_tx_chains);
+	rx_loan_tx_links = NULL;
+	rx_loan_tx_chains = NULL;
+	WRITE_ONCE(rx_loan_txs_failed_at, 0);
+	WRITE_ONCE(rx_loan_txs_bind_failures, 0);
+	mutex_unlock(&rx_loan_txs_mutex);
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_txs_reset);
 #endif
 
 static unsigned int __rx_loan_tx_take_pages(struct page **pages,
@@ -3340,10 +3384,30 @@ bool rx_loan_region_reads_on(void)
 }
 EXPORT_SYMBOL_GPL(rx_loan_region_reads_on);
 
+/* The three arrays for @nr pages; all or none. */
+VISIBLE_IF_KUNIT bool rx_loan_txs_alloc(unsigned long nr, void **txs,
+						 u32 **links,
+						 struct rx_loan_tx_chain **chains)
+{
+	KUNIT_STATIC_STUB_REDIRECT(rx_loan_txs_alloc, nr, txs, links, chains);
+	*txs = kvcalloc(nr, RX_LOAN_TX_SIZE, GFP_KERNEL | __GFP_NOWARN | __GFP_RETRY_MAYFAIL);
+	*links = kvcalloc(nr, sizeof(**links), GFP_KERNEL | __GFP_NOWARN | __GFP_RETRY_MAYFAIL);
+	*chains = kvcalloc(nr, sizeof(**chains), GFP_KERNEL | __GFP_NOWARN | __GFP_RETRY_MAYFAIL);
+	if (*txs && *links && *chains)
+		return true;
+	kvfree(*txs);
+	kvfree(*links);
+	kvfree(*chains);
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_txs_alloc);
+
 /*
- * The READ partition's descriptors and links, made once a boot by the first
- * send of any consumer (which also makes the region if no listed device
- * has).  A failure is not retried: sends are then served unconfined.
+ * The READ partition's descriptors and links, made by the first send of any
+ * consumer (which also makes the region if no listed device has).  A failed
+ * bind is retried no sooner than a second later, without waiting on an
+ * attempt in progress.  The first bind waits.  Sends are served unconfined
+ * until one succeeds.
  */
 bool rx_loan_tx_bind(void)
 {
@@ -3358,28 +3422,28 @@ bool rx_loan_tx_bind(void)
 #endif
 	if (smp_load_acquire(&rx_loan_txs))
 		return true;
-	if (READ_ONCE(rx_loan_txs_failed) ||
-	    !page_pool_rx_region_bind_reads())
+	if (rx_loan_txs_backing_off() || !page_pool_rx_region_bind_reads())
 		return false;
-	mutex_lock(&rx_loan_txs_mutex);
-	if (!rx_loan_txs && !rx_loan_txs_failed) {
+	if (READ_ONCE(rx_loan_txs_bind_failures)) {
+		if (!mutex_trylock(&rx_loan_txs_mutex))
+			return false;
+	} else {
+		mutex_lock(&rx_loan_txs_mutex);
+	}
+	if (!rx_loan_txs && !rx_loan_txs_backing_off()) {
 		nr = page_pool_rx_region_span(true, &pfn);
-		txs = nr ? kvcalloc(nr, RX_LOAN_TX_SIZE, GFP_KERNEL) : NULL;
-		links = nr ? kvcalloc(nr, sizeof(*links), GFP_KERNEL) : NULL;
-		chains = nr ? kvcalloc(nr, sizeof(*chains), GFP_KERNEL) : NULL;
-		if (txs && links && chains) {
+		if (!WARN_ON_ONCE(!nr) && rx_loan_txs_alloc(nr, &txs, &links, &chains)) {
 			rx_loan_txs_pfn = pfn;
 			rx_loan_tx_links = links;
 			rx_loan_tx_chains = chains;
 			WRITE_ONCE(rx_loan_txs_nr, nr);
 			smp_store_release(&rx_loan_txs, txs);
 		} else {
-			pr_warn("rx_loan: no READ descriptors for %lu rx region pages\n",
-				nr);
-			kvfree(txs);
-			kvfree(links);
-			kvfree(chains);
-			WRITE_ONCE(rx_loan_txs_failed, true);
+			pr_warn_ratelimited("rx_loan: no READ descriptors for %lu rx region pages (failure %lu)\n",
+					    nr, rx_loan_txs_bind_failures + 1);
+			WRITE_ONCE(rx_loan_txs_failed_at, jiffies);
+			WRITE_ONCE(rx_loan_txs_bind_failures,
+				   rx_loan_txs_bind_failures + 1);
 		}
 	}
 	mutex_unlock(&rx_loan_txs_mutex);

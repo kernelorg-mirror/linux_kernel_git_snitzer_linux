@@ -2,6 +2,7 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <kunit/static_stub.h>
 #include <kunit/skbuff.h>
 
 #include <linux/bitmap.h>
@@ -7301,6 +7302,80 @@ static void svcsock_rx_region_carve_failed_test(struct kunit *test)
 	svc_tcp_rx_region_unconfine(rqstp);
 }
 
+static int svcsock_txs_allocs;
+
+/* The READ descriptor allocation fails, as a transient shortage would. */
+static bool svcsock_txs_alloc_fails(unsigned long nr, void **txs, u32 **links,
+				    struct rx_loan_tx_chain **chains)
+{
+	svcsock_txs_allocs++;
+	return false;
+}
+
+static void svcsock_txs_forget(void *unused)
+{
+	rx_loan_kunit_txs_reset();
+}
+
+/*
+ * The kNFSd half of rx_loan_tx_bind_transient_failure_test: a READ through
+ * svc_tcp_rx_region_read() and the real rx_loan_tx_bind() (no stand-in READ
+ * partition, a real contiguous region).  While the bind fails the READ is
+ * served unconfined "unbound"; once the bind has recovered the next READ is
+ * confined (admitted), and the unbound count does not move.
+ */
+static void svcsock_rx_region_bind_recovers_test(struct kunit *test)
+{
+	struct svcsock_rx_region_params *saved;
+	struct svcsock_region *r;
+	struct svc_rqst *rqstp;
+	long unconfined, admitted;
+	unsigned long failures;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_txs_forget, NULL), 0);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	page_pool_rx_region_kunit_params(&saved->pages, &saved->read_pages,
+					 &saved->failed);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_rx_region_bind_off, saved), 0);
+	r = svcsock_region_alloc(test, 8, 8);
+	rqstp = r->fx->rqstp;
+	/* The real READ partition, not the stand-in. */
+	svc_tcp_rx_region_kunit_read_region(NULL, 0);
+	/* A configured size is what lets a READ bind the region. */
+	page_pool_rx_region_kunit_config(2 * SVCSOCK_RX_REGION_BIG, 0, false);
+	svcsock_rx_region_contig(test, 2 * SVCSOCK_RX_REGION_BIG,
+				 SVCSOCK_RX_REGION_BIG);
+	svcsock_txs_allocs = 0;
+	unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	admitted = svcsock_region_stat(test, r, "read_admitted");
+	failures = rx_loan_kunit_txs_failures();
+
+	kunit_activate_static_stub(test, rx_loan_txs_alloc,
+				   svcsock_txs_alloc_fails);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_txs_allocs, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), failures + 1);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted);
+
+	kunit_deactivate_static_stub(test, rx_loan_txs_alloc);
+	rx_loan_kunit_txs_retry_now();
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+	svc_tcp_rx_region_unconfine(rqstp);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+}
+
 /*
  * K3.  A frag downgraded from managed holds a page reference past the
  * reply's completion: the pages wait for it rather than leaving the region.
@@ -10861,6 +10936,7 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_region_admit_send_test),
 	KUNIT_CASE(svcsock_rx_region_unconfine_test),
 	KUNIT_CASE(svcsock_rx_region_carve_failed_test),
+	KUNIT_CASE(svcsock_rx_region_bind_recovers_test),
 	KUNIT_CASE(svcsock_rx_region_busy_page_test),
 	KUNIT_CASE(svcsock_rx_region_park_grant_test),
 	KUNIT_CASE(svcsock_rx_region_park_drop_test),

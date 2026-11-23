@@ -6,6 +6,7 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
@@ -2704,6 +2705,22 @@ struct rx_loan_kunit_pp {
 	struct page *taken[RX_LOAN_KUNIT_PP_LARGE_WRITE];
 };
 
+/* READ descriptors are boot-lifetime state: forget what a case bound. */
+static void rx_loan_kunit_txs_forget(void *data)
+{
+	rx_loan_kunit_txs_reset();
+}
+
+static int rx_loan_kunit_txs_allocs;
+
+static bool rx_loan_kunit_txs_alloc_fails(unsigned long nr, void **txs,
+					  u32 **links,
+					  struct rx_loan_tx_chain **chains)
+{
+	rx_loan_kunit_txs_allocs++;
+	return false;
+}
+
 static void rx_loan_kunit_pp_destroy(void *data)
 {
 	struct rx_loan_kunit_pp *pp = data;
@@ -2723,9 +2740,9 @@ static void rx_loan_kunit_pp_remove(void *data)
  * A region of 1 << @order pages of its own and a pool bound to it (to
  * @dev's slot when @dev is set), both gone with the test.
  */
-static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
-						       unsigned int order,
-						       struct device *dev)
+static struct rx_loan_kunit_pp *rx_loan_kunit_pp_region(struct kunit *test,
+							unsigned int order,
+							unsigned long nr_read)
 {
 	struct rx_loan_kunit_pp *pp;
 	int ret;
@@ -2739,12 +2756,22 @@ static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, pp->base);
 	split_page(pp->base, order);
 	ret = page_pool_rx_region_kunit_install(pp->base, 1UL << order,
-						RX_LOAN_KUNIT_PP_READ);
+						nr_read);
 	if (ret)
 		rx_loan_kunit_carved_free(pp->base, order);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			rx_loan_kunit_pp_remove, pp), 0);
+	return pp;
+}
+
+static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
+						       unsigned int order,
+						       struct device *dev)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_region(test, order,
+						RX_LOAN_KUNIT_PP_READ);
+
 	pp->pool = page_pool_rx_region_kunit_pool_dev(dev);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pp->pool));
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
@@ -2756,6 +2783,54 @@ static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
 static struct rx_loan_kunit_pp *rx_loan_kunit_pp(struct kunit *test)
 {
 	return rx_loan_kunit_pp_order(test, RX_LOAN_KUNIT_CARVED_ORDER, NULL);
+}
+
+/* A region, @nr_read pages for READs, sized so a READ can bind it; READ descriptors fail. */
+static void rx_loan_kunit_txs_region(struct kunit *test, unsigned long nr_read)
+{
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	/* a configured size is what lets a READ bind the region */
+	rx_loan_kunit_region_save(test);
+	page_pool_rx_region_kunit_config(1UL << RX_LOAN_KUNIT_CARVED_ORDER, 0,
+					 false);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_txs_forget, NULL), 0);
+	rx_loan_kunit_txs_allocs = 0;
+	rx_loan_kunit_pp_region(test, RX_LOAN_KUNIT_CARVED_ORDER, nr_read);
+}
+
+/*
+ * A failed READ descriptor allocation is not for the boot: later sends
+ * make no attempt until a second has passed, then the next binds.
+ */
+static void rx_loan_tx_bind_transient_failure_test(struct kunit *test)
+{
+	rx_loan_kunit_txs_region(test, RX_LOAN_KUNIT_PP_READ);
+	kunit_activate_static_stub(test, rx_loan_txs_alloc,
+				   rx_loan_kunit_txs_alloc_fails);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_allocs, 1);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_allocs, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_span(), 0UL);
+
+	kunit_deactivate_static_stub(test, rx_loan_txs_alloc);
+	rx_loan_kunit_txs_retry_now();
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_NE(test, rx_loan_tx_span(), 0UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+}
+
+/* A region with no READ partition lends its write partition to READs. */
+static void rx_loan_tx_bind_read_fallback_test(struct kunit *test)
+{
+	rx_loan_kunit_txs_region(test, 0);
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_NE(test, rx_loan_tx_span(), 0UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 0UL);
 }
 
 static bool rx_loan_kunit_pp_in_region(const struct rx_loan_kunit_pp *pp,
@@ -4952,6 +5027,8 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_write_cap_test),
 	KUNIT_CASE(rx_loan_region_first_read_carve_test),
 	KUNIT_CASE(rx_loan_region_consumer_waits_carve_test),
+	KUNIT_CASE(rx_loan_tx_bind_transient_failure_test),
+	KUNIT_CASE(rx_loan_tx_bind_read_fallback_test),
 	KUNIT_CASE(rx_loan_tx_wait_wake_test),
 	KUNIT_CASE(rx_loan_tx_wait_fifo_test),
 	KUNIT_CASE(rx_loan_tx_wait_no_deadlock_test),
