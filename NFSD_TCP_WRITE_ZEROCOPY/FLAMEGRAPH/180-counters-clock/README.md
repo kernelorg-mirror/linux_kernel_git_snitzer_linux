@@ -166,3 +166,7 @@ and the rings 3 to 8 points busier while sending less, as round 179's
 t2-r1508 on the stack before either change.  The retransmits do not
 follow them.  AC4A is back in `updates/` beside nfsd 3B32 until Mike
 decides on 5C3E.
+
+**5C3E kept (Mike, 23 November: "keep 5C3E, then profile the [slow] READ
+passes")**: it is back in `updates/` beside nfsd 3B32, the audit at the
+settled setting.
