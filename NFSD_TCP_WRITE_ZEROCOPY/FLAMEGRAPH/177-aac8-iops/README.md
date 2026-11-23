@@ -1151,3 +1151,48 @@ enabled (`set_event` empty), and `nla_ok` calling
 `percpu_counter_add_batch`; xeu has no symbols.  The stages, which
 are by path, hold; a target inside nfsd or xeu needs the modules'
 symbols first.
+
+### t2-r1482's leaves named from kallsyms
+
+The record holds no build-ids (`perf record -N`), and perf, matching
+modules without them, gave xeu raw addresses and misnamed part of
+nfsd, sunrpc and xfs.  `fb8c026a0ff11` makes `profile.sh`,
+`profile-net.sh` and `flame.sh` resolve with `--kallsyms=/proc/kallsyms`
+(right while no module is reloaded between record and script; none
+was after t2-r1482's).  Its stages, leaves, network stages and flame
+graphs are redone from the same `perf.data`; the first ones are kept
+in `t2-r1482/nokallsyms/`.  What moved (us a READ):
+
+| stage | misnamed | from kallsyms |
+|---|---|---|
+| nfsd READ and XDR | 2.39 | 1.58 |
+| XFS | (in the line above) | 0.82 |
+| NIC driver (xeu) | (in TCP) | 1.07 (rings 0.83) |
+| TCP/IP receive | 2.22 | 1.46 |
+| TCP/IP send | 1.90 | 1.69 |
+| sunrpc (rtc, dispatch) | 1.58 | 1.63 |
+| auth and creds | 0.67 | 0.57 |
+| fh_verify, export, DRC | 0.52 | 0.55 |
+
+Rounds before this one name module leaves the same wrong way where
+their records were taken with `-N`; their stages by path are as good
+as the attribution of the misnamed frames.
+
+The named leaves on nfsd's CPUs:
+- XFS's locks, 0.40: `down_read_trylock` 0.22 (IOLOCK in
+  `xfs_file_dio_read` 0.11, ILOCK in `xfs_read_iomap_begin` 0.10) and
+  `__up_read` 0.19; round 175 measured them and kept only the
+  `ili_lock` change, both others judged large.
+- `percpu_counter_add_batch`, 0.26: about six adds a READ, about 35 ns
+  each: nfsd's read stats in `nfsd_finish_read` 0.09, the pool's
+  `sp_messages_arrived` in `svc_xprt_recv_call` 0.07, the reply
+  cache's stats in `nfsd_cache_lookup` 0.03, the parked count in
+  `svc_rtc_after_process` 0.03.
+- `ktime_get` at four places, about 0.18 (blk-mq's start and
+  accounting, `svc_xprt_recv_call`, TCP's receive).
+- `nfsd_fh_borrow` 0.18 and `nfsd_exp_borrow` 0.12 self.
+
+On the rings' CPUs (2.53 us): `xeu_tx_poll` 0.82 with `tcp_wfree`
+0.18 (the reply's skb freed away from the CPU that sent it), and
+`xeu_rx_poll` 0.78 with the RFS hand-off (`enqueue_to_backlog`,
+`__smp_call_single_queue`, the IPI) 0.23 of it.
