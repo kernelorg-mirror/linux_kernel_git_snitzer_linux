@@ -156,3 +156,26 @@ the export borrow and rtc READ suites on it.
 [ab-readpass.sh](ab-readpass.sh) runs READ passes in turns, t2-r1509
 D9A1, r1510 3B32, r1511 D9A1, r1512 3B32, to tell the 80.15 from the
 drives' spread.
+
+### The READ passes in turns; 3B32 kept
+
+| run | nfsd | GB/s | each drive | rings a / b | nfsd CPUs |
+|---|---|---|---|---|---|
+| t2-r1502 | D9A1 | 82.43 | 10.2 to 10.4 | 22 / 22% | 26% |
+| t2-r1508 | 3B32 | 80.15 | 9.9 to 10.0 | 28 / 31% | 26% |
+| t2-r1509 | D9A1 | 82.45 | 10.2 to 10.4 | 24 / 24% | 26% |
+| t2-r1510 | 3B32 | 82.52 | 10.2 to 10.4 | 21 / 23% | 26% |
+| t2-r1511 | D9A1 | 82.34 | 10.2 to 10.4 | 23 / 26% | 27% |
+| t2-r1512 | 3B32 | 81.96 | 10.2 to 10.3 | 24 / 25% | 27% |
+
+Every pass is a PASS with no new kernel warning.  t2-r1508 is one
+pass whose drives read short (99-100% busy at 9.9 GB/s), nfsd's CPUs
+as busy as in every other; its busier rings did not come back.  The
+READ pass is the drives' rate, and nfsd's CPUs are a quarter busy, so
+0.07 us a READ there cannot move it.
+
+**3B32 kept (Mike, 23 November: "so long as we can still reliably
+achieve 10.2 to 10.4 GB/s during the READ passes I'm happy to keep the
+latest nfsd_file being lent changes")**: t2-r1510 and r1512 read 10.2
+to 10.4 a drive.  nfsd 3B32 stays in `updates/` beside sunrpc AC4A;
+D9A1 is kept in `$L/nfsd-179-lend`.
