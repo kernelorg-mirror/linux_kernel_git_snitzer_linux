@@ -1028,3 +1028,42 @@ if anything beyond this boot's spread, is what AE79 changed against
 AAC8.  Against what the machine does without NFS (round 108's local
 fio: the drives read 18.78 M IOPS), NFS reads 3.54-3.67 M, a fifth,
 with the server 75-78% busy and its nfsd CPUs the limit as before.
+
+## What AE79 changed against AAC8, and what it costs
+
+AE79 is AAC8 with two code commits, both in `net/sunrpc/svc_xprt.c`
+(round 175's README, "the parked-count fix"):
+
+- `680f709896fa2` "SUNRPC: Sum the rtc pool's parked count near the
+  service ceiling": in `svc_rtc_fast()`, on every call, the ceiling
+  check moves from `percpu_counter_read()` to
+  `__percpu_counter_compare()` at batch `SVC_RTC_PARKED_BATCH` (64).
+  That reads the shared count as before and sums every CPU's count,
+  under the counter's raw spinlock with interrupts off, only while
+  the count is within 64 x 64 CPUs = 4096 of the ceiling.  The ceiling
+  is `SVC_RTC_CONN_PARKED` (32) a thread: 24576 at settled-iops.sh's
+  768 threads, 16384 at the settled 512.  The exact sum would need
+  20480 (or 12288) calls parked; the pool that parks them peaks at 768
+  rqsts (`pool_peak` in every run since r1468), and the client has at
+  most 4608 READs outstanding.  So only the rough read runs: in the
+  profiles `__percpu_counter_compare` takes 0.065 to 0.081% of the nfsd
+  CPUs' samples (t2-r1468, r1473, r1476), about 0.01 us a READ, and
+  `percpu_counter_sum` none.
+- `8f01273f6cefd` "SUNRPC: Raise the rtc pool's high water from the
+  growth's exact count": in `svc_rtc_pool_fill()`, a work item under
+  `svc_rtc_mutex` that runs only when a pool grows; one compare and
+  store beside the exact sum it already took.  Nothing a READ runs.
+
+What came after AE79 on the tip is no more: `e42662bb92768` counts
+the pools' size only when a pool is resized or freed, `5e8022d8a3f4d`
+is the KUnit suite's, the drain counters cost nothing (above), and the
+count rebalance only moves connections.
+
+So the code does not explain the gap.  AAC8's 11.37 to 11.85 came on
+the boot before the crash of 22 November, early (t2-r1376 to r1387),
+and AAC8 itself ran 3.37 M on the boot after it (t2-r1397, "AAC8 does
+not hold on this boot").  On this boot F1BC and 0EA5 read 11.77 to
+12.19 and both sides moved together.  What is left between them is
+the spread from run to run and from boot to boot.  The profiles of
+t2-r1376 to r1381 went with `/dev/shm` in that crash, so their stacks
+cannot be set beside these.
