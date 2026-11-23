@@ -256,7 +256,7 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 	struct svc_export *exp;
 	struct nfsd_exp_slot *slot = NULL;
 	struct dentry *dentry;
-	bool lend_fh;
+	bool lend_fh, lent = false;
 	int fileid_type;
 	int data_left = fh->fh_size/4;
 	int len;
@@ -365,6 +365,8 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 			  !(exp->ex_flags & NFSEXP_SIGN_FH);
 		dentry = lend_fh ? nfsd_fh_borrow(slot, exp, fileid_type,
 						  fid->raw, data_left) : NULL;
+		/* lent, as the export is: no reference until fh_put() */
+		lent = dentry != NULL;
 		if (!dentry) {
 			dentry = exportfs_decode_fh_raw(exp->ex_path.mnt, fid,
 							data_left, fileid_type,
@@ -416,7 +418,8 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 			fhp->fh_no_wcc = true;
 		fhp->fh_64bit_cookies = true;
 		if (exp->ex_flags & NFSEXP_V4ROOT) {
-			dput(dentry);
+			if (!lent)
+				dput(dentry);
 			goto out;
 		}
 		break;
@@ -425,12 +428,14 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 		if (EX_WGATHER(exp))
 			fhp->fh_use_wgather = true;
 		if (exp->ex_flags & NFSEXP_V4ROOT) {
-			dput(dentry);
+			if (!lent)
+				dput(dentry);
 			goto out;
 		}
 	}
 
 	fhp->fh_dentry = dentry;
+	fhp->fh_dentry_lent = lent;
 	fhp->fh_export = exp;
 	fhp->fh_exp_slot = slot;
 
@@ -775,6 +780,7 @@ fh_compose(struct svc_fh *fhp, struct svc_export *exp, struct dentry *dentry,
 		       dentry);
 
 	fhp->fh_dentry = dget(dentry); /* our internal copy */
+	fhp->fh_dentry_lent = false;
 	fhp->fh_export = exp_get(exp);
 	fhp->fh_exp_slot = NULL;
 
@@ -967,7 +973,10 @@ fh_put(struct svc_fh *fhp)
 	struct svc_export * exp = fhp->fh_export;
 	if (dentry) {
 		fhp->fh_dentry = NULL;
-		dput(dentry);
+		/* a lent dentry is the slot's, returned below */
+		if (!fhp->fh_dentry_lent)
+			dput(dentry);
+		fhp->fh_dentry_lent = false;
 		fh_clear_pre_post_attrs(fhp);
 	}
 	fh_drop_write(fhp);

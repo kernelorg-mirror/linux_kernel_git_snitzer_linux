@@ -2282,10 +2282,12 @@ MODULE_PARM_DESC(export_borrow_slots,
  * The file handle borrow.  A slot also keeps the dentries of the file
  * handles it decoded last under its exports: nfsd_set_fh_dentry(), with an
  * export lent, looks there before exportfs_decode_fh_raw() and on a hit
- * takes a reference on the kept dentry, so the svc_fh owns its dentry as
- * before and fh_put() is unchanged; it saves the decode (the file system's
+ * lends the svc_fh the kept dentry without a reference of its own, as the
+ * export is lent: fh_dentry_lent is set, and fh_put() drops no reference
+ * before it returns the slot.  It saves the decode (the file system's
  * inode lookup, igrab() and d_obtain_alias(), each taking the inode's
- * locks) and the puts of what it made.
+ * locks) and the puts of what it made, and on a hit the dentry's shared
+ * reference count is not written at all.
  *
  * Only a regular file under a no_subtree_check export that does not sign
  * its handles is kept: there the decode checks nothing but the handle and
@@ -2848,9 +2850,10 @@ nfsd_fh_ent_match(const struct nfsd_fh_slot_ent *f,
  * @fid: the handle's file id
  * @len: words of @fid
  *
- * Return: the dentry, with a reference for the caller as
- * exportfs_decode_fh_raw() returns one; NULL on a miss, when the caller
- * decodes the handle and offers the result to nfsd_fh_borrow_fill().
+ * Return: the kept dentry, lent: no reference is taken for the caller,
+ * and it stays the slot's until the slot is returned, which the caller
+ * does after its last use; NULL on a miss, when the caller decodes the
+ * handle and offers the result to nfsd_fh_borrow_fill().
  */
 struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *s,
 			      const struct svc_export *exp, int fileid_type,
@@ -2887,7 +2890,7 @@ found:
 	f->last = seconds_since_boot();
 	s->fh_mru = idx;
 	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_hit);
-	return dget(f->dentry);
+	return f->dentry;
 }
 
 /**
