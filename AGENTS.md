@@ -637,7 +637,10 @@ now").
 sunrpc without it audits BAD.**  Build 546's `updates/` holds sunrpc
 AC4A (`AC4AFEBE290C83ACFEC76D6`, built from `3efa5886d23fe` with
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-178-scanfix`, its
-exports F1BC's) beside nfsd FDC9.  At settled-iops.sh it reads 3.77 to
+exports F1BC's) beside nfsd D9A1 (`D9A1137683A95197C33369A`, built from
+`c8e3694f4ce2e` into `/var/tmp/zc-run-logs/nfsd-179-lend`: FDC9's
+source with FLAMEGRAPH round 179's lent dentry and `nfsd_file` flags;
+FDC9 is kept in `/var/tmp/zc-run-logs/ab-lend-179/nfsd-FDC9.ko`).  At settled-iops.sh it reads 3.77 to
 3.80 M IOPS against 3.55 to 3.67 without it; the account is
 `NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/178-reply-recycle/README.md`.
 
