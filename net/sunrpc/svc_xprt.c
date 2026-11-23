@@ -2766,7 +2766,7 @@ static unsigned long svc_reply_recycle_count(struct shrinker *shrink,
 	return held ? held : SHRINK_EMPTY;
 }
 
-/* Let the oldest pages go, as many of each FIFO as are left to scan. */
+/* Let the oldest pages go, FIFO by FIFO, as many as reclaim asks for. */
 static unsigned long svc_reply_recycle_scan(struct shrinker *shrink,
 					    struct shrink_control *sc)
 {
@@ -2785,8 +2785,12 @@ static unsigned long svc_reply_recycle_scan(struct shrinker *shrink,
 		freed += svc_reply_recycle_shrink(rr, rr->count - n);
 		spin_unlock(&rr->lock);
 	}
-	sc->nr_scanned = freed;
-	return freed;
+	/*
+	 * nr_scanned is left as reclaim set it: do_shrink_slab() counts
+	 * down what it has left to scan by it, so a FIFO emptied while it
+	 * scans must not leave it at 0.
+	 */
+	return freed ? freed : SHRINK_STOP;
 }
 
 static void svc_reply_recycle_free(struct svc_reply_recycle __percpu *pcp)
