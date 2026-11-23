@@ -48,3 +48,43 @@ export borrow's counters (`/sys/kernel/debug/nfsd/export_borrow`)
 beside each; then the WRITE pass (t2-r1501) and the READ pass (r1502)
 on D9A1.  Then [kunit-lend.sh](kunit-lend.sh) runs the export borrow
 suite on D9A1.
+
+## The results (23 November)
+
+`/var/tmp/zc-run-logs/ab-lend-179.log`, `kunit-lend-179.log`:
+
+| run | nfsd | M IOPS | ports a / b | server us a READ | all CPUs, from samples | fh_verify, export, DRC | nfsd READ and XDR |
+|---|---|---|---|---|---|---|---|
+| t2-r1497 | D9A1 | 3.73 | 1.84 / 1.89 | 13.04 | 13.86 | 0.44 | 1.44 |
+| t2-r1498 | FDC9 | 3.73 | 1.87 / 1.85 | 13.04 | 14.04 | 0.54 | 1.55 |
+| t2-r1499 | D9A1 | **3.78** | 1.92 / 1.85 | 13.04 | 13.98 | 0.44 | 1.44 |
+| t2-r1500 | FDC9 | 3.66 | 1.84 / 1.82 | 13.46 | 14.42 | 0.60 | 1.60 |
+| t2-r1501 | D9A1 | WRITE pass **PASS, 77.76 GB/s**, no drive stepped down, no new warnings | | | | | |
+| t2-r1502 | D9A1 | READ pass **PASS, 82.43 GB/s** (the wire 41.44 / 41.56), no new warnings | | | | | |
+| | D9A1 | export borrow suite **46 of 46 pass** (case 33 `ebt_fh_lent`, case 45 `ebt_fh_lent_drain`); no kernel warning from its first step to its last | | | | | |
+
+- **The dentry's references are gone:** `lockref_get` (0.103 us) and
+  `lockref_put_return` (0.077) are not in D9A1's leaves; the two stages
+  they were in are 0.10 to 0.16 us lower in both pairs, and
+  `nfsd_file_put` 0.061 -> 0.050 (the flags).  The dentry was lent on
+  99.93% of the IOPS runs' READs (`fh_hit` 95.9 and 96.9 M, `fh_miss`
+  66 k), `bad_return` 0 throughout.
+- **The whole is smaller than the parts:** all CPUs from samples 13.86
+  and 13.98 against 14.04 and 14.42, 3.73 and 3.78 M IOPS against 3.73
+  and 3.66 (1.6% on the means), the run summaries' server CPU a READ
+  13.04 in three of the four.  In the direction of the change in both
+  pairs, but not clear of this boot's spread between runs (FDC9's own
+  two differ by 0.07 M).
+- **The passes ran the borrow's other paths hard:** the WRITE pass's
+  files churn the slots (2.65 M lent, 2.65 M missed and filled, 2.64 M
+  evicted, 1,264 unlinked dentries handed to the threads), the READ
+  pass's too (20.1 M lent, 4.4 M evicted), with lent dentries beside
+  them; no bad return and no warning.
+- **The READ pass in round 104's frame:** the drives read 104.58 GB/s
+  with local fio and the ports send 98.31 with iperf3 `-Z`; NFS reads
+  82.43 at 41.44 / 41.56 GB/s on the wire, each drive 10.2 to 10.4 GB/s
+  and 100% busy (the drives the limit), the rings 22% busy, nfsd's
+  CPUs 26%, the region at most 1,274 pages in use.
+
+D9A1 stays in `updates/` beside sunrpc AC4A; the audit reads the
+settled setting.
