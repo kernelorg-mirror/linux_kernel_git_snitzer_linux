@@ -595,6 +595,82 @@ static void nfsd_rtc_async_complete(struct kunit *test)
 	rtcn_expect_reply(t, offset, count, false);
 }
 
+/*
+ * A hit on a file the fh borrow lent (fh_file_lent): no reference comes
+ * with it, the read takes none and puts none, and the mark is cleared.
+ */
+static void nfsd_rtc_lent_sync_hit(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	loff_t offset = PAGE_SIZE + 1000;
+	u32 want = 2 * PAGE_SIZE, count = RTCN_SIZE - offset;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+
+	rtcn_thread_ref(t, offset, want);
+	resp = rtcn_prep(t, 1, true, want);
+	resp->fh->fh_file_lent = true;
+	resp->status = nfsd_rtc_read_file(r, resp->fh, &t->nf, offset,
+					  &resp->count, &resp->eof);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
+	rtcn_expect_ref_back(t);
+	KUNIT_ASSERT_TRUE(test, rtcn_encode_read(r, resp));
+	rtcn_capture(t, 1);
+	rtcn_expect_reply(t, offset, count, true);
+}
+
+/* A lent file through an async read: still no reference, in flight or after. */
+static void nfsd_rtc_lent_async_complete(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	loff_t offset = RTCN_ALIGN;
+	u32 count = 2 * PAGE_SIZE;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
+
+	rtcn_thread_ref(t, offset, count);
+	t->mode = RTCN_ASYNC;
+	resp = rtcn_prep(t, 1, true, count);
+	resp->fh->fh_file_lent = true;
+	nfsd_rtc_read_file(r, resp->fh, &t->nf, offset, &resp->count,
+			   &resp->eof);
+	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	KUNIT_EXPECT_PTR_EQ(test, c->nf, &t->nf);
+	KUNIT_EXPECT_EQ(test, refcount_read(&t->nf.nf_ref), 1);
+	KUNIT_EXPECT_TRUE(test, resp->fh->fh_file_lent);
+
+	c->res = t->res;
+	KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), 1);
+	KUNIT_EXPECT_NULL(test, c->nf);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
+	rtcn_expect_ref_back(t);
+	rtcn_capture(t, 1);
+	rtcn_expect_reply(t, offset, count, false);
+}
+
+/* A lent file that cannot be read here: the fallback puts no reference. */
+static void nfsd_rtc_lent_unaligned(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+
+	t->nf.nf_dio_read_offset_align = 0;
+	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
+	resp->fh->fh_file_lent = true;
+	nfsd_rtc_read_file(r, resp->fh, &t->nf, 0, &resp->count,
+			   &resp->eof);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_UNALIGNED);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
+	rtcn_expect_ref_back(t);
+	t->nf.nf_dio_read_offset_align = RTCN_ALIGN;
+}
+
 /* The real lookup: fh_verify() rejects the handle, a thread reruns it. */
 static void nfsd_rtc_file_miss(struct kunit *test)
 {
@@ -1750,6 +1826,9 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_sync_hit),
 	KUNIT_CASE(nfsd_rtc_async_complete),
 	KUNIT_CASE(nfsd_rtc_file_miss),
+	KUNIT_CASE(nfsd_rtc_lent_sync_hit),
+	KUNIT_CASE(nfsd_rtc_lent_async_complete),
+	KUNIT_CASE(nfsd_rtc_lent_unaligned),
 	KUNIT_CASE(nfsd_rtc_unaligned),
 	KUNIT_CASE(nfsd_rtc_eagain_submit),
 	KUNIT_CASE(nfsd_rtc_eagain_complete),
