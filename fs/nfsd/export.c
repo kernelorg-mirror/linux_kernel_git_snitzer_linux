@@ -2419,9 +2419,11 @@ static bool nfsd_exp_entry_fresh(const struct cache_detail *cd,
 	       (flags & BIT(CACHE_PENDING));
 }
 
-/* Drop one kept file handle.  May sleep; the slot is held. */
+/* Drop one kept file handle and its file.  May sleep; the slot is held. */
 static void nfsd_fh_ent_put(struct nfsd_fh_slot_ent *f)
 {
+	if (f->nf)
+		nfsd_file_put(f->nf);
 	if (f->dentry)
 		dput(f->dentry);
 	memset(f, 0, sizeof(*f));
@@ -2442,6 +2444,9 @@ static bool nfsd_fh_ent_dispose(struct nfsd_fh_slot_ent *f)
 	d = kmalloc(sizeof(*d), GFP_KERNEL | __GFP_NOWARN);
 	if (!d)
 		return false;
+	/* the file holds its own path: put it here, the sweep may sleep */
+	if (f->nf)
+		nfsd_file_put(f->nf);
 	d->path.mnt = mntget(f->exp->ex_path.mnt);
 	d->path.dentry = f->dentry;
 	memset(f, 0, sizeof(*f));
@@ -2938,6 +2943,57 @@ void nfsd_fh_borrow_fill(struct nfsd_exp_slot *s, struct svc_export *exp,
 	victim->last = seconds_since_boot();
 	s->fh_mru = victim - s->fh;
 	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_fill);
+}
+
+/* The entry an svc_fh's lent dentry came from, or NULL. */
+static struct nfsd_fh_slot_ent *nfsd_fh_lent_ent(const struct svc_fh *fhp)
+{
+	struct nfsd_exp_slot *s = fhp->fh_exp_slot;
+	struct nfsd_fh_slot_ent *f;
+
+	if (!fhp->fh_dentry_lent || !s || !s->nfh)
+		return NULL;
+	/* a hit made it the most recent; only the slot's owner moves it */
+	f = &s->fh[s->fh_mru];
+	return f->dentry == fhp->fh_dentry ? f : NULL;
+}
+
+/**
+ * nfsd_fh_borrow_file - the open file kept with an svc_fh's lent dentry
+ * @fhp: an svc_fh whose dentry is lent (fh_dentry_lent), its slot held
+ *
+ * Return: the kept nfsd_file, lent: no reference is taken for the
+ * caller, and it stays the slot's until @fhp's slot is returned.  The
+ * caller checks that it still serves (nfsd_file_lookup_cached()).  NULL
+ * when none is kept or @fhp's dentry is not lent.
+ */
+struct nfsd_file *nfsd_fh_borrow_file(const struct svc_fh *fhp)
+{
+	struct nfsd_fh_slot_ent *f = nfsd_fh_lent_ent(fhp);
+
+	return f ? f->nf : NULL;
+}
+
+/**
+ * nfsd_fh_borrow_keep_file - keep an open file with an svc_fh's lent dentry
+ * @fhp: an svc_fh whose dentry is lent (fh_dentry_lent), its slot held
+ * @nf: the file to keep, the caller's reference left to it; NULL to keep
+ *	none
+ *
+ * The entry takes a reference of its own on @nf and drops the one on
+ * the file it kept before.  May sleep, when that was the last.
+ */
+void nfsd_fh_borrow_keep_file(const struct svc_fh *fhp, struct nfsd_file *nf)
+{
+	struct nfsd_fh_slot_ent *f = nfsd_fh_lent_ent(fhp);
+	struct nfsd_file *old;
+
+	if (!f || f->nf == nf)
+		return;
+	old = f->nf;
+	f->nf = nf ? nfsd_file_get(nf) : NULL;
+	if (old)
+		nfsd_file_put(old);
 }
 
 /*

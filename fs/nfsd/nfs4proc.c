@@ -208,6 +208,7 @@ fh_dup2(struct svc_fh *dst, struct svc_fh *src)
 	/* dst holds its own references (taken above), never a borrow */
 	dst->fh_exp_slot = NULL;
 	dst->fh_dentry_lent = false;
+	dst->fh_file_lent = false;
 }
 
 static __be32
