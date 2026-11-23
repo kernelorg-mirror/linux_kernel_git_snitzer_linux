@@ -53,6 +53,7 @@ int rpc_pm_notifier_register(void);
 void rpc_pm_notifier_unregister(void);
 void auth_domain_cleanup(void);
 void svc_sock_update_bufs(struct svc_serv *serv);
+void svc_reply_recycle_exit(void);
 enum svc_auth_status svc_authenticate(struct svc_rqst *rqstp);
 void xprt_mark_matching_reqs_disconnect_on_release(struct rpc_xprt *xprt,
 						   const struct rpc_clnt *clnt,
