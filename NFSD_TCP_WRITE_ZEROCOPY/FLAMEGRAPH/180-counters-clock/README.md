@@ -140,3 +140,9 @@ down), READ t2-r1525 81.65 GB/s (PASS; each drive 10.1 to 10.2, rings
 settled setting after.  5C3E stays in `updates/` beside nfsd 3B32; AC4A
 is kept in `$L/sunrpc-178-scanfix`.  The drives read below round 179's
 10.2 to 10.4, so a second READ pass follows (t2-r1526).
+
+A second READ pass on 5C3E, t2-r1526: 79.66 GB/s (PASS; each drive 9.8
+to 9.9, rings 30 and 32%, nfsd 25%), the pattern of round 179's
+t2-r1508 on AC4A.  [ab-readpass-stime.sh](ab-readpass-stime.sh) runs
+READ passes in turns, t2-r1527 AC4A, r1528 5C3E, r1529 AC4A, r1530
+5C3E, then leaves AC4A in `updates/` until Mike decides.
