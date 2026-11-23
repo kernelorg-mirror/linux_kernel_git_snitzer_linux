@@ -179,3 +179,30 @@ achieve 10.2 to 10.4 GB/s during the READ passes I'm happy to keep the
 latest nfsd_file being lent changes")**: t2-r1510 and r1512 read 10.2
 to 10.4 a drive.  nfsd 3B32 stays in `updates/` beside sunrpc AC4A;
 D9A1 is kept in `$L/nfsd-179-lend`.
+
+## t2-r1513: a profile on 3B32, to pick round 180
+
+Mike, 23 November: "do a profile run of IOPS to pick the next round",
+and of round 177's breakdown: "Counters and the clock are the cleanest
+target."  Round 175's `profile-place.sh` (`RTC_SNAP=1`) on AC4A and
+3B32: **3.81 M IOPS** (1.90 / 1.91 M), p99 2.97 / 2.87 ms, 12.93 us of
+server CPU a READ (10.46 client), no new kernel warning; 11.32 us a
+READ on nfsd's CPUs from samples.
+
+The counters and the clock on nfsd's CPUs (us a READ; the rings have
+none):
+
+| what | where | us | whose |
+|---|---|---|---|
+| receive region's copied records and bytes, 4 `this_cpu` adds on two lines | `rx_loan_copies_count` | 0.069 | the series |
+| rtc pool's parked count, +1 and -1 (`percpu_counter`, batch 64) | `svc_rtc_after_process`, `svc_rtc_unpark` | 0.060 | the series |
+| drain passes by replies sent | `svc_rtc_drain_count` | 0.019 | the series (round 177: cost nothing) |
+| procedure count `vs_count` | `svc_rtc_count_proc` | 0.037 | upstream's count, on the rtc path |
+| file cache hits and acquisitions | `nfsd_file_count_cached` | 0.032 | upstream's counts, on the rtc path |
+| READ bytes, net and export | `nfsd_finish_read` | 0.088 | upstream |
+| `sp_messages_arrived`; `rq_stime` (`ktime_get`) | `svc_xprt_recv_call` | 0.068; 0.045 | upstream |
+| DRC's nocache count | `nfsd_cache_lookup` | 0.036 | upstream |
+| `ktime_get`: block accounting and `blk_mq_start_request` | block | 0.094 | upstream (round 134: `iostats` 0 changed nothing) |
+| `ktime_get`: TCP receive and transmit | TCP | 0.067 | upstream |
+
+About 0.65 us a READ in all, 5.7% of nfsd's; the series' own are 0.15.
