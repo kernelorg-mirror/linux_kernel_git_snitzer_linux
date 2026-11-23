@@ -26,6 +26,9 @@
 #include <trace/events/sunrpc.h>
 #include <kunit/visibility.h>
 #include <linux/seq_file.h>
+#include <linux/local_lock.h>
+#include <linux/memcontrol.h>
+#include <linux/workqueue.h>
 
 #include "sunrpc.h"
 
@@ -2639,6 +2642,272 @@ void svc_reserve(struct svc_rqst *rqstp, int space)
 }
 EXPORT_SYMBOL_GPL(svc_reserve);
 
+/*
+ * svc_reply_recycle: the reply pages each CPU keeps for its next calls
+ * (0, the default, keeps none; at most SVC_REPLY_RECYCLE_MAX).
+ *
+ * A reply's pages are spliced into TCP, which holds them until the
+ * client acknowledges them.  Released as usual, a page's last reference
+ * goes with the ACK, on the CPU that takes it, and the page goes to that
+ * CPU's free lists, while the CPU that sent it refills its own from the
+ * buddy lists under the zone lock: on a server whose receive CPUs are
+ * not its service CPUs, every reply page makes that one-way trip.
+ *
+ * With svc_reply_recycle set, svc_xprt_release() keeps its references to
+ * the reply's pages on a FIFO of the releasing CPU's, and svc_fill_pages()
+ * takes pages from the head of its CPU's FIFO, once their count is back
+ * to the one reference the FIFO holds, before it calls the page
+ * allocator.  The ACK's put is then a decrement.  Only plain order-0
+ * pages as svc_fill_pages() allocates them are kept, and a FIFO at its
+ * limit lets its oldest page go.
+ */
+#define SVC_REPLY_RECYCLE_MAX	4096
+
+struct svc_reply_recycle {
+	local_lock_t	lock;
+	unsigned int	head;
+	unsigned int	count;
+	unsigned long	kept;
+	unsigned long	reused;
+	unsigned long	evicted;
+	unsigned long	busy;
+	struct page	**pages;
+	struct work_struct trim;
+};
+
+static unsigned int svc_reply_recycle __read_mostly;
+static struct svc_reply_recycle __percpu *svc_reply_recycle_pcp;
+static DEFINE_MUTEX(svc_reply_recycle_mutex);
+
+static struct page *svc_reply_recycle_pop(struct svc_reply_recycle *rr)
+{
+	struct page *page = rr->pages[rr->head];
+
+	rr->head = (rr->head + 1) & (SVC_REPLY_RECYCLE_MAX - 1);
+	rr->count--;
+	return page;
+}
+
+/* Let this CPU's FIFO go down to svc_reply_recycle. */
+static void svc_reply_recycle_trim(struct work_struct *unused)
+{
+	struct svc_reply_recycle *rr;
+	unsigned int limit = READ_ONCE(svc_reply_recycle);
+
+	local_lock(&svc_reply_recycle_pcp->lock);
+	rr = this_cpu_ptr(svc_reply_recycle_pcp);
+	while (rr->count > limit) {
+		put_page(svc_reply_recycle_pop(rr));
+		rr->evicted++;
+	}
+	local_unlock(&svc_reply_recycle_pcp->lock);
+}
+
+/* Each online CPU lets its FIFO go down to svc_reply_recycle. */
+static void svc_reply_recycle_trim_all(void)
+{
+	int cpu;
+
+	cpus_read_lock();
+	for_each_online_cpu(cpu)
+		schedule_work_on(cpu,
+				 &per_cpu_ptr(svc_reply_recycle_pcp, cpu)->trim);
+	for_each_online_cpu(cpu)
+		flush_work(&per_cpu_ptr(svc_reply_recycle_pcp, cpu)->trim);
+	cpus_read_unlock();
+}
+
+static void svc_reply_recycle_free(struct svc_reply_recycle __percpu *pcp)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct svc_reply_recycle *rr = per_cpu_ptr(pcp, cpu);
+
+		if (!rr->pages)
+			continue;
+		while (rr->count)
+			put_page(svc_reply_recycle_pop(rr));
+		kfree(rr->pages);
+	}
+	free_percpu(pcp);
+}
+
+static int svc_reply_recycle_alloc(void)
+{
+	struct svc_reply_recycle __percpu *pcp;
+	int cpu;
+
+	pcp = alloc_percpu(struct svc_reply_recycle);
+	if (!pcp)
+		return -ENOMEM;
+	for_each_possible_cpu(cpu) {
+		struct svc_reply_recycle *rr = per_cpu_ptr(pcp, cpu);
+
+		local_lock_init(&rr->lock);
+		INIT_WORK(&rr->trim, svc_reply_recycle_trim);
+		rr->pages = kcalloc_node(SVC_REPLY_RECYCLE_MAX,
+					 sizeof(*rr->pages), GFP_KERNEL,
+					 cpu_to_node(cpu));
+		if (!rr->pages) {
+			svc_reply_recycle_free(pcp);
+			return -ENOMEM;
+		}
+	}
+	/* Pairs with the smp_load_acquire()s of the release and fill. */
+	smp_store_release(&svc_reply_recycle_pcp, pcp);
+	return 0;
+}
+
+static int svc_reply_recycle_set(const char *val,
+				 const struct kernel_param *kp)
+{
+	unsigned int n;
+	int ret;
+
+	ret = kstrtouint(val, 0, &n);
+	if (ret)
+		return ret;
+	if (n > SVC_REPLY_RECYCLE_MAX)
+		return -EINVAL;
+	mutex_lock(&svc_reply_recycle_mutex);
+	if (n && !svc_reply_recycle_pcp)
+		ret = svc_reply_recycle_alloc();
+	if (!ret) {
+		WRITE_ONCE(svc_reply_recycle, n);
+		if (svc_reply_recycle_pcp)
+			svc_reply_recycle_trim_all();
+	}
+	mutex_unlock(&svc_reply_recycle_mutex);
+	return ret;
+}
+
+static const struct kernel_param_ops svc_reply_recycle_ops = {
+	.set = svc_reply_recycle_set,
+	.get = param_get_uint,
+};
+module_param_cb(svc_reply_recycle, &svc_reply_recycle_ops,
+		&svc_reply_recycle, 0644);
+MODULE_PARM_DESC(svc_reply_recycle,
+		 "Reply pages each CPU keeps for its next calls once TCP lets them go (0: none, the default)");
+
+static int svc_reply_recycle_stats_get(char *buf,
+				       const struct kernel_param *kp)
+{
+	struct svc_reply_recycle __percpu *pcp;
+	unsigned long kept = 0, reused = 0, evicted = 0, busy = 0, held = 0;
+	int cpu;
+
+	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
+	pcp = smp_load_acquire(&svc_reply_recycle_pcp);
+	if (pcp) {
+		for_each_possible_cpu(cpu) {
+			struct svc_reply_recycle *rr = per_cpu_ptr(pcp, cpu);
+
+			kept += READ_ONCE(rr->kept);
+			reused += READ_ONCE(rr->reused);
+			evicted += READ_ONCE(rr->evicted);
+			busy += READ_ONCE(rr->busy);
+			held += READ_ONCE(rr->count);
+		}
+	}
+	return sysfs_emit(buf, "kept %lu reused %lu evicted %lu busy %lu held %lu\n",
+			  kept, reused, evicted, busy, held);
+}
+
+static const struct kernel_param_ops svc_reply_recycle_stats_ops = {
+	.get = svc_reply_recycle_stats_get,
+};
+module_param_cb(svc_reply_recycle_stats, &svc_reply_recycle_stats_ops,
+		NULL, 0444);
+MODULE_PARM_DESC(svc_reply_recycle_stats,
+		 "Reply pages kept, reused, let go at the limit, found still held at the FIFO's head, and held now");
+
+/* A page as svc_fill_pages() allocates it, that nothing else owns. */
+static bool svc_reply_page_keepable(struct page *page)
+{
+	struct folio *folio = page_folio(page);
+
+	return !folio_test_large(folio) && !folio->mapping &&
+	       !folio_test_lru(folio) && !folio_memcg_charged(folio) &&
+	       !page_pool_page_is_pp(page);
+}
+
+/*
+ * Keep @rqstp's reply pages, [rq_respages, rq_next_page), on this CPU's
+ * FIFO with the rqst's references, and empty their slots.
+ */
+static void svc_reply_recycle_keep(struct svc_rqst *rqstp)
+{
+	struct svc_reply_recycle __percpu *pcp;
+	unsigned int limit = READ_ONCE(svc_reply_recycle);
+	struct svc_reply_recycle *rr;
+	struct page **pp;
+
+	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
+	pcp = smp_load_acquire(&svc_reply_recycle_pcp);
+	if (!pcp || !limit)
+		return;
+	local_lock(&pcp->lock);
+	rr = this_cpu_ptr(pcp);
+	for (pp = rqstp->rq_respages; pp < rqstp->rq_next_page; pp++) {
+		if (!*pp || !svc_reply_page_keepable(*pp))
+			continue;
+		if (rr->count >= limit) {
+			put_page(svc_reply_recycle_pop(rr));
+			rr->evicted++;
+		}
+		rr->pages[(rr->head + rr->count) &
+			  (SVC_REPLY_RECYCLE_MAX - 1)] = *pp;
+		rr->count++;
+		rr->kept++;
+		*pp = NULL;
+	}
+	local_unlock(&pcp->lock);
+}
+
+/*
+ * Fill the empty slots of @pages, in order, from the head of this CPU's
+ * FIFO while its pages are free of TCP.  Returns true if every slot of
+ * @pages is filled.
+ */
+static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages)
+{
+	struct svc_reply_recycle __percpu *pcp;
+	struct svc_reply_recycle *rr;
+	unsigned long i;
+
+	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
+	pcp = smp_load_acquire(&svc_reply_recycle_pcp);
+	if (!pcp)
+		return false;
+	local_lock(&pcp->lock);
+	rr = this_cpu_ptr(pcp);
+	for (i = 0; i < npages; i++) {
+		if (pages[i])
+			continue;
+		if (!rr->count)
+			break;
+		/* Ours alone once TCP's put of it is done. */
+		if (page_ref_count(rr->pages[rr->head]) != 1) {
+			rr->busy++;
+			break;
+		}
+		smp_acquire__after_ctrl_dep();
+		pages[i] = svc_reply_recycle_pop(rr);
+		rr->reused++;
+	}
+	local_unlock(&pcp->lock);
+	return i == npages;
+}
+
+/* At module exit: no rqst is left to release or fill. */
+void svc_reply_recycle_exit(void)
+{
+	if (svc_reply_recycle_pcp)
+		svc_reply_recycle_free(svc_reply_recycle_pcp);
+}
+
 static void free_deferred(struct svc_xprt *xprt, struct svc_deferred_req *dr)
 {
 	if (!dr)
@@ -2662,6 +2931,7 @@ static void svc_xprt_release(struct svc_rqst *rqstp)
 
 	/* An unsent confined reply returns its pages; a sent one left NULLs. */
 	svc_rqst_rx_region_unconfine(rqstp, false);
+	svc_reply_recycle_keep(rqstp);
 	svc_rqst_release_pages(rqstp);
 	svc_rqst_rx_region_restore(rqstp);
 	rqstp->rq_res.page_len = 0;
@@ -2772,6 +3042,9 @@ static bool svc_fill_pages(struct svc_rqst *rqstp, struct page **pages,
 	/* A pool rqst fills on a work item, which must not reclaim. */
 	gfp_t gfp = test_bit(RQ_RTC, &rqstp->rq_flags) ? GFP_NOWAIT : GFP_KERNEL;
 
+	/* First the pages this CPU's sent replies gave back. */
+	if (svc_reply_recycle_fill(pages, npages))
+		return true;
 	for (filled = 0; filled < npages; filled = ret) {
 		ret = alloc_pages_bulk(gfp, npages, pages);
 		if (ret > filled)
