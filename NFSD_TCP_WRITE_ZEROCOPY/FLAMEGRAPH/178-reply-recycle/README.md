@@ -128,3 +128,30 @@ Mike: "yes, do 2 and 3, and hold it at 1024".  At the tip:
 `048bd949275ae`) in `updates/` with nfsd FDC9, then runs the suite,
 the WRITE and READ passes (t2-r1489, r1490), the shrinker by `echo 2 >
 /proc/sys/vm/drop_caches`, and one IOPS run (t2-r1491).
+
+### The first run: the shrinker spun, fixed
+
+`settle-recycle.sh` on sunrpc 2644, `/var/tmp/zc-run-logs/settle-recycle-178.log`:
+
+- **The suite ran nothing:** kunit is loaded disabled ("kunit:
+  disabled" at the insmod), and nfsd, which depends on it, holds it.
+  [kunit-recycle.sh](kunit-recycle.sh) runs it with kunit reloaded
+  enabled around nfsd, as round 175's `kunit-all.sh` does.
+- **t2-r1489, WRITE pass: PASS, 77.78 GB/s**, no drive stepped down, no
+  new warnings; 5.33 M pages kept, none evicted.
+- **t2-r1490, READ pass: PASS, 82.36 GB/s**, no new warnings; 270.6 M
+  pages kept, none evicted, 5,305 held at its end.
+- **The shrinker freed all 5,305 and then spun:** the write of 2 to
+  `drop_caches` ran in `do_shrink_slab()` (`_raw_spin_lock` on the
+  FIFOs' locks) for 25 minutes.  The scan set `nr_scanned` to what it
+  freed, and `do_shrink_slab()` counts down what is left to scan by it:
+  with the FIFOs empty each scan reported 0, and the loop, which checks
+  no signal, never ended.  The script was stopped by its PID, and a
+  WRITE pass (t2-r1492, **PASS, 77.78 GB/s**) put pages through the
+  FIFOs, which ended the loop as it began.
+- **Fixed in `3efa5886d23fe`** "SUNRPC: Do not report the recycle
+  shrinker's freed pages as scanned": `nr_scanned` is left as reclaim
+  set it, and a scan that frees nothing returns `SHRINK_STOP`.  The
+  script runs again on sunrpc AC4A, built from it (t2-r1493 to r1495),
+  its shrinker step stopping it if the write has not returned in 120 s;
+  then `kunit-recycle.sh`.
