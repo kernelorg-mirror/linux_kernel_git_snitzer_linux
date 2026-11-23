@@ -1083,3 +1083,33 @@ at the settled setting, both ports 3 of 3.  The run's directory, its
 the switch to hold a run off it, `EXP_RTC_REBALANCE_COUNT=N` (a
 sunrpc without the parameter is not BAD while N is wanted); with it
 the A/B is no longer like for like, which is Mike's to decide.
+
+## AAC8 at count N against F1BC at Y, on one boot
+
+Run again with each sunrpc as it was settled (Mike, 23 November: "AAC8
+at N, F1BC at Y"): AAC8's swap and runs held at
+`EXP_RTC_REBALANCE_COUNT=N`, F1BC's at Y, t2-r1478 to r1481 through
+`profile-place.sh` (`profile-aac8-f1bc.sh`, `140deb15c2670`).  Every
+swap audited clean at its hold; no new kernel warning; F1BC and FDC9
+back in `updates/` at the end, the settled setting, both ports 3 of 3.
+
+| run | sunrpc | IOPS (ports) | p99 ms (a / b) | nfsd us a READ | rings | nfsd IPC | LLC read misses a READ | placed (CPUs with 1/2/3/4/5) |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1478 | AAC8, N | 3.49 M (1.80 / 1.69) | 3.92 / 4.42 | 12.25 | 2.62 | 1.229 | 121 | 12 / 29 / 3 / 3 / 1 |
+| t2-r1479 | F1BC, Y | 3.63 M (1.81 / 1.82) | 2.93 / 2.97 | 12.04 | 2.53 | 1.216 | 126 | 0 / 48 |
+| t2-r1480 | AAC8, N | 3.44 M (1.81 / 1.62) | 3.59 / 3.78 | 12.33 | 2.64 | 1.229 | 124 | 14 / 22 / 10 / 2 |
+| t2-r1481 | F1BC, Y | 3.67 M (1.85 / 1.82) | 2.97 / 3.06 | 11.83 | 2.49 | 1.229 | 123 | 0 / 48 |
+
+**On this boot F1BC is the faster, in both pairs:** 3.63 and 3.67 M
+against 3.49 and 3.44, 11.83 to 12.04 us of nfsd CPU a READ against
+12.25 to 12.33, and a p99 under 3.1 ms against up to 4.4.  The cache
+counters are the same on both (IPC 1.216 to 1.229, 121 to 126 LLC read
+misses a READ), so what differs is not the cost of the code but where
+the connections sit: AAC8 leaves 1 to 5 a CPU, and the port whose
+mounts land on the crowded CPUs falls behind (port b, 1.62 to 1.69 M),
+as round 177's rebalance A/B found at N (t2-r1455 to r1460).
+AAC8's 11.37 to 11.85 us and 3.64 to 3.77 M came on the boot before
+the crash, where its placement happened to fall well; they were that
+boot's, not AAC8's.  Nothing on the tip since AAC8 costs a READ, and
+the count rebalance is worth about 0.2 M IOPS against AAC8 here.  The
+first try at this A/B is "stopped before its first run" above.
