@@ -3993,17 +3993,13 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	}
 	/*
 	 * Other connections park concurrently: a ceiling, not a count.
-	 * Every parked call holds one of the pool's rqsts, so the count
-	 * can reach the ceiling only while the pool holds at least that
-	 * many rqsts (at its cap, or a thread count lowered under it); only
-	 * then is the count read.  The
-	 * shared count lags by up to the batch times the CPUs, more than the
-	 * ceiling of a service with few threads, so near the ceiling the
-	 * per-CPU counts are summed.
+	 * The shared count lags by up to the batch times the CPUs, more
+	 * than the ceiling of a service with few threads, so near the
+	 * ceiling the per-CPU counts are summed.
 	 */
-	if (pool && READ_ONCE(pool->nr) >= svc_rtc_parked_max(serv) &&
-	    __percpu_counter_compare(&pool->parked, svc_rtc_parked_max(serv),
-				     SVC_RTC_PARKED_BATCH) >= 0) {
+	if (pool && __percpu_counter_compare(&pool->parked,
+					     svc_rtc_parked_max(serv),
+					     SVC_RTC_PARKED_BATCH) >= 0) {
 		reason = SVC_RTC_FB_SERV_FULL;
 		goto thread;
 	}
@@ -4126,8 +4122,7 @@ static int svc_rtc_pool_set_locked(struct svc_serv *serv,
 			break;
 		}
 		list_add(&r->all, &pool->all);
-		/* before the rqst can be taken: svc_rtc_fast() reads it */
-		WRITE_ONCE(pool->nr, pool->nr + 1);
+		pool->nr++;
 		lwq_enqueue(&r->qnode, &pool->free);
 	}
 	while (pool->nr > nr) {
@@ -4135,7 +4130,7 @@ static int svc_rtc_pool_set_locked(struct svc_serv *serv,
 		if (!r)
 			break;
 		list_del(&r->all);
-		WRITE_ONCE(pool->nr, pool->nr - 1);
+		pool->nr--;
 		svc_rtc_rqst_destroy(pool->ops, r);
 	}
 	WRITE_ONCE(serv->sv_rtc_nr, pool->nr);
