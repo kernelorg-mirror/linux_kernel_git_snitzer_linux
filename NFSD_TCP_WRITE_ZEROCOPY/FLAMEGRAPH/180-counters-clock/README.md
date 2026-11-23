@@ -41,3 +41,27 @@ AC4A's) against AC4A, nfsd 3B32 beside both:
 [ab-counters.sh](ab-counters.sh), four pairs (round 177 found single
 counters below the spread between runs), then the WRITE and READ
 passes on 60CB, then AC4A back in `updates/` until Mike decides.
+
+## The copy counters, for the next gitlab build
+
+Mike, 23 November: "yes, write the commit for the next gitlab build".
+
+- `605737aaa7b73` "net: rx_loan: count a unit's copies to one counter"
+  (code).  `rx_loan_copies_count()` added each copied unit to the
+  host-wide per-CPU counter and to the consumer's own, four adds on two
+  lines; it now adds to the consumer's own only, or to the host-wide
+  counter when there is none.  `rx_loan_copies_read()` sums the
+  host-wide counter and every consumer that has a counter
+  (`rx_loan_copies_owners`, from the counter's allocation), and
+  `rx_loan_consumer_destroy()` folds a consumer's count into the
+  host-wide counter first, both under `rx_loan_copies_lock`: the totals
+  are the same.  `struct rx_loan_consumer` gains `copies_node`, so
+  sunrpc and nvmet are built with the kernel.
+- `8df8d481cef33` (KUnit tests): the copies case also checks the
+  host-wide total across a destroy, and a unit counted to no consumer.
+
+Both compiled on their own against build 546's headers with `W=1` and
+`-Werror` (`rx_loan.o`, `rx_loan_kunit.o`), nothing linked.
+`CONFIG_RX_LOAN` is `bool`: neither runs before a kernel built from
+the tip boots, where t2-r1513's `rx_loan_copies_count` (0.069 us a
+READ) is the figure to set it against.
