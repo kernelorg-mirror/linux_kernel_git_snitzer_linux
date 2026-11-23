@@ -109,3 +109,27 @@ Passes on 60CB: WRITE t2-r1522 77.82 GB/s (PASS, no drive stepped
 down), READ t2-r1523 82.29 GB/s (PASS, each drive 10.2 to 10.3, rings
 25 and 25%, nfsd 25%).  AC4A is back in `updates/` beside nfsd 3B32,
 for Mike to decide.
+
+## rq_stime kept, the parked-count commits reverted
+
+Mike, 23 November: "yes, keep rq_stime and drop the two parked-count
+commits ... lets test with them reverted.  we'll settle that.  And
+then I'll do a gitlab build of the rx_loan change.  Then we can
+revisit the parked-count as the next round".
+
+- Reverted at the tip: `7c7443b137f27` (of `f513ed2f9167d`, the high
+  water at a fold) and `e57fe55efa679` (of `d57751ef30a70`, the
+  ceiling).  sunrpc's source is AC4A's with `eeec02ae6659b` only.
+- sunrpc 5C3E (`5C3EB57139D50BC5C69EE53`, `$L/sunrpc-180-stime`, built
+  from `e57fe55efa679`; 465 exports, none of another version) beside
+  nfsd 3B32: [settle-stime.sh](settle-stime.sh) runs the WRITE pass
+  (t2-r1524) and the READ pass (t2-r1525), and 5C3E stays in
+  `updates/` if both pass.
+- **Next, Mike's gitlab build** with the rx_loan copy counters
+  (`605737aaa7b73`, `8df8d481cef33`), then **the next round: the
+  parked count on a line that is already hot.**  Its two
+  `percpu_counter_add_batch()` calls a READ (0.06 us) are each a miss on
+  the CPU's own line of `pool->parked`, which nothing else on the call
+  path writes; the count could sit beside per-CPU state the call
+  writes anyway (the rtc pool's free-list shard, say), with the pool's
+  sizing summing it as now.
