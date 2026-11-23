@@ -14,7 +14,7 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 . ./common.sh > /dev/null 2>&1
 LD=/var/tmp/zc-run-logs/kunit-recycle-178; mkdir -p $LD
 U=/lib/modules/$(uname -r)/updates
-SR=$L/sunrpc-178-kunit/sunrpc
+SR=$L/sunrpc-178-scanfix/sunrpc
 S=$LD/stack
 FG=/sys/module/kunit/parameters/filter_glob
 UNITS="nfs-server nfs-mountd nfs-idmapd nfsdcld rpc-statd rpc-gssd gssproxy"
