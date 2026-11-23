@@ -632,6 +632,15 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**tardis2's reply page recycle since 23 November (Mike: "hold it at
+1024"): `settled.sh` holds `sunrpc.svc_reply_recycle` at 1024, so a
+sunrpc without it audits BAD.**  Build 546's `updates/` holds sunrpc
+AC4A (`AC4AFEBE290C83ACFEC76D6`, built from `3efa5886d23fe` with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-178-scanfix`, its
+exports F1BC's) beside nfsd FDC9.  At settled-iops.sh it reads 3.77 to
+3.80 M IOPS against 3.55 to 3.67 without it; the account is
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/178-reply-recycle/README.md`.
+
 **tardis2's settled setting since 17 November (Mike: "settle the
 bound at 1.5 MiB in settled.sh, effectively replacing settled.sh with
 pending-settled.sh"): FLAMEGRAPH round 105's base and round 106's
