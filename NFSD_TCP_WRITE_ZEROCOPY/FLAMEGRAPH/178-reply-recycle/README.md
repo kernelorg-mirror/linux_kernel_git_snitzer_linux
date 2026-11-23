@@ -105,3 +105,26 @@ its last release stay until its next fill or a write of the parameter),
 and the recycle has no KUnit suite.
 
 The host is back on F1BC with the recycle at 0, at the settled setting.
+
+## Settled at 1024, with a shrinker and a suite
+
+Mike: "yes, do 2 and 3, and hold it at 1024".  At the tip:
+
+- `aa8e665450a89` "SUNRPC: Let the reply page recycle's pages go under
+  memory pressure" (code): a shrinker, registered when the recycle is
+  first enabled, counts every FIFO's pages and lets the oldest go.  To
+  reach another CPU's FIFO each has a spin lock of its own in place of
+  the local lock (only its own CPU takes it, but for the shrinker and a
+  write of the parameter, which now trims every FIFO directly).
+- `396db9feaafa7` (KUnit interface): `struct svc_reply_recycle` in
+  `net/sunrpc/svc_reply_recycle.h`, the FIFO's push, take and trim and
+  the keepable check visible to the suites.
+- `048bd949275ae` (KUnit tests): `sunrpc_reply_recycle`, nine cases on
+  a FIFO of the test's own (`CONFIG_SUNRPC_REPLY_RECYCLE_KUNIT_TEST`).
+- `settled.sh` holds `svc_reply_recycle` at 1024 in every mode; a
+  sunrpc without it audits BAD (F1BC did).
+
+[settle-recycle.sh](settle-recycle.sh) puts sunrpc 2644 (built from
+`048bd949275ae`) in `updates/` with nfsd FDC9, then runs the suite,
+the WRITE and READ passes (t2-r1489, r1490), the shrinker by `echo 2 >
+/proc/sys/vm/drop_caches`, and one IOPS run (t2-r1491).
