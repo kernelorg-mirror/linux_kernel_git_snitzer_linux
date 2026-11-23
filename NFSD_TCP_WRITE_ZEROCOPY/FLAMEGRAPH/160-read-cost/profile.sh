@@ -33,7 +33,12 @@ reads() { awk '/^proc3 /{print $9}' /proc/net/rpc/nfsd; }
 ./settled-iops.sh run ../FLAMEGRAPH/108-4k-randread/nfs4k.sh $n:$q; rc=$?
 wait
 R=$(awk '{print $2}' $O/prof-window.txt)
-perf script -i $D -F comm,cpu,ip,sym 2>/dev/null | awk -v reads=$R -v hz=999 -v out=$O -f $P/stages.awk > $O/stages.txt
+# perf names module code from /proc/kallsyms (--kallsyms): the record is
+# taken with -N, so it holds no build-ids, and without them perf gave xeu
+# raw addresses and misnamed nfsd's and sunrpc's (FLAMEGRAPH round 177,
+# t2-r1482).  Right only while no module is reloaded between the record
+# and this script, as here.
+perf script --kallsyms=/proc/kallsyms -i $D -F comm,cpu,ip,sym 2>/dev/null | awk -v reads=$R -v hz=999 -v out=$O -f $P/stages.awk > $O/stages.txt
 for g in nfsd rings; do
 	[ -s $O/$g.folded ] && $FG/flamegraph.pl --title "t2-r$n $g CPUs, 4 KiB READ IOPS" $O/$g.folded > $O/$g.svg 2>/dev/null
 done
