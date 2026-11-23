@@ -146,3 +146,23 @@ to 9.9, rings 30 and 32%, nfsd 25%), the pattern of round 179's
 t2-r1508 on AC4A.  [ab-readpass-stime.sh](ab-readpass-stime.sh) runs
 READ passes in turns, t2-r1527 AC4A, r1528 5C3E, r1529 AC4A, r1530
 5C3E, then leaves AC4A in `updates/` until Mike decides.
+
+### The READ passes in turns
+
+| run | sunrpc | GB/s | each drive | rings a / b | client retransmits |
+|---|---|---|---|---|---|
+| t2-r1525 | 5C3E | 81.65 | 10.1 to 10.2 | 26 / 28% | 27 |
+| t2-r1526 | 5C3E | 79.66 | 9.8 to 9.9 | 30 / 32% | 19 |
+| t2-r1527 | AC4A | 82.42 | 10.2 to 10.3 | 22 / 25% | 20 |
+| t2-r1528 | 5C3E | 82.26 | 10.2 to 10.3 | 23 / 24% | 16 |
+| t2-r1529 | AC4A | 81.39 | 10.1 to 10.2 | 28 / 28% | 14 |
+| t2-r1530 | 5C3E | 82.15 | 10.2 to 10.3 | 21 / 25% | 26 |
+
+Every pass a PASS with no new kernel warning, nfsd's CPUs 25 to 27%
+busy in each.  **The slow passes follow no build:** AC4A and 5C3E each
+read 82.2 to 82.4 at 10.2 to 10.3 a drive and each ran slow, and
+every slow pass is the same, the drives 100% busy each reading less
+and the rings 3 to 8 points busier while sending less, as round 179's
+t2-r1508 on the stack before either change.  The retransmits do not
+follow them.  AC4A is back in `updates/` beside nfsd 3B32 until Mike
+decides on 5C3E.
