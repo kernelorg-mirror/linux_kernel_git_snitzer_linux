@@ -3560,7 +3560,13 @@ static int svc_xprt_recv_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 	if (serv->sv_stats)
 		svc_stat_inc(serv->sv_stats, netcnt);
 	percpu_counter_inc(&rqstp->rq_pool->sp_messages_arrived);
-	rqstp->rq_stime = ktime_get();
+	/*
+	 * A thread's start time is listed by nfsd's rpc_status; an rtc
+	 * rqst is on no thread list, so only svc_stats_latency reads its.
+	 */
+	if (!test_bit(RQ_RTC_TRY, &rqstp->rq_flags) ||
+	    trace_svc_stats_latency_enabled())
+		rqstp->rq_stime = ktime_get();
 	return len;
 }
 
