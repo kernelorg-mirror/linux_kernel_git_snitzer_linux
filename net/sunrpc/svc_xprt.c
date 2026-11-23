@@ -30,6 +30,7 @@
 #include <linux/shrinker.h>
 
 #include "sunrpc.h"
+#include "svc_reply_recycle.h"
 
 #define RPCDBG_FACILITY	RPCDBG_SVCXPRT
 
@@ -2661,24 +2662,6 @@ EXPORT_SYMBOL_GPL(svc_reserve);
  * limit lets its oldest page go.  Under memory pressure a shrinker lets
  * the FIFOs' oldest pages go, and lowering the limit trims every FIFO.
  */
-#define SVC_REPLY_RECYCLE_MAX	4096
-
-/*
- * One CPU's FIFO.  Its own CPU takes @lock to keep pages and to fill
- * from them; the shrinker and a write of svc_reply_recycle take it from
- * any CPU.
- */
-struct svc_reply_recycle {
-	spinlock_t	lock;
-	unsigned int	head;
-	unsigned int	count;
-	unsigned long	kept;
-	unsigned long	reused;
-	unsigned long	evicted;
-	unsigned long	busy;
-	struct page	**pages;
-};
-
 static unsigned int svc_reply_recycle __read_mostly;
 static struct svc_reply_recycle __percpu *svc_reply_recycle_pcp;
 static struct shrinker *svc_reply_recycle_shrinker;
@@ -2697,8 +2680,8 @@ static struct page *svc_reply_recycle_pop(struct svc_reply_recycle *rr)
  * Let @rr's oldest pages go until it holds at most @limit, @rr->lock
  * held.  Returns how many it let go.
  */
-static unsigned long svc_reply_recycle_shrink(struct svc_reply_recycle *rr,
-					      unsigned int limit)
+VISIBLE_IF_KUNIT unsigned long
+svc_reply_recycle_shrink(struct svc_reply_recycle *rr, unsigned int limit)
 {
 	unsigned long n = 0;
 
@@ -2709,28 +2692,31 @@ static unsigned long svc_reply_recycle_shrink(struct svc_reply_recycle *rr,
 	}
 	return n;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_shrink);
 
 /*
  * Keep @page, with the reference its caller gives up, at the tail of
  * @rr, letting the oldest go to stay within @limit (at least 1),
  * @rr->lock held.
  */
-static void svc_reply_recycle_push(struct svc_reply_recycle *rr,
-				   struct page *page, unsigned int limit)
+VISIBLE_IF_KUNIT void svc_reply_recycle_push(struct svc_reply_recycle *rr,
+					     struct page *page, unsigned int limit)
 {
 	svc_reply_recycle_shrink(rr, limit - 1);
 	rr->pages[(rr->head + rr->count) & (SVC_REPLY_RECYCLE_MAX - 1)] = page;
 	rr->count++;
 	rr->kept++;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_push);
 
 /*
  * Fill the empty slots of @pages, in order, from the head of @rr while
  * its pages are free of TCP, @rr->lock held.  Returns true if every
  * slot of @pages is filled.
  */
-static bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
-				   struct page **pages, unsigned long npages)
+VISIBLE_IF_KUNIT bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
+					     struct page **pages,
+					     unsigned long npages)
 {
 	unsigned long i;
 
@@ -2750,6 +2736,7 @@ static bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
 	}
 	return i == npages;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_take);
 
 /* Every FIFO down to svc_reply_recycle, svc_reply_recycle_mutex held. */
 static void svc_reply_recycle_trim_all(void)
@@ -2918,7 +2905,7 @@ MODULE_PARM_DESC(svc_reply_recycle_stats,
 		 "Reply pages kept, reused, let go (at the limit or to the shrinker), found still held at the FIFO's head, and held now");
 
 /* A page as svc_fill_pages() allocates it, that nothing else owns. */
-static bool svc_reply_page_keepable(struct page *page)
+VISIBLE_IF_KUNIT bool svc_reply_page_keepable(struct page *page)
 {
 	struct folio *folio = page_folio(page);
 
@@ -2926,6 +2913,7 @@ static bool svc_reply_page_keepable(struct page *page)
 	       !folio_test_lru(folio) && !folio_memcg_charged(folio) &&
 	       !page_pool_page_is_pp(page);
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
 
 /*
  * Keep @rqstp's reply pages, [rq_respages, rq_next_page), on this CPU's
