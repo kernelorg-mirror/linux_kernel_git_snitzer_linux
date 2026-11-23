@@ -55,16 +55,19 @@ top() {	# FOLDED USPERWRITE: frames by self and by inclusive share of busy cycle
 		for (k in incl) if (incl[k] / t >= 0.02) printf "%-40s %5.2f %7.2f\n", k, 100 * incl[k] / t, us * incl[k] / t | "sort -k2 -rn"
 	}'
 }
+# Module code is named from /proc/kallsyms, as in round 160's profile.sh
+# (FLAMEGRAPH round 177): right while no module has been reloaded since
+# the record.
 report() {	# DIR
 	local F=$1 R=${1%-flame} g n c t us
 	for g in rings:$RINGS nfsd:$NFSD all:; do
 		n=${g%%:*}; c=${g#*:}
-		perf script --no-inline -i $F/perf.data ${c:+--cpu $c} 2> /dev/null | $FG/stackcollapse-perf.pl | busy /dev/stdin > $F/$n.folded
+		perf script --kallsyms=/proc/kallsyms --no-inline -i $F/perf.data ${c:+--cpu $c} 2> /dev/null | $FG/stackcollapse-perf.pl | busy /dev/stdin > $F/$n.folded
 		t="$(cat $F/tag 2> /dev/null): $n${c:+ (CPUs $c)}, cycles, idle left out"
 		$FG/flamegraph.pl --title "$t" --countname cycles $F/$n.folded > $F/$n.svg
 		[ -n "$c" ] || continue
-		perf report --no-inline -i $F/perf.data --cpu $c --no-children -g none --percent-limit 0.3 --sort symbol 2> /dev/null | grep -v '^$' > $F/self-$n.txt
-		perf report --no-inline -i $F/perf.data --cpu $c --children -g none --percent-limit 2 --sort symbol 2> /dev/null | grep -v '^$' > $F/incl-$n.txt
+		perf report --kallsyms=/proc/kallsyms --no-inline -i $F/perf.data --cpu $c --no-children -g none --percent-limit 0.3 --sort symbol 2> /dev/null | grep -v '^$' > $F/self-$n.txt
+		perf report --kallsyms=/proc/kallsyms --no-inline -i $F/perf.data --cpu $c --children -g none --percent-limit 2 --sort symbol 2> /dev/null | grep -v '^$' > $F/incl-$n.txt
 	done
 	read w0 t0 w1 t1 < $F/writes.txt
 	ws=$(echo "($w1 - $w0) / ($t1 - $t0)" | bc -l)

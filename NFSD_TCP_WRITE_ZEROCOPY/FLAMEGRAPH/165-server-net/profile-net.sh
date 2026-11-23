@@ -10,6 +10,11 @@ cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit
 n=${1:?profile-net.sh <n>}; P=../FLAMEGRAPH/165-server-net
 ../FLAMEGRAPH/160-read-cost/profile.sh $n; rc=$?
 R=$(awk '{print $2}' $L/t2-r$n/prof-window.txt)
-perf script -i /dev/shm/zc-s160-$n.data -F comm,cpu,ip,sym 2>/dev/null | awk -v reads=$R -v hz=999 -v out=$L/t2-r$n -f $P/netstages.awk > $L/t2-r$n/netstages.txt
+# perf names module code from /proc/kallsyms (--kallsyms): the record is
+# taken with -N, so it holds no build-ids, and without them perf gave xeu
+# raw addresses and misnamed nfsd's and sunrpc's (FLAMEGRAPH round 177,
+# t2-r1482).  Right only while no module is reloaded between the record
+# and this script, as here.
+perf script --kallsyms=/proc/kallsyms -i /dev/shm/zc-s160-$n.data -F comm,cpu,ip,sym 2>/dev/null | awk -v reads=$R -v hz=999 -v out=$L/t2-r$n -f $P/netstages.awk > $L/t2-r$n/netstages.txt
 cat $L/t2-r$n/netstages.txt
 exit $rc
