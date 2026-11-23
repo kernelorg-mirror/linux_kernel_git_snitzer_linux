@@ -123,3 +123,36 @@ nfsd 3B32 (`3B322B07C681FF4DDC51542`, `$L/nfsd-179-file`, built from
 r1504 D9A1, r1505 3B32, r1506 D9A1, then the WRITE and READ passes
 (t2-r1507, r1508) on 3B32; then [kunit-file.sh](kunit-file.sh) runs
 the export borrow and rtc READ suites on it.
+
+### The lent file's results, and where IOPS is bound
+
+3B32 against D9A1, t2-r1503 to r1506 at settled-iops (µs a READ):
+
+| | 3B32 (r1503, r1505) | D9A1 (r1504, r1506) |
+|---|---|---|
+| M IOPS | 3.79, 3.73 | 3.77, 3.76 |
+| nfsd CPUs, from samples | 11.38, 11.50 | 11.52, 11.49 |
+| nfsd READ and XDR | 1.30, 1.30 | 1.46, 1.45 |
+
+- Gone: `nfsd_file_lookup_locked` 0.119, `nfsd_file_get` 0.077,
+  `nfsd_file_put` 0.052, the lookup's `memcmp` 0.031 (0.28 in all).
+  New: `nfsd_match_cred` 0.050, the lent path's cred check.  The other
+  rises are 0.01 to 0.02 each, within the runs' spread; the rings did
+  not move.  Net on nfsd's CPUs, 0.065 a READ (11.44 against 11.505).
+- **No new bottleneck shows.**  nfsd's CPUs (8 to 55) were 98 to 99%
+  busy in all four runs on both builds, the rings 10 to 15%: IOPS is
+  bound by nfsd's CPU a READ, and 0.6% of it is about 0.02 M IOPS,
+  inside the spread.  Every shared cost under it is the same on both
+  builds to 0.01: the inode's locks (`down_read_trylock` 0.21 and
+  `up_read` 0.19 a READ, round 175's subject), `ktime_get` 0.22 (block
+  accounting, `blk_mq_start_request`, sunrpc's receive, TCP), the
+  per-CPU counters 0.26 (`nfsd_finish_read`'s byte counts 0.09, already
+  `percpu_counter_add_local`), `__dev_xmit_skb`'s qdisc lock 0.08.
+- Passes on 3B32: WRITE t2-r1507 77.90 GB/s, READ t2-r1508 80.15 GB/s
+  (PASS; D9A1's t2-r1502 read 82.43, the drives at 99-100% busy reading
+  9.9 GB/s each against 10.2 to 10.4, the rings 28 and 31% busy against
+  22).  Suites on 3B32: export borrow 46/46, rtc READ 29/29.
+
+[ab-readpass.sh](ab-readpass.sh) runs READ passes in turns, t2-r1509
+D9A1, r1510 3B32, r1511 D9A1, r1512 3B32, to tell the 80.15 from the
+drives' spread.
