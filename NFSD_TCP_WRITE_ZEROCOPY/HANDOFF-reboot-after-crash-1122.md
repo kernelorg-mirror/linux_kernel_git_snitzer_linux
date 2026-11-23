@@ -118,3 +118,14 @@ Written 22 November, 23:05, before Mike's power reset of tardis2.
 
    AAC8 was fast 9 of 9 times through the profile path, B350 only 1 of
    3.
+
+## Done (22 to 23 November)
+
+The plan above ran on the boot after the reset; nothing of it is
+left.  Both ports came up (`PORT-DEAD-AFTER-BOOT.md`).  Coalescing at
+6 bought nothing over 3 (t2-r1469 to r1472), and the drain counters
+cost nothing (t2-r1473 to r1476, sunrpc 0EA5 in
+`/var/tmp/zc-run-logs/sunrpc-177-nocounters`): both are in round 177's
+README, its last two sections.  `updates/` holds F1BC and FDC9 again,
+the settled setting audits clean, and the last run is t2-r1476.  The
+handoff's revert order conflicts; the newer commit goes first.
