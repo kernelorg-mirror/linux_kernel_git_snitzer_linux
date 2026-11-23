@@ -133,3 +133,10 @@ revisit the parked-count as the next round".
   path writes; the count could sit beside per-CPU state the call
   writes anyway (the rtc pool's free-list shard, say), with the pool's
   sizing summing it as now.
+
+**5C3E settled:** WRITE t2-r1524 77.86 GB/s (PASS, no drive stepped
+down), READ t2-r1525 81.65 GB/s (PASS; each drive 10.1 to 10.2, rings
+26 and 28%, nfsd 26%), no new kernel warning, and the audit at the
+settled setting after.  5C3E stays in `updates/` beside nfsd 3B32; AC4A
+is kept in `$L/sunrpc-178-scanfix`.  The drives read below round 179's
+10.2 to 10.4, so a second READ pass follows (t2-r1526).
