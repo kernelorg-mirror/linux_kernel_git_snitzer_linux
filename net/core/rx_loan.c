@@ -354,8 +354,14 @@ int rx_loan_table_release(struct rx_loan_table *t)
 }
 EXPORT_SYMBOL_GPL(rx_loan_table_release);
 
-/* Every consumer's copies, and those of units counted to none. */
+/*
+ * The copies of units counted to no consumer (or to one without its own
+ * counter), and those of destroyed consumers.  The host-wide total adds
+ * the own counters of the consumers on rx_loan_copies_owners.
+ */
 static DEFINE_PER_CPU(struct rx_loan_copies, rx_loan_copies);
+static DEFINE_MUTEX(rx_loan_copies_lock);
+static LIST_HEAD(rx_loan_copies_owners);
 
 static void rx_loan_copies_sum(const struct rx_loan_copies __percpu *pc,
 			       u64 *records, u64 *bytes)
@@ -374,10 +380,28 @@ static void rx_loan_copies_sum(const struct rx_loan_copies __percpu *pc,
 	}
 }
 
-/* Sum the host-wide copies counter over every CPU. */
+/**
+ * rx_loan_copies_read - the copies counted host-wide
+ * @records: OUT: units that copied
+ * @bytes: OUT: the bytes they copied
+ *
+ * Every consumer's copies, and those of units counted to none.
+ *
+ * Context: process context; may sleep.
+ */
 void rx_loan_copies_read(u64 *records, u64 *bytes)
 {
+	struct rx_loan_consumer *c;
+	u64 r, b;
+
+	mutex_lock(&rx_loan_copies_lock);
 	rx_loan_copies_sum(&rx_loan_copies, records, bytes);
+	list_for_each_entry(c, &rx_loan_copies_owners, copies_node) {
+		rx_loan_copies_sum(c->copies, &r, &b);
+		*records += r;
+		*bytes += b;
+	}
+	mutex_unlock(&rx_loan_copies_lock);
 }
 EXPORT_SYMBOL_GPL(rx_loan_copies_read);
 
@@ -389,17 +413,19 @@ void rx_loan_consumer_copies_read(const struct rx_loan_consumer *c,
 }
 EXPORT_SYMBOL_GPL(rx_loan_consumer_copies_read);
 
-/* A unit copied @bytes: host-wide, and to @c's own counter if any. */
+/*
+ * A unit copied @bytes: to @c's own counter, which the host-wide total
+ * sums, or to the host-wide counter when it has none.  One counter, on
+ * one line.
+ */
 static void rx_loan_copies_count(struct rx_loan_consumer *c, u32 bytes)
 {
 	struct rx_loan_copies __percpu *own = c ? READ_ONCE(c->copies) : NULL;
 
-	this_cpu_inc(rx_loan_copies.records);
-	this_cpu_add(rx_loan_copies.bytes, bytes);
-	if (own) {
-		this_cpu_inc(own->records);
-		this_cpu_add(own->bytes, bytes);
-	}
+	if (!own)
+		own = &rx_loan_copies;
+	this_cpu_inc(own->records);
+	this_cpu_add(own->bytes, bytes);
 }
 
 /*
@@ -1608,8 +1634,18 @@ int rx_loan_consumer_register(struct rx_loan_consumer *c,
 	 * Its own copies counter, kept across registrations.  Without one
 	 * its copies count in the host-wide total only.
 	 */
-	if (!c->copies)
-		WRITE_ONCE(c->copies, alloc_percpu(struct rx_loan_copies));
+	if (!c->copies) {
+		struct rx_loan_copies __percpu *pc;
+
+		pc = alloc_percpu(struct rx_loan_copies);
+		if (pc) {
+			/* on the list before anything counts to it */
+			mutex_lock(&rx_loan_copies_lock);
+			list_add_tail(&c->copies_node, &rx_loan_copies_owners);
+			WRITE_ONCE(c->copies, pc);
+			mutex_unlock(&rx_loan_copies_lock);
+		}
+	}
 	/* Without a cache, each READ charges @out_read itself. */
 	if (!c->read_cached)
 		WRITE_ONCE(c->read_cached, alloc_percpu(atomic_long_t));
@@ -1691,6 +1727,17 @@ void rx_loan_consumer_destroy(struct rx_loan_consumer *c)
 	rx_loan_consumer_uncache(c);
 	free_percpu(c->read_cached);
 	c->read_cached = NULL;
+	if (c->copies) {
+		u64 r, b;
+
+		/* Its copies stay in the host-wide total. */
+		mutex_lock(&rx_loan_copies_lock);
+		rx_loan_copies_sum(c->copies, &r, &b);
+		this_cpu_add(rx_loan_copies.records, r);
+		this_cpu_add(rx_loan_copies.bytes, b);
+		list_del(&c->copies_node);
+		mutex_unlock(&rx_loan_copies_lock);
+	}
 	free_percpu(c->copies);
 	c->copies = NULL;
 }
