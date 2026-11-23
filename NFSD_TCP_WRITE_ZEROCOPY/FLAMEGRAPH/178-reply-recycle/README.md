@@ -183,3 +183,36 @@ built from `3efa5886d23fe`) beside nfsd FDC9, the recycle at 1024 from
 - **AC4A stays in `updates/`** with nfsd FDC9, and the audit reads the
   settled setting.  A sunrpc without the recycle (F1BC and before)
   audits BAD now.
+
+## t2-r1496: a profile at the settled recycle, to pick round 179
+
+Mike, 23 November: "do a profile run of IOPS to pick the next round".
+Round 175's `profile-place.sh` (`RTC_SNAP=1`) on AC4A and FDC9, the
+recycle at 1024: **3.69 M IOPS** (1.84 / 1.85 M), p99 3.13 / 3.00 ms,
+13.36 us of server CPU a READ (10.54 client), 48 CPUs at two
+connections each, no new kernel warning.  The lowest of the four runs
+at 1024 (3.77 to 3.80, 12.97 to 13.07 us): the recycle's own stages are
+as in r1486 (sunrpc 1.51, skb and page free 0.81, 187 M pages reused),
+nfsd's IPC 1.20 and 122 LLC read misses a READ as before, and the 0.5
+us more is spread thinly (XFS +0.08, block +0.11, TCP receive +0.11,
+RPC receive +0.10, softirq +0.06): the boot's spread between runs, not
+anything new.
+
+The leaves of nfsd's CPUs (11.83 us a READ from samples; 1% is 0.118
+us), with their callers, against what was done before:
+
+| leaves | us a READ | before |
+|---|---|---|
+| `down_read_trylock` + `__up_read` (`xfs_ilock_nowait`, the IOLOCK) | 0.41 | round 175: judged large, the least likely upstream |
+| `handle_softirqs`, `_raw_spin_unlock_irq` (`worker_thread`, `__napi_poll`) | 0.39 + 0.21 | where interrupts are enabled again: what ran with them off, unattributed without pseudo-NMI (round 61) |
+| `percpu_counter_add_batch` (`nfsd_finish_read` 0.09, `svc_xprt_recv_call` 0.06, rtc 0.07, DRC 0.04) | 0.25 | round 171, not pursued (Mike: "Not worth it"); nfsd's are already `percpu_counter_add_local` |
+| `arch_counter_get_cntpct` (TCP receive, `rq_stime`, `blk_mq_start_request`, `blk_account_io_start`) | 0.22 | round 134: block `iostats` 0, no change |
+| `lockref_get` (`nfsd_set_fh_dentry`) + `lockref_put_return` (`fh_put`) | 0.10 + 0.08 | **round 176's first to come back to**: the file's dentry referenced and dropped on every READ from every nfsd CPU, 4.4 LLC misses a READ |
+| `nfsd_file_get` (`nfsd_file_lookup_locked`) + `nfsd_file_put` (`nfsd_rtc_read_finish`) | 0.08 + 0.07 | not taken up: the same pattern, the shared `nfsd_file`'s count |
+| `_raw_spin_lock` in `__dev_xmit_skb` (the qdisc's lock) | 0.08 | round 176's fifth; pfifo_fast tried in round 135 |
+| `rx_loan_copies_count` | 0.07 | round 176's second: four per-CPU adds a record on two lines |
+
+The rings (2.50 us a READ): `handle_softirqs` 0.58, `xeu_tx_poll`
+0.25, the RPS hop (`enqueue_to_backlog` 0.22, `__smp_call_single_queue`
+0.12, the IPI 0.04), `tcp_wfree` 0.17, `skb_release_data` 0.13.  The
+hop is rounds 165 and 166's (rings on nfsd's CPUs, dropped).
