@@ -635,9 +635,11 @@ now").
 **tardis2's reply page recycle since 23 November (Mike: "hold it at
 1024"): `settled.sh` holds `sunrpc.svc_reply_recycle` at 1024, so a
 sunrpc without it audits BAD.**  Build 546's `updates/` holds sunrpc
-AC4A (`AC4AFEBE290C83ACFEC76D6`, built from `3efa5886d23fe` with
-`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-178-scanfix`, its
-exports F1BC's) beside nfsd 3B32 (`3B322B07C681FF4DDC51542`, built
+5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-180-stime`: AC4A's
+source with FLAMEGRAPH round 180's `rq_stime` commit, its exports
+F1BC's; AC4A, `AC4AFEBE290C83ACFEC76D6` from `3efa5886d23fe`, is kept
+in `/var/tmp/zc-run-logs/sunrpc-178-scanfix`) beside nfsd 3B32 (`3B322B07C681FF4DDC51542`, built
 from `7ceb4978df57f` into `/var/tmp/zc-run-logs/nfsd-179-file`: D9A1's
 source with FLAMEGRAPH round 179's lent `nfsd_file`; D9A1, the lent
 dentry and `nfsd_file` flags, is kept in
