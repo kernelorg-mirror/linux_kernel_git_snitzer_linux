@@ -1559,8 +1559,9 @@ static struct dentry *ebt_fh_verify(struct ebt *t, u8 last, __be32 want)
 
 /*
  * 33: a regular file's decoded handle is kept, and the next call with
- * it is lent the dentry without a decode; the slot holds one reference
- * and the svc_fh its own.
+ * it is lent the dentry without a decode: the slot holds the one
+ * reference, the svc_fh none, and fh_put() leaves it.  The decode's
+ * svc_fh had its own reference and was not lent.
  */
 static void ebt_fh_lent(struct kunit *test)
 {
@@ -1584,12 +1585,47 @@ static void ebt_fh_lent(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fh_verify(t->rqstp, &fh, 0, NFSD_MAY_NOP),
 			nfs_ok);
 	KUNIT_EXPECT_PTR_EQ(test, fh.fh_dentry, dentry);
-	KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+	KUNIT_EXPECT_TRUE(test, fh.fh_dentry_lent);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
 	KUNIT_EXPECT_EQ(test, t->decodes, 1);
 	EBT_EXPECT_DELTA(test, &d, fh_hit, 1);
 	fh_put(&fh);
+	KUNIT_EXPECT_FALSE(test, fh.fh_dentry_lent);
 	KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 1);
 	EBT_EXPECT_DELTA(test, &d, bad_return, 0);
+}
+
+/*
+ * 45: a drain while a dentry is lent leaves it kept until fh_put(),
+ * which returns the slot and only then drops the slot's reference.
+ */
+static void ebt_fh_lent_drain(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct dentry *dentry;
+	struct svc_fh fh;
+
+	ebt_fh_inode(t, S_IFREG | 0644);
+	ebt_install(t);
+	dentry = ebt_fh_verify(t, 0x5a, nfs_ok);
+	KUNIT_ASSERT_NOT_NULL(test, dentry);
+	/* the case's own reference, so the dentry can be read after */
+	dget(dentry);
+
+	ebt_fh(t, &fh, FILEID_INO32_GEN);
+	KUNIT_ASSERT_EQ(test, fh_verify(t->rqstp, &fh, 0, NFSD_MAY_NOP),
+			nfs_ok);
+	KUNIT_ASSERT_TRUE(test, fh.fh_dentry_lent);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+	nfsd_exp_slots_drain();
+	/* the slot is held: its reference stays while the dentry is lent */
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 1);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+	fh_put(&fh);
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 0);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+	dput(dentry);
 }
 
 /* 34: once the file is unlinked a hit misses, drops it and decodes: stale. */
@@ -1944,6 +1980,7 @@ static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_fh_evict),
 	KUNIT_CASE(ebt_fh_cred_other_real),
 	KUNIT_CASE(ebt_fh_cred_override),
+	KUNIT_CASE(ebt_fh_lent_drain),
 	{}
 };
 
