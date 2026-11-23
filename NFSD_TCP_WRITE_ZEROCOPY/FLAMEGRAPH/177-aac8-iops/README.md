@@ -1067,3 +1067,19 @@ not hold on this boot").  On this boot F1BC and 0EA5 read 11.77 to
 the spread from run to run and from boot to boot.  The profiles of
 t2-r1376 to r1381 went with `/dev/shm` in that crash, so their stacks
 cannot be set beside these.
+
+## AAC8 against F1BC on one boot: stopped before its first run
+
+`profile-aac8-f1bc.sh` (23 November, 00:27) swapped AAC8 in, and
+`settled.sh apply` ended in "FAILED, 1 item(s) BAD":
+`svc_rtc_rebalance_count` is not in AAC8, which comes before
+`8d133a8f23603`, and the settled setting wants it at Y.  The script
+checked only the srcversion and went on, the run's own apply refused,
+and profile.sh waited on a load that never started.  Stopped at 00:31
+(by its PIDs), no client mounted and nothing on the wire; F1BC and
+FDC9 put back in `updates/` and loaded through `step.sh`, the audit
+at the settled setting, both ports 3 of 3.  The run's directory, its
+`apply.txt` only, is kept as `t2-r1477.stopped`.  `settled.sh` has
+the switch to hold a run off it, `EXP_RTC_REBALANCE_COUNT=N` (a
+sunrpc without the parameter is not BAD while N is wanted); with it
+the A/B is no longer like for like, which is Mike's to decide.
