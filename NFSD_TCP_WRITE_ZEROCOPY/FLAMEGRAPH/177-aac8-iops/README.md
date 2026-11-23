@@ -977,3 +977,54 @@ at 3.  (Each run's own closing audit printed "8 item(s) BAD": `iops.sh`
 audited the host at rest with the run's `EXP_NVME_COAL` still set,
 fixed in `ea315e3d1f0e4`; `settled-iops.sh`'s apply after each run and
 the script's last audit both read the settled setting.)
+
+## The rtc drain counters: an A/B with profile runs
+
+The question after r1468 (Mike, 22 November: "do the counters-reverted
+A/B with profile runs"): AE79 with the drain counters (B350) took
+nfsd's CPU a READ from AAC8's 11.37-11.85 us to 12.25-12.46; does the
+rest of it, after the count rebalance (F1BC, 12.00 at r1468), come
+from the counters?  B is sunrpc **0EA5** (`0EA5E56FC6D26DEC36B1200`),
+the tip with `bf7f6b82e238d` "SUNRPC: Count the rtc drain passes per
+connection" and `8be1170c5b9cd` "SUNRPC: Count the rtc drain passes by
+replies sent" reverted (in that order: the handoff's order, the older
+first, conflicts), only `net/sunrpc/svc_xprt.c`, its exports the same
+as F1BC's, built in the main checkout into
+`/var/tmp/zc-run-logs/sunrpc-177-nocounters` and the tree put back at
+the tip.  `profile-counters.sh`: t2-r1473 to r1476 through round 175's
+`profile-place.sh` (`RTC_SNAP=1`), F1BC and 0EA5 in turns, each swap a
+`step.sh` step with nfsd FDC9, then `settled.sh apply`; F1BC is back
+in `updates/` at the end, the audit at the settled setting.  Every
+run placed 96 connections on 48 CPUs, 2 each.  t2-r1474's 2 new
+warnings are the E1 mailbox's `XSL_MSG_EU_TX_RING_STATS_GET` timing
+out (110) on port b, as in "Management mailbox timeouts with the ports
+up" in `PORT-DEAD-AFTER-BOOT.md`; both ports pinged 3 of 3 after it.
+
+| run | sunrpc | IOPS (ports) | nfsd us a READ (profile) | rings | server us (mpstat) | nfsd IPC | nfsd LLC read misses a READ | replies a pass |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1473 | F1BC | 3.54 M (1.87 / 1.68) | 12.19 | 2.58 | 13.74 | 1.200 | 125 | 2.87 |
+| t2-r1474 | 0EA5 | 3.60 M (1.81 / 1.79) | 12.18 | 2.56 | 13.87 | 1.199 | 123 | 2.93 |
+| t2-r1475 | F1BC | 3.67 M (1.85 / 1.83) | 11.86 | 2.49 | 13.43 | 1.228 | 124 | 2.81 |
+| t2-r1476 | 0EA5 | 3.65 M (1.87 / 1.78) | 11.77 | 2.47 | 13.15 | 1.241 | 119 | 2.93 |
+
+**The counters cost nothing.**  Each pair is level (12.19 against
+12.18, 11.86 against 11.77), and the spread is between the pairs, not
+the sides: both sides fell 0.33-0.41 us from the first pair to the
+second, with IPC up and L2 refills down (359-375 a READ to 333-339) on
+both.  F1BC averages 12.03 us and 3.61 M, 0EA5 11.98 and 3.63 M.
+Against the handoff's table: all four runs read below B350's
+12.25-12.46, and r1475 and r1476 are at the top of AAC8's range
+(11.37-11.85) and its IOPS (3.64-3.77 M).
+
+| sunrpc | runs | nfsd us a READ | IOPS |
+|---|---|---|---|
+| AAC8 (no counters, before AE79) | r1376-1381, r1400-1402 | 11.37-11.85 | 3.64-3.77 M |
+| B350 (AE79 + counters), placement uneven | r1452-1454 | 12.25-12.46 | 3.41-3.48 M |
+| F1BC (B350 + count rebalance), placement even | r1468, r1473, r1475 | 11.86-12.19 | 3.54-3.67 M |
+| 0EA5 (F1BC less the counters) | r1474, r1476 | 11.77-12.18 | 3.60-3.65 M |
+
+So the counters are cleared, and what is left between F1BC and AAC8,
+if anything beyond this boot's spread, is what AE79 changed against
+AAC8.  Against what the machine does without NFS (round 108's local
+fio: the drives read 18.78 M IOPS), NFS reads 3.54-3.67 M, a fifth,
+with the server 75-78% busy and its nfsd CPUs the limit as before.
