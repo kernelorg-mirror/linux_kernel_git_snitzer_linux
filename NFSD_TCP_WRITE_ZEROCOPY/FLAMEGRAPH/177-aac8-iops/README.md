@@ -1196,3 +1196,28 @@ On the rings' CPUs (2.53 us): `xeu_tx_poll` 0.82 with `tcp_wfree`
 0.18 (the reply's skb freed away from the CPU that sent it), and
 `xeu_rx_poll` 0.78 with the RFS hand-off (`enqueue_to_backlog`,
 `__smp_call_single_queue`, the IPI) 0.23 of it.
+
+### The sunrpc (rtc, dispatch) stage of t2-r1482, taken apart
+
+Mike, 23 November: "do 2, profile the sunrpc rtc stage".  From
+t2-r1482's stacks named from kallsyms, each sample staged as
+`stages.awk` stages it (the first frame from the leaf up that a rule
+names): 1.63 us a READ have a `svc_` frame nearest the leaf.  No one
+function holds much of it; grouped by what the code does:
+
+| group | us a READ | where |
+|---|---|---|
+| the reply page's turnover | 0.34 | `svc_alloc_arg` > `svc_fill_pages` 0.27 (`alloc_pages_bulk`, the per-CPU list's `list_del`); `svc_rqst_release_pages` > `__folio_batch_release` 0.07 |
+| the rtc pool's rqst get and release | 0.33 | `svc_rtc_pool_get`'s `lwq_dequeue` and its spin lock 0.16, uncontended (one shard a CPU, and a rqst is released by `svc_rtc_send_batch` on the connection's own work CPU); `svc_rtc_rqst_release` 0.09 self, `svc_rtc_unpark` 0.05, `svc_rtc_count_proc` 0.03 |
+| counters and the clock | 0.19 | `percpu_counter_add_batch` 0.12 (`sp_messages_arrived` 0.07, the parked count's +1 and -1 0.06); `ktime_get` for `rq_stime` 0.06 |
+| dispatch and the transport's state | 0.36 | `svc_process_common` 0.13 self, `svc_process` 0.04, `svc_xprt_received` 0.06, `svc_xprt_enqueue` 0.04, `svc_data_ready` 0.04, `svc_xprt_release` 0.05 self |
+| the rest of the rtc's passes | about 0.4 | `svc_rtc_fast` 0.03 self, `svc_rtc_pass` 0.07, `svc_rtc_after_process` 0.05, `svc_rtc_kick`, `svc_rtc_recv_step`, `svc_send`, each under 0.04 |
+
+The reply page is the one group tied to something outside sunrpc: a 4
+KiB READ's reply page leaves in its skb, which TCP frees on a ring CPU
+at the ACK (`tcp_wfree` 0.18 there), and the next is allocated on the
+nfsd CPU, so the pages cross CPUs every READ.  Round 104's
+`skb_tx_defer_max` (free an acknowledged skb on the CPU that built it)
+was tried only for 1 MiB reads, where it lost 3.4 GB/s by moving the
+frees onto the sending CPUs; at IOPS those are nfsd's, already the
+limit (12.14 us a READ against the rings' 2.53).
