@@ -390,10 +390,17 @@ nfsd_file_put(struct nfsd_file *nf)
 	might_sleep();
 	trace_nfsd_file_put(nf);
 
+	/*
+	 * Write the flags only when one is clear: a file read from many
+	 * CPUs has them set already, and an atomic set of a set bit still
+	 * takes the line from the CPU that last wrote it.
+	 */
 	if (test_bit(NFSD_FILE_GC, &nf->nf_flags) &&
 	    test_bit(NFSD_FILE_HASHED, &nf->nf_flags)) {
-		set_bit(NFSD_FILE_REFERENCED, &nf->nf_flags);
-		set_bit(NFSD_FILE_RECENT, &nf->nf_flags);
+		if (!test_bit(NFSD_FILE_REFERENCED, &nf->nf_flags))
+			set_bit(NFSD_FILE_REFERENCED, &nf->nf_flags);
+		if (!test_bit(NFSD_FILE_RECENT, &nf->nf_flags))
+			set_bit(NFSD_FILE_RECENT, &nf->nf_flags);
 	}
 
 	if (refcount_dec_and_test(&nf->nf_ref))
