@@ -88,3 +88,38 @@ suite on D9A1.
 
 D9A1 stays in `updates/` beside sunrpc AC4A; the audit reads the
 settled setting.
+
+## D9A1 kept; the nfsd_file lent too
+
+Mike, 23 November: "keep D9A1, and do \"2. Lend the nfsd_file too\"".
+
+- `0a056a890ecfe` "NFSD: Lend the open file kept with a lent dentry to
+  a READ" (code).  The fh borrow's entry keeps the `nfsd_file` the
+  cached lookup found, with a reference of its own.  On a READ whose
+  dentry is lent, `nfsd_file_lookup_cached()` lends that file without a
+  reference while it is still the one the lookup would find (hashed,
+  not pending, the same access, net, cred and inode), its leases and
+  write errors checked as before, and marks the svc_fh
+  `fh_file_lent`; the rtc READ's six puts go through
+  `nfsd_rtc_file_put()`, which leaves a lent file.  Otherwise the
+  lookup runs as before and its file replaces the kept one.  WRITEs
+  are not lent.  The entry's file goes with the entry (evicted, stale,
+  aged or handed over by the sweep, drained, the slot's exit), all
+  before the file cache shuts down: `nfsd_shutdown_net()` drains the
+  slots (`nfsd_export_flush()`) before `nfsd_file_cache_shutdown_net()`,
+  and the threads and the rtc pool's rqsts are gone before that.
+- **What it changes:** a file closed meanwhile (an unlink, a rename over
+  it, a lease to break) is unhashed and no longer lent, but the entry's
+  reference keeps it open until the next READ of it replaces it or the
+  sweep ages the entry, at most `fh_borrow_ttl` (2) seconds idle, as an
+  in-flight READ would for its length.  The LRU rotates a file the
+  entry holds, as one in use, and reaps it once it is let go.
+- `7ceb4978df57f` (KUnit tests): three rtc READ cases with a lent file
+  (a synchronous hit, an async read through its completion, an
+  unaligned fallback), each leaving the file's count as it was.
+
+nfsd 3B32 (`3B322B07C681FF4DDC51542`, `$L/nfsd-179-file`, built from
+`7ceb4978df57f`) against D9A1: [ab-file.sh](ab-file.sh), t2-r1503 3B32,
+r1504 D9A1, r1505 3B32, r1506 D9A1, then the WRITE and READ passes
+(t2-r1507, r1508) on 3B32; then [kunit-file.sh](kunit-file.sh) runs
+the export borrow and rtc READ suites on it.
