@@ -65,3 +65,47 @@ Both compiled on their own against build 546's headers with `W=1` and
 `CONFIG_RX_LOAN` is `bool`: neither runs before a kernel built from
 the tip boots, where t2-r1513's `rx_loan_copies_count` (0.069 us a
 READ) is the figure to set it against.
+
+## Results: 60CB against AC4A
+
+[ab-counters.sh](ab-counters.sh), nfsd 3B32 beside both, every run
+with no new kernel warning and the audit at the settled setting:
+
+| run | sunrpc | M IOPS | server us a READ | nfsd CPUs, from samples |
+|---|---|---|---|---|
+| t2-r1514 | 60CB | 3.79 | 12.83 | 11.25 |
+| t2-r1515 | AC4A | 3.79 | 12.83 | 11.38 |
+| t2-r1516 | 60CB | 3.81 | 12.77 | 11.28 |
+| t2-r1517 | AC4A | 3.74 | 13.18 | 11.72 |
+| t2-r1518 | 60CB | 3.74 | 13.18 | 11.50 |
+| t2-r1519 | AC4A | 3.83 | 12.87 | 11.36 |
+| t2-r1520 | 60CB | 3.77 | 13.07 | 11.56 |
+| t2-r1521 | AC4A | 3.83 | 12.70 | 11.17 |
+| **60CB** | | **3.78** | **12.96** | **11.40** |
+| **AC4A** | | **3.80** | **12.90** | **11.41** |
+
+The leaves each commit aims at, the average of four runs a side (us a
+READ on nfsd's CPUs):
+
+| | 60CB | AC4A | change |
+|---|---|---|---|
+| `rq_stime`'s `ktime_get` in `svc_xprt_recv_call` | 0.000 | 0.047 | -0.047 |
+| `__percpu_counter_compare` in `svc_rtc_fast` | 0.000 | 0.005 | -0.005 |
+| `svc_rtc_fast`'s own | 0.031 | 0.026 | +0.005 |
+| `svc_rtc_after_process` and `svc_rtc_park`'s own | 0.054 | 0.042 | +0.012 |
+| the parked count's `percpu_counter_add_batch` | 0.061 | 0.060 | +0.001 |
+
+- **`eeec02ae6659b` (`rq_stime`) takes 0.047 a READ off.**
+- **The two parked-count commits take nothing off.**  The compare cost
+  0.005; `svc_rtc_park()` is no longer inlined and reads its CPU's
+  delta, and `svc_rtc_fast()` reads `pool->nr`, together about as much
+  again or more.  The count's cost is its two adds (0.06), each a miss
+  on the CPU's own line, which neither touches.
+- The runs' spread on one build (11.17 to 11.72) is ten times what the
+  three change, so IOPS and the run summaries do not tell the builds
+  apart, as in round 177.
+
+Passes on 60CB: WRITE t2-r1522 77.82 GB/s (PASS, no drive stepped
+down), READ t2-r1523 82.29 GB/s (PASS, each drive 10.2 to 10.3, rings
+25 and 25%, nfsd 25%).  AC4A is back in `updates/` beside nfsd 3B32,
+for Mike to decide.
