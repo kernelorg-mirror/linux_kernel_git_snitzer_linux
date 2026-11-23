@@ -55,3 +55,53 @@ and the READ pass (r1488) at 1024, the READ pass because the 1 MiB
 reads are where reuse lost before.  1024 pages a CPU: each nfsd CPU
 turns over about 150 k pages a second; at most 48 x 1024 x 16 KiB =
 768 MiB held.
+
+## The results (23 November)
+
+[ab-recycle.sh](ab-recycle.sh), `/var/tmp/zc-run-logs/ab-recycle-178.log`:
+
+| run | recycle | M IOPS | ports a / b | server us a READ | client us | mean / p99 ms (a) |
+|---|---|---|---|---|---|---|
+| t2-r1483 | 0 | 3.62 | 1.84 / 1.78 | 13.44 | 10.61 | 1.45 / 3.16 |
+| t2-r1484 | 1024 | **3.77** | 1.89 / 1.88 | **13.07** | 10.44 | 1.41 / 2.90 |
+| t2-r1485 | 0 | 3.67 | 1.83 / 1.83 | 13.43 | 10.46 | 1.46 / 2.93 |
+| t2-r1486 | 1024 | **3.78** | 1.90 / 1.88 | **13.04** | 10.41 | 1.40 / 2.83 |
+| t2-r1487 | 1024 | WRITE pass **PASS, 77.92 GB/s**, no drive stepped down, no new warnings | | | | |
+| t2-r1488 | 1024 | READ pass **PASS, 82.33 GB/s** (41.09 / 41.24, the wire 41.34 / 41.38), no new warnings | | | | |
+
+No new kernel warning in any run.
+
+- **Both runs with the recycle read above every run without it on this
+  boot** (r1469 to r1472 and r1483, r1485: 3.55 to 3.67 M), at 0.37 to
+  0.39 us less of the server's CPU a READ, both ports even.
+- **The stages (`stages.txt`), us a READ, all CPUs 14.40 and 14.46 at
+  0, 13.95 and 13.79 at 1024:** sunrpc 1.68 -> 1.49 / 1.50 (the
+  refill), skb and page free on nfsd's CPUs 0.61 -> 0.43 / 0.44 (TCP
+  takes the ACKs on the connection's own CPU, so most of the frees were
+  there; they are now a decrement), the rings' 2.49 / 2.52 -> 2.43 /
+  2.41.  No other stage moves by more than 0.04.
+- **The counters**, over r1484 and r1486: 382.8 M pages kept, all but
+  11,669 reused, 10,634 let go at the limit (one in 36,000), 45,455
+  fills that found the head still held; at most about a thousand pages
+  held in all at each run's end, far under 1024 a CPU.  The WRITE pass
+  kept 5.3 M (a WRITE's reply is its head page; its payload is the
+  argument pages, which the recycle does not keep), the READ pass
+  270.6 M, 5,646 held at its end (88 MiB); writing 0 let all of them go
+  (`evicted` 16,280, `held` 0).
+- **The READ pass did not lose, as round 104's reuse did:** 82.33
+  GB/s, against round 177's 82.40 at the settled setting on this boot
+  (t2-r1445), the drives each 10.2 to 10.3 GB/s and 100% busy.  In
+  round 104's frame: the drives read 104.58 GB/s with local fio, the
+  ports send 98.31 with iperf3 `-Z`; NFS reads 82.33 at 41.34 / 41.38
+  GB/s on the wire, the rings 24 and 26% busy, nfsd's CPUs 26%, the
+  region at most 1,272 pages in use.  So the 1 MiB reads that lost
+  with reused pages on 16 November (the NIC draining them more slowly)
+  read as with fresh pages here.
+
+**What is owed before it is kept:** holding it in `settled.sh` (so the
+audit checks it) is Mike's to decide; the FIFOs give nothing back under
+memory pressure (no shrinker and no idle trim: the pages a CPU held at
+its last release stay until its next fill or a write of the parameter),
+and the recycle has no KUnit suite.
+
+The host is back on F1BC with the recycle at 0, at the settled setting.
