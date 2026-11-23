@@ -1215,6 +1215,26 @@ __be32 nfsd_file_lookup_cached(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		return status;
 	inode = d_inode(fhp->fh_dentry);
 
+	/*
+	 * A READ whose dentry the fh borrow lent: the file kept with it,
+	 * lent the same way, while it is still the one the lookup below
+	 * would return.  Its leases are checked as the lookup's are.
+	 */
+	nf = (may_flags & NFSD_MAY_WRITE) ? NULL : nfsd_fh_borrow_file(fhp);
+	if (nf && nf->nf_may == need && nf->nf_net == net &&
+	    nfsd_match_cred(nf->nf_cred, current_cred()) &&
+	    test_bit(NFSD_FILE_GC, &nf->nf_flags) &&
+	    test_bit(NFSD_FILE_HASHED, &nf->nf_flags) &&
+	    !test_bit(NFSD_FILE_PENDING, &nf->nf_flags) && nf->nf_file &&
+	    file_inode(nf->nf_file) == inode) {
+		if (nfsd_open_break_lease(inode, may_flags))
+			return nfs_ok;
+		nfsd_file_check_write_error(nf);
+		fhp->fh_file_lent = true;
+		*pnf = nf;
+		return nfs_ok;
+	}
+
 	rcu_read_lock();
 	nf = nfsd_file_lookup_locked(net, current_cred(), inode, need, true);
 	rcu_read_unlock();
@@ -1227,6 +1247,9 @@ __be32 nfsd_file_lookup_cached(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		return nfs_ok;
 	}
 	nfsd_file_check_write_error(nf);
+	/* keep it with the lent dentry, for the next READ of the file */
+	if (!(may_flags & NFSD_MAY_WRITE))
+		nfsd_fh_borrow_keep_file(fhp, nf);
 	*pnf = nf;
 	return nfs_ok;
 }

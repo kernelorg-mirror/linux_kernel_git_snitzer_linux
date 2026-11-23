@@ -120,6 +120,7 @@ struct nfsd_fh_slot_ent {
 	time64_t		last;		/* seconds_since_boot() then */
 	struct svc_export	*exp;		/* compared only; an entry pins it */
 	struct dentry		*dentry;
+	struct nfsd_file	*nf;		/* its open file, a reference */
 	u32			fid[NFSD_FH_SLOT_WORDS];
 	u8			fileid_type;
 	u8			len;		/* words of @fid */

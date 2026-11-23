@@ -148,6 +148,10 @@ struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *slot,
 void nfsd_fh_borrow_fill(struct nfsd_exp_slot *slot, struct svc_export *exp,
 			 int fileid_type, const u32 *fid, int len,
 			 struct dentry *dentry);
+struct svc_fh;
+struct nfsd_file;
+struct nfsd_file *nfsd_fh_borrow_file(const struct svc_fh *fhp);
+void nfsd_fh_borrow_keep_file(const struct svc_fh *fhp, struct nfsd_file *nf);
 void nfsd_exp_borrow_shutdown(void);
 
 /* Per-CPU sums of the export borrow counters (debugfs export_borrow). */

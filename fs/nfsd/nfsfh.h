@@ -85,6 +85,7 @@ typedef struct svc_fh {
 	struct svc_export *	fh_export;	/* export pointer */
 	struct nfsd_exp_slot	*fh_exp_slot;	/* set: fh_export lent, no ref */
 	bool			fh_dentry_lent;	/* fh_dentry the slot's, no ref */
+	bool			fh_file_lent;	/* its nfsd_file the slot's, no ref */
 
 	bool			fh_want_write;	/* remount protection taken */
 	bool			fh_no_wcc;	/* no wcc data needed */

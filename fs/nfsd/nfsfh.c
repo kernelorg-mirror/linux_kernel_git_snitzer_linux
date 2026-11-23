@@ -781,6 +781,7 @@ fh_compose(struct svc_fh *fhp, struct svc_export *exp, struct dentry *dentry,
 
 	fhp->fh_dentry = dget(dentry); /* our internal copy */
 	fhp->fh_dentry_lent = false;
+	fhp->fh_file_lent = false;
 	fhp->fh_export = exp_get(exp);
 	fhp->fh_exp_slot = NULL;
 
@@ -977,6 +978,7 @@ fh_put(struct svc_fh *fhp)
 		if (!fhp->fh_dentry_lent)
 			dput(dentry);
 		fhp->fh_dentry_lent = false;
+		fhp->fh_file_lent = false;
 		fh_clear_pre_post_attrs(fhp);
 	}
 	fh_drop_write(fhp);
