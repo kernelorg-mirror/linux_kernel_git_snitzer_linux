@@ -3636,8 +3636,7 @@ out:
  * thread: count it on the connection (SVC_RTC_CONN_PARKED) and the pool
  * (svc_rtc_parked_max(), growth, decay).  Only the connection's work
  * item parks, so svc_rtc_fast() reads an exact per-connection count.
- * The pool high water is a racy max, taken when this CPU folds into the
- * shared count: a decay hint.
+ * The pool high water is a racy max: a decay hint.
  */
 /*
  * The pool's parked count folds a CPU's delta into the shared count past
@@ -3660,13 +3659,6 @@ static void svc_rtc_park(struct svc_rtc_rqst *r)
 	r->promised = max(r->rqstp->rq_reserved, 0);
 	atomic_long_add(r->promised, &r->conn->parked_bytes);
 	percpu_counter_add_batch(&pool->parked, 1, SVC_RTC_PARKED_BATCH);
-	/*
-	 * The shared count moves only when a CPU's delta is folded into it,
-	 * which leaves that CPU's delta 0: read it for the high water then,
-	 * not at every park.
-	 */
-	if (this_cpu_read(*pool->parked.counters))
-		return;
 	n = max_t(s64, percpu_counter_read(&pool->parked), 0);
 	if (n > READ_ONCE(pool->hw))
 		WRITE_ONCE(pool->hw, n);
