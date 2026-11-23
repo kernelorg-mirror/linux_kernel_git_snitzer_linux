@@ -429,9 +429,37 @@ static unsigned int svc_tcp_rx_rcvbuf_effective(void)
  * parks off-thread, never retried by the client.
  */
 static bool svc_tcp_rx_region_reads __read_mostly = true;
-module_param(svc_tcp_rx_region_reads, bool, 0644);
+
+/* Y also re-arms a carve that failed: the next READ tries again. */
+static void svc_tcp_rx_region_reads_store(bool on)
+{
+	WRITE_ONCE(svc_tcp_rx_region_reads, on);
+	if (on)
+		page_pool_rx_region_rearm();
+}
+
+static int svc_tcp_rx_region_reads_set(const char *val,
+				       const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val ?: "1", &on);
+
+	if (ret)
+		return ret;
+	svc_tcp_rx_region_reads_store(on);
+	return 0;
+}
+
+static const struct kernel_param_ops svc_tcp_rx_region_reads_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = svc_tcp_rx_region_reads_set,
+	.get = param_get_bool,
+};
+module_param_cb(svc_tcp_rx_region_reads, &svc_tcp_rx_region_reads_ops,
+		&svc_tcp_rx_region_reads, 0644);
+__MODULE_PARM_TYPE(svc_tcp_rx_region_reads, "bool");
 MODULE_PARM_DESC(svc_tcp_rx_region_reads,
-		 "Confine NFSD READ payloads to the rx region, served by direct I/O; N serves them unconfined (the region is carved at the first READ unless rx_region_dev already carved one; autosize sizes a region once opted in, it does not enable one)");
+		 "Confine NFSD READ payloads to the rx region, served by direct I/O; N serves them unconfined (the region is carved at the first READ unless rx_region_dev already carved one; autosize sizes a region once opted in, it does not enable one; Y re-arms a carve that failed)");
 
 /*
  * svc_tcp_rx_region_conn_share and rx_loan/sunrpc/conn_share, one for all;
@@ -503,6 +531,12 @@ struct svc_tcp_rx_budget {
 	atomic64_t		bounce_refused;
 	/* confined NFSD READs (svc_tcp_rx_region_read) */
 	atomic64_t		read_unconfined;
+	/*
+	 * of those, served because rx_loan_tx_bind() failed: no region yet
+	 * (the first carve still allocating), a failed carve, or no READ
+	 * descriptors (rx_loan_txs_failed, which no write re-arms)
+	 */
+	atomic64_t		read_unbound;
 	atomic64_t		read_short;
 	atomic64_t		share_stalls;
 	/* the targets' windows (svc_tcp_rx_target_window) */
@@ -1272,7 +1306,7 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 	/* Q-B: READ fields appended to every budget's line */
 	len = scnprintf(buf, size,
 			"budget %u reserve_size %u avail %ld reserve %ld inflight %ld waiters %u admitted %llu denied %llu paused %llu overrun %llu orphaned %llu cost_factor %u hold_factor %u lent %u bounced %llu bounce_refused %llu"
-			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
+			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_unbound %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
 			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu\n",
 			c->lb->budget, c->lb->reserve_size, c->lb->avail + sum.pages,
 			c->lb->reserve, (long)c->lb->inflight_count + sum.records,
@@ -1285,6 +1319,7 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 			sum.read_inflight, read_waiters, sum.read_admitted,
 			c->lb->read_parked, c->lb->read_granted, sum.read_completed,
 			(u64)atomic64_read(&c->read_unconfined),
+			(u64)atomic64_read(&c->read_unbound),
 			(u64)atomic64_read(&c->read_short),
 			(u64)atomic64_read(&c->share_stalls), copies, copy_bytes,
 			READ_ONCE(svc_tcp_rx_target_window), target_inflight,
@@ -4068,6 +4103,7 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_region_read(struct svc_rqst *rqstp,
 		.svsk = svsk, .xid = rqstp->rq_xid, .count = pages,
 	};
 	unsigned long span = 0;
+	bool unbound = false;
 	const char *why;
 	int ret;
 
@@ -4102,8 +4138,10 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_region_read(struct svc_rqst *rqstp,
 		}
 	}
 	why = svc_rx_region_read_ineligible(rqstp, pages);
-	if (!why && !rx_loan_tx_bind())
+	if (!why && !rx_loan_tx_bind()) {
 		why = "unbound";
+		unbound = true;
+	}
 	/* A READ larger than the partition could never be confined (1b). */
 	if (!why) {
 		span = rx_loan_tx_span();
@@ -4155,6 +4193,8 @@ unconfined:
 	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
 		return 0;
 	atomic64_inc(&c->read_unconfined);
+	if (unbound)
+		atomic64_inc(&c->read_unbound);
 	trace_svcsock_tcp_rx_region_read(&svsk->sk_xprt, rqstp->rq_xid, pages,
 					 "unconfined", why);
 	return 0;
@@ -4219,7 +4259,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_region_kunit_flush);
 
 void svc_tcp_rx_region_kunit_reads(bool on)
 {
-	WRITE_ONCE(svc_tcp_rx_region_reads, on);
+	svc_tcp_rx_region_reads_store(on);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_region_kunit_reads);
 

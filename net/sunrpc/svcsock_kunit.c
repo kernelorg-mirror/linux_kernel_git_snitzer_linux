@@ -7176,6 +7176,131 @@ static void svcsock_rx_region_unconfine_test(struct kunit *test)
 			unconfined + 1);
 }
 
+/* What a forced carve failure case changes, to undo at its end. */
+struct svcsock_carve_failed {
+	struct svcsock_rx_region_params saved;
+	struct page *base;		/* the pages the second carve gets */
+	bool fail;			/* the carve's allocation fails */
+	unsigned int carves;
+};
+
+/* The allocation a carve makes, in place of alloc_contig_pages(). */
+static struct page *svcsock_carve_failed_pages(void *arg, unsigned long nr)
+{
+	struct svcsock_carve_failed *f = arg;
+
+	return f->fail || nr != SVCSOCK_RX_REGION_PAGES ? NULL : f->base;
+}
+
+static void svcsock_carve_failed_carving(void *arg)
+{
+	struct svcsock_carve_failed *f = arg;
+
+	f->carves++;
+}
+
+static void svcsock_carve_failed_off(void *data)
+{
+	struct svcsock_carve_failed *f = data;
+	unsigned long i;
+
+	page_pool_rx_region_kunit_pages(NULL, NULL);
+	page_pool_rx_region_kunit_on_carve(NULL, NULL);
+	/* The region's pages are the case's: given back here, not reaped. */
+	page_pool_rx_region_kunit_remove(false);
+	page_pool_rx_region_kunit_config(f->saved.pages, f->saved.read_pages,
+					 f->saved.failed);
+	for (i = 0; i < SVCSOCK_RX_REGION_PAGES; i++)
+		__free_page(f->base + i);
+}
+
+/*
+ * A carve that fails is reported once and is not retried until a write of
+ * svc_tcp_rx_region_reads=Y re-arms it: each READ meanwhile is unconfined
+ * and counted in read_unbound as well as read_unconfined, and an ineligible
+ * READ only in read_unconfined.  After the re-arm, a READ's bind carves
+ * the region, and a READ is then admitted.
+ */
+static void svcsock_rx_region_carve_failed_test(struct kunit *test)
+{
+	struct svcsock_carve_failed *f;
+	struct svcsock_region *r;
+	struct svc_rqst *rqstp;
+	struct page *base;
+	long unbound, unconfined, admitted;
+	unsigned int pages, read_pages;
+	bool failed;
+
+	if (page_pool_rx_region_size())
+		kunit_skip(test, "a region is carved or configured already");
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	base = alloc_pages(GFP_KERNEL, SVCSOCK_RX_REGION_ORDER);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	split_page(base, SVCSOCK_RX_REGION_ORDER);
+	f->base = base;
+	f->fail = true;
+	page_pool_rx_region_kunit_params(&f->saved.pages, &f->saved.read_pages,
+					 &f->saved.failed);
+	r = svcsock_region_alloc(test, 8, 8);
+	rqstp = r->fx->rqstp;
+	/* Undone first: the region goes before the fixture's budgets. */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_carve_failed_off, f), 0);
+	/* No stand-in READ pages: a READ binds the real region. */
+	svc_tcp_rx_region_kunit_read_region(NULL, 0);
+	page_pool_rx_region_kunit_config(SVCSOCK_RX_REGION_PAGES, 0, false);
+	page_pool_rx_region_kunit_on_carve(svcsock_carve_failed_carving, f);
+	page_pool_rx_region_kunit_pages(svcsock_carve_failed_pages, f);
+	unbound = svcsock_region_stat(test, r, "read_unbound");
+	unconfined = svcsock_region_stat(test, r, "read_unconfined");
+
+	/* The first READ's carve fails: unconfined, as unbound. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, f->carves, 1U);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_TRUE(test, failed);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+
+	/* Not retried: no second carve, no second warning. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_EQ(test, f->carves, 1U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+
+	/* An ineligible READ is unconfined for its own reason. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, U16_MAX + 1), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 3);
+
+	/* Re-armed by the write: the next READ's bind carves the region. */
+	f->fail = false;
+	svc_tcp_rx_region_kunit_reads(true);
+	KUNIT_EXPECT_TRUE(test, page_pool_rx_region_bind_reads());
+	KUNIT_EXPECT_EQ(test, f->carves, 2U);
+	KUNIT_EXPECT_TRUE(test, page_pool_rx_region_exists());
+
+	/*
+	 * A READ is then admitted.  Its descriptors come from the stand-in
+	 * pages: real ones would outlive the case (rx_loan_tx_bind()).
+	 */
+	svc_tcp_rx_region_kunit_read_region(r->region, r->nregion);
+	admitted = svcsock_region_stat(test, r, "read_admitted");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+	svc_tcp_rx_region_unconfine(rqstp);
+}
+
 /*
  * K3.  A frag downgraded from managed holds a page reference past the
  * reply's completion: the pages wait for it rather than leaving the region.
@@ -10735,6 +10860,7 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_wrong_partial_owner_test),
 	KUNIT_CASE(svcsock_rx_region_admit_send_test),
 	KUNIT_CASE(svcsock_rx_region_unconfine_test),
+	KUNIT_CASE(svcsock_rx_region_carve_failed_test),
 	KUNIT_CASE(svcsock_rx_region_busy_page_test),
 	KUNIT_CASE(svcsock_rx_region_park_grant_test),
 	KUNIT_CASE(svcsock_rx_region_park_drop_test),

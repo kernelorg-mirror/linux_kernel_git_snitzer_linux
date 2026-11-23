@@ -702,7 +702,11 @@ static struct page_pool_rx_region *rx_region_published(void)
 	return smp_load_acquire(&rx_region);
 }
 
-/* An earlier allocation failed: a device-less consumer does not retry. */
+/*
+ * An earlier allocation failed: no trigger carves again (a device-less
+ * consumer does not retry) until a configuration write re-arms the carve
+ * (rx_region_rearm_locked()).
+ */
 static bool rx_region_failed;
 /*
  * A carve is allocating the region with rx_region_mutex dropped
@@ -724,7 +728,20 @@ static void *rx_region_kunit_carving_arg;
 /* Called as the region's pages are allocated; see _kunit_on_alloc(). */
 static void (*rx_region_kunit_allocating)(void *arg);
 static void *rx_region_kunit_allocating_arg;
+/* Allocates the region's pages in place of the page allocator. */
+static struct page *(*rx_region_kunit_pages)(void *arg, unsigned long nr);
+static void *rx_region_kunit_pages_arg;
 #endif
+
+/* @nr contiguous pages on node @nid, each with refcount 1, or NULL. */
+static struct page *rx_region_contig(unsigned long nr, int nid)
+{
+#ifdef CONFIG_CONTIG_ALLOC
+	return alloc_contig_pages(nr, GFP_KERNEL, nid, NULL);
+#else
+	return NULL;
+#endif
+}
 
 /*
  * Lay the region @r out over the @nr pages at @base_pfn, @nr_read of them
@@ -856,6 +873,9 @@ static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 #if IS_ENABLED(CONFIG_KUNIT)
 	void (*allocating)(void *arg) = rx_region_kunit_allocating;
 	void *allocating_arg = rx_region_kunit_allocating_arg;
+	struct page *(*pages)(void *arg, unsigned long nr) =
+		rx_region_kunit_pages;
+	void *pages_arg = rx_region_kunit_pages_arg;
 #endif
 
 	lockdep_assert_held(&rx_region_mutex);
@@ -882,8 +902,10 @@ static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 		if (allocating)
 			allocating(allocating_arg);
 #endif
-#ifdef CONFIG_CONTIG_ALLOC
-		n->base = alloc_contig_pages(nr, GFP_KERNEL, nid, NULL);
+#if IS_ENABLED(CONFIG_KUNIT)
+		n->base = pages ? pages(pages_arg, nr) : rx_region_contig(nr, nid);
+#else
+		n->base = rx_region_contig(nr, nid);
 #endif
 	}
 
@@ -896,7 +918,7 @@ static bool rx_region_alloc(struct rx_region_new *n, unsigned long nr,
 	if (n->base && !rx_region)
 		return true;
 	if (!n->base) {
-		pr_warn("page_pool: no %lu-page fixed rx region for %s\n",
+		pr_warn("page_pool: no %lu-page fixed rx region for %s; READs are unconfined until a write of sunrpc.svc_tcp_rx_region_reads=Y, page_pool.rx_region_pages or page_pool.rx_region_read_pages re-arms the carve\n",
 			nr, who);
 		/* Pairs with READ_ONCE() in page_pool_rx_region_bind_reads(). */
 		WRITE_ONCE(rx_region_failed, true);
@@ -1334,6 +1356,31 @@ static void page_pool_rx_region_bind(struct page_pool *pool,
 /* The node a READ that asked for the region runs on; READ_ONCE. */
 static int rx_region_reads_nid;
 
+/* A configuration write: the next trigger carves again after a failure. */
+static void rx_region_rearm_locked(void)
+{
+	lockdep_assert_held(&rx_region_mutex);
+	/* Pairs with READ_ONCE() in page_pool_rx_region_bind_reads(). */
+	WRITE_ONCE(rx_region_failed, false);
+}
+
+/**
+ * page_pool_rx_region_rearm - let the next trigger retry a failed carve
+ *
+ * For a configuration write that turns region READs on: after a failed
+ * allocation, the next READ, pool creation or consumer carve tries again.
+ * A carve that fails again is reported again.
+ *
+ * Context: process context; may sleep.
+ */
+void page_pool_rx_region_rearm(void)
+{
+	mutex_lock(&rx_region_mutex);
+	rx_region_rearm_locked();
+	mutex_unlock(&rx_region_mutex);
+}
+EXPORT_SYMBOL_GPL(page_pool_rx_region_rearm);
+
 /* Carve the region for reads, or bind the one there, off the READ path. */
 static void rx_region_reads_carve(struct work_struct *work)
 {
@@ -1353,7 +1400,10 @@ static DECLARE_WORK(rx_region_reads_work, rx_region_reads_carve);
  * A READ consumer has no listed device, so it creates the region itself,
  * at its configured or computed size (with the computed read split, when
  * READ consumers registered floors), unless that is 0 or an earlier
- * allocation failed (never retried).  On a NIC that builds no page_pool no
+ * allocation failed.  A failed allocation is not retried until a write of
+ * rx_region_pages, rx_region_read_pages or sunrpc.svc_tcp_rx_region_reads=Y
+ * re-arms it (page_pool_rx_region_rearm()); until then each READ is served
+ * unconfined ("unbound").  On a NIC that builds no page_pool no
  * pool ever binds, and the region serves READs only.  Devices listed in
  * rx_region_dev later bind to it.  The region
  * is then placed on the calling thread's memory node (numa_mem_id()); a
@@ -2524,6 +2574,22 @@ void page_pool_rx_region_kunit_on_alloc(void (*fn)(void *arg), void *arg)
 	mutex_unlock(&rx_region_mutex);
 }
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_on_alloc);
+
+/*
+ * Allocate a carve's @nr pages with @fn(@arg, @nr) in place of
+ * alloc_contig_pages() (NULL: the page allocator): NULL fails the carve as
+ * a fragmented host does, and the test owns any pages it returns.
+ */
+void page_pool_rx_region_kunit_pages(struct page *(*fn)(void *arg,
+							 unsigned long nr),
+				     void *arg)
+{
+	mutex_lock(&rx_region_mutex);
+	rx_region_kunit_pages = fn;
+	rx_region_kunit_pages_arg = arg;
+	mutex_unlock(&rx_region_mutex);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_pages);
 
 /* Whether anyone holds rx_region_mutex now. */
 bool page_pool_rx_region_kunit_locked(void)
@@ -4443,6 +4509,7 @@ static int rx_region_pages_param_set(const char *val,
 		return ret;
 	mutex_lock(&rx_region_mutex);
 	WRITE_ONCE(rx_region_pages, pages);
+	rx_region_rearm_locked();
 	mutex_unlock(&rx_region_mutex);
 	return 0;
 }
@@ -4580,10 +4647,12 @@ static int rx_region_read_pages_dbg_set(void *data, u64 val)
 	if (val > UINT_MAX || (val && val < PAGE_POOL_RX_REGION_READ_MIN))
 		return -EINVAL;
 	mutex_lock(&rx_region_mutex);
-	if (rx_region)
+	if (rx_region) {
 		ret = val == READ_ONCE(rx_region_read_pages) ? 0 : -EBUSY;
-	else
+	} else {
 		WRITE_ONCE(rx_region_read_pages, val);
+		rx_region_rearm_locked();
+	}
 	mutex_unlock(&rx_region_mutex);
 	return ret;
 }

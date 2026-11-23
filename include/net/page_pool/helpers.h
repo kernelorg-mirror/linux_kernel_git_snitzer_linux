@@ -366,6 +366,7 @@ static inline bool page_pool_rx_region_exists(void)
 }
 unsigned long page_pool_rx_region_read_pages(void);
 bool page_pool_rx_region_bind_reads(void);
+void page_pool_rx_region_rearm(void);
 void page_pool_rx_region_demand(long delta);
 void page_pool_rx_region_read_demand(long delta);
 bool page_pool_rx_region_listed_any(void);
@@ -402,6 +403,9 @@ void page_pool_rx_region_kunit_remove(bool contig);
 void page_pool_rx_region_kunit_on_publish(void (*fn)(void *arg), void *arg);
 void page_pool_rx_region_kunit_on_carve(void (*fn)(void *arg), void *arg);
 void page_pool_rx_region_kunit_on_alloc(void (*fn)(void *arg), void *arg);
+void page_pool_rx_region_kunit_pages(struct page *(*fn)(void *arg,
+							 unsigned long nr),
+				     void *arg);
 bool page_pool_rx_region_kunit_locked(void);
 void page_pool_rx_region_kunit_flush(void);
 void page_pool_rx_region_kunit_part(bool read, unsigned long out[4]);
@@ -474,6 +478,10 @@ static inline void page_pool_rx_region_carve(void)
 static inline bool page_pool_rx_region_bind_reads(void)
 {
 	return false;
+}
+
+static inline void page_pool_rx_region_rearm(void)
+{
 }
 
 static inline unsigned int page_pool_rx_region_take_pages(bool read,

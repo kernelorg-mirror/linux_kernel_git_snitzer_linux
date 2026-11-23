@@ -2219,6 +2219,40 @@ static void rx_loan_region_param_test(struct kunit *test)
 }
 
 /*
+ * A failed carve is re-armed by a write of page_pool.rx_region_pages and
+ * by one of rx_region_read_pages (its parameter and debugfs file share the
+ * setter), as by sunrpc.svc_tcp_rx_region_reads=Y (svcsock_kunit.c).
+ * read_pages re-arms only while no region exists, so the case needs none.
+ */
+static void rx_loan_region_rearm_test(struct kunit *test)
+{
+	unsigned int pages, read_pages;
+	bool failed;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region is carved already");
+	rx_loan_kunit_region_save(test);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("pages", "4096",
+							      NULL), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_EQ(test, pages, 4096U);
+	KUNIT_EXPECT_FALSE(test, failed);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("read_pages",
+				"0", NULL), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_FALSE(test, failed);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_read_param(0), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_FALSE(test, failed);
+}
+
+/*
  * Region accounting across a resize, over real KUnit regions: the pages are
  * a region's own, and resizing one is removing it and publishing another,
  * as page_pool_rx_region_reap() and the next pool's carve do.  Nothing is
@@ -4866,6 +4900,7 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_fallback_recycle_test),
 	KUNIT_CASE(rx_loan_region_fallback_read_test),
 	KUNIT_CASE(rx_loan_region_param_test),
+	KUNIT_CASE(rx_loan_region_rearm_test),
 	KUNIT_CASE(rx_loan_region_publish_lends_test),
 	KUNIT_CASE(rx_loan_region_size_for_test),
 	KUNIT_CASE(rx_loan_consumer_share_test),
