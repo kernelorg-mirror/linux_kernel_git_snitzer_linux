@@ -1113,3 +1113,41 @@ the crash, where its placement happened to fall well; they were that
 boot's, not AAC8's.  Nothing on the tip since AAC8 costs a READ, and
 the count rebalance is worth about 0.2 M IOPS against AAC8 here.  The
 first try at this A/B is "stopped before its first run" above.
+
+## t2-r1482: a profile at settled-iops.sh, to pick the next round
+
+Mike, 23 November: "please do a profile run of IOPS with the
+settled-iops settings ... so that we can pick the next round".  One run
+through `profile-place.sh` (`RTC_SNAP=1`) on F1BC and FDC9: **3.63 M
+IOPS** (ports 1.82 / 1.81), p99 3.03 / 3.00 ms, server 77% busy, 48
+CPUs at 2 connections, no new kernel warning.  14.67 us of busy CPU a
+READ: nfsd's CPUs 12.14, the rings 2.53; IPC 1.216, 127 LLC read
+misses a READ.
+
+| stage | us a READ | share |
+|---|---|---|
+| nfsd READ and XDR | 2.39 | 16.3% |
+| TCP/IP receive | 2.22 | 15.2% |
+| TCP/IP send | 1.90 | 13.0% |
+| sunrpc (rtc, dispatch) | 1.58 | 10.8% |
+| RPC receive (socket) | 1.37 | 9.3% |
+| softirq (other) | 1.28 | 8.7% |
+| skb and page free | 1.05 | 7.1% |
+| block, NVMe, iomap | 0.97 | 6.6% |
+| auth and creds | 0.67 | 4.5% |
+| fh_verify, export, DRC | 0.52 | 3.5% |
+
+The network is 7.60 us of it.  Against t2-r1376 (AAC8's fast profile,
+"What is left to 3.8 M"): the RFS/RPS hand-off 0.44 us against 0.18,
+RX on the nfsd CPU 2.02 against 1.76, the reply's TX 1.52 against
+1.25.  In the TX, `__dev_xmit_skb` is 0.62 us a READ, 0.26 of it the
+driver (`dev_hard_start_xmit`) and the rest fq_codel under mq, its
+lock 0.14.
+
+The leaves of the modules are partly misnamed: nfsd's read completion
+shows `do_trace_event_raw_event_nfsd_seq4_status` and
+`trace_trigger_soft_disabled` frames (0.27 us a READ) with no event
+enabled (`set_event` empty), and `nla_ok` calling
+`percpu_counter_add_batch`; xeu has no symbols.  The stages, which
+are by path, hold; a target inside nfsd or xeu needs the modules'
+symbols first.
