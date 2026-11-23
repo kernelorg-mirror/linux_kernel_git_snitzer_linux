@@ -2436,13 +2436,16 @@ svc_tcp_rx_credit_kick_locked(struct svc_tcp_rx_budget *c,
 	return rx_loan_kick_locked(c->lb, NULL, granted);
 }
 
-/* Return a READ's credit (not its overrun) and pass it on. */
+/*
+ * Return a READ's credit (not its overrun) and pass it on, to the stock of
+ * @cpu, the CPU it was granted on (rx_loan_waiter.cpu).
+ */
 static void
 svc_tcp_rx_budget_read_return(struct svc_tcp_rx_budget *c,
 			      struct rx_loan_consumer *rc, long credit,
-			      long reserve)
+			      long reserve, unsigned int cpu)
 {
-	rx_loan_grant_return(c->lb, rc, credit, reserve);
+	rx_loan_grant_return_cpu(c->lb, rc, credit, reserve, cpu);
 }
 
 /*
@@ -2878,7 +2881,8 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_grant);
 void svc_tcp_rx_budget_kunit_grant_return(struct svc_tcp_rx_budget *c,
 					  struct rx_loan_waiter *w)
 {
-	rx_loan_grant_return(c->lb, w->consumer, w->credit, w->reserve);
+	rx_loan_grant_return_cpu(c->lb, w->consumer, w->credit, w->reserve,
+				 w->cpu);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_grant_return);
 
@@ -3625,14 +3629,16 @@ struct svc_rx_region_tx {
 	u16				credit;	/* from avail */
 	u16				reserve;	/* from the reserve */
 	u32				share;	/* the connection's, at admission */
-	bool				shared;	/* counted in the connection share */
-	bool				sent;
+	u16				cpu;	/* the credit's stock (w.cpu) */
+	/* bits: the owner writes them before the handoff, alone */
+	bool				shared:1;	/* counted in the connection share */
+	bool				sent:1;
 	/*
 	 * the credit is charged to the namespace's consumer (as granted:
 	 * it may have unregistered since).  A flag, not the pointer, keeps
 	 * the descriptor in its slot; the consumer is the namespace's.
 	 */
-	bool				charged;
+	bool				charged:1;
 };
 static_assert(sizeof(struct svc_rx_region_tx) <= RX_LOAN_TX_SIZE);
 static_assert(offsetof(struct svc_rx_region_tx, tx) == 0);
@@ -3679,9 +3685,10 @@ svc_rx_region_tx_make(struct svc_rx_region_park *w, struct page **pages)
 	tx->xid = w->xid;
 	tx->credit = w->w.credit;
 	tx->reserve = w->w.reserve;
+	tx->cpu = w->w.cpu;
 	tx->share = w->share;
 	tx->shared = w->shared;	/* the share goes with the pages */
-	tx->charged = w->w.consumer;
+	tx->charged = !!w->w.consumer;
 	tx->sent = false;
 	w->shared = false;
 	return tx;
@@ -3828,7 +3835,7 @@ static void svc_rx_region_tx_release(struct svc_rx_region_tx *tx)
 {
 	struct svc_tcp_rx_budget *c = tx->budget;
 	struct svc_sock *svsk = tx->svsk;
-	unsigned int count = tx->tx.count, share = tx->share;
+	unsigned int count = tx->tx.count, share = tx->share, cpu = tx->cpu;
 	long credit = tx->credit, reserve = tx->reserve;
 	bool shared = tx->shared, charged = tx->charged;
 
@@ -3839,7 +3846,7 @@ static void svc_rx_region_tx_release(struct svc_rx_region_tx *tx)
 	/* the consumer it was granted to, registered or not now */
 	svc_tcp_rx_budget_read_return(c, charged ?
 				      svc_tcp_rx_net_consumer(svsk) : NULL,
-				      credit, reserve);
+				      credit, reserve, cpu);
 	if (shared)
 		svc_rx_region_share_put(svsk, count, share);
 	svc_xprt_put(&svsk->sk_xprt);
@@ -4034,7 +4041,7 @@ static bool svc_rx_region_read_pages(struct svc_rqst *rqstp,
 	    w->count) {
 		atomic64_inc(&c->read_short);
 		svc_tcp_rx_budget_read_return(c, w->w.consumer, w->w.credit,
-					      w->w.reserve);
+					      w->w.reserve, w->w.cpu);
 		return false;
 	}
 	svc_rx_region_hold(rqstp, svc_rx_region_tx_make(w,

@@ -8238,6 +8238,13 @@ static long svcsock_rx_stock(struct svc_tcp_rx_budget *c,
 	return svc_tcp_rx_budget_kunit_stock(c, op, n);
 }
 
+/* On another CPU: release the reply @rqstp holds. */
+static long svcsock_rx_unconfine_fn(void *rqstp)
+{
+	svc_tcp_rx_region_unconfine(rqstp);
+	return 0;
+}
+
 /*
  * Port of the old stock case, on the budget READs on the fixture's
  * transport draw on: a refill stocks a batch; takes and puts move credit
@@ -8252,8 +8259,9 @@ static void svcsock_rx_credit_stock_test(struct kunit *test)
 	struct svc_rqst *rqstp = r->fx->rqstp;
 	struct svc_tcp_rx_budget *c;
 	long full, v[8];
+	int cpu, other;
 
-	svcsock_rx_stock_pin(test);
+	cpu = svcsock_rx_stock_pin(test);
 	c = svc_tcp_rx_region_kunit_budget(r->fx->svsk, SVC_TCP_RX_STATS_READ);
 	/* The first READ applies the configuration. */
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 1), 0);
@@ -8324,6 +8332,22 @@ static void svcsock_rx_credit_stock_test(struct kunit *test)
 	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_rx_stock(c,
 				SVC_TCP_RX_KUNIT_STOCK_STOCKED, 0), 32L);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_inflight"), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), full);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+
+	/*
+	 * The reply carries the granting CPU: released on another, its
+	 * credit refills this CPU's stock, so all 32 can be taken here.
+	 */
+	other = svcsock_rx_stock_other(cpu);
+	if (other < 0)
+		return;	/* one CPU: no release elsewhere */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	work_on_cpu(other, svcsock_rx_unconfine_fn, rqstp);
+	KUNIT_EXPECT_TRUE(test, svcsock_rx_stock(c,
+				SVC_TCP_RX_KUNIT_STOCK_TAKE, 32));
+	svcsock_rx_stock(c, SVC_TCP_RX_KUNIT_STOCK_PUT, 32);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_inflight"), 0);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), full);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);

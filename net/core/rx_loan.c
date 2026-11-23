@@ -970,8 +970,20 @@ static void rx_loan_region_kick_all(void)
 }
 
 /*
+ * How rx_loan_region_get() charges: CAPPED refuses past the region and runs
+ * the shortage protocol; FORCE (a budget turned off) is counted, not
+ * capped; QUIET (a READ stock refill, nobody's admission) refuses past it,
+ * or while it drains, and leaves the shortage protocol alone.
+ */
+enum rx_loan_charge {
+	RX_LOAN_CHARGE_CAPPED,
+	RX_LOAN_CHARGE_FORCE,
+	RX_LOAN_CHARGE_QUIET,
+};
+
+/*
  * Charge @n pages to the region: false, with nothing charged, if that
- * would pass it, unless @force (a budget turned off: counted, not capped).
+ * would pass it, as @how says.
  * @carved, if not NULL: whether a region was in place to charge, not only a
  * size for one; if none was, nothing is charged or capped, as the caller
  * keeps what it charged (rx_loan_credit.region).  With @carved NULL (an
@@ -982,13 +994,19 @@ static void rx_loan_region_kick_all(void)
  */
 static bool rx_loan_region_carved(void);
 
-/* Add @n to @ctr unless that passes @cap; see rx_loan_region_get(). */
-static bool rx_loan_region_add(atomic_long_t *ctr, long n, long cap)
+/*
+ * Add @n to @ctr unless that passes @cap; see rx_loan_region_get().  A
+ * @quiet refusal is not a waiter: it sets, counts and kicks nothing.
+ */
+static bool rx_loan_region_add(atomic_long_t *ctr, long n, long cap,
+			       bool quiet)
 {
 	long v = atomic_long_read(ctr);
 
 	do {
 		if (v + n > cap) {
+			if (quiet)
+				return false;
 			/*
 			 * Pairs with rx_loan_region_put(): either it sees
 			 * waiting, or this sees what it returned.
@@ -1032,10 +1050,10 @@ static int rx_loan_region_gen(void)
 }
 
 static bool rx_loan_region_get(long n, const struct rx_loan_budget *lb,
-			       bool force, bool *carved)
+			       enum rx_loan_charge how, bool *carved)
 {
+	bool read = lb->read, quiet = how == RX_LOAN_CHARGE_QUIET;
 	unsigned long size, read_pages;
-	bool read = lb->read;
 
 	if (n <= 0)
 		return true;
@@ -1045,17 +1063,21 @@ static bool rx_loan_region_get(long n, const struct rx_loan_budget *lb,
 		if (!*carved)
 			return true;
 	}
-	if (!size || force) {
+	if (!size || how == RX_LOAN_CHARGE_FORCE) {
 		rx_loan_region_count(n, read);
 		return true;
 	}
+	/* While a refusal drains the stocks, refill none. */
+	if (quiet && atomic_read(&rx_loan_region.draining))
+		return false;
 	if (lb->write_capped) {
 		read_pages = rx_loan_region_read_pages();
 		if (!rx_loan_region_add(&rx_loan_region.out_write, n,
-					size > read_pages ? size - read_pages : 0))
+					size > read_pages ? size - read_pages : 0,
+					quiet))
 			return false;
 	}
-	if (!rx_loan_region_add(&rx_loan_region.out, n, size)) {
+	if (!rx_loan_region_add(&rx_loan_region.out, n, size, quiet)) {
 		/*
 		 * Back the write count off with no kick: nothing was
 		 * returned, and the refusal has just set @waiting for the
@@ -1085,7 +1107,7 @@ static bool rx_loan_region_get(long n, const struct rx_loan_budget *lb,
 bool rx_loan_region_take(long pages, const struct rx_loan_budget *lb,
 			 bool *carved)
 {
-	return rx_loan_region_get(pages, lb, false, carved);
+	return rx_loan_region_get(pages, lb, RX_LOAN_CHARGE_CAPPED, carved);
 }
 EXPORT_SYMBOL_GPL(rx_loan_region_take);
 
@@ -1429,6 +1451,8 @@ void rx_loan_stock_drain_locked(struct rx_loan_budget *lb)
 		rx_loan_cost_fold_cpu_locked(lb, st);
 	}
 	lb->avail += back;
+	if (rx_loan_stock_charged(lb))
+		rx_loan_region_put(back, true);
 }
 EXPORT_SYMBOL_GPL(rx_loan_stock_drain_locked);
 
@@ -1445,7 +1469,11 @@ long rx_loan_stock_refill_locked(struct rx_loan_budget *lb)
 	    lb->avail < 2 * RX_LOAN_STOCK_BATCH + (long)lb->reserve_size ||
 	    atomic_long_read(pages) >= RX_LOAN_STOCK_BATCH)
 		return 0;
-	/* Uncharged: the region is charged as a record takes it. */
+	/* Uncharged unless charged stocks: else a record charges as it takes. */
+	if (rx_loan_stock_charged(lb) &&
+	    !rx_loan_region_get(RX_LOAN_STOCK_BATCH, lb, RX_LOAN_CHARGE_QUIET,
+				NULL))
+		return 0;
 	lb->avail -= RX_LOAN_STOCK_BATCH;
 	atomic_long_add(RX_LOAN_STOCK_BATCH, pages);
 	return RX_LOAN_STOCK_BATCH;
@@ -1561,6 +1589,14 @@ long rx_loan_kunit_region_denied(void)
 	return atomic_long_read(&rx_loan_region.denied);
 }
 EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_region_denied);
+
+/* The region's shortage flags: waiting | draining << 1. */
+int rx_loan_kunit_region_flags(void)
+{
+	return atomic_read(&rx_loan_region.waiting) |
+	       atomic_read(&rx_loan_region.draining) << 1;
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_region_flags);
 #endif
 
 /*
@@ -2070,7 +2106,7 @@ static int rx_loan_exact_limits_locked(struct rx_loan_budget *lb,
 		}
 		rx_loan_consumer_get(c, lb->read, n - over, true);
 	}
-	if (!rx_loan_region_get(n, lb, false, NULL)) {
+	if (!rx_loan_region_get(n, lb, RX_LOAN_CHARGE_CAPPED, NULL)) {
 		rx_loan_consumer_put(c, lb->read, n - over);
 		goto refuse;
 	}
@@ -2086,6 +2122,8 @@ refuse:
 		rx_loan_stock_drain_locked(lb);
 	return -EAGAIN;
 }
+
+static_assert(NR_CPUS - 1 <= U16_MAX);	/* rx_loan_waiter.cpu */
 
 static int rx_loan_grant_locked(struct rx_loan_budget *lb,
 				struct rx_loan_waiter *w)
@@ -2119,9 +2157,33 @@ static int rx_loan_grant_locked(struct rx_loan_budget *lb,
 	w->reserve = from_reserve;
 	w->over = over;
 	w->budget = lb;
+	w->cpu = smp_processor_id();	/* refilled below: its return goes here */
 	this_cpu_inc(lb->stock->read_inflight);
 	rx_loan_stock_refill_locked(lb);
 	return 0;
+}
+
+/*
+ * Take back the grant just made to the exact request @w, whose pin declined
+ * it, lb->lock held.  @w->budget stays, so that the owner's rx_loan_unwait(),
+ * due before @w is freed, waits for lb->lock.
+ */
+static void rx_loan_ungrant_locked(struct rx_loan_budget *lb,
+				   struct rx_loan_waiter *w)
+{
+	long n = (long)w->credit + w->reserve;
+
+	list_del_init(&w->node);
+	lb->avail += w->credit;
+	lb->reserve += w->reserve;
+	if (w->over)
+		lb->overrun--;
+	this_cpu_dec(lb->stock->read_inflight);
+	rx_loan_consumer_put(w->consumer, lb->read, n);
+	rx_loan_region_put(n, lb->read);
+	w->credit = 0;
+	w->reserve = 0;
+	w->over = 0;
 }
 
 /*
@@ -2138,7 +2200,8 @@ static int rx_loan_grant_locked(struct rx_loan_budget *lb,
  * it asked for: woken sooner, it is refused again, and a thread has
  * visited its transport for nothing.  Every release tests this again, and
  * with nothing in flight the reserve admits the oldest whatever avail is,
- * so no waiter is left behind.  A waiter's pin may decline the wake.
+ * so no waiter is left behind.  A waiter's pin may decline the wake; an
+ * exact request then loses its grant and its place, as it is going away.
  */
 struct rx_loan_waiter *rx_loan_kick_locked(struct rx_loan_budget *lb,
 					   struct rx_loan_waiter *running,
@@ -2149,13 +2212,25 @@ struct rx_loan_waiter *rx_loan_kick_locked(struct rx_loan_budget *lb,
 	while ((head = rx_loan_head_locked(lb)) && head->exact) {
 		if (rx_loan_grant_locked(lb, head))
 			return NULL;
+		if (unlikely(!head->ops->pin(head))) {
+			rx_loan_ungrant_locked(lb, head);
+			continue;
+		}
 		lb->read_granted++;
-		head->ops->pin(head);
 		list_move_tail(&head->node, granted);
 	}
 	if (!head) {
-		/* Nobody waits (and any change is applied): stock again. */
-		if (list_empty(&lb->waiters))
+		/*
+		 * Nobody waits (and any change is applied): stock again.
+		 * Written only to clear it, as lockless paths read its line;
+		 * a budget of 0 stays contended, which spares them the budget.
+		 * A charged one stays contended while the region drains, so
+		 * its returns refund the region and kick its waiter; the
+		 * kick after the charge that ends the drain clears it.
+		 */
+		if (list_empty(&lb->waiters) && lb->contended && lb->budget &&
+		    !(rx_loan_stock_charged(lb) &&
+		      atomic_read(&rx_loan_region.draining)))
 			WRITE_ONCE(lb->contended, false);
 		return NULL;
 	}
@@ -2308,7 +2383,8 @@ bool rx_loan_admit(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 		goto deny_limit;
 	}
 	gen = rx_loan_region_gen();
-	if (!rx_loan_region_get(from_avail + from_reserve, lb, false, &carved)) {
+	if (!rx_loan_region_get(from_avail + from_reserve, lb,
+				RX_LOAN_CHARGE_CAPPED, &carved)) {
 		rx_loan_consumer_put(c, lb->read, from_avail + from_reserve);
 		goto deny_limit;
 	}
@@ -2402,7 +2478,7 @@ bool __rx_loan_charge(struct rx_loan_waiter *w, struct rx_loan_credit *cr,
 	if (!lb->budget) {
 		/* Admission was turned off: records in flight finish unthrottled. */
 		rx_loan_consumer_get(c, lb->read, want, true);
-		rx_loan_region_get(want, lb, true, &carved);
+		rx_loan_region_get(want, lb, RX_LOAN_CHARGE_FORCE, &carved);
 		cr->credit += want;
 		cr->over += want;
 		if (carved)
@@ -2416,7 +2492,9 @@ bool __rx_loan_charge(struct rx_loan_waiter *w, struct rx_loan_credit *cr,
 	if (want) {
 		limited = !rx_loan_consumer_get(c, lb->read, want, oldest);
 		share_only = limited;	/* never the oldest: it may pass */
-		if (!limited && !rx_loan_region_get(want, lb, false, &carved)) {
+		if (!limited &&
+		    !rx_loan_region_get(want, lb, RX_LOAN_CHARGE_CAPPED,
+					&carved)) {
 			rx_loan_consumer_put(c, lb->read, want);
 			limited = true;
 		}
@@ -2681,9 +2759,9 @@ int rx_loan_grant(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 	int ret;
 
 	w->consumer = c;
-	if (w->need <= RX_LOAN_STOCK_MAX && READ_ONCE(lb->budget) &&
-	    !READ_ONCE(lb->contended)) {
+	if (w->need <= RX_LOAN_STOCK_MAX && !READ_ONCE(lb->contended)) {
 		tried = true;
+		w->cpu = raw_smp_processor_id();
 		/* Counted first: see rx_loan_admit(). */
 		this_cpu_inc(lb->stock->read_inflight);
 		if (rx_loan_stock_take_charged(lb, c, w->need, NULL)) {
@@ -2732,6 +2810,8 @@ void rx_loan_park(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 
 	w->exact = true;
 	w->consumer = c;
+	/* rx_loan_unwait() finds a parked @w by it, granted or not. */
+	w->budget = lb;
 	spin_lock_bh(&lb->lock);
 	w->ticket = lb->next_ticket++;
 	list_add_tail(&w->node, &lb->waiters);
@@ -2745,10 +2825,13 @@ EXPORT_SYMBOL_GPL(rx_loan_park);
 
 /*
  * Return an exact grant's credit (not its overrun) and pass it on: to @c's
- * share and, as it leaves the stock, to the region's total.
+ * share and, as it leaves the stocks, to the region's total.  Credit from
+ * avail goes back to the stock of @cpu, the one it was granted from
+ * (rx_loan_waiter.cpu), wherever this runs.
  */
-void rx_loan_grant_return(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
-			  long credit, long reserve)
+void rx_loan_grant_return_cpu(struct rx_loan_budget *lb,
+			      struct rx_loan_consumer *c, long credit,
+			      long reserve, unsigned int cpu)
 {
 	struct rx_loan_waiter *wake;
 	LIST_HEAD(granted);
@@ -2756,10 +2839,11 @@ void rx_loan_grant_return(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 
 	rx_loan_consumer_put(c, lb->read, credit + reserve);
 	this_cpu_inc(lb->stock->read_completed);
-	/* Credit from avail goes to this CPU's stock while nobody waits. */
+	/* Credit from avail goes to @cpu's stock while nobody waits. */
 	if (!reserve && credit) {
-		credit = rx_loan_stock_put(lb, credit);
-		refund = 0;	/* rx_loan_stock_put() refunded it */
+		credit = __rx_loan_stock_put_to(lb, per_cpu_ptr(lb->stock, cpu),
+						credit, credit);
+		refund = 0;	/* __rx_loan_stock_put_to() refunded it */
 		if (!credit) {
 			/* Uncounted only once the credit is back: see admit. */
 			this_cpu_dec(lb->stock->read_inflight);
@@ -2777,7 +2861,7 @@ void rx_loan_grant_return(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 	rx_loan_wake(wake);
 	rx_loan_wake_granted(&granted);
 }
-EXPORT_SYMBOL_GPL(rx_loan_grant_return);
+EXPORT_SYMBOL_GPL(rx_loan_grant_return_cpu);
 
 /*
  * Return the credit of a request granted while parked and dropped before
@@ -2845,6 +2929,8 @@ int rx_loan_budget_init(struct rx_loan_budget *lb, bool read)
 	if (!stock)
 		return -ENOMEM;
 	lb->read = read;
+	/* Budget 0 is contended: the first apply's kick clears it. */
+	lb->contended = true;
 	spin_lock_init(&lb->lock);
 	lb->next_ticket = 1;
 	INIT_LIST_HEAD(&lb->inflight);
@@ -3012,8 +3098,8 @@ void rx_loan_kunit_tx_escape(unsigned int n)
 EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_tx_escape);
 #endif
 
-/* Take @n READ-partition pages into @pages: all of them, or none (0). */
-unsigned int rx_loan_tx_take_pages(struct page **pages, unsigned int n)
+static unsigned int __rx_loan_tx_take_pages(struct page **pages,
+					    unsigned int n)
 {
 #if IS_ENABLED(CONFIG_KUNIT)
 	if (rx_loan_kunit_tx_stack) {
@@ -3032,7 +3118,169 @@ unsigned int rx_loan_tx_take_pages(struct page **pages, unsigned int n)
 #endif
 	return page_pool_rx_region_take_pages(true, pages, n);
 }
+
+/*
+ * READs waiting for READ-partition pages, oldest first.  A waiter holds no
+ * pages, only credit, and takes all it needs or none, so whoever holds pages
+ * waits for no waiter.  Only the oldest tries; leaving the list wakes the
+ * next.  Pages freed are not handed over: the oldest is woken to retry, by
+ * every give and by every other taker's failed take, which may have held,
+ * on its way back, pages the oldest missed.
+ */
+/* Read by every give; written only as waiters come and go, under shortage. */
+static __read_mostly LIST_HEAD(rx_loan_tx_waiters);
+static DEFINE_SPINLOCK(rx_loan_tx_wait_lock);
+
+/*
+ * The oldest waiter, pinned for its wake, rx_loan_tx_wait_lock held; NULL if
+ * there is none or its last wake has yet to be answered by a retry.  One
+ * whose pin declines is being released: dropped.
+ */
+static struct rx_loan_tx_waiter *rx_loan_tx_pin_oldest_locked(void)
+{
+	struct rx_loan_tx_waiter *w;
+
+	while ((w = list_first_entry_or_null(&rx_loan_tx_waiters,
+					     struct rx_loan_tx_waiter, node))) {
+		if (w->kicked)
+			return NULL;
+		if (w->ops->pin(w)) {
+			WRITE_ONCE(w->kicked, true);
+			return w;
+		}
+		list_del_init(&w->node);
+	}
+	return NULL;
+}
+
+/* READ-partition pages may be free again: wake the oldest waiter, if any. */
+static void rx_loan_tx_kick(void)
+{
+	struct rx_loan_tx_waiter *w;
+
+	/* Pages, then the list: pairs with the barrier in rx_loan_tx_try(). */
+	smp_mb();
+	if (likely(list_empty(&rx_loan_tx_waiters)))
+		return;
+	spin_lock_bh(&rx_loan_tx_wait_lock);
+	w = rx_loan_tx_pin_oldest_locked();
+	spin_unlock_bh(&rx_loan_tx_wait_lock);
+	if (w)
+		w->ops->wake(w);
+}
+
+/* Take @n READ-partition pages into @pages: all of them, or none (0). */
+unsigned int rx_loan_tx_take_pages(struct page **pages, unsigned int n)
+{
+	unsigned int got = __rx_loan_tx_take_pages(pages, n);
+
+	if (unlikely(!got))
+		rx_loan_tx_kick();
+	return got;
+}
 EXPORT_SYMBOL_GPL(rx_loan_tx_take_pages);
+
+/* Does any READ wait for READ-partition pages?  Lockless. */
+bool rx_loan_tx_waited(void)
+{
+	return !list_empty(&rx_loan_tx_waiters);
+}
+EXPORT_SYMBOL_GPL(rx_loan_tx_waited);
+
+/**
+ * rx_loan_tx_unwait - stop waiting for READ-partition pages
+ * @w: the waiter, on the list or not
+ *
+ * Wakes the next if @w was the oldest.  The owner of @w calls this before
+ * it frees @w, with no wake of it in flight (its pin declines by then).
+ */
+void rx_loan_tx_unwait(struct rx_loan_tx_waiter *w)
+{
+	struct rx_loan_tx_waiter *next = NULL;
+	bool oldest;
+
+	spin_lock_bh(&rx_loan_tx_wait_lock);
+	if (!list_empty(&w->node)) {
+		oldest = list_is_first(&w->node, &rx_loan_tx_waiters);
+		list_del_init(&w->node);
+		if (oldest)
+			next = rx_loan_tx_pin_oldest_locked();
+	}
+	spin_unlock_bh(&rx_loan_tx_wait_lock);
+	if (next)
+		next->ops->wake(next);
+}
+EXPORT_SYMBOL_GPL(rx_loan_tx_unwait);
+
+/* The oldest waiter @w takes its pages, and leaves the list, or fails. */
+static unsigned int rx_loan_tx_try(struct rx_loan_tx_waiter *w,
+				   struct page **pages)
+{
+	unsigned int got;
+
+	/* The list (and kicked), then pages: see rx_loan_tx_kick(). */
+	smp_mb();
+	got = __rx_loan_tx_take_pages(pages, w->need);
+	if (got) {
+		rx_loan_tx_unwait(w);
+		return got;
+	}
+	/*
+	 * Not kicked for its own failed take, or it would spin; but if its
+	 * pin declined meanwhile, the next may have missed these pages.
+	 */
+	smp_mb();
+	if (unlikely(list_empty_careful(&w->node)))
+		rx_loan_tx_kick();
+	return 0;
+}
+
+/**
+ * rx_loan_tx_wait - join the READs waiting for READ-partition pages
+ * @w: the waiter, not on the list
+ * @pages: filled with @w->need pages on success
+ *
+ * Return: @w->need, with @w off the list, if it is the oldest and the pages
+ * came back since it last tried; else 0: @w waits for its wake.
+ */
+unsigned int rx_loan_tx_wait(struct rx_loan_tx_waiter *w, struct page **pages)
+{
+	bool oldest;
+
+	spin_lock_bh(&rx_loan_tx_wait_lock);
+	if (WARN_ON_ONCE(!list_empty(&w->node))) {
+		spin_unlock_bh(&rx_loan_tx_wait_lock);
+		return 0;
+	}
+	WRITE_ONCE(w->kicked, false);
+	oldest = list_empty(&rx_loan_tx_waiters);
+	list_add_tail(&w->node, &rx_loan_tx_waiters);
+	spin_unlock_bh(&rx_loan_tx_wait_lock);
+	return oldest ? rx_loan_tx_try(w, pages) : 0;
+}
+EXPORT_SYMBOL_GPL(rx_loan_tx_wait);
+
+/**
+ * rx_loan_tx_retry - a waiting READ takes its pages if it has been woken
+ * @w: the waiter
+ * @pages: filled with @w->need pages on success
+ *
+ * Return: @w->need, with @w off the list, or 0: not woken (so not known to
+ * be the oldest), or the pages are still short and @w waits on.
+ */
+unsigned int rx_loan_tx_retry(struct rx_loan_tx_waiter *w, struct page **pages)
+{
+	bool waiting;
+
+	if (!READ_ONCE(w->kicked))
+		return 0;
+	spin_lock_bh(&rx_loan_tx_wait_lock);
+	WRITE_ONCE(w->kicked, false);
+	waiting = !list_empty(&w->node);
+	spin_unlock_bh(&rx_loan_tx_wait_lock);
+	return waiting ? rx_loan_tx_try(w, pages) : 0;
+}
+EXPORT_SYMBOL_GPL(rx_loan_tx_retry);
 
 static void rx_loan_tx_give_pages(struct page **pages, unsigned int n)
 {
@@ -3257,6 +3505,7 @@ void rx_loan_tx_give(struct rx_loan_tx *tx)
 			k = 0;
 		}
 	}
+	rx_loan_tx_kick();
 }
 EXPORT_SYMBOL_GPL(rx_loan_tx_give);
 
