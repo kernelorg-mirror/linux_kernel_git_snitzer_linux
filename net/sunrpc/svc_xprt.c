@@ -1980,6 +1980,17 @@ static bool svc_rtc_divert(struct svc_xprt *xprt)
 	svc_rtc_place(xprt->xpt_server, conn, raw_smp_processor_id(),
 		      in_serving_softirq());
 	set_bit(SVC_RTC_RECV, &conn->flags);
+	/*
+	 * Re-diverted by the receive of this connection's own pass (its
+	 * svc_xprt_received() found more data): that pass takes the next
+	 * call itself, without queueing its work item again.  Only the
+	 * pass runs in task context with the active work item as its
+	 * current work, and it checks SVC_RTC_AGAIN last.
+	 */
+	if (in_task() && current_work() == READ_ONCE(conn->active)) {
+		set_bit(SVC_RTC_AGAIN, &conn->flags);
+		return true;
+	}
 	svc_rtc_kick(conn);
 	return true;
 }
@@ -2261,12 +2272,22 @@ static bool svc_rtc_move(struct svc_rtc_conn *conn, struct work_struct *work)
 }
 
 /*
+ * Calls one pass receives at most.  The receive of each re-diverts the
+ * connection while more data is queued; up to this many the pass takes
+ * the next one itself rather than queueing its work item again, so
+ * other connections' work on the CPU waits at most this many calls.
+ */
+#define SVC_RTC_RECV_BUDGET	4
+
+/*
  * One work item per connection: finish completed async calls (encode and
- * queue their replies), take the next receive, then send the FIFO.
+ * queue their replies), take the next receive (and, while the receive
+ * re-diverts to this pass, the ones after it), then send the FIFO.
  */
 static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 {
 	struct svc_xprt *xprt = conn->xprt;
+	unsigned int recvs = SVC_RTC_RECV_BUDGET;
 	enum svc_rtc_reason reason;
 	bool hold = false;
 	bool dead;
@@ -2274,6 +2295,7 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 	if (svc_rtc_move(conn, work))
 		return;
 	svc_rtc_stat_inc(runs);
+again:
 	svc_rtc_run_completions(conn);
 
 	if (test_and_clear_bit(SVC_RTC_RECV, &conn->flags)) {
@@ -2299,6 +2321,9 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 			break;
 		}
 	}
+	/* The receive re-diverted to this pass: take the next call here. */
+	if (--recvs && test_and_clear_bit(SVC_RTC_AGAIN, &conn->flags))
+		goto again;
 
 sends:
 	dead = svc_rtc_conn_dead(conn);
@@ -2319,6 +2344,12 @@ sends:
 	/* Last: once released, the transport can be another's. */
 	if (hold)
 		svc_rtc_hold_recv(xprt);
+	/*
+	 * A re-divert this pass did not take (its receive budget spent, or
+	 * one made since) is queued as svc_rtc_divert() would have.
+	 */
+	if (test_and_clear_bit(SVC_RTC_AGAIN, &conn->flags))
+		svc_rtc_kick(conn);
 	svc_rtc_run_done(xprt);
 }
 
