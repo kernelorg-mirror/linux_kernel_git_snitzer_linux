@@ -235,3 +235,36 @@ Not yet looked into.
 **Kept (Mike, 24 November: "keep 3767, run another WRITE pass, then
 look into the bvec overflow").**  Next: a second WRITE pass on 3767,
 t2-r1597.
+
+**The second WRITE pass on 3767:** t2-r1597 **PASS, 77.71 GB/s**, no
+drive stepped down, no new kernel warning.  Both of 3767's WRITE
+passes (77.67, 77.71) clear the mark, about 0.25 below the day's 77.94
+(BEBF) and 77.99 (FC56).
+
+## The bvec overflow (24 November, 14:46 to 14:56)
+
+Two READ passes on 3767 under bpftrace, diagnostic only: t2-r1598
+(82.44 GB/s) and t2-r1599 (82.21).  The first one's filter,
+`(int64)retval == -526`, matched nothing: on arm64 an `int` return is
+not sign-extended in the register.  The second's,
+`(int32)retval < 0`, over t2-r1599 (`/var/tmp/zc-run-logs/bvec-overflow-1599/`):
+
+- 21.36 M calls of `xdr_buf_to_bvec()`; **9,089 returned
+  `-ESERVERFAULT`, every one from `svc_tcp_sendto_batch()`**
+  (← `svc_rtc_send_batch()` ← `svc_rtc_drain_sends()`).
+- Entries a call: 3.40 M under 4, 15.69 M of 16 to 19 (the READs' 256
+  KiB replies: head, 16 pages of 16 KiB, tail), 2.27 M of 68 to 75
+  (the 1 MiB WRITEs laying out the pass's files, nfsd's
+  `rq_maxbvecs`).
+
+The batch packs replies into `sk_bvec` (`cap = sk_maxpages + 1`, about
+69 entries at `sv_max_mesg` 1 MiB and 16 KiB pages) and checks before
+each reply only that its record marker fits (`nvec + 1 >= cap`).  A
+fourth 256 KiB reply (19 entries with its marker) does not, so
+`xdr_buf_to_bvec()` fails, `pr_warn_once()`s and returns
+`-ESERVERFAULT`; the batch takes that as full and sends the rest one
+by one.  So no reply is lost and the cost is small (9,089 failed
+conversions in a 40 s pass), but **the once-a-load warning is spent on
+a batch that is merely full**, and a real overflow anywhere else
+(nfsd's WRITE path, `svc_tcp_sendmsg()`) would then never be reported.
+It is in every sunrpc since the batch came in, BEBF included.
