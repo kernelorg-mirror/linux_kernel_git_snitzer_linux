@@ -3704,11 +3704,14 @@ static void svc_rtc_unpark(struct svc_rtc_rqst *r)
 	struct svc_rtc_conn *conn = r->conn;
 	struct svc_sock *svsk;
 
-	if (!r->parked)
+	if (r->parked) {
+		r->parked = false;
+		atomic_dec(&conn->parked);
+		atomic_dec(svc_rtc_shard_parked(r->rqstp->rq_server->sv_rtc_pool));
+	} else if (!r->promised) {
 		return;
-	r->parked = false;
-	atomic_dec(&conn->parked);
-	atomic_dec(svc_rtc_shard_parked(r->rqstp->rq_server->sv_rtc_pool));
+	}
+	/* A synchronous reply's promise (svc_rtc_queue_reply()) too. */
 	atomic_long_sub(r->promised, &conn->parked_bytes);
 	r->promised = 0;
 	if (!READ_ONCE(svc_rtc_send_max))
@@ -3911,6 +3914,15 @@ static void svc_rtc_queue_reply(struct svc_rqst *rqstp)
 {
 	struct svc_rtc_rqst *r = rqstp->rq_rtc;
 
+	/*
+	 * A parked call's reply is counted against the send bound until its
+	 * rqst is released.  A synchronous one is counted from here: a pass
+	 * may take further calls before it drains the FIFO.
+	 */
+	if (!r->parked && !r->promised) {
+		r->promised = rqstp->rq_res.len;
+		atomic_long_add(r->promised, &r->conn->parked_bytes);
+	}
 	r->queued = true;
 	r->send.fn = svc_rtc_send_reply;
 	/* The work item drains the FIFO after this call returns. */
