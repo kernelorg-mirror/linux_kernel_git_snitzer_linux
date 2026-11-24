@@ -1004,6 +1004,7 @@ struct rtc_e2e {
 	u32 flavor;		/* peeked cred flavor */
 	int mode;		/* RTC_M_*: what the proc does on a work item */
 	bool empty;		/* receive finds no record */
+	unsigned int more;	/* calls queued behind the one received */
 	struct svc_rqst *pending;	/* async call awaiting completion */
 	int region_held;	/* fake RX-region admissions outstanding */
 	bool complete_eagain;	/* ops->complete() returns -EAGAIN */
@@ -1151,7 +1152,11 @@ static int rtc_x_recvfrom(struct svc_rqst *rqstp)
 	rqstp->rq_xprt_ctxt = NULL;
 	rqstp->rq_prot = IPPROTO_TCP;
 	e->recvs++;
-	clear_bit(XPT_DATA, &e->xprt.xpt_flags);
+	/* More queued: XPT_DATA stays set, as svc_tcp_recvfrom() leaves it. */
+	if (e->more)
+		e->more--;
+	else
+		clear_bit(XPT_DATA, &e->xprt.xpt_flags);
 	svc_xprt_received(&e->xprt);
 	return sizeof(words);
 }
@@ -1898,6 +1903,44 @@ static void rtc_e2e_recv_empty(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b.recv_empty - a.recv_empty, 1);
 	KUNIT_EXPECT_EQ(test, e->reply_len[1], 0);
 	KUNIT_EXPECT_FALSE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * Six calls queued on the connection: each receive's svc_xprt_received()
+ * re-diverts it from inside the pass, and the pass takes the next call
+ * itself, four to a pass (SVC_RTC_RECV_BUDGET in svc_xprt.c), so two
+ * passes serve the six.  The budget's leftover mark is kicked: the
+ * second pass runs and nothing is left pinned or busy.
+ */
+#define RTC_E2E_RECV_BUDGET	4
+
+static void rtc_e2e_pass_takes_next(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	const unsigned int calls = 6;
+	struct svc_rtc_stats a, b;
+
+	/* A call's rqst is held until the pass sends its reply. */
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, RTC_E2E_RECV_BUDGET), 0);
+	e->more = calls - 1;
+	rtc_e2e_kick(e, &a, &b);
+	KUNIT_EXPECT_EQ(test, e->recvs, calls);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 0);
+	KUNIT_EXPECT_EQ(test, e->more, 0);
+	KUNIT_EXPECT_EQ(test, b.diverted - a.diverted, calls);
+	KUNIT_EXPECT_EQ(test, b.runs - a.runs,
+			DIV_ROUND_UP(calls, RTC_E2E_RECV_BUDGET));
+	KUNIT_EXPECT_EQ(test, b.read_offered - a.read_offered, calls);
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed, calls);
+	KUNIT_EXPECT_EQ(test, b.sends - a.sends, calls);
+	KUNIT_EXPECT_GT(test, e->reply_len[1], 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(XPT_DATA, &e->xprt.xpt_flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(XPT_BUSY, &e->xprt.xpt_flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_AGAIN,
+					  &e->xprt.xpt_rtc->flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_RECV,
+					  &e->xprt.xpt_rtc->flags));
 	rtc_e2e_done(test, e);
 }
 
@@ -2656,6 +2699,7 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_pool_grow_decay),
 	KUNIT_CASE(rtc_e2e_pool_grow_teardown),
 	KUNIT_CASE(rtc_e2e_recv_empty),
+	KUNIT_CASE(rtc_e2e_pass_takes_next),
 	KUNIT_CASE(rtc_e2e_miss_handoff),
 	KUNIT_CASE(rtc_e2e_miss_steal),
 	KUNIT_CASE(rtc_e2e_async_complete),
