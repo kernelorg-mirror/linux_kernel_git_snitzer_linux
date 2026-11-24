@@ -50,3 +50,38 @@ completion p99 beside the rate.
 [ab-again.sh](ab-again.sh): t2-r1577 B (FC56), r1578 A (BEBF), ...
 r1582 A, each round 175's profile-place.sh at settled-iops; then on B
 the WRITE pass (t2-r1583) and the READ pass (t2-r1584).
+
+## Result (24 November, 06:47 to 07:30)
+
+Every run with no new kernel warning and the audit at the settled
+setting.  Passes a call is the rtc stats' `runs` over `diverted`.
+
+| run | sunrpc | M IOPS (ports) | p99 ms a; b | server us a READ | client us a READ | passes a call | replies a batch | budget_exhausted |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1577 | FC56 | 3.95 (1.99 / 1.97) | 2.83; 2.93 | 12.48 | 10.21 | 0.27 | 3.98 | 273 k |
+| t2-r1578 | BEBF | 3.85 (1.95 / 1.90) | 2.87; 2.97 | 12.80 | 10.35 | 1.01 | 2.84 | 16 k |
+| t2-r1579 | FC56 | 3.89 (1.91 / 1.98) | 3.06; 2.77 | 12.50 | 10.24 | 0.27 | 3.97 | 293 k |
+| t2-r1580 | BEBF | 3.87 (1.94 / 1.93) | 2.90; 2.93 | 12.57 | 10.42 | 1.01 | 2.79 | 20 k |
+| t2-r1581 | FC56 | 3.96 (1.96 / 2.00) | 2.90; 2.93 | 12.28 | 10.18 | 0.27 | 3.98 | 291 k |
+| t2-r1582 | BEBF | 3.85 (1.96 / 1.89) | 2.83; 2.97 | 12.63 | 10.35 | 1.01 | 2.91 | 16 k |
+
+- **FC56: 3.93 M IOPS at 12.42 us a READ; BEBF: 3.86 M at 12.67.**
+  +2.0% IOPS and 0.25 us less of the server's CPU a READ, every FC56
+  run below every BEBF run in us a READ, and the client's CPU a READ
+  down 0.16 us as well.  The p99 is unchanged.
+- **The pass takes 3.7 calls** (0.27 passes a call, the budget being
+  4).  In t2-r1577's profile `queue_work_on()` under
+  `svc_xprt_received()` is gone (1.32% of nfsd's samples in t2-r1576)
+  and `worker_thread()`'s pool lock falls from 1.43% to 0.78%.
+- **Replies go out 4 to a batch instead of 2.8**, and a pass ends with
+  replies over the send budget (8) 18 times as often (about 1% of
+  passes); those go out on the next pass.
+
+**The passes on FC56:** WRITE t2-r1583 **PASS, 77.99 GB/s**, no drive
+stepped down; READ t2-r1584 **PASS, 82.60 GB/s**; no new kernel
+warning.  Against BEBF on the same boot: 77.94 and 82.43 (round 183).
+
+FC56 stays in build 550's `updates/` (`…/sunrpc-183-again/stackB`:
+round 182's stack with sunrpc FC56) until Mike decides; BEBF's is
+`/var/tmp/zc-run-logs/svcstack-550-182/stack`.  Not yet run: the
+svc_rtc KUnit suite on FC56, and a case for the loop in it.
