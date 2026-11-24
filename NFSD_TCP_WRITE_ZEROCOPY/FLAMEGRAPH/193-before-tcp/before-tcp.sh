@@ -4,8 +4,10 @@
 # round 193 tracing the 185 us before TCP").  One READ pass at the
 # settled setting on EF5C, round 186's frame.sh (its samples from the
 # load's 20th second), and from the 27th second 8 s of before-tcp.bt,
-# into $L/t2-r<n>/before-tcp.txt.
+# into $L/t2-r<n>/before-tcp.txt.  BT=age-check.bt traces that instead,
+# into age-check.txt.
 set -u
+BT=${BT:-before-tcp.bt}
 D=$(cd "$(dirname "$0")" && pwd)
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
@@ -19,8 +21,8 @@ W=$O/run/wire-sec.tsv
 until { [ -f $W ] && [ $(wc -l < $W) -ge 27 ]; } || ! kill -0 $pid 2>/dev/null; do sleep 0.2; done
 if kill -0 $pid 2>/dev/null; then
 	say "t2-r$n: tracing 8 s"
-	bpftrace -e "$(cat $D/before-tcp.bt) interval:s:8 { exit(); }" > $O/before-tcp.txt 2>&1
-	say "t2-r$n: traced, $(grep 'mean us' $O/before-tcp.txt)"
+	bpftrace -e "$(cat $D/$BT) interval:s:8 { exit(); }" > $O/${BT%.bt}.txt 2>&1
+	say "t2-r$n: traced, $(grep mean $O/${BT%.bt}.txt | paste -sd" ")"
 fi
 wait $pid
 say "before-tcp done"
