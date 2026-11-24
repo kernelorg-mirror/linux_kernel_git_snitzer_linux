@@ -91,3 +91,31 @@ Build 546 stays installed with the BEBF stack in its `updates/`
 ## The boots
 
 (Each boot's outcome, good or not, recorded here.)
+
+### First boot (24 November, 05:08): port a dead
+
+`uname -r` is `7.3.3-16.hs.550.canary.el10.aarch64+16k` (build 550),
+the default entry.  `bringup.sh 32768 256` armed kdump
+(`kexec_crash_loaded` 1, `crashkernel=1G`), mounted the eight drives
+`noatime,lazytime` and set the region and both ports; `settled.sh
+apply` ends in "the settled setting" (`svc_reply_recycle` 128, no NFS
+connection).  `df -h /`: 11 GB free.
+
+**Port a (`enp161s0f0`) is dead after boot**, as in
+`PORT-DEAD-AFTER-BOOT.md`: 0 frames received, 11 dropped, 12 sent, the
+neighbour FAILED, `port_rx_fifo_tc0_packets` 0; the client's
+`ens3np0` is up and pings nothing, its `ens6np0` pings port b, which
+answers 3 of 3.  Counters, dmesg and the client's pings are in
+`/var/tmp/zc-run-logs/t2-514-canary/port-dead/550-boot1/`.  Nothing
+tried on the port; it needs a power reset before step 4.
+
+The kernel's checks (step 2) pass: `/proc/kallsyms` has
+`rx_loan_copies_lock` and `rx_loan_copies_owners`, `updates/` is
+empty, and `build/Module.symvers` is there.  The source tree is
+Mike's reset to `origin/kernel-7.3/hs-7.3.3-16.canary` with the docs
+picked on top, so neither `9677f79cfb4c2` nor `69663cadec80c` is an
+ancestor of it; `git diff 69663cadec80c HEAD -- net/sunrpc include
+fs/nfsd fs/lockd fs/nfs_common` is empty, and `git diff 9677f79cfb4c2
+HEAD -- include` names only `include/linux/sunrpc/svc_xprt.h`.  So
+step 3 builds round 182's stack from the tree as it stands, before
+the power reset: `updates/` is on disk and loads on the next boot.
