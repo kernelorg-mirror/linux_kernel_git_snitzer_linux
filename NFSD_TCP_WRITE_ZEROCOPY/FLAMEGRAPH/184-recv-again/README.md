@@ -402,3 +402,66 @@ is in the rtc loop or the reply batch this round changed.
 
 Next: the profile run, t2-r1604, `profile-place.sh` at settled-iops
 with `RTC_SNAP=1`, as round 183's t2-r1576.
+
+## The profile run on EF5C: choosing round 185 (24 November)
+
+t2-r1604, `profile-place.sh 1604 1` at settled-iops with `RTC_SNAP=1`
+(16:33 to 16:38): **3.93 M IOPS (1.96 / 1.98), 12.38 us of the
+server's CPU and 10.26 of the client's a READ**, p99 2.97 ms on both
+ports, no new kernel warning, the audit at the settled setting after.
+Server busy 76% (busiest CPU 100%), client 84%.  In the 8 s window:
+nfsd's CPUs 10.90 us a READ from samples, the rings 2.30, all 13.19
+(t2-r1576, round 183's profile on BEBF: 11.01, 2.33, 13.34).
+
+By stage, us a READ, t2-r1576 (BEBF) to t2-r1604 (EF5C):
+
+| stage | r1576 | r1604 | change |
+|---|---|---|---|
+| TCP/IP send | 1.58 | 1.42 | -0.16 |
+| workqueue | 0.24 | 0.11 | -0.13 |
+| skb and page free | 0.79 | 0.70 | -0.09 |
+| sunrpc (rtc, dispatch) | 1.28 | 1.40 | +0.12 |
+| nfsd READ and XDR | 1.24 | 1.33 | +0.09 |
+| every other stage | | | within 0.04 |
+
+Round 184's loop shows as planned: the work item's requeue and a
+`tcp_sendmsg()` a call are what fell (`worker_thread` -0.14 us,
+`svc_tcp_sendto_batch` -0.09, `tcp_v4_rcv` -0.14), and the pass now
+holds the calls it took.
+
+The rtc counters (`conn/rtc_stats.delta`):
+
+| run | calls a pass | replies a batch | to a thread (undiverted) | budget_exhausted, of passes |
+|---|---|---|---|---|
+| t2-r1576 (BEBF) | 0.99 | 2.76 | 6.2% | 0.01% |
+| t2-r1602 (EF5C) | 3.60 | 3.95 | 6.0% | 1.39% |
+| t2-r1603 (EF5C) | 3.56 | 3.95 | 6.0% | 1.36% |
+| t2-r1604 (EF5C) | 3.67 | 3.96 | 6.1% | 1.19% |
+
+**The receive budget binds.**  `SVC_RTC_RECV_BUDGET` is 4, and a pass
+takes 3.67 calls on average, so most passes stop at the budget with the
+connection's next call already there (the mark is kicked as the pass's
+last step).  The batch, the gain's carrier, is capped at the same
+four: 3.96 replies a batch.  A 4 KiB reply takes a few of the batch's
+~69 bvec entries, so the batch itself has room for many more; a
+256 KiB reply fills it at three, and a full batch is now sent without
+a warning (`7d444f443f831`).
+
+Other candidates, smaller or worked before:
+
+- **Calls sent to a thread, 6% of every run's**, before and after the
+  loop: `SVC_RTC_THREAD_CALLS` set by a call the hook does not serve
+  sends the connection's calls to a thread until a thread receives one
+  it would.  Which calls set it in a pure 4 KiB randread is not known.
+- XFS's two rwsems, `down_read_trylock` and `__up_read` from
+  `xfs_file_dio_read()` and `xfs_read_iomap_begin()`: about 0.40 us a
+  READ (round 175 took the ILI lock away and left these).
+- `ktime_get()` for block I/O accounting (`blk_account_io_start`,
+  `blk_mq_start_request`): about 0.095 us.
+- The qdisc's lock in `__dev_xmit_skb()`: about 0.07 us.
+
+**Proposed round 185: the receive budget.**  An A/B of
+`SVC_RTC_RECV_BUDGET` 4 against 8 and 16, as sunrpc builds with
+nothing else changed, IOPS 2+2 each with the rtc counters, then the
+WRITE and READ passes on the one kept and the svc_rtc suite.  A second
+choice: find which calls send 6% to threads.
