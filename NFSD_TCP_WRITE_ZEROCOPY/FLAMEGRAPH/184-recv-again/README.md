@@ -132,3 +132,17 @@ as the pass between used to, so a looping pass does what a run of
 single-call passes did, in the same order, without the work item's
 requeue.  Replies would go out about 2.8 to a batch again, so the gain
 is to be measured again against BEBF.
+
+## The fix, and its A/B
+
+`79b7fb0f81bb3` ("SUNRPC: Send an rtc pass's replies before it takes
+the next call", `Fixes:` `ab9210f950605`), Mike: "Fix, then A/B" and
+"have the A/B be 2+2 not 3+3".  `sunrpc.ko` DD0C
+(`DD0C557FD6731C2D39E3B9C`, `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-184-drain`, no warning, exports BEBF's;
+the stack `…/sunrpc-184-drain/stackC`).
+
+[ab-drain.sh](ab-drain.sh): DD0C into `updates/`, the suite on it
+(47 cases; the A/B runs only on 47 of 47 and no kernel warning), then
+t2-r1585 DD0C, r1586 BEBF, r1587 DD0C, r1588 BEBF, and on DD0C the
+WRITE pass (t2-r1589) and the READ pass (t2-r1590).
