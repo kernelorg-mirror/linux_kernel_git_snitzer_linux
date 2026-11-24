@@ -135,7 +135,8 @@ is to be measured again against BEBF.
 
 ## The fix, and its A/B
 
-`79b7fb0f81bb3` ("SUNRPC: Send an rtc pass's replies before it takes
+`79b7fb0f81bb3` (on `kernel-7.3/canary.pre-drop-drain` only, see
+"Rebased" below; "SUNRPC: Send an rtc pass's replies before it takes
 the next call", `Fixes:` `ab9210f950605`), Mike: "Fix, then A/B" and
 "have the A/B be 2+2 not 3+3".  `sunrpc.ko` DD0C
 (`DD0C557FD6731C2D39E3B9C`, `build-sunrpc.sh` into
@@ -183,10 +184,10 @@ call holds its rqst through the loop.  The correct loop keeps FC56's
 one drain a pass and mends those two:
 
 - `fc0008b46d0f3`: DD0C's drain before each call reverted.
-- `63cda820f6ded` ("SUNRPC: Count a synchronous rtc reply against the
+- `321a5acb13cb9` ("SUNRPC: Count a synchronous rtc reply against the
   send bound"): `svc_rtc_queue_reply()` promises a reply that has no
   park's promise, given back at the rqst's release as a parked one's.
-- `accce612fd649` ("SUNRPC: Send an rtc pass's replies when the rqst
+- `f6abd18635a83` ("SUNRPC: Send an rtc pass's replies when the rqst
   pool runs empty"): a pass that finds the pool empty with replies of
   its own queued sends them and looks again before handing the call to
   a thread.
@@ -271,7 +272,7 @@ It is in every sunrpc since the batch came in, BEBF included.
 
 ### The fix (Mike: "yes, make the fix and run the passes")
 
-`22b8071260a85` ("SUNRPC: Do not warn when an rtc reply batch is
+`7d444f443f831` ("SUNRPC: Do not warn when an rtc reply batch is
 full", `Fixes:` `a6022be2bd99a`): `xdr_buf_to_bvec_nowarn()` returns
 `-ENOSPC` when the xdr_buf does not fit, `xdr_buf_to_bvec()` keeps the
 warning and `-ESERVERFAULT` around it for every other caller, and the
@@ -308,3 +309,33 @@ the audit at the settled setting:
 
 **4.00 M IOPS at 12.08 us a READ**, as 3767's 4.01 M at 12.14: the
 batch's fix leaves the rate as it was.
+
+## Rebased: the drain and its revert dropped
+
+Mike, 24 November: "rebase so that the Fixes commit 79b7fb0f81bb that
+was later reverted isn't in the change history, then run the svc_rtc
+suite on EF5C".  `79b7fb0f81bb3` (DD0C's drain before each call) and
+its revert `fc0008b46d0f3` are dropped from the branch; the tip before
+is kept as `kernel-7.3/canary.pre-drop-drain`, the only place those
+two are now.  The tree is byte for byte the old tip's (`git diff`
+empty), so the commits after were replayed without change; their
+SHAs on the branch now:
+
+| before | after | commit |
+|---|---|---|
+| `63cda820f6ded` | `321a5acb13cb9` | SUNRPC: Count a synchronous rtc reply against the send bound |
+| `accce612fd649` | `f6abd18635a83` | SUNRPC: Send an rtc pass's replies when the rqst pool runs empty |
+| `22b8071260a85` | `7d444f443f831` | SUNRPC: Do not warn when an rtc reply batch is full |
+
+This README, `ab-count.sh`, `passes-bvec.sh` and AGENTS.md name the
+new SHAs; DD0C's account above and `ab-drain.sh` still name
+`79b7fb0f81bb3`, which is on the kept tip only.  sunrpc built from
+the rebased tip with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-184-rebase` is EF5C again
+(`EF5C4F276ACB7ADF5A4CCA3`; srcversion hashes the source, not the
+history), its suite module `5177932C54AC077170DF476` as before.
+
+Next: the svc_rtc suite on it, `kunit-svcrtc.sh` with
+`LD=/var/tmp/zc-run-logs/kunit-svcrtc-184-ef5c`,
+`SR=/var/tmp/zc-run-logs/sunrpc-184-rebase/sunrpc` and
+`BSV=EF5C4F276ACB7ADF5A4CCA3`, EF5C running and in `updates/`.
