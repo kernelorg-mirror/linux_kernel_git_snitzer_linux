@@ -632,9 +632,12 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
-**tardis2's reply page recycle since 23 November (Mike: "hold it at
-1024"): `settled.sh` holds `sunrpc.svc_reply_recycle` at 1024, so a
-sunrpc without it audits BAD.**  Build 546's `updates/` holds sunrpc
+**tardis2's reply page recycle at 128 since 24 November (Mike: "if 128
+holds, settle it at 128 in settled.sh"): `settled.sh` holds
+`sunrpc.svc_reply_recycle` at 128, so a sunrpc without it audits
+BAD.**  At 1024, from 23 November, READ passes ran slow (80.90 to 81.70
+GB/s, the rings 26 to 30%); at 128 they read 82.21 and 82.45 and IOPS
+keeps the gain (FLAMEGRAPH round 181).  Build 546's `updates/` holds sunrpc
 5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-180-stime`: AC4A's
 source with FLAMEGRAPH round 180's `rq_stime` commit, its exports
