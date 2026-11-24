@@ -20,3 +20,35 @@ from t2-r1531, until it has one pass under 81.8 GB/s and one at 82.2 or
 more (at most five).  sunrpc 5C3E, nfsd 3B32, the settled setting.
 These are not passes of record: the profile costs some of the rate,
 and they are only compared with each other.
+
+## The first three profiled passes, and the boot
+
+t2-r1531 (full: each drive 12.83 to 12.95 in twoport's units over the
+window, rings 25 and 26%), t2-r1532 (slow: 12.47 to 12.53, rings 29
+and 30%) and t2-r1533 (slow: 12.03 to 12.07, rings 31 and 32%).  The
+fio totals of profiled passes are lower for the profile (81.76, 79.72,
+77.27): the drives' window tells full from slow.
+
+- The rings' CPUs in t2-r1532 against r1531, 8 s of `perf stat`: cycles
+  +10%, instructions +15%, LLC read misses -6%; `__fq_codel_dequeue`
+  1.79 to 2.54%, `arch_counter_get_cntpct` 1.01 to 1.40%, the list
+  adds and deletes up, `default_idle_call` 19.6 to 16.3%.  More code
+  run in the transmit qdisc, not more stalls.
+- Each second (samples.tsv): the drives' reads in flight 92 a second on
+  average in r1531 and 83 in r1532, its rings' softirq ticks 379 and
+  460, r1532's rising through the run (411 to 525) as its rate fell
+  (81.0 to 78.9): the drives were fed less.
+- The fq_codel queues drop nothing and mark nothing, but have requeued
+  10 to 11 M packets each since boot (the driver's transmit ring
+  full); r1533 requeued 1.9 M on port a and 3.4 M on port b.
+- **The slow passes and the busier rings began on this boot.**  READ
+  passes from 20 to 22 November read 82.40 to 83.28 GB/s with rings 17
+  to 21% and drives to 10.4 and 10.5; this boot's full ones 82.15 to
+  82.52 with rings 21 to 26% and drives to 10.3, and the slow ones
+  from 20:34 on 23 November, the last ones the worst.  This boot is
+  also the first with round 178's recycle at 1024 (7874 pages held,
+  1.02 G reused), and none of its READ passes ran with it off.
+
+[ab-recycle-read.sh](ab-recycle-read.sh), after readprof.sh's last
+pass: READ passes at `svc_reply_recycle` 0, 1024, 0, 1024 (t2-r1536 to
+r1539), with each port's qdisc requeues across each.
