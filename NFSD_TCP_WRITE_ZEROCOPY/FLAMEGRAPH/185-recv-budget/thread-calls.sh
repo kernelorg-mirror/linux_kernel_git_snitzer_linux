@@ -11,7 +11,8 @@
 # connection, what each note_call sees (the caller, rq_deferred,
 # RQ_RTC_TRY, the head's length, the call header) and whether the mark
 # is cleared after; the programs, versions and procedures nfsd threads
-# dispatch; and the connections the marked calls are on.
+# dispatch; and the connections the marked calls are on.  BT=
+# undiverted.bt traces the enqueues sent to threads instead.
 set -u
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
@@ -28,7 +29,7 @@ pid=$!
 until [ -e $L/t2-r$n/run/audit.txt ] || ! kill -0 $pid 2>/dev/null; do sleep 1; done
 sleep 2
 say "tracing 8 s"
-bpftrace -e "$(cat $D/thread-calls.bt) interval:s:8 { exit(); }" > $O/bpftrace.txt 2>&1
+bpftrace -e "$(cat $D/${BT:-thread-calls.bt}) interval:s:8 { exit(); }" > $O/bpftrace.txt 2>&1
 say "traced"
 wait $pid
 grep -E "M IOPS|: server [0-9.]+ us|replies/pass|after:" $O/run.out
