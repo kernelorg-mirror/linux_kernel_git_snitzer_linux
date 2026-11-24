@@ -157,3 +157,46 @@ FC56's 46 of 47 beside DD0C's: kunit-svcrtc.sh read `dmesg` from the
 first run's first step.  It now reads from the last one's and prints
 each warning's line; ab-drain.sh takes `SUITE=skip` to run the A/B and
 the passes alone, as it did next.
+
+**DD0C's A/B, stopped after two runs (Mike: "a drop to 3.82M is not
+acceptable"; "stop the outer loop"):** t2-r1585 DD0C 3.82 M IOPS
+(1.97 / 1.85) at 12.57 us a READ, 0.29 passes a call, 3.20 replies a
+batch; t2-r1586 BEBF 3.87 M (1.94 / 1.93).  ab-drain.sh was stopped
+after r1586, before its next swap; the host is on BEBF at the settled
+setting.
+
+## What FC56's rate came from, and the correct loop
+
+DD0C kept the requeue's saving (0.29 passes a call against FC56's
+0.27) and lost the rate, so the requeue alone does not carry it.  What
+DD0C gave up is the one drain a pass: FC56's replies went out 4.0 to a
+batch, DD0C's 3.2, BEBF's 2.8 (one `xpt_mutex` hold and one sendmsg a
+batch, as round 172 found).
+
+The flaw the suite found never touches the rig: every READ the work
+item serves is asynchronous (t2-r1577: `async_submitted` 98,997,340,
+`fast_completed` the same), and a parked call's promise
+(`parked_bytes`) stands until its rqst is released, after its reply is
+sent.  So FC56 honoured the send bound for every call the rig ran;
+only a synchronous call's reply went uncounted, and only a synchronous
+call holds its rqst through the loop.  The correct loop keeps FC56's
+one drain a pass and mends those two:
+
+- `fc0008b46d0f3`: DD0C's drain before each call reverted.
+- `63cda820f6ded` ("SUNRPC: Count a synchronous rtc reply against the
+  send bound"): `svc_rtc_queue_reply()` promises a reply that has no
+  park's promise, given back at the rqst's release as a parked one's.
+- `accce612fd649` ("SUNRPC: Send an rtc pass's replies when the rqst
+  pool runs empty"): a pass that finds the pool empty with replies of
+  its own queued sends them and looks again before handing the call to
+  a thread.
+
+Neither path runs on the rig's READs.  `sunrpc.ko` 3767
+(`37670ED6708B44455DA35C3`, `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-184-count`, no warning, exports BEBF's;
+the stack `…/sunrpc-184-count/stackE`).
+
+[ab-count.sh](ab-count.sh): 3767 into `updates/`, the suite (47 of 47
+or no A/B; only `xsl_emi`'s netconsole warning allowed), then
+t2-r1591 3767, r1592 BEBF, r1593 3767, r1594 BEBF, and on 3767 the
+WRITE pass (t2-r1595) and the READ pass (t2-r1596).
