@@ -343,3 +343,24 @@ history), its suite module `5177932C54AC077170DF476` as before.
 `updates/`, the tree at `578692d2de4e0`: `rtc_e2e_pass_takes_next`
 and `rtc_real_send_full_resumed` pass, no kernel warning since the
 first step, and the audit back at the settled setting after.
+
+## Every KUnit suite on EF5C (24 November)
+
+Mike: "run all the Kunit test-suites, then do a profile run to pick the
+next round's focus".  [kunit-all.sh](kunit-all.sh) is round 175's,
+with this round's builds: sunrpc's seven suites from the rebased tip
+(`/var/tmp/zc-run-logs/sunrpc-184-rebase/sunrpc`, EF5C, the running
+sunrpc), `svc_reply_recycle_kunit` among them (round 178, not in round
+175's run); `nfsd_bvec_kunit` and `nfsd4_bvec_kunit` from round 182's
+stack build (`svcstack-550-182/nfsd`, against nfsd 3B32; `fs/nfsd`
+has not changed since); nfsd 3B32's two linked suites, one load each;
+build 550's `overlong_symbol_kunit`, `rx_loan_kunit`,
+`dio_nowait_kunit` and `localio_cpu_kunit`; `svc_rtc_kunit` last,
+sunrpc's rtc settings at their defaults first.  Then stackF (the same
+files as `updates/`) put back and `settled.sh apply`.  The record is
+`/var/tmp/zc-run-logs/kunit-all-184/`; a crash or failure is handled
+as `HANDOFF-kunit-all.md` says.  Round 175's run (22 November) is the
+one to set it beside: `sunrpc-svcsock-rx` 92 pass, 21 fail and 34 skip
+(nearly all `svcsock_rx_region_*`, not yet read) and
+`nfsd4-receive-bvec` 9 and 1 (`nfsd4_q35_session_replay_test`), every
+other suite passing.
