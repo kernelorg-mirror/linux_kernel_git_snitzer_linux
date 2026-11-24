@@ -164,3 +164,22 @@ Counters, dmesg and the client's pings are in
 `/var/tmp/zc-run-logs/t2-514-canary/port-dead/550-boot2/`.  Nothing
 was tried on the ports and `bringup.sh` was not run.  It needs another
 power reset before step 4.
+
+### Third boot (24 November, 05:59): both ports up
+
+After the second power reset.  `uname -r` is build 550,
+`kexec_crash_loaded` 1, `updates/` holds step 3's stack of eight.
+`df -h /`: 11 GB free.  **Both ports answer before `bringup.sh`**:
+the server pings 192.168.1.106 on port a and 192.168.0.106 on port b,
+3 of 3 each, both neighbours REACHABLE, and the client pings
+192.168.1.213 and 192.168.0.213, 3 of 3 each, with no NFS
+connection.  `bringup.sh 32768 256` armed kdump, mounted the eight
+drives `noatime,lazytime` and set the region and both ports;
+`settled.sh apply` ends in "the settled setting".  Running sunrpc
+BEBF and nfsd 3B32, `svc_reply_recycle` 128, `rx_loan_copies_lock`
+in `/proc/kallsyms`; both ports ping again after `bringup.sh`.
+
+Next (Mike, 24 November: "please run 1 IOPS run, then a WRITE and a
+READ pass, then 2 more IOPS runs"):
+`FLAMEGRAPH/183-rxloan-550/seq.sh`, t2-r1571 IOPS, r1572 the WRITE
+pass, r1573 the READ pass, r1574 and r1575 IOPS.
