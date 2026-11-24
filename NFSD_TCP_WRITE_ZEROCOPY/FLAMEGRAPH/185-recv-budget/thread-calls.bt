@@ -1,0 +1,22 @@
+kprobe:svc_rtc_note_call {
+	$r = (struct svc_rqst *)arg0; $x = (struct svc_xprt *)arg1; $c = $x->xpt_rtc;
+	if ($c == 0) { @nconn = count(); return; }
+	if (($c->flags & 4) == 0) { @unflagged = count(); return; }
+	@flagged[comm] = count();
+	@xprts[$x] = count();
+	@deferred = sum($r->rq_deferred != 0 ? 1 : 0);
+	@rtc_try = sum(($r->rq_flags >> 7) & 1);
+	@headlen = lhist($r->rq_arg.head[0].iov_len, 0, 160, 8);
+	$p = (uint32 *)$r->rq_arg.head[0].iov_base;
+	@call[bswap($p[1]), bswap($p[2]), bswap($p[3]), bswap($p[4]), bswap($p[5])] = count();
+	@t[tid] = $c;
+}
+kretprobe:svc_rtc_note_call /@t[tid]/ {
+	$c = (struct svc_rtc_conn *)@t[tid];
+	@after[($c->flags & 4) ? "still flagged" : "cleared"] = count();
+	$d = delete(@t[tid]);
+}
+kprobe:nfsd_dispatch /comm == "nfsd"/ {
+	$r = (struct svc_rqst *)arg0;
+	@thread_proc[$r->rq_prog, $r->rq_vers, $r->rq_proc] = count();
+}
