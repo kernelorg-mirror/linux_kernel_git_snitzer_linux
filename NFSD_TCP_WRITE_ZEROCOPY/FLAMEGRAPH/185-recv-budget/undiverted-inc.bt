@@ -1,0 +1,12 @@
+// svc_rtc_should_divert+0x98 is EF5C's this_cpu_inc(svc_rtc_undiverted)
+// (objdump of sunrpc-184-rebase's sunrpc.ko; r19, x19, holds the conn), so no
+// struct layout is read.
+kprobe:svc_rtc_should_divert { @calls = count(); }
+kprobe:svc_rtc_should_divert+0x98 {
+	@undiverted = count();
+	@stack[kstack(7)] = count();
+	@conn[reg("r19")] = count();
+	@comm[comm] = count();
+}
+kprobe:svc_pool_enqueue_xprt { @pool_enqueue = count(); }
+kprobe:svc_handle_xprt /comm == "nfsd"/ { @thread_handle = count(); }
