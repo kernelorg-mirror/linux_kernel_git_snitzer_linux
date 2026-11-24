@@ -297,9 +297,14 @@ struct svc_rtc_rqst {
  * One CPU's free rqsts, on a line of their own: the CPU's calls take
  * their rqst from it and its releases put it back, and neighbouring
  * CPUs' lists would otherwise share a line and take it from each other.
+ * @parked is the pool's parked count as this CPU moved it: a call parks
+ * on the CPU that took its rqst and unparks on the one that puts it
+ * back, so both write a line that CPU is about to write or just wrote.
+ * One CPU's count can go below 0; the pool's is their sum.
  */
 struct svc_rtc_shard {
 	struct lwq		free;
+	atomic_t		parked;
 } ____cacheline_aligned_in_smp;
 
 struct svc_rtc_pool {
@@ -315,13 +320,8 @@ struct svc_rtc_pool {
 	struct svc_serv		*serv;
 	struct work_struct	fill;	/* svc_rtc_pool_arm() */
 	struct delayed_work	decay;	/* SVC_RTC_POOL_DECAY after growth */
-	/*
-	 * Written by every async call, park and unpark: per CPU, so that the
-	 * CPUs do not pass one line between them.  Approximate on the hot
-	 * path (the ceiling, the high water), summed exactly where sized.
-	 */
-	struct percpu_counter	parked ____cacheline_aligned_in_smp;
-	unsigned int		hw;	/* parked high water this period */
+	/* parked high water this period, taken at growth and decay */
+	unsigned int		hw;
 	/* svc_rtc_rebalance(): each CPU's busy ns at its last pass */
 	struct delayed_work	rebalance;
 	u64			*rb_busy;
