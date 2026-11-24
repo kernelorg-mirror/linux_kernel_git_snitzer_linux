@@ -1,7 +1,7 @@
 #!/bin/bash
 # passes-bvec.sh: FLAMEGRAPH round 184, the rtc reply batch no longer
 # warning when full (Mike, 24 November: "yes, make the fix and run the
-# passes").  F is round 182's stack with sunrpc EF5C (22b8071260a85 on
+# passes").  F is round 182's stack with sunrpc EF5C (7d444f443f831 on
 # 3767's source); its exports are BEBF's.  F into updates/ (one step.sh
 # step, then settled.sh apply), the WRITE pass (t2-r1600) and the READ
 # pass (t2-r1601), then dmesg since the swap checked for

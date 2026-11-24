@@ -3,8 +3,8 @@
 # draining a call at a time (Mike, 24 November: "we need to understand
 # how to _correctly_ push the code just as hard").  E is round 182's
 # stack with sunrpc 3767 (ab9210f950605's loop, 79b7fb0f81bb3 reverted
-# by fc0008b46d0f3, then 63cda820f6ded, a synchronous reply promised
-# against the send bound while queued, and accce612fd649, the FIFO sent
+# by fc0008b46d0f3, then 321a5acb13cb9, a synchronous reply promised
+# against the send bound while queued, and f6abd18635a83, the FIFO sent
 # when the pool runs empty); its exports are BEBF's.  A is round 182's
 # stack (sunrpc BEBF).  First E into updates/ and the svc_rtc suite on
 # it: the A/B runs only on 47 of 47, with no kernel warning but
