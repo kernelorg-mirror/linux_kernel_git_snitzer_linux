@@ -335,7 +335,11 @@ the rebased tip with `build-sunrpc.sh` into
 (`EF5C4F276ACB7ADF5A4CCA3`; srcversion hashes the source, not the
 history), its suite module `5177932C54AC077170DF476` as before.
 
-Next: the svc_rtc suite on it, `kunit-svcrtc.sh` with
-`LD=/var/tmp/zc-run-logs/kunit-svcrtc-184-ef5c`,
+**The svc_rtc suite on it: 47 of 47 (24 November, 16:27)**,
+`kunit-svcrtc.sh` with `LD=/var/tmp/zc-run-logs/kunit-svcrtc-184-ef5c`,
 `SR=/var/tmp/zc-run-logs/sunrpc-184-rebase/sunrpc` and
-`BSV=EF5C4F276ACB7ADF5A4CCA3`, EF5C running and in `updates/`.
+`BSV=EF5C4F276ACB7ADF5A4CCA3` (record
+`/var/tmp/zc-run-logs/kunit-svcrtc-184-ef5c.out`), EF5C running and in
+`updates/`, the tree at `578692d2de4e0`: `rtc_e2e_pass_takes_next`
+and `rtc_real_send_full_resumed` pass, no kernel warning since the
+first step, and the audit back at the settled setting after.
