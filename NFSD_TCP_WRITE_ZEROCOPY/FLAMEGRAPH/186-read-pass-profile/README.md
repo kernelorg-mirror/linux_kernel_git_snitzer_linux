@@ -60,3 +60,68 @@ for the NIC past the 32 MiB L3 (t2-r855, 76.12 GB/s against 79.03 at
 Next: [frame.sh](frame.sh), t2-r1618, an unprofiled READ pass framed
 with round 106's columns (mesh memory and cache fills, the sockets'
 queues) and every drive's reads in flight each second.
+
+## t2-r1618: the READ pass framed (24 November, 19:39 to 19:42)
+
+**82.28 GB/s**, PASS, no new kernel warning, settled after.
+
+| run | drives GB/s | wire GB/s | DMA GB/s | memory GB/s | memory a byte sent | cache fills GB/s | below TCP a socket | Send-Q a socket |
+|---|---|---|---|---|---|---|---|---|
+| `contrast-c1`, local fio alone | 104.58 | 0 | 104.6 | 103.9 | | 106.3 | | |
+| `contrast-c2`, iperf3 `-Z` alone | 0 | 98.31 | 98.3 | 97.6 | 0.99 | 7.0 | | |
+| `contrast-c6`, both, fio capped at 70 | 70.00 | 67.59 | 137.6 | 140.8 | | | | |
+| `t2-r815`, NFS settled (round 104) | 73.02 | 73.02 | 146.0 | 116.5 | 1.60 | 85.3 | | |
+| `t2-r854`, NFS at the 1.5 MiB bound (round 106) | 79.03 | 79.03 | 158.1 | 78.0 | 0.99 | 90.5 | 0.09 MB | 0.40 MB |
+| **`t2-r1618`, NFS on EF5C** | **82.28** | **82.28** | **164.6** | **107.9** | **1.31** | **94.4** | **0.18 MB** | **0.64 MB** (0.36 not sent) |
+
+The two devices together move 164.6 GB/s of DMA on 107.9 GB/s of
+memory: some 57 GB/s of the NIC's reads come from the cache where the
+drives' writes landed.  Memory's mixed ceiling is about 140 GB/s
+(c6), so memory is not the wall yet; 1.31 bytes a byte sent at 140
+would allow about 107 GB/s.
+
+**The drives' depth, every second of the load (inflight.tsv): 11.7
+reads in flight a drive on average** (10.2 to 13.7 by drive, 8 to 18
+by second), not round 181's 2.3, which averaged in its idle seconds.
+At 10.3 GB/s and 11.7 commands of 256 KiB each read takes about 300
+us.  Local fio reached 13 GB/s a drive at up to 64 commands.
+
+**The send bound is full, split about evenly.**  32 connections at
+1.5 MiB promise 48 MiB at once: the drives hold about 8 x 11.7 x 256
+KiB = 24 MiB of it in flight and the sockets about 32 x (0.64 + 0.18)
+= 26 MB of replies.  The bound counts a READ from its submit, so the
+drives' depth and TCP's backlog share one budget, and raising it grows
+both: round 106's 2 MiB spilled the backlog past the L3.
+
+## What the next rounds could take on
+
+Toward READ 83 GB/s or more, reliably (82.27 to 82.57 in this round;
+82.21 to 82.55 since round 181):
+
+1. **The drives' depth apart from the replies' backlog.**  Count
+   against the send bound only the replies whose READ has completed
+   (what the cache has to hold), and bound the READs on the drives
+   apart, by a count of parked READs a connection or a device, set to
+   let each drive run 20 or more deep.  The backlog TCP holds stays
+   where round 106 put it; the drives get the depth local fio had.  It
+   moves `svc_rtc_queue_reply()`'s promise (round 184's
+   `321a5acb13cb9`) and the park's promise, so the svc_rtc suite's
+   send-bound cases change with it, and the WRITE pass (WRITEs do not
+   park) and IOPS (4 KiB READs, the bound far off) are checked.
+2. **The client's copy** (41% of its 126 us a READ): not the limit at
+   82 GB/s, with 16 of its 48 CPUs to spare, but the largest single
+   cost on either host.  Fewer, smaller RX rings or channels on the
+   client's mlx5 ports (48 x 1024 now) could keep more of the data in
+   the LLC until the kworker copies it; a setting on the client,
+   measured by `memcpy` a READ.
+
+Toward WRITE 78 GB/s or more, reliably (77.67 to 77.99 in the last
+twelve passes, 78.07 once, t2-r1328): every pass has each drive at 9.7
+to 9.8 GB/s and 98% busy, and local fio writes 81.6 on all eight
+(round 56), so it is the drives' feed again; the same depth sampling
+on a WRITE pass (the loan budget, 8198 pages for 64 WRITEs, and the
+client's 16 x 16 x 8 MiB) is the first step.
+
+IOPS (4.0 M or more): EF5C reads 3.93 to 4.04 at 12.1 to 12.4 us of
+the server's CPU a READ; neither of the above touches the 4 KiB path
+but the bound's change, which the IOPS runs would check.
