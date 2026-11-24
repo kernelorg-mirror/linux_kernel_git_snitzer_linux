@@ -676,7 +676,7 @@ loop alone, kept by Mike that morning, then found by the svc_rtc
 suite to let the send bound slip for synchronous calls;
 `…/sunrpc-183-again/stackB`).  BEBF's set stays in
 `/var/tmp/zc-run-logs/svcstack-550-182/stack`.  **Since 24 November,
-15:03, its sunrpc is EF5C** (round 184; Mike's to keep):
+15:03, its sunrpc is EF5C** (round 184; Mike: "keep EF5C"):
 `EF5C4F276ACB7ADF5A4CCA3`, 3767's source with `22b8071260a85` (the
 rtc reply batch no longer warns when full), built with
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-bvec`, its
