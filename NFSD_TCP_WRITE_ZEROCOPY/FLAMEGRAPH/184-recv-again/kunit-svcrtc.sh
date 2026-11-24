@@ -74,10 +74,14 @@ for d in /sys/kernel/debug/kunit/*/; do
 done
 dmesg > $LD/dmesg.$G
 filt $NONE
-sed -n "/Subtest: $G/,/ok 1 $G\$/p" $LD/dmesg.$G | grep -E '^\[[^]]*\] +(not ok|# .*: pass:)|^\[[^]]*\] (# |not ok )' | sed 's/^\[[^]]*\] *//'
+# this run's lines only: the log since its own first step
+since() { awk '/zc-step stop-units: start/ {b = ""} {b = b $0 "\n"} END {printf "%s", b}' "$@"; }
+since $LD/dmesg.$G | sed -n "/Subtest: $G/,/ok 1 $G\$/p" | grep -E '^\[[^]]*\] +(not ok|# .*: pass:)|^\[[^]]*\] (# |not ok )' | sed 's/^\[[^]]*\] *//'
 st unload-$G rmmod svc_rtc_kunit
 
 restore
-n=$(grep -cE 'WARNING:|BUG:|Oops' <(dmesg | sed -n "/zc-step stop-units: start/,\$p"))
+n=$(grep -cE 'WARNING:|BUG:|Oops' <(dmesg | since))
 say "kernel warnings since the first step: $n"
+dmesg | since | grep -B1 -E 'WARNING:|BUG:|Oops' | sed 's/^\[[^]]*\] */  /'
+
 say "kunit-svcrtc-184 done: sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion)"

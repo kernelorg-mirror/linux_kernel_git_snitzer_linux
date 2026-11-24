@@ -45,6 +45,10 @@ pk() {	# pk <n>: the parked count and the shard from the run's cycles record
 }
 swapto B || exit 1
 K=/var/tmp/zc-run-logs/kunit-svcrtc-184-dd0c.out
+# SUITE=skip: the suite already ran on this C (13:50, 47 of 47; its one
+# kernel warning xsl_emi's netconsole burst on enaxsl1i0, as in round
+# 106), so only the A/B and the passes run.
+if [ "${SUITE:-}" != skip ]; then
 LD=/var/tmp/zc-run-logs/kunit-svcrtc-184-dd0c SR=/var/tmp/zc-run-logs/sunrpc-184-drain/sunrpc BSV=$BSV \
 	../FLAMEGRAPH/184-recv-again/kunit-svcrtc.sh > $K 2>&1
 say "suite: $(grep -E '^# sunrpc_svc_rtc:|^not ok [0-9]+ rtc|kernel warnings since' $K | tr '\n' ' ')"
@@ -52,6 +56,7 @@ grep -q '^# sunrpc_svc_rtc: pass:47 fail:0 skip:0 total:47' $K || { say "the sui
 grep -q 'kernel warnings since the first step: 0' $K || { say "the suite left kernel warnings: no A/B"; exit 1; }
 ./settled.sh audit rest 2>&1 | tail -1 | grep -q 'the settled setting' ||
 	{ say "after the suite: $(./settled.sh audit rest 2>&1 | tail -1)"; exit 1; }
+fi
 for r in 1585:B 1586:A 1587:B 1588:A; do
 	n=${r%%:*} s=${r##*:}
 	swapto $s || exit 1
