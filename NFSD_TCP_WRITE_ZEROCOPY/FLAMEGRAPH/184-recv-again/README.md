@@ -200,3 +200,34 @@ the stack `…/sunrpc-184-count/stackE`).
 or no A/B; only `xsl_emi`'s netconsole warning allowed), then
 t2-r1591 3767, r1592 BEBF, r1593 3767, r1594 BEBF, and on 3767 the
 WRITE pass (t2-r1595) and the READ pass (t2-r1596).
+
+## Result of 3767 (24 November, 14:05 to 14:36)
+
+**The suite: 47 of 47**, no kernel warning (`rtc_real_send_full_resumed`
+and `rtc_e2e_pass_takes_next` among them).
+
+| run | sunrpc | M IOPS (ports) | p99 ms a; b | server us a READ | client us a READ | passes a call | replies a batch |
+|---|---|---|---|---|---|---|---|
+| t2-r1591 | 3767 | 4.08 (2.06 / 2.02) | 2.87; 2.87 | 11.92 | 10.12 | 0.27 | 3.98 |
+| t2-r1592 | BEBF | 3.79 (1.92 / 1.87) | 2.90; 3.03 | 12.83 | 10.39 | 1.01 | 2.71 |
+| t2-r1593 | 3767 | 3.94 (1.97 / 1.98) | 2.93; 2.83 | 12.35 | 10.23 | 0.27 | 3.99 |
+| t2-r1594 | BEBF | 3.84 (1.90 / 1.94) | 2.90; 2.90 | 12.67 | 10.38 | 1.01 | 2.75 |
+
+- **3767: 4.01 M IOPS at 12.14 us a READ; BEBF: 3.82 M at 12.75**
+  (+5.1%, 0.61 us less).  FC56's three runs that morning: 3.93 M at
+  12.42.  The pass takes 3.7 calls and sends 4.0 replies a batch, as
+  FC56's did; every run with no new kernel warning.
+- **The passes on 3767:** WRITE t2-r1595 **PASS, 77.67 GB/s**, no drive
+  stepped down (77.94 on BEBF and 77.99 on FC56 the same day: within
+  0.1 of the mark, worth a second pass); READ t2-r1596 **PASS, 82.51
+  GB/s**, each drive 10.2 to 10.4, rings 21 and 22%, nfsd 25%.
+- 3767 is in build 550's `updates/` (`…/sunrpc-184-count/stackE`) and
+  running, at the settled setting.
+
+**Found beside it, not from this round:** every READ pass today logged
+`xdr_buf_to_bvec: bio_vec array overflow` once (a `pr_warn_once`, so
+once a sunrpc load): t2-r1573 on BEBF (1174 s), t2-r1584 on FC56
+(5360 s), t2-r1596 on 3767 (30936 s).  Some reply did not fit its bvec
+array and `xdr_buf_to_bvec()` returned `-ESERVERFAULT` for it.  The
+passes count only `WARNING:`, `BUG:` and `Oops`, so none counted it.
+Not yet looked into.

@@ -663,13 +663,18 @@ updates/"):** rebuilt against it with `build-svcstack.sh` into
 `origin/kernel-7.3/hs-7.3.3-16.canary`, whose sunrpc, nfsd and
 `include/` are `69663cadec80c`'s; same source, so the same
 srcversions (sunrpc BEBF, nfsd 3B32, lockd E80C, auth_rpcgss E068).
-**Since 24 November its sunrpc is FC56 (Mike: "keep FC56"):**
-`FC56D9E8FBA1890A2C78E65`, built from `ab9210f950605` with
-`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-183-again`,
-BEBF's source with FLAMEGRAPH round 184's commit (an rtc pass takes
-the connection's next call itself, up to four), its exports BEBF's;
-the set in `updates/` is `…/sunrpc-183-again/stackB`, the same eight
-with that sunrpc, and BEBF's set stays in
+**Since 24 November, 14:05, its sunrpc is 3767** (FLAMEGRAPH round
+184; Mike's to keep): `37670ED6708B44455DA35C3`, built from
+`accce612fd649` with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-184-count`, BEBF's source with round
+184's loop (an rtc pass takes the connection's next call itself, up to
+four) and its two fixes (a synchronous reply counted against the send
+bound, the FIFO sent when the pool runs empty), its exports BEBF's;
+the set in `updates/` is `…/sunrpc-184-count/stackE`, the same eight
+with that sunrpc.  It replaced FC56 (`FC56D9E8FBA1890A2C78E65`, the
+loop alone, kept by Mike that morning, then found by the svc_rtc
+suite to let the send bound slip for synchronous calls;
+`…/sunrpc-183-again/stackB`).  BEBF's set stays in
 `/var/tmp/zc-run-logs/svcstack-550-182/stack`.  The stack before
 BEBF, sunrpc 5C3E and nfsd 3B32, is kept in
 `/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`.  Before that it held sunrpc
