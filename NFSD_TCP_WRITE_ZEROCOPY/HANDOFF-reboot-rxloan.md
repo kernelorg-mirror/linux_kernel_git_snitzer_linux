@@ -11,8 +11,16 @@ installing it on tardis2 (server, aarch64 16 KiB) after round 182
 ## What the kernel carries, and what it does not
 
 `CONFIG_RX_LOAN` is `bool`: the copy counters are in vmlinux, so only
-this kernel tests them.  Ask Mike which commit it was built from, and
-record it here.  The order on `kernel-7.3/canary`:
+this kernel tests them.  **Built from `9677f79cfb4c2`** (Mike, 24
+November; "round 181, 256 dropped, WRITEs at 128", round 182 not yet
+begun): it carries the copy counters, round 180's `rq_stime` and both
+reverts, and none of round 182's commits.  Its own sunrpc is 5C3E's
+source and its nfsd 3B32's, neither changed between them and that
+commit; between it and round 182's `69663cadec80c`, `include/` differs
+only in `include/linux/sunrpc/svc_xprt.h`, so build-svcstack.sh builds
+round 182's stack against it as it stands.  On this kernel the
+rpm's sunrpc and nfsd are therefore the baseline that step 3's stack
+replaces.  The order on `kernel-7.3/canary`:
 
 | commit | what | in the kernel if built from |
 |---|---|---|
