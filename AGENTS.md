@@ -664,7 +664,7 @@ updates/"):** rebuilt against it with `build-svcstack.sh` into
 `include/` are `69663cadec80c`'s; same source, so the same
 srcversions (sunrpc BEBF, nfsd 3B32, lockd E80C, auth_rpcgss E068).
 **Since 24 November, 14:05, its sunrpc is 3767** (FLAMEGRAPH round
-184; Mike's to keep): `37670ED6708B44455DA35C3`, built from
+184; Mike: "keep 3767"): `37670ED6708B44455DA35C3`, built from
 `accce612fd649` with `build-sunrpc.sh` into
 `/var/tmp/zc-run-logs/sunrpc-184-count`, BEBF's source with round
 184's loop (an rtc pass takes the connection's next call itself, up to
