@@ -98,3 +98,12 @@ Round 106's sweep says the same from the other side (2 MiB a
 connection, 76.12 GB/s against 79.03 at 1.5).  More depth needs the
 replies to leave sooner after their completion, the send path and its
 transmit completions, or each reply to cost the cache less.
+
+## Rebased: the change and its revert dropped
+
+Mike, 24 November: "rebase out the reverted pair".  `cc919f3c02c8e`
+and its revert `3d307d52b93f8` are dropped from the branch; the tip
+before is kept as `kernel-7.3/canary.pre-drop-187`, the only place
+those two are now (this README and `ab-depth.sh` still name them).
+The tree is the old tip's (`git diff` empty), and only this round's
+two docs commits were replayed.
