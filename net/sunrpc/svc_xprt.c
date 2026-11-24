@@ -4042,6 +4042,15 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	}
 	if (pool)
 		r = svc_rtc_pool_get(pool);
+	/*
+	 * A pass that took calls before this one holds their rqsts until it
+	 * sends their replies: send them, as the pass between would have,
+	 * before finding the pool empty.
+	 */
+	if (!r && pool && (conn->pending || !llist_empty(&conn->sendq))) {
+		svc_rtc_drain_sends(conn, svc_rtc_conn_dead(conn));
+		r = svc_rtc_pool_get(pool);
+	}
 	if (!r) {
 		if (pool)
 			svc_rtc_pool_arm(pool);
