@@ -2493,17 +2493,12 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
 	if (!pool)
 		return -ENOMEM;
-	if (percpu_counter_init(&pool->parked, 0, GFP_KERNEL)) {
-		kfree(pool);
-		return -ENOMEM;
-	}
 	pool->ops = ops;
 	pool->serv = serv;
 	lwq_init(&pool->free);
 	pool->nshard = nr_cpu_ids;
 	pool->shard = kcalloc(pool->nshard, sizeof(*pool->shard), GFP_KERNEL);
 	if (!pool->shard) {
-		percpu_counter_destroy(&pool->parked);
 		kfree(pool);
 		return -ENOMEM;
 	}
@@ -2515,7 +2510,6 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	INIT_DELAYED_WORK(&pool->rebalance, svc_rtc_rebalance);
 	pool->rb_busy = kcalloc(nr_cpu_ids, sizeof(*pool->rb_busy), GFP_KERNEL);
 	if (!pool->rb_busy) {
-		percpu_counter_destroy(&pool->parked);
 		kfree(pool->shard);
 		kfree(pool);
 		return -ENOMEM;
@@ -2531,7 +2525,6 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	}
 	mutex_unlock(&svc_rtc_mutex);
 	if (ret) {
-		percpu_counter_destroy(&pool->parked);
 		kfree(pool->rb_busy);
 		kfree(pool->shard);
 		kfree(pool);
@@ -3636,21 +3629,27 @@ out:
  * thread: count it on the connection (SVC_RTC_CONN_PARKED) and the pool
  * (svc_rtc_parked_max(), growth, decay).  Only the connection's work
  * item parks, so svc_rtc_fast() reads an exact per-connection count.
- * The pool high water is a racy max: a decay hint.
+ * The pool's count is kept on the CPUs' free-list shards (struct
+ * svc_rtc_shard) and summed where it is read.
  */
-/*
- * The pool's parked count folds a CPU's delta into the shared count past
- * this many: off by at most this times the CPUs, against a ceiling of
- * SVC_RTC_CONN_PARKED a thread, so svc_rtc_fast() sums it near the
- * ceiling.
- */
-#define SVC_RTC_PARKED_BATCH	64
+static atomic_t *svc_rtc_shard_parked(struct svc_rtc_pool *pool)
+{
+	return &pool->shard[raw_smp_processor_id() % pool->nshard].parked;
+}
+
+/* The calls parked on the pool, summed over the CPUs' shards. */
+static unsigned int svc_rtc_pool_parked(struct svc_rtc_pool *pool)
+{
+	unsigned int i;
+	int n = 0;
+
+	for (i = 0; i < pool->nshard; i++)
+		n += atomic_read(&pool->shard[i].parked);
+	return max(n, 0);
+}
 
 static void svc_rtc_park(struct svc_rtc_rqst *r)
 {
-	struct svc_rtc_pool *pool = r->rqstp->rq_server->sv_rtc_pool;
-	unsigned int n;
-
 	if (r->parked)
 		return;
 	r->parked = true;
@@ -3658,10 +3657,7 @@ static void svc_rtc_park(struct svc_rtc_rqst *r)
 	/* nfsd's READ has narrowed rq_reserved to its reply (svc_reserve()). */
 	r->promised = max(r->rqstp->rq_reserved, 0);
 	atomic_long_add(r->promised, &r->conn->parked_bytes);
-	percpu_counter_add_batch(&pool->parked, 1, SVC_RTC_PARKED_BATCH);
-	n = max_t(s64, percpu_counter_read(&pool->parked), 0);
-	if (n > READ_ONCE(pool->hw))
-		WRITE_ONCE(pool->hw, n);
+	atomic_inc(svc_rtc_shard_parked(r->rqstp->rq_server->sv_rtc_pool));
 }
 
 /*
@@ -3681,8 +3677,7 @@ static void svc_rtc_unpark(struct svc_rtc_rqst *r)
 		return;
 	r->parked = false;
 	atomic_dec(&conn->parked);
-	percpu_counter_add_batch(&r->rqstp->rq_server->sv_rtc_pool->parked, -1,
-				 SVC_RTC_PARKED_BATCH);
+	atomic_dec(svc_rtc_shard_parked(r->rqstp->rq_server->sv_rtc_pool));
 	atomic_long_sub(r->promised, &conn->parked_bytes);
 	r->promised = 0;
 	if (!READ_ONCE(svc_rtc_send_max))
@@ -3993,13 +3988,12 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	}
 	/*
 	 * Other connections park concurrently: a ceiling, not a count.
-	 * The shared count lags by up to the batch times the CPUs, more
-	 * than the ceiling of a service with few threads, so near the
-	 * ceiling the per-CPU counts are summed.
+	 * Every parked call holds a pool rqst, so the ceiling can be
+	 * reached only while the pool holds at least that many, and only
+	 * then are the CPUs' counts summed.
 	 */
-	if (pool && __percpu_counter_compare(&pool->parked,
-					     svc_rtc_parked_max(serv),
-					     SVC_RTC_PARKED_BATCH) >= 0) {
+	if (pool && READ_ONCE(pool->nr) >= svc_rtc_parked_max(serv) &&
+	    svc_rtc_pool_parked(pool) >= svc_rtc_parked_max(serv)) {
 		reason = SVC_RTC_FB_SERV_FULL;
 		goto thread;
 	}
@@ -4093,7 +4087,6 @@ static void svc_rtc_pool_free(struct svc_rtc_pool *pool)
 		list_del(&r->all);
 		svc_rtc_rqst_destroy(pool->ops, r);
 	}
-	percpu_counter_destroy(&pool->parked);
 	kfree(pool->rb_busy);
 	kfree(pool->shard);
 	kfree(pool);
@@ -4261,11 +4254,8 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	    !test_bit(SVC_RTC_POOL_NOGROW, &pool->flags) &&
 	    svc_rtc_pool_empty(pool) &&
 	    pool->nr >= READ_ONCE(serv->sv_nrthreads)) {
-		parked = max_t(s64, percpu_counter_sum(&pool->parked), 0);
-		/*
-		 * svc_rtc_park()'s high water reads the shared count, which
-		 * lags: the growth's exact count is the period's peak.
-		 */
+		parked = svc_rtc_pool_parked(pool);
+		/* The high water is taken here and at decay only. */
 		if (parked > READ_ONCE(pool->hw))
 			WRITE_ONCE(pool->hw, parked);
 		if (parked * 4 >= pool->nr * 3) {
@@ -4297,7 +4287,7 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 		mutex_unlock(&svc_rtc_mutex);
 		return;
 	}
-	now = max_t(s64, percpu_counter_sum(&pool->parked), 0);
+	now = svc_rtc_pool_parked(pool);
 	recent = max(READ_ONCE(pool->hw), now);
 	WRITE_ONCE(pool->hw, now);
 	pool->want = min(pool->want, svc_rtc_pool_headroom(recent));
