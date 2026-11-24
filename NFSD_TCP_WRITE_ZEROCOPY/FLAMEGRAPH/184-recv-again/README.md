@@ -364,3 +364,41 @@ one to set it beside: `sunrpc-svcsock-rx` 92 pass, 21 fail and 34 skip
 (nearly all `svcsock_rx_region_*`, not yet read) and
 `nfsd4-receive-bvec` 9 and 1 (`nfsd4_q35_session_replay_test`), every
 other suite passing.
+
+**Ran 24 November, 16:31 to 16:32: no kernel warning since the first
+step, the host back at the settled setting, and no failure that round
+175's run did not have.**  Tree `a040bd738fe92`, sunrpc EF5C, nfsd
+3B32; the record is `/var/tmp/zc-run-logs/kunit-all-184/` and
+`kunit-all-184.out`.
+
+| suite | pass | fail | skip |
+|---|---|---|---|
+| `sunrpc-xdr-bvec` | 10 | 0 | 0 |
+| `sunrpc_cache` | 3 | 0 | 0 |
+| `svcauth_unix_borrow` | 12 | 0 | 0 |
+| `overlong-symbol` | 1 | 0 | 0 |
+| `rx_loan` | 36 | 0 | 25 |
+| `iomap-dio-nowait` | 14 | 0 | 0 |
+| `nfs-localio-completion-cpu` | 7 | 0 | 0 |
+| `nfs-localio-copies` | 20 | 0 | 0 |
+| `nfsd-receive-bvec` | 18 | 0 | 0 |
+| `nfsd4-receive-bvec` | 9 | 1 | 0 |
+| `sunrpc-svc-pool` | 28 | 0 | 0 |
+| `sunrpc-svcauth-modref` | 2 | 0 | 0 |
+| `sunrpc-svcsock-rx` | 170 | 21 | 34 |
+| `sunrpc_reply_recycle` | 9 | 0 | 0 |
+| `sunrpc-nfsd-export-borrow` | 46 | 0 | 0 |
+| `sunrpc-nfsd-rtc` | 29 | 0 | 0 |
+| `sunrpc_svc_rtc` | 47 | 0 | 0 |
+
+`nfsd4-receive-bvec`'s failure is `nfsd4_q35_session_replay_test`, as
+on 22 November.  `sunrpc-svcsock-rx`'s 21 are the same cases as then
+(95, 96, 98 to 100, 104 to 116, 118, 130 and 144; 78 cases more pass
+now, the suite has grown from 147 to 225): nearly all
+`svcsock_rx_region_*`, the first at `svcsock_kunit.c:6827`, `Expected
+svcsock_region_credit(test, r) == 4`.  They are still not read; none
+is in the rtc loop or the reply batch this round changed.
+`rx_loan`'s skips need the region, which the running xeu holds.
+
+Next: the profile run, t2-r1604, `profile-place.sh` at settled-iops
+with `RTC_SNAP=1`, as round 183's t2-r1576.
