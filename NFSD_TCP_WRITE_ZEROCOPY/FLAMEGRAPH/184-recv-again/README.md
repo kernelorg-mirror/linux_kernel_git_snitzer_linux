@@ -107,3 +107,28 @@ FC56, the same exports) with no warning.
 the running FC56 with no swap: 47 cases.  Its record is
 `/var/tmp/zc-run-logs/kunit-svcrtc-184/`; the plan for a crash is
 `HANDOFF-kunit-all.md`.
+
+**The suite on FC56 (24 November, 12:24): 46 of 47.**  No kernel
+warning, and the audit at the settled setting after it.
+`rtc_e2e_pass_takes_next` passes; **`rtc_real_send_full_resumed`
+fails** (it passed on BEBF at 03:31): with `svc_rtc_send_max` at one
+byte, `send_full` never trips (delta 0), 64 of the 128 calls are
+answered on the work item instead of 128, and 64 go to the thread as
+`SVC_RTC_FB_POOL_EMPTY`.  The case is right and FC56 is not:
+
+- The bound counts the socket's send queue and the replies parked
+  calls promised (`svc_rtc_held()`).  A synchronous call's reply waits
+  on the connection's FIFO until the pass drains it at its end, so a
+  pass that loops takes up to three more calls with that reply neither
+  sent nor counted.  Between two passes it had been sent.
+- Its rqst is held until that drain too, so with the pool at one rqst
+  a thread, the calls the loop takes after it find the pool empty.
+- In production READs park and count, so the A/B did not show it; but
+  the replies the loop's completions queue wait unsent and uncounted
+  the same way, up to about 4 MiB past a 1.5 MiB bound at 1 MiB READs.
+
+The fix proposed: drain the sends before the loop takes the next call,
+as the pass between used to, so a looping pass does what a run of
+single-call passes did, in the same order, without the work item's
+requeue.  Replies would go out about 2.8 to a batch again, so the gain
+is to be measured again against BEBF.
