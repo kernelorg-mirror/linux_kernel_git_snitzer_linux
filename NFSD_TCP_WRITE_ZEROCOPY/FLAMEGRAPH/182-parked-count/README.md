@@ -145,3 +145,39 @@ profile-place.sh at settled-iops with parked.awk on each cycles record;
 then on B the WRITE pass (t2-r1568), the READ pass (r1569) and
 profile-parked.sh's miss record (r1570); then A and its miss record
 (r1571).  A stays in `updates/` after.
+
+## Results: BEBF against 5C3E
+
+Every run with no new kernel warning and the audit at the settled
+setting.  us a READ on nfsd's CPUs from each cycles record (parked.awk):
+
+| run | sunrpc | M IOPS | server us a READ | park add | unpark add | shard dequeue | after_process own | unpark own | together |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1560 | BEBF | 3.74 | 12.66 | | | 0.016 | 0.039 | 0.022 | 0.077 |
+| t2-r1561 | 5C3E | 3.71 | 12.94 | 0.032 | 0.030 | 0.052 | 0.040 | 0.012 | 0.165 |
+| t2-r1562 | BEBF | 3.81 | 12.93 | | | 0.014 | 0.039 | 0.021 | 0.074 |
+| t2-r1563 | 5C3E | 3.83 | 12.87 | 0.032 | 0.029 | 0.052 | 0.048 | 0.010 | 0.172 |
+| t2-r1564 | BEBF | 3.88 | 12.70 | | | 0.018 | 0.040 | 0.022 | 0.080 |
+| t2-r1565 | 5C3E | 3.76 | 12.94 | 0.032 | 0.031 | 0.054 | 0.044 | 0.012 | 0.172 |
+| t2-r1566 | BEBF | 3.88 | 12.54 | | | 0.016 | 0.043 | 0.021 | 0.080 |
+| t2-r1567 | 5C3E | 3.77 | 13.07 | 0.031 | 0.028 | 0.047 | 0.040 | 0.012 | 0.157 |
+| **BEBF** | | **3.83** | **12.71** | | | | | | **0.077** |
+| **5C3E** | | **3.77** | **12.96** | | | | | | **0.166** |
+
+- **0.089 us a READ off, the same in every pair**: the shard's dequeue
+  0.035 (its own line), the two `percpu_counter` adds 0.061, against
+  the unpark's atomic at 0.010; the park's atomic does not show
+  (`svc_rtc_after_process`'s own reads the same on both).
+- The runs' totals move more (0.06 M IOPS, 0.25 us a READ), within
+  their spread as in round 180.
+- On BEBF: WRITE pass t2-r1568 **77.86 GB/s** (PASS, no drive stepped
+  down), READ pass t2-r1569 **82.32 GB/s** (PASS; each drive 10.2 to
+  10.3, rings 20 and 20%, nfsd 26%).
+
+**Stopped there (Mike: "do we really need a miss profile? The change is
+a slam dunk.. it works.."):** ab-parked.sh was stopped after t2-r1570's
+load (profile-parked.sh on BEBF: 3.75 M IOPS, 13.14 us a READ with the
+miss record beside it), before its analysis and before it put 5C3E
+back; t2-r1571 never ran.  **BEBF stays in `updates/`**: the stack of
+eight from `$L/svcstack-182-parked/stack`, nfsd 3B32's source among
+them; 5C3E and 3B32 are in `$L/kunit-svcrtc-182/stackA/`.
