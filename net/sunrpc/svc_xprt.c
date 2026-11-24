@@ -2508,7 +2508,7 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 		return -ENOMEM;
 	}
 	for (i = 0; i < pool->nshard; i++)
-		lwq_init(&pool->shard[i]);
+		lwq_init(&pool->shard[i].free);
 	INIT_LIST_HEAD(&pool->all);
 	INIT_WORK(&pool->fill, svc_rtc_pool_fill);
 	INIT_DELAYED_WORK(&pool->decay, svc_rtc_pool_decay);
@@ -3712,7 +3712,7 @@ static void svc_rtc_pool_free_local(struct svc_rtc_pool *pool,
 				    struct svc_rtc_rqst *r)
 {
 	lwq_enqueue(&r->qnode,
-		    &pool->shard[raw_smp_processor_id() % pool->nshard]);
+		    &pool->shard[raw_smp_processor_id() % pool->nshard].free);
 }
 
 /*
@@ -3724,14 +3724,14 @@ static struct svc_rtc_rqst *svc_rtc_pool_get(struct svc_rtc_pool *pool)
 	unsigned int me = raw_smp_processor_id() % pool->nshard, i;
 	struct svc_rtc_rqst *r;
 
-	r = lwq_dequeue(&pool->shard[me], struct svc_rtc_rqst, qnode);
+	r = lwq_dequeue(&pool->shard[me].free, struct svc_rtc_rqst, qnode);
 	if (r)
 		return r;
 	r = lwq_dequeue(&pool->free, struct svc_rtc_rqst, qnode);
 	if (r)
 		return r;
 	for (i = 1; i < pool->nshard; i++) {
-		struct lwq *q = &pool->shard[(me + i) % pool->nshard];
+		struct lwq *q = &pool->shard[(me + i) % pool->nshard].free;
 
 		if (lwq_empty(q))
 			continue;
@@ -3749,8 +3749,8 @@ static void svc_rtc_pool_gather(struct svc_rtc_pool *pool)
 	unsigned int i;
 
 	for (i = 0; i < pool->nshard; i++)
-		while ((r = lwq_dequeue(&pool->shard[i], struct svc_rtc_rqst,
-					qnode)))
+		while ((r = lwq_dequeue(&pool->shard[i].free,
+					struct svc_rtc_rqst, qnode)))
 			lwq_enqueue(&r->qnode, &pool->free);
 }
 
@@ -3761,7 +3761,7 @@ static bool svc_rtc_pool_empty(struct svc_rtc_pool *pool)
 	if (!lwq_empty(&pool->free))
 		return false;
 	for (i = 0; i < pool->nshard; i++)
-		if (!lwq_empty(&pool->shard[i]))
+		if (!lwq_empty(&pool->shard[i].free))
 			return false;
 	return true;
 }
