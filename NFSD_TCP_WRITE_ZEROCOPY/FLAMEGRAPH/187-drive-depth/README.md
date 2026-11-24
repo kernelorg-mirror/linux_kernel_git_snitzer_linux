@@ -40,3 +40,61 @@ svc_rtc suite on it (the A/B only on 47 of 47), then READ passes in
 turns, t2-r1619 G, r1620 F, r1621 G, r1622 F, each round 186's
 `frame.sh`; F (EF5C) put back after.  If G holds: the WRITE pass and
 IOPS runs, which a parked READ's accounting reaches too.
+
+## The run: the backlog spills (24 November, 20:30 to 20:40)
+
+The svc_rtc suite on 9510: **47 of 47**, no kernel warning
+(`/var/tmp/zc-run-logs/kunit-svcrtc-187-9510.out`).
+
+**t2-r1619 on 9510: 61.59 GB/s, FAIL** (the READ mark is 77.6), no
+new kernel warning.  Beside round 186's framed pass on EF5C:
+
+| | t2-r1618 (EF5C) | t2-r1619 (9510) |
+|---|---|---|
+| GB/s | 82.28 | **61.59** |
+| DMA GB/s | 164.6 | 123.2 |
+| memory GB/s, a byte sent | 107.9, 1.31 | **134.7, 2.19** |
+| cache fills GB/s | 94.4 | 71.2 |
+| below TCP a socket | 0.18 MB | 0.30 MB |
+| Send-Q a socket (not sent) | 0.64 MB (0.36) | **2.60 MB (2.07)** |
+| drives' reads in flight | 11.7 | **25.9** |
+| each drive | 10.2 to 10.4 GB/s, 100% busy | 7.5 to 8.0, 92% |
+| rings a / b, nfsd's CPUs | (r1616: 22 / 24%, 26%) | 28 / 32%, 24% |
+
+The drives went twice as deep, as meant, and the backlog spilled as
+`cc29557c11fce` had found: the calls each connection had parked when
+it reached the bound completed into its socket, 2.6 MB a socket and
+about 83 MB over 32, 66 MB of it not yet sent, against the 32 MiB
+system cache.  The NIC read the replies back from memory, 2.19 bytes
+a byte sent with memory at 134.7 GB/s near its mixed ceiling of about
+140, and the drives, writing into the same memory, slowed to under 8
+GB/s each.  The spill feeds itself: replies read from memory are sent
+more slowly, transmit completions (which release TCP's 256 KiB below
+the socket, `tcp_limit_output_bytes`) come later, and the backlog
+grows.  Neither the client's window nor the send buffer held TCP back
+(`ss -i` over the connections' lives: rwnd_limited 0.2%,
+sndbuf_limited 0%).
+
+**Stopped after the one pass** (a fall of 20 GB/s needs no second):
+the script was stopped in its `settled.sh apply` after the swap back
+to F, before t2-r1620 began; `settled.sh apply` was run again ("the
+settled setting"), EF5C is running and in `updates/`, no client
+connected.  t2-r1620 to r1622 did not run.
+
+**Reverted:** `3d307d52b93f8` reverts `cc919f3c02c8e`; the code is
+as before the round (`git diff cc919f3c02c8e~1 HEAD -- net include`
+is empty).  9510's build stays in `/var/tmp/zc-run-logs/sunrpc-187-reply`.
+
+## What it says
+
+The park's promise is what keeps the backlog in the cache: on this
+host the cache bounds what the drives and the sockets may hold
+between them, and the drives' depth cannot be raised apart from the
+backlog without the backlog growing by the READs they complete.  A
+byte budget of its own for the READs on the drives (round 187's
+option 2) meets the same arithmetic: whatever the drives hold beyond
+what the bound leaves free lands in the backlog when it completes.
+Round 106's sweep says the same from the other side (2 MiB a
+connection, 76.12 GB/s against 79.03 at 1.5).  More depth needs the
+replies to leave sooner after their completion, the send path and its
+transmit completions, or each reply to cost the cache less.
