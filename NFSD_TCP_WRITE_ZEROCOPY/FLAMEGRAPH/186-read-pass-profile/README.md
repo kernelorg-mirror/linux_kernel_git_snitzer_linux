@@ -125,3 +125,10 @@ client's 16 x 16 x 8 MiB) is the first step.
 IOPS (4.0 M or more): EF5C reads 3.93 to 4.04 at 12.1 to 12.4 us of
 the server's CPU a READ; neither of the above touches the 4 KiB path
 but the bound's change, which the IOPS runs would check.
+
+Whether the client's copy could be removed rather than made cheaper
+(RDMA, the client's NIC placing the data, ConnectX-7's NVMe/TCP
+offload reused for NFS) is set out as a possible research project in
+`../../NVIDIA_DDP_RPC_NFS.md` (Mike, 24 November: "add a new
+NVIDIA_DDP_RPC_NFS.md that covers all of this as a potential future
+research project").
