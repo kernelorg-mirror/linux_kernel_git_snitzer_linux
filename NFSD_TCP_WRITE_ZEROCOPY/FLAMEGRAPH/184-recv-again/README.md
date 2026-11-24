@@ -268,3 +268,19 @@ conversions in a 40 s pass), but **the once-a-load warning is spent on
 a batch that is merely full**, and a real overflow anywhere else
 (nfsd's WRITE path, `svc_tcp_sendmsg()`) would then never be reported.
 It is in every sunrpc since the batch came in, BEBF included.
+
+### The fix (Mike: "yes, make the fix and run the passes")
+
+`22b8071260a85` ("SUNRPC: Do not warn when an rtc reply batch is
+full", `Fixes:` `a6022be2bd99a`): `xdr_buf_to_bvec_nowarn()` returns
+`-ENOSPC` when the xdr_buf does not fit, `xdr_buf_to_bvec()` keeps the
+warning and `-ESERVERFAULT` around it for every other caller, and the
+batch calls the former.  Not exported (svcsock.c and xdr.c are both
+sunrpc), so `sunrpc.ko` EF5C (`EF5C4F276ACB7ADF5A4CCA3`,
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-bvec`, no
+warning) has BEBF's exports; the stack `…/sunrpc-184-bvec/stackF`.
+No KUnit case yet.
+
+[passes-bvec.sh](passes-bvec.sh): EF5C into `updates/`, the WRITE pass
+(t2-r1600) and the READ pass (t2-r1601), then `dmesg` since the swap
+for the overflow line.
