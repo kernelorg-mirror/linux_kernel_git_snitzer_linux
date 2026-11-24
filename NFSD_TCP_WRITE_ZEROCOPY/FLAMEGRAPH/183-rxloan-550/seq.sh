@@ -11,6 +11,8 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 . ./common.sh > /dev/null 2>&1
 P=../FLAMEGRAPH/182-parked-count
 NSV=3B322B07C681FF4DDC51542 BSV=BEBFD8311197657450651EA
+# build 550's own xfs: bc8ddcfc26ffc, the ili_lock change, no switch
+XSV=8082C5154EB3A88DD14CE37
 say() { echo "$(date +%T) $*"; }
 for n in $(seq 1571 1575); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
@@ -27,7 +29,7 @@ pk() {	# pk <n>: the parked count and the shard from the run's cycles record
 }
 iops() {
 	say "t2-r$1: IOPS, sunrpc $BSV"
-	RTC_SNAP=1 SUNRPC_SV=$BSV NFSD_SV=$NSV ../FLAMEGRAPH/175-xfs-ilock/profile-place.sh $1 1
+	RTC_SNAP=1 XFS_SV=$XSV SUNRPC_SV=$BSV NFSD_SV=$NSV ../FLAMEGRAPH/175-xfs-ilock/profile-place.sh $1 1
 	pk $1
 	say "t2-r$1 $(tail -1 $L/t2-r$1/rw.tsv)"
 }
