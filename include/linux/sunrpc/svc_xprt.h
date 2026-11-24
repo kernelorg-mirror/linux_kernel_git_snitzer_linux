@@ -293,11 +293,20 @@ struct svc_rtc_rqst {
 	unsigned int		promised;	/* in conn->parked_bytes */
 };
 
+/*
+ * One CPU's free rqsts, on a line of their own: the CPU's calls take
+ * their rqst from it and its releases put it back, and neighbouring
+ * CPUs' lists would otherwise share a line and take it from each other.
+ */
+struct svc_rtc_shard {
+	struct lwq		free;
+} ____cacheline_aligned_in_smp;
+
 struct svc_rtc_pool {
 	const struct svc_rtc_ops *ops;
 	struct lwq		free;
 	/* per-CPU free lists; the shared list serves fill and resize */
-	struct lwq		*shard;
+	struct svc_rtc_shard	*shard;
 	unsigned int		nshard;
 	struct list_head	all;
 	unsigned int		nr;
