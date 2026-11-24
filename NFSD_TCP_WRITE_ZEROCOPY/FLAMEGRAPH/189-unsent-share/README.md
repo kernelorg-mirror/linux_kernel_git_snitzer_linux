@@ -59,3 +59,49 @@ at least one byte.  sunrpc B8E0 (`B8E015A82E2BDFF01A74C0D`),
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-189-share2`, its
 exports EF5C's, the stack `…/sunrpc-189-share2/stack`;
 `ab-share.sh` now runs B8E0 as G, the suite first again.
+
+## The run on B8E0: no deeper drives, 0.7 GB/s behind (21:08 to 21:25)
+
+The svc_rtc suite on B8E0: **47 of 47**, no kernel warning
+(`/var/tmp/zc-run-logs/kunit-svcrtc-189-b8e0.out`).
+
+| | t2-r1621 G | t2-r1622 F | t2-r1623 G |
+|---|---|---|---|
+| sunrpc | B8E0 | EF5C | B8E0 |
+| GB/s | 81.63 | **82.34** | 81.54 |
+| DMA GB/s | 163.3 | 164.7 | 163.1 |
+| memory GB/s, a byte sent | 118.5, 1.45 | **100.7, 1.22** | 116.8, 1.43 |
+| cache fills GB/s | 92.2 | 94.0 | 92.4 |
+| Send-Q a socket: not sent / below TCP | 0.56: 0.32 / 0.17 | 0.48: 0.23 / 0.15 | 0.61: 0.35 / 0.17 |
+| drives' reads in flight | 12.0 | **12.4** | 12.2 |
+| rings a / b, nfsd's CPUs | 24 / 23%, 25% | 22 / 22%, 25% | 23 / 24%, 25% |
+
+All three passed with no new kernel warning.  Mike stopped the A/B
+before t2-r1624 (F) ("why are we still running these A/B?"): it had
+begun the client's mounts and its fio, which ended on their own; the
+client was unmounted, the exports removed, the client's workqueue
+scope and irqbalance put back by hand, and the host is at "the settled
+setting" on EF5C with no client connected.
+
+The share held what waits for the NIC (0.49 to 0.52 MB a socket
+against EF5C's 0.38), but the drives ran no deeper: what waits for
+the NIC is at or over its share nearly all the time, so the share is
+what holds a connection and the room the bound left goes unused.  A
+connection takes a READ only as a reply goes out, so the drives' depth
+follows the transmit rate whatever is counted.
+
+**Dropped:** `b8c66b25cf6b1` and its fix `4d5c7af6a6cee`, without a
+revert; the tip before is kept as `kernel-7.3/canary.pre-drop-189`.
+The code is as before the round.  B8E0's build stays in
+`/var/tmp/zc-run-logs/sunrpc-189-share2`.
+
+## What rounds 187 to 189 say
+
+Three ways of counting the bound, and none gave the drives depth:
+each reply waits about 150 to 190 us from its queueing until the NIC
+has it (0.40 to 0.49 MB a socket at about 2.6 GB/s), and that wait,
+not the count, is what holds a connection's admissions.  The next
+round measures where the wait goes before changing anything: the work
+item's batch to `tcp_write_xmit()`, TSQ's 256 KiB below each socket
+(`tcp_limit_output_bytes`), the qdisc, and the rings' transmit
+completions (`tcp_wfree()`).
