@@ -140,3 +140,15 @@ these (drives' depth and time at 0, pauses, the region's peak):
    in sunrpc's window, the region's peak to watch the same.
 3. **A larger window**: 14 against 10 (round 99: 0.5% faster, 6 MiB
    more held).
+
+## Step 3: the A/B with a server address a drive (Mike: "run the SRV_ALIAS A/B, then the receipt-time window")
+
+Mike: "we cannot have a server address per drive in general", so this
+is a measure only: with each drive on connections of its own, a pause
+stops only its own drive's WRITEs, and the A/B says what taking the
+head-of-line wait off the other drives is worth at most.  The general
+fix is the window counted from a record's receipt (step 4).
+[ab-alias.sh](ab-alias.sh): framed WRITE passes in turns, t2-r1632 S
+(settled), r1633 A (`SRV_ALIAS=1`), r1634 S, r1635 A, with the budget's
+admissions and window refusals over each run and the region's pages in
+use.
