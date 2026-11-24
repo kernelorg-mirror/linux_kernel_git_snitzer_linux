@@ -453,6 +453,42 @@ void xprt_release_write(struct rpc_xprt *xprt, struct rpc_task *task)
 	spin_unlock(&xprt->transport_lock);
 }
 
+/**
+ * xprt_lock_killable - take XPRT_LOCKED from a cold (sysfs/admin) path
+ * @xprt: transport to lock
+ *
+ * Polls once per jiffy, so it does not depend on any wake_up_bit().
+ * Callers must not hold xprt->transport_lock; may sleep.
+ * Returns 0 with XPRT_LOCKED held, or -EINTR if a fatal signal is pending.
+ */
+int xprt_lock_killable(struct rpc_xprt *xprt)
+{
+	might_sleep();
+	for (;;) {
+		if (!test_and_set_bit(XPRT_LOCKED, &xprt->state))
+			return 0;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		schedule_timeout_killable(1);
+	}
+}
+
+/**
+ * xprt_unlock_killable - release XPRT_LOCKED taken by xprt_lock_killable()
+ * @xprt: transport to unlock
+ *
+ * Also wakes wait_on_bit_lock() sleepers such as the TLS lower-transport
+ * connect (xprtsock.c).
+ */
+void xprt_unlock_killable(struct rpc_xprt *xprt)
+{
+	xprt_release_write(xprt, NULL);
+	/* The clear in xprt_clear_locked() must be visible before wake_up_bit()
+	 * checks for waiters; spin_unlock() is only a release. */
+	smp_mb();
+	wake_up_bit(&xprt->state, XPRT_LOCKED);
+}
+
 /*
  * Van Jacobson congestion avoidance. Check if the congestion window
  * overflowed. Put the task to sleep if this is the case.

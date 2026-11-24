@@ -3709,13 +3709,13 @@ static int rpc_xprt_offline(struct rpc_clnt *clnt,
 	if (err)
 		goto out;
 
-	if (wait_on_bit_lock(&xprt->state, XPRT_LOCKED, TASK_KILLABLE)) {
+	if (xprt_lock_killable(xprt)) {
 		err = -EINTR;
 		goto out;
 	}
 	xprt_set_offline_locked(xprt, xps);
 
-	xprt_release_write(xprt, NULL);
+	xprt_unlock_killable(xprt);
 out:
 	xprt_put(xprt);
 	xprt_switch_put(xps);
