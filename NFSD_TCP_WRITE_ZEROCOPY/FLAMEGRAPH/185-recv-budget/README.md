@@ -98,3 +98,54 @@ the passes (the workqueue stage fell).
 **Kept: `SVC_RTC_RECV_BUDGET` 4, as committed; G and H are not
 kept.**  Their builds stay in `/var/tmp/zc-run-logs/sunrpc-185-budget8`
 and `…-budget16`.
+
+## Which calls go to threads: almost none (24 November, 17:15 to 18:57)
+
+Mike: "look into which calls send 6% to threads".  **The 6% is not
+the READ load's.**  `undiverted` (enqueues sent to a thread because
+the connection carries `SVC_RTC_THREAD_CALLS`) is sunrpc's own
+per-CPU counter, which nfsd's restart at the IOPS setting does not
+clear, and the rig's `rtc_stats.delta` spans the whole run, from
+before the setting is applied to after the load.  In t2-r1604's
+snapshots during the load it does not move:
+
+| snapshot (load's second) | diverted | undiverted |
+|---|---|---|
+| s4 | 10358058 | 6559706 |
+| s8 | 26087215 | 6559706 |
+| s12 | 42187389 | 6559706 |
+| s16 | 63583071 | 6559706 |
+
+The 6.5 M a run come before the load: each IOPS run first fills its
+files with fio writes (`run/fill-a.fio`, `rw=write`, 8 MiB blocks, 6
+jobs a port), the hook serves only READs, so every WRITE marks its
+connection (`fallback_not_fast`) and the fill's enqueues go to
+threads, as they should.
+
+What does go to threads during the load, from three traces of 8 s
+each at 3.9 M IOPS ([thread-calls.sh](thread-calls.sh), `BT=` names
+the script):
+
+- t2-r1613 ([thread-calls.bt](thread-calls.bt)): nfsd threads
+  dispatched **757 calls in 8 s**, about 0.002% of 31 M READs: NFSv3
+  READ 605, GETATTR 96, ACCESS 56.  The GETATTRs and ACCESSes are what
+  mark a connection; a thread's next READ clears the mark
+  (`svc_rtc_note_call()` saw 284 calls on marked connections, 130 of
+  them READs).  The other ~475 READs are the rtc attempts handed off
+  (`fallback_pool_empty`, `file_miss`, `conn_full`: about 500 a run).
+- t2-r1615 ([undiverted-inc.bt](undiverted-inc.bt), a probe on the
+  increment itself, `svc_rtc_should_divert+0x98` in EF5C, no struct
+  read): **383 undiverted enqueues in 8 s** of 34.8 M calls to
+  `svc_rtc_should_divert()`, 210 of them from a thread's own receive
+  (`svc_xprt_received()`), the rest from `svc_data_ready()`; 720
+  transports queued for threads (`svc_pool_enqueue_xprt()`), 673
+  handled by them.
+- Every profile since round 182: nfsd threads take 0.000 us of CPU a
+  READ, woken 16 times a second.
+
+So nothing is to be gained here: the work item already serves every
+call of the load but about 95 a second.  The "to a thread" column in
+round 184's table of the rtc counters is the fill's, not the load's.
+t2-r1611 and r1612 traced outside their loads (the wait was on the
+wrong marker, then on the wrong path), so they show nothing;
+t2-r1611 to r1615 are 3.83 to 3.97 M IOPS with the probes on.
