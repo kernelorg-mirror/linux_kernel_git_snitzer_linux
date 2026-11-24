@@ -147,3 +147,20 @@ source as build 546's BEBF stack and so with the same srcversions:
 `svc_reply_recycle` reads 128.  Objects removed (195 MB left in the
 directory; `df -h /` 11 GB free).  Next: the power reset for port a,
 then step 1's checks again and step 4's passes.
+
+### Second boot (24 November, 05:24): both ports dead
+
+After the power reset for the first boot.  `uname -r` is build 550
+again, `kexec_crash_loaded` 1, and `updates/` holds step 3's stack of
+eight.  `df -h /`: 11 GB free.
+
+**Both ports are dead before `bringup.sh`**, as in
+`PORT-DEAD-AFTER-BOOT.md`: port a 75 frames received, 135 dropped, 23
+sent; port b 35 received, 64 dropped, 23 sent; both neighbours FAILED,
+`port_rx_fifo_tc0_packets` 0 on both.  tcpdump on port b saw nothing
+while the client pinged it.  The client (up 3 days, build 545) has
+`ens3np0` and `ens6np0` up and pings neither of the server's ports.
+Counters, dmesg and the client's pings are in
+`/var/tmp/zc-run-logs/t2-514-canary/port-dead/550-boot2/`.  Nothing
+was tried on the ports and `bringup.sh` was not run.  It needs another
+power reset before step 4.
