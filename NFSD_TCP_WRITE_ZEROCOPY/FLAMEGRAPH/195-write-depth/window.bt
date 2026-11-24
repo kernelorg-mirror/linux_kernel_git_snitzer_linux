@@ -1,0 +1,57 @@
+/*
+ * window.bt: FLAMEGRAPH round 195, how often and how long a connection's
+ * record waits on its target's window (svc_tcp_rx_target_window): a
+ * refused svc_tcp_rx_target_admit() (compiled .isra.0: only its return
+ * value is read) pauses the record unread on its connection, with the
+ * records behind it for other drives.  The connection is the one the
+ * thread receives from (svc_tcp_recvfrom()'s rq_xprt, or the rtc work's
+ * svc_rtc_recv_step()).  A pause is timed from its first refusal to the
+ * connection's next admission, with the bytes received and unread on
+ * the connection when it began (the WRITEs held behind it).
+ */
+kprobe:svc_tcp_recvfrom
+{
+	@x[tid] = (uint64)((struct svc_rqst *)arg0)->rq_xprt;
+}
+
+kprobe:svc_rtc_recv_step
+{
+	@x[tid] = arg0;
+}
+
+kretprobe:svc_tcp_rx_target_admit.isra.0
+/@x[tid]/
+{
+	$x = @x[tid];
+	if ((retval & 0xff) == 0) {
+		@refused = count();
+		if (@ps[$x] == 0) {
+			@ps[$x] = nsecs;
+			@pauses = count();
+			$svsk = (struct svc_sock *)($x - offsetof(struct svc_sock, sk_xprt));
+			$tp = (struct tcp_sock *)$svsk->sk_sk;
+			@behind_kb = hist((uint64)(uint32)($tp->rcv_nxt - $tp->copied_seq) / 1024);
+		}
+	} else {
+		@admitted = count();
+		if (@ps[$x]) {
+			$d = (uint64)nsecs - @ps[$x];
+			@pause_us = hist($d / 1000);
+			@p_sum += $d; @p_n++;
+			delete(@ps[$x]);
+		}
+	}
+}
+
+fexit:sunrpc:svc_tcp_rx_target_wake
+{
+	@wakes = count();
+}
+
+END
+{
+	printf("pauses %d, mean %d us, %d ms paused in all (over 8 s and 32 connections: %d%% of a connection's time)\n",
+	       @p_n, @p_n ? (uint64)@p_sum / (uint64)@p_n / 1000 : 0,
+	       (uint64)@p_sum / 1000000, (uint64)@p_sum / 2560000000);
+	clear(@x); clear(@ps); clear(@p_sum); clear(@p_n);
+}
