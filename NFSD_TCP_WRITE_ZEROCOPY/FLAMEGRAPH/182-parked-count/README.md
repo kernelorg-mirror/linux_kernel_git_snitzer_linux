@@ -113,3 +113,18 @@ svc_serv`), and the whole stack at the third with build-svcstack.sh
 auth_rpcgss and the rest; every import at its version), no warning;
 `svc_xprt.o` and `svc_rtc_kunit.o` again with `W=1 -Werror`, clean.
 Nothing has run.
+
+## The rtc suite on BEBF, then the A/B
+
+Mike, 24 November: "yes, run the KUnit suite first then the A/B".
+[kunit-svcrtc.sh](kunit-svcrtc.sh) keeps `updates/`'s 5C3E and 3B32 in
+`/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`, puts the BEBF stack in
+`updates/` with swap-sunrpc.sh, then runs `svc_rtc_kunit` as round 175
+did (last 46 of 46, 22 November); its record is
+`/var/tmp/zc-run-logs/kunit-svcrtc-182/`.  **If tardis2 goes down in
+it**, the plan is `HANDOFF-kunit-all.md`; BEBF is then in `updates/`
+and loads at boot, so to go back put `stackA/`'s two modules in
+`updates/` (`STACK=<that dir> SUNRPC_KO=none swap-sunrpc.sh`, or by hand
+and `depmod -a` before nfsd starts).  The pool cases
+(`rtc_e2e_pool_*`, the service ceiling and the decay among them) read
+the count the commits move.
