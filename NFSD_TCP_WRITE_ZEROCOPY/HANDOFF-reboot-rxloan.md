@@ -119,3 +119,31 @@ fs/nfsd fs/lockd fs/nfs_common` is empty, and `git diff 9677f79cfb4c2
 HEAD -- include` names only `include/linux/sunrpc/svc_xprt.h`.  So
 step 3 builds round 182's stack from the tree as it stands, before
 the power reset: `updates/` is on disk and loads on the next boot.
+
+**Step 3 done (05:30):** `build-svcstack.sh
+/var/tmp/zc-run-logs/svcstack-550-182`: every module's imports at
+their version, 289 of sunrpc's 469 exports at another version than
+the rpm's (as with BEBF on build 546), no warning but the compiler's
+("differs from the one used to build the kernel").  `build-sunrpc.sh`
+says `cannot stat include/trace/events/sunrpc_base.h`: that header
+was moved by `247c01ff5f8d6` ("trace: Relocate event helper files")
+and nothing in sunrpc includes it, so it does no harm.  Installed
+with `step.sh … swap-stack env STACK=…/stack SUNRPC_KO=none
+./swap-sunrpc.sh`, no client connected; `settled.sh apply` ends in
+"the settled setting".  Running, and in `updates/`, from the same
+source as build 546's BEBF stack and so with the same srcversions:
+
+| module | srcversion |
+|---|---|
+| sunrpc | `BEBFD8311197657450651EA` (the rpm's was `EC55BCF541F2FEC53CA296A`) |
+| nfsd | `3B322B07C681FF4DDC51542` |
+| lockd | `E80CADD7B3A4CF927760A78` |
+| auth_rpcgss | `E0682A5616FE286FFD75DAF` |
+| rpcsec_gss_krb5 | `3050D302B439EC03AA9C5C6` |
+| rpcrdma | `F915AB7080D380B493178C2` |
+| nfs_acl | `25945CDF59701618173D63E` |
+| nfs_localio | `1F71C2477F2C9E0029BA773` |
+
+`svc_reply_recycle` reads 128.  Objects removed (195 MB left in the
+directory; `df -h /` 11 GB free).  Next: the power reset for port a,
+then step 1's checks again and step 4's passes.
