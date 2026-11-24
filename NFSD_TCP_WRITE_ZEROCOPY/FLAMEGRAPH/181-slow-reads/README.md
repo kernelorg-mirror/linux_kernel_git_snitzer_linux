@@ -52,3 +52,21 @@ fio totals of profiled passes are lower for the profile (81.76, 79.72,
 [ab-recycle-read.sh](ab-recycle-read.sh), after readprof.sh's last
 pass: READ passes at `svc_reply_recycle` 0, 1024, 0, 1024 (t2-r1536 to
 r1539), with each port's qdisc requeues across each.
+
+## The recycle costs READ passes; its IOPS sweep
+
+READ passes at `svc_reply_recycle` 0 (t2-r1536, r1538): 82.46 and
+82.42 GB/s, each drive 13.05 to 13.36 and 12.85 to 13.11 in twoport's
+units (10.2 to 10.4), rings 19 and 22%, the qdisc requeuing 1.2 M and
+1.5 M a port.  At 1024 (t2-r1537): 80.90, 12.61 to 12.70 (10.0 to
+10.1), rings 27 and 30%, 2.7 M and 2.8 M requeues.
+
+Mike, 24 November: "clearly the recycle setting needs to be dialed in
+more.  Please see what impact lower settings than 1024 have on the 4K
+IOPS workload, the lowest value that benefit the 4K workload, maybe
+with a little padding added.  Then see if that same setting allows for
+READ passes to be over 82.  If not, then it would seem that recycle may
+need to become an IOPS-only setting in settled-iops.sh".
+[sweep-recycle-iops.sh](sweep-recycle-iops.sh): IOPS profile runs at
+1024, 0, 256, 64, 512, 32, 128, 0, 1024 (t2-r1540 to r1548), the
+recycle's counters after each.
