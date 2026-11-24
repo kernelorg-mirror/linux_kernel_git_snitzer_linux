@@ -26,6 +26,7 @@
 #include <linux/sched/task.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
+#include <linux/sunrpc/svcsock.h>
 #include <linux/sunrpc/xdr.h>
 #include <linux/uio.h>
 #include <net/checksum.h>
@@ -2455,7 +2456,199 @@ static void nfsd_dio_read_window_past_max_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, nfsd_direct_read_window_fits(-1, 1, 512));
 }
 
+/* An NFSv3 WRITE record: AUTH_UNIX (empty body), AUTH_NULL, a 32-byte fh */
+enum {
+	NFSD_PLACE_RPC = 40,		/* xid through the verifier */
+	NFSD_PLACE_FH = 32,
+	NFSD_PLACE_P = NFSD_PLACE_RPC + 4 + NFSD_PLACE_FH + 20,
+	NFSD_PLACE_PAGES = 3,
+};
+
+/*
+ * Lay out the record as svc_tcp_rx_place() and svc_tcp_rx_publish() do,
+ * with pad from the real nfs3svc_rx_target() (or 0 when !@place_it): the
+ * record at pad in the pages, the head [pad, PAGE_SIZE), the rest from the
+ * next page.  Decode it with the real nfs3svc_decode_writeargs() and check
+ * offset, count and data.  Returns pad; *@direct: nfs_dio_split() at
+ * mem_align 512 makes the payload one NFS_DIO_DIRECT segment.
+ */
+static unsigned int nfsd_rx_place_decode(struct kunit *test, u32 offset,
+					 u32 count, bool place_it,
+					 bool *direct)
+{
+	unsigned int reclen = NFSD_PLACE_P + round_up(count, XDR_UNIT);
+	struct nfsd_bvec_decode_context *ctx;
+	struct svc_rx_place place = {};
+	struct page *pages[NFSD_PLACE_PAGES];
+	struct bio_vec bvec[NFSD_PLACE_PAGES + 1];
+	struct WRITE3args *args;
+	unsigned int i, pad = 0, done, head_len;
+	struct xdr_buf *buf;
+	__be32 *w;
+	u8 *record, *data, *out;
+
+	record = kunit_kzalloc(test, reclen, GFP_KERNEL);
+	out = kunit_kzalloc(test, count, GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	w = (__be32 *)record;
+	w[0] = cpu_to_be32(0x10203040);
+	w[1] = cpu_to_be32(RPC_CALL);
+	w[2] = cpu_to_be32(RPC_VERSION);
+	w[3] = cpu_to_be32(100003);		/* NFS */
+	w[4] = cpu_to_be32(3);
+	w[5] = cpu_to_be32(NFSPROC3_WRITE);
+	w[6] = cpu_to_be32(RPC_AUTH_UNIX);	/* cred length 0 at 7 */
+	w[8] = cpu_to_be32(RPC_AUTH_NULL);	/* verf length 0 at 9 */
+	w[10] = cpu_to_be32(NFSD_PLACE_FH);
+	memset(&w[11], 0x5a, NFSD_PLACE_FH);
+	w[19] = 0;				/* offset3, high word */
+	w[20] = cpu_to_be32(offset);
+	w[21] = cpu_to_be32(count);
+	w[22] = cpu_to_be32(FILE_SYNC);
+	w[23] = cpu_to_be32(count);
+	data = record + NFSD_PLACE_P;
+	for (i = 0; i < count; i++)
+		data[i] = (u8)(i * 13 + 5);
+
+	nfs3svc_rx_target(3, NFSPROC3_WRITE, w,
+			  min_t(unsigned int, reclen, 512) & ~(XDR_UNIT - 1),
+			  &place);
+	if (place.payload) {
+		KUNIT_EXPECT_EQ(test, place.payload, (u32)NFSD_PLACE_P);
+		pad = (place.align - place.payload) & ~PAGE_MASK;
+		/* the transport's own guards (svc_tcp_rx_place()) hold */
+		KUNIT_EXPECT_TRUE(test, IS_ALIGNED(pad, XDR_UNIT));
+		KUNIT_EXPECT_LE(test, pad + place.payload, (u32)PAGE_SIZE);
+	}
+	if (!place_it)
+		pad = 0;
+	KUNIT_ASSERT_LE(test, DIV_ROUND_UP(pad + reclen, PAGE_SIZE),
+			(unsigned int)NFSD_PLACE_PAGES);
+	for (i = 0; i < NFSD_PLACE_PAGES; i++) {
+		pages[i] = nfsd_bvec_alloc_page(test);
+		KUNIT_ASSERT_NOT_NULL(test, pages[i]);
+	}
+	for (done = 0; done < reclen; ) {
+		unsigned int at = pad + done;
+		unsigned int n = min_t(unsigned int, reclen - done,
+				       PAGE_SIZE - offset_in_page(at));
+
+		nfsd_bvec_write(pages[at / PAGE_SIZE], offset_in_page(at),
+				record + done, n);
+		done += n;
+	}
+	head_len = min_t(unsigned int, reclen, PAGE_SIZE - pad);
+	nfsd_bvec_init_buf(buf, page_address(pages[0]) + pad, head_len,
+			   reclen - head_len);
+	buf->pages = &pages[1];
+
+	nfsd_bvec_decode_context_init(test, ctx, buf);
+	args = ctx->args;
+	KUNIT_ASSERT_NOT_NULL(test, xdr_inline_decode(&ctx->stream,
+						      NFSD_PLACE_RPC));
+	KUNIT_ASSERT_TRUE(test, nfsd_bvec_decode_write(ctx));
+	KUNIT_EXPECT_EQ(test, args->offset, (u64)offset);
+	KUNIT_EXPECT_EQ(test, args->count, count);
+	KUNIT_EXPECT_EQ(test, args->data.len, count);
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(&args->data, 0, out,
+						      count), 0);
+	KUNIT_EXPECT_MEMEQ(test, out, data, (size_t)count);
+
+	*direct = false;
+	if (count == PAGE_SIZE) {
+		const struct nfs_dio_policy policy = {
+			.mem_align = 512,
+			.offset_align = 512,
+		};
+		struct nfs_dio_split split = {};
+		int nvecs = xdr_buf_to_bvec(bvec, ARRAY_SIZE(bvec),
+					    &args->data);
+
+		KUNIT_ASSERT_GT(test, nvecs, 0);
+		nfs_dio_split(nfsd_bvec_plain_file(test), &policy,
+			      ITER_SOURCE, bvec, nvecs, offset, count, 0,
+			      &split);
+		*direct = split.nsegs == 1 &&
+			  split.disposition == NFS_DIO_DIRECT;
+	}
+	return pad;
+}
+
+/*
+ * nfs3svc_rx_target() places only a WRITE whose offset3 and count3 are
+ * whole sectors; each layout decodes with the real decoder, and a placed
+ * one-page payload is one direct segment at mem_align 512 where the baseline
+ * layout (the payload right after the header) is not.  Counts and offsets
+ * are in PAGE_SIZE terms, so the cases hold at 4, 16 and 64 KiB pages.
+ */
+static void nfsd_rx_target_place_test(struct kunit *test)
+{
+	static const struct {
+		u32	offset;
+		u32	count;
+		bool	placed;
+	} cases[] = {
+		{ 0, PAGE_SIZE, true }, { 512, PAGE_SIZE, true },
+		{ PAGE_SIZE, PAGE_SIZE, true }, { 1536, PAGE_SIZE, true },
+		{ SZ_1M + 3584, PAGE_SIZE, true },
+		{ 1, PAGE_SIZE, false }, { 4, PAGE_SIZE, false },
+		{ 100, PAGE_SIZE, false }, { 0, 100, false }, { 0, 256, false },
+		{ 512, 4000, false },
+	};
+	unsigned int i, pad;
+	bool direct, tainted = test_taint(TAINT_WARN);
+
+	nfsd_kunit_env_init(test, &nfsd_bvec_test_program);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		kunit_info(test, "offset %u count %u", cases[i].offset,
+			   cases[i].count);
+		pad = nfsd_rx_place_decode(test, cases[i].offset,
+					   cases[i].count, true, &direct);
+		KUNIT_EXPECT_EQ(test, pad != 0, cases[i].placed);
+		if (!cases[i].placed)
+			continue;
+		KUNIT_EXPECT_EQ(test, pad,
+				(unsigned int)((cases[i].offset - NFSD_PLACE_P) &
+					       ~PAGE_MASK));
+		KUNIT_EXPECT_TRUE(test, direct);
+		/* the baseline layout of the same WRITE */
+		nfsd_rx_place_decode(test, cases[i].offset, cases[i].count,
+				     false, &direct);
+		KUNIT_EXPECT_FALSE(test, direct);
+	}
+	/* NULL @place (the window's lookup), and a non-WRITE: no place */
+	{
+		__be32 head[24] = {};
+		struct svc_rx_place place = {};
+
+		head[10] = cpu_to_be32(NFSD_PLACE_FH);
+		head[21] = cpu_to_be32(PAGE_SIZE);
+		head[23] = cpu_to_be32(PAGE_SIZE);
+		KUNIT_EXPECT_EQ(test, nfs3svc_rx_target(3, NFSPROC3_WRITE,
+							head, sizeof(head),
+							NULL), 0U);
+		nfs3svc_rx_target(3, NFSPROC3_READ, head, sizeof(head),
+				  &place);
+		KUNIT_EXPECT_EQ(test, place.payload, 0U);
+		/* the head ends before the data's length word */
+		nfs3svc_rx_target(3, NFSPROC3_WRITE, head, 23 * XDR_UNIT,
+				  &place);
+		KUNIT_EXPECT_EQ(test, place.payload, 0U);
+	}
+	/* a WARN from an earlier suite in this boot is not this test's */
+	if (!tainted)
+		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	else
+		kunit_info(test, "TAINT_WARN set at entry: WARN check vacuous");
+}
+
 static struct kunit_case nfsd_bvec_test_cases[] = {
+	KUNIT_CASE(nfsd_rx_target_place_test),
 	KUNIT_CASE(nfsd_bvec_decode_checksum_parity_test),
 	KUNIT_CASE(nfsd_bvec_decode_error_test),
 	KUNIT_CASE(nfsd_bvec_dio_segments_test),

@@ -746,6 +746,269 @@ static void svcsock_rx_small_record_copied_test(struct kunit *test)
 }
 
 /*
+ * The placement case's hook, standing in for nfs3svc_rx_target() (sunrpc
+ * cannot link nfsd; nfsd_bvec_kunit.c runs the real hook and decoder): its
+ * record's data is at 64 + the handle's length (AUTH_UNIX with an empty
+ * credential, a null verifier), offset3's low word at 48 + that, and it
+ * names nothing before the data length word (at 60 + that) is readable.  It
+ * reports any offset, sector aligned or not, so that the transport's own
+ * guards are what decline.
+ */
+static u32 svcsock_rx_place_hook(u32 vers, u32 proc, const __be32 *head,
+				 unsigned int len, struct svc_rx_place *place)
+{
+	unsigned int fh, count_end;
+
+	/* as nfs3svc_rx_target(): nothing is named until the data length is */
+	if (!place || len < 44)
+		return 0;
+	fh = be32_to_cpu(head[40 / XDR_UNIT]);
+	count_end = 64 + fh;
+	if (fh > 64 || len < count_end)
+		return 0;
+	place->payload = 64 + fh;
+	place->align = offset_in_page(be32_to_cpu(head[(48 + fh) / XDR_UNIT]));
+	return 0;
+}
+
+static void svcsock_rx_place_unhook(void *unused)
+{
+	svc_rx_target_unregister(SVCSOCK_RX_TEST_PROGRAM);
+}
+
+struct svcsock_rx_place_case {
+	const char	*name;
+	u32		offset;		/* offset3's low word */
+	u32		data;		/* count3 and the data's length */
+	u32		auth;
+	bool		two_frags;	/* the header in a first fragment */
+	bool		save_restore;	/* save+restore after the first skb */
+	unsigned int	pad;		/* expected; 0: not placed */
+	unsigned int	fh;		/* file handle length (0: 32) */
+	unsigned int	first;		/* wire bytes of the first skb (0: 1024) */
+	unsigned int	second;		/* wire bytes of the second skb (0: 1024) */
+};
+
+/*
+ * The table holds at 4, 16 and 64 KiB pages: PS is a page of data, and a
+ * pad that depends on the page size is offset3's offset in a page less P
+ * (P96: P = 96, the 32-byte handle; P128: the 64-byte one), mod PAGE_SIZE.
+ * Pads that do not depend on it (offset3 512 or 1536) stay literal.
+ */
+#define PS		PAGE_SIZE
+#define P96(off)	((unsigned int)(((off) - 96) & ~PAGE_MASK))
+#define P128(off)	((unsigned int)(((off) - 128) & ~PAGE_MASK))
+
+static const struct svcsock_rx_place_case svcsock_rx_place_cases[] = {
+	{ "align-0", 0, PS, RPC_AUTH_UNIX, false, false, P96(0) },
+	{ "align-512", 512, PS, RPC_AUTH_UNIX, false, false, 416 },
+	{ "align-1536", 1536, PS, RPC_AUTH_UNIX, false, false, 1440 },
+	{ "auth-null", PS, PS, RPC_AUTH_NULL, false, false, P96(PS) },
+	/* the transport's guards, whatever the hook says */
+	{ "pad-not-xdr", 1, PS, RPC_AUTH_UNIX, false, false, 0 },
+	{ "header-past-head", 4, PS, RPC_AUTH_UNIX, false, false, 0 },
+	/* pad P96(0) + P + 3 pages + 512 overflows the 4-page arena */
+	{ "past-arena", 0, 3 * PS + 512, RPC_AUTH_UNIX, false, false, 0 },
+	{ "gss", 0, PS, RPC_AUTH_GSS, false, false, 0 },
+	{ "two-fragments", 0, PS, RPC_AUTH_UNIX, true, false, 0 },
+	/* pad pushes the 3680-byte record onto a second page */
+	{ "save-restore", 0, 3584, RPC_AUTH_UNIX, false, true, P96(0) },
+	/* the header split by a segment: the first skb ends N past the prefix */
+	{ "split-28", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 28 },
+	/* the first skb ends exactly at the end of the call prefix */
+	{ "split-0", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 },
+	/* a split that is not a whole number of words */
+	{ "split-30", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 30 },
+	/* three skbs: two pending rounds (body 56, then 76 of 96 needed) */
+	{ "split-3way", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 28, 20 },
+	/* the head fills 512 bytes with no payload named (fh > 64): baseline */
+	{ "split-no-payload", 0, PS, RPC_AUTH_UNIX, false, false, 0, 80,
+	  sizeof(rpc_fraghdr) + 28 + 28, 600 },
+	{ "split-84", 0, PS, RPC_AUTH_UNIX, false, false, P128(0), 64,
+	  sizeof(rpc_fraghdr) + 28 + 84 },
+	{ "split-1448", 512, PS, RPC_AUTH_UNIX, false, false, 416, 0, 1448 },
+	{ "split-28-save-restore", 0, 3584, RPC_AUTH_UNIX, false, true,
+	  P96(0), 0, sizeof(rpc_fraghdr) + 28 + 28 },
+	/* a control: GSS declines at the first call, never pending (as base) */
+	{ "split-gss", 0, PS, RPC_AUTH_GSS, false, false, 0, 0,
+	  sizeof(rpc_fraghdr) + 28 + 28 },
+};
+
+#undef P128
+#undef P96
+#undef PS
+
+static void svcsock_rx_place_desc(const struct svcsock_rx_place_case *c,
+				  char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(svcsock_rx_place, svcsock_rx_place_cases,
+		  svcsock_rx_place_desc);
+
+/*
+ * A copied NFSv3 WRITE is placed so that its payload starts at offset3's
+ * offset in a page (pad = align - P, mod PAGE_SIZE), and only where the
+ * published head stays XDR aligned, holds the whole header and the record
+ * fits the arena; else it keeps the baseline layout.  Either way the
+ * published xdr_buf decodes: the header inline in the head, then the data.
+ * COPY mode only: no fixture leaves a WRITE payload in MIXED arena holes.
+ */
+static void svcsock_rx_write_placement_copy_test(struct kunit *test)
+{
+	enum { FRAG1 = 512 };
+	const struct svcsock_rx_place_case *c = test->param_value;
+	const unsigned int FH = c->fh ? c->fh : 32;
+	const unsigned int P = 28 + 12 + 4 + FH + 20;
+	unsigned int body_len = P + c->data;
+	unsigned int frags = c->two_frags ? 2 : 1;
+	unsigned int wire = frags * sizeof(rpc_fraghdr) + body_len;
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_rqst *rqstp = fixture->rqstp;
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	u8 *record = kunit_kzalloc(test, wire, GFP_KERNEL);
+	u8 *body = kunit_kzalloc(test, body_len, GFP_KERNEL);
+	u8 *out = kunit_kzalloc(test, body_len, GFP_KERNEL);
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = wire };
+	struct xdr_buf payload;
+	struct xdr_stream xdr;
+	unsigned int i, pad, at, nskb = 0;
+	struct sk_buff *skb;
+	bool tainted = test_taint(TAINT_WARN);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	KUNIT_ASSERT_NOT_NULL(test, body);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_EQ(test, svc_rx_target_register(SVCSOCK_RX_TEST_PROGRAM,
+						     svcsock_rx_place_hook), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_place_unhook, NULL), 0);
+	svc_tcp_rx_copy_below = body_len;
+	svcsock_rx_fill_body(body, body_len, RPC_CALL, c->auth);
+	put_unaligned_be32(0, body + 28);		/* cred length */
+	put_unaligned_be32(RPC_AUTH_NULL, body + 32);	/* verf flavor */
+	put_unaligned_be32(0, body + 36);		/* verf length */
+	put_unaligned_be32(FH, body + 40);		/* fh length */
+	memset(body + 44, 0x5a, FH);
+	put_unaligned_be32(0, body + 44 + FH);		/* offset3 hi */
+	put_unaligned_be32(c->offset, body + 48 + FH);	/* offset3 lo */
+	put_unaligned_be32(c->data, body + 52 + FH);	/* count3 */
+	put_unaligned_be32(2, body + 56 + FH);		/* FILE_SYNC */
+	put_unaligned_be32(c->data, body + 60 + FH);	/* data length */
+	for (i = P; i < body_len; i++)
+		body[i] = (u8)(i * 7 + 1);
+	if (c->two_frags) {
+		svcsock_rx_fill_fragment(record, body, 0, FRAG1, false);
+		svcsock_rx_fill_fragment(record + sizeof(rpc_fraghdr) + FRAG1,
+					 body, FRAG1, body_len - FRAG1, true);
+	} else {
+		svcsock_rx_fill_fragment(record, body, 0, body_len, true);
+	}
+
+	/* Feed the record in 1 KiB skbs, the first fragment in its own. */
+	for (i = 0; i < wire; ) {
+		unsigned int n = min_t(unsigned int, wire - i,
+				       c->two_frags && !i ?
+				       sizeof(rpc_fraghdr) + FRAG1 :
+				       !i && c->first ? c->first :
+				       nskb == 1 && c->second ? c->second :
+				       1024);
+		struct page *page;
+		unsigned int refs;
+
+		skb = svcsock_rx_build_page_skb(test, record + i, n, &page,
+						&refs);
+		ret = svcsock_rx_run_actor(rqstp, &actor, &desc, skb, 0, n);
+		KUNIT_ASSERT_EQ(test, ret, (int)n);
+		kunit_kfree_skb(test, skb);
+		if (!i && c->save_restore) {
+			KUNIT_ASSERT_FALSE(test, actor.complete);
+			KUNIT_EXPECT_EQ(test, (unsigned int)state->pad,
+					c->first ? 0 : c->pad);
+			KUNIT_ASSERT_EQ(test,
+					svc_tcp_save_pages(fixture->svsk, rqstp),
+					0);
+			KUNIT_ASSERT_EQ(test,
+					svc_tcp_restore_pages(fixture->svsk,
+							      rqstp), 0);
+			KUNIT_ASSERT_PTR_EQ(test, rqstp->rq_tcp_rx, state);
+			KUNIT_EXPECT_EQ(test, (unsigned int)state->pad,
+					c->first ? 0 : c->pad);
+		}
+		i += n;
+		nskb++;
+	}
+	KUNIT_ASSERT_TRUE(test, actor.complete);
+	/* a record that ends without a named payload is not left pending */
+	KUNIT_EXPECT_FALSE(test, state->place_pending);
+	if (!c->two_frags)
+		KUNIT_ASSERT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_publish(fixture->svsk, rqstp), 0);
+	/* as svc_alloc_arg() sets it: the pages after the head's page */
+	rqstp->rq_arg.pages = rqstp->rq_pages + 1;
+
+	pad = (u8 *)rqstp->rq_arg.head[0].iov_base -
+	      (u8 *)page_address(rqstp->rq_pages[0]);
+	kunit_info(test, "pad %u head %zu page_len %u", pad,
+		   rqstp->rq_arg.head[0].iov_len, rqstp->rq_arg.page_len);
+	KUNIT_EXPECT_EQ(test, pad, c->pad);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(pad, XDR_UNIT));
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(rqstp->rq_arg.head[0].iov_len,
+					   XDR_UNIT));
+	KUNIT_ASSERT_EQ(test, rqstp->rq_arg.len, body_len);
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(&rqstp->rq_arg, 0, out,
+						      body_len), 0);
+	for (i = 0; i < body_len && out[i] == body[i]; i++)
+		;
+	if (i < body_len)
+		kunit_info(test, "first difference at %u: %02x, want %02x",
+			   i, out[i], body[i]);
+	KUNIT_EXPECT_EQ(test, i, body_len);
+	/*
+	 * As a decoder reads it: the header inline, then the data.  A
+	 * two-fragment record may take the loan layout (head = the call
+	 * prefix), depending on the skb count against the bvec table, so its
+	 * header may cross into the pages; nfsd's decoder has a scratch page
+	 * for that (svcxdr_init_decode()), and so does this stream.
+	 */
+	xdr_init_decode(&xdr, &rqstp->rq_arg, rqstp->rq_arg.head[0].iov_base,
+			NULL);
+	if (c->two_frags) {
+		void *scratch = kunit_kzalloc(test, P, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, scratch);
+		xdr_set_scratch_buffer(&xdr, scratch, P);
+	}
+	KUNIT_EXPECT_NOT_NULL(test, xdr_inline_decode(&xdr, P));
+	KUNIT_EXPECT_TRUE(test, xdr_stream_subsegment(&xdr, &payload,
+						      c->data));
+	if (pad) {
+		/* the data starts at offset3's offset in a page */
+		at = pad + P;
+		KUNIT_EXPECT_EQ(test, offset_in_page(at),
+				offset_in_page(c->offset));
+		KUNIT_EXPECT_MEMEQ(test,
+				   (u8 *)page_address(rqstp->rq_pages[at / PAGE_SIZE]) +
+					offset_in_page(at),
+				   body + P,
+				   min_t(size_t, c->data,
+					 PAGE_SIZE - offset_in_page(at)));
+	}
+	/* a WARN from an earlier suite in this boot is not this test's */
+	if (!tainted)
+		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	else
+		kunit_info(test, "TAINT_WARN set at entry: WARN check vacuous");
+}
+
+/*
  * A small record is copied wherever its marker or call prefix splits across
  * skbs: loaned, it would publish argument pages, and an NFSv4 READ with
  * argument pages is served unconfined.
@@ -10844,6 +11107,8 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_back_to_back_locked_heads_test),
 	KUNIT_CASE(svcsock_rx_release_payload_test),
 	KUNIT_CASE(svcsock_rx_small_record_copied_test),
+	KUNIT_CASE_PARAM(svcsock_rx_write_placement_copy_test,
+			 svcsock_rx_place_gen_params),
 	KUNIT_CASE_PARAM(svcsock_rx_small_record_split_test,
 			 svcsock_rx_split_gen_params),
 	KUNIT_CASE(svcsock_rx_credit_fifo_test),

@@ -1206,6 +1206,33 @@ static void svc_tcp_rx_target_put(struct svc_tcp_rx_state *state)
 #define SVC_RX_TARGET_HEAD	512
 
 /*
+ * Ask @fn about a call from its first bytes: the @plen (>= the prefix)
+ * already read, at @prefix, then what follows of it, @len bytes at @offset
+ * in @skb (as many whole words as fit SVC_RX_TARGET_HEAD).  False if they
+ * cannot be read; else *@key is the hook's answer and *@place (if not NULL)
+ * what it filled.
+ */
+static bool svc_tcp_rx_ask_hook(svc_rx_target_fn fn, const void *prefix,
+				unsigned int plen, u32 vers, u32 proc,
+				const struct sk_buff *skb, unsigned int offset,
+				unsigned int len, struct svc_rx_place *place,
+				u32 *key)
+{
+	__be32 head[SVC_RX_TARGET_HEAD / XDR_UNIT];
+	unsigned int n;
+
+	if (WARN_ON_ONCE(plen > sizeof(head)))
+		return false;
+	memcpy(head, prefix, plen);
+	n = min_t(unsigned int, len, sizeof(head) - plen);
+	if (skb_copy_bits(skb, offset, (u8 *)head + plen, n))
+		return false;
+	n = (plen + n) & ~(XDR_UNIT - 1);
+	*key = fn(vers, proc, head, n, place);
+	return true;
+}
+
+/*
  * Admit @rqstp's record to its target's window, at its first skb that
  * carries region pages (@skb from @offset, @len of the record in it).
  * True: counted, or not a record any window counts (no window, no hook for
@@ -1224,8 +1251,6 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
 	struct svc_tcp_rx_target *t;
 	struct svc_sock *pos;
 	svc_rx_target_fn fn;
-	__be32 head[SVC_RX_TARGET_HEAD / XDR_UNIT];
-	unsigned int n;
 	u32 key;
 
 	if (state->target_counted)
@@ -1235,13 +1260,12 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
 	fn = svc_rx_target_hook(state->target_prog);
 	if (!fn)
 		goto pass;
-	memcpy(head, page_address(rqstp->rq_pages[0]), SVC_TCP_RX_FIXED_BYTES);
-	n = min_t(unsigned int, len, sizeof(head) - SVC_TCP_RX_FIXED_BYTES);
-	n &= ~(XDR_UNIT - 1);
-	if (skb_copy_bits(skb, offset, (u8 *)head + SVC_TCP_RX_FIXED_BYTES, n))
+	if (!svc_tcp_rx_ask_hook(fn, page_address(rqstp->rq_pages[0]) +
+				 state->pad, SVC_TCP_RX_FIXED_BYTES,
+				 state->target_vers,
+				 state->target_proc, skb, offset, len, NULL,
+				 &key))
 		goto pass;	/* unreadable: the walk says so */
-	key = fn(state->target_vers, state->target_proc, head,
-		 SVC_TCP_RX_FIXED_BYTES + n);
 	if (!key) {
 		atomic64_inc(&c->target_unkeyed);
 		goto pass;
@@ -5227,7 +5251,7 @@ static unsigned int svc_tcp_rx_held_pages(const struct svc_sock *svsk,
 {
 	if (state->mode == SVC_TCP_RX_MIXED && !state->lt.copied_bytes)
 		return 1;
-	return DIV_ROUND_UP(svsk->sk_datalen, PAGE_SIZE);
+	return DIV_ROUND_UP(state->pad + svsk->sk_datalen, PAGE_SIZE);
 }
 
 VISIBLE_IF_KUNIT int svc_tcp_restore_pages(struct svc_sock *svsk,
@@ -5434,7 +5458,8 @@ static void svc_tcp_flush_pages(struct svc_sock *svsk,
 		}
 		return;
 	}
-	svc_rqst_arg_flush(rqstp, svsk->sk_datalen);
+	/* a placed record starts at pad: svc_tcp_rx_place() */
+	svc_rqst_arg_flush(rqstp, state->pad + svsk->sk_datalen);
 }
 
 static int svc_tcp_rx_start(struct svc_sock *svsk, struct svc_rqst *rqstp)
@@ -5509,6 +5534,8 @@ static int svc_tcp_rx_copy_skb(struct svc_sock *svsk, struct svc_rqst *rqstp,
 	if (WARN_ON_ONCE(!len || state->mode == SVC_TCP_RX_EMPTY ||
 			 check_add_overflow(body_offset, len, &total)))
 		return -EINVAL;
+	/* body offset b lands at pad + b in rq_pages */
+	body_offset += state->pad;
 	if (state->mode == SVC_TCP_RX_MIXED &&
 	    svc_tcp_rx_copied_entries(rqstp, state, body_offset, len) >
 			state->lt.capacity - state->lt.count) {
@@ -5612,6 +5639,78 @@ static int svc_tcp_rx_finish_classify(struct svc_sock *svsk,
 	trace_svcsock_tcp_rx_lifetime(&svsk->sk_xprt, rqstp, state,
 				       SVC_TCP_RX_CLASSIFY);
 	return reason == SVC_TCP_RX_REASON_INVARIANT ? -EINVAL : 0;
+}
+
+/*
+ * Place a copied record so that its payload starts at the in-page offset
+ * of its file position: body offset b lands at pad + b in rq_pages, so a
+ * page-aligned WRITE's data is page aligned and each of its page joints is
+ * a file page boundary, which the direct-I/O split asks for.  Decided once,
+ * from the program's hook on the first bytes past the prefix (@len of them
+ * at @offset in @skb), before any of them is placed; the prefix moves to
+ * pad.  A record is placed only if the hook names its payload, pad is a
+ * whole number of XDR words (the published head stays __be32 aligned and
+ * a multiple of XDR_UNIT long), the header up to the payload lies whole in
+ * the head [pad, PAGE_SIZE), and the padded record fits the arena.  pad
+ * stays 0 for a loaned (MIXED) record, a record of more than one fragment,
+ * and a credential flavor other than AUTH_UNIX or AUTH_NULL (a wrapped
+ * body: its payload is not where the hook reads it).  A TLS session's
+ * records are copied (REASON_TLS) and are placed like any other: the
+ * socket hands up plaintext.  A header that ends in a later skb than the
+ * prefix, or a prefix that ends its skb (the hook cannot name the payload
+ * from the bytes so far, which are all header, and the record goes on)
+ * defers the decision: place_pending, and the walk asks again at each
+ * following skb, before copying it, with the header bytes already copied
+ * gathered in front of that skb's; the header moves to pad then.  A record
+ * whose head fills SVC_RX_TARGET_HEAD without the hook naming a payload is
+ * not placed: decoding is as before, only the payload's alignment is lost.
+ * A wrong place from a client only moves the record within its own pages:
+ * decoding reads rq_arg.
+ */
+static void svc_tcp_rx_place(struct svc_sock *svsk, struct svc_rqst *rqstp,
+			     struct sk_buff *skb, unsigned int offset,
+			     unsigned int len)
+{
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	u8 *page0 = page_address(rqstp->rq_pages[0]);
+	const __be32 *words = (const __be32 *)page0;
+	struct svc_rx_place place = {};
+	unsigned int pad, plen = state->lt.body_bytes;
+	svc_rx_target_fn fn;
+	u32 auth, key;
+
+	state->place_pending = false;
+	if (state->mode != SVC_TCP_RX_COPY || !svc_sock_final_rec(svsk) ||
+	    svsk->sk_datalen != svsk->sk_tcplen - sizeof(rpc_fraghdr) ||
+	    words[1] != rpc_call)
+		return;
+	auth = be32_to_cpu(words[6]);
+	if (auth != RPC_AUTH_UNIX && auth != RPC_AUTH_NULL)
+		return;
+	fn = svc_rx_target_hook(be32_to_cpu(words[3]));
+	if (!fn || !svc_tcp_rx_ask_hook(fn, page0, plen,
+					be32_to_cpu(words[4]),
+					be32_to_cpu(words[5]), skb, offset,
+					len, &place, &key))
+		return;
+	if (!place.payload) {
+		/* short: the bytes so far are header, decide at the next skb */
+		state->place_pending = plen + len < SVC_RX_TARGET_HEAD &&
+				       svc_sock_reclen(svsk) > plen + len;
+		return;
+	}
+	if (place.payload < plen)
+		return;	/* the prefix must stay within the head too */
+	/* state->pad is u16: pad < PAGE_SIZE must fit */
+	BUILD_BUG_ON(PAGE_SIZE - 1 > U16_MAX);
+	pad = (place.align - place.payload) & ~PAGE_MASK;
+	if (!pad || !IS_ALIGNED(pad, XDR_UNIT) ||
+	    pad + place.payload > PAGE_SIZE ||
+	    DIV_ROUND_UP(pad + svc_sock_reclen(svsk), PAGE_SIZE) >
+			state->arena_pages)
+		return;
+	memmove(page0 + pad, page0, plen);
+	state->pad = pad;
 }
 
 /*
@@ -6042,6 +6141,12 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_publish(struct svc_sock *svsk,
 		arg->bvec = NULL;
 		arg->bvec_count = 0;
 		arg->bvec_offset = 0;
+		if (state->pad) {
+			/* the record starts at pad: svc_tcp_rx_place() */
+			arg->head[0].iov_base =
+				page_address(rqstp->rq_pages[0]) + state->pad;
+			arg->head[0].iov_len = PAGE_SIZE - state->pad;
+		}
 		if (WARN_ON_ONCE(!svc_rqst_set_arg_len(rqstp, svsk->sk_datalen)))
 			return -EMSGSIZE;
 		if (svc_tcp_rx_release_refs(state))
@@ -6173,7 +6278,12 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 				error = svc_tcp_rx_finish_classify(svsk, rqstp);
 				if (error)
 					goto fault;
+				svc_tcp_rx_place(svsk, rqstp, skb, body_offset,
+						 remaining);
 			}
+		} else if (state->place_pending && remaining) {
+			svc_tcp_rx_place(svsk, rqstp, skb, body_offset,
+					 remaining);
 		}
 		/*
 		 * Only region pages draw on region credit: a loaned record is
