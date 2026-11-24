@@ -675,7 +675,13 @@ with that sunrpc.  It replaced FC56 (`FC56D9E8FBA1890A2C78E65`, the
 loop alone, kept by Mike that morning, then found by the svc_rtc
 suite to let the send bound slip for synchronous calls;
 `…/sunrpc-183-again/stackB`).  BEBF's set stays in
-`/var/tmp/zc-run-logs/svcstack-550-182/stack`.  The stack before
+`/var/tmp/zc-run-logs/svcstack-550-182/stack`.  **Since 24 November,
+15:03, its sunrpc is EF5C** (round 184; Mike's to keep):
+`EF5C4F276ACB7ADF5A4CCA3`, 3767's source with `22b8071260a85` (the
+rtc reply batch no longer warns when full), built with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-bvec`, its
+exports BEBF's; the set is `…/sunrpc-184-bvec/stackF`, and 3767's
+stays in `…/sunrpc-184-count/stackE`.  The stack before
 BEBF, sunrpc 5C3E and nfsd 3B32, is kept in
 `/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`.  Before that it held sunrpc
 5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with

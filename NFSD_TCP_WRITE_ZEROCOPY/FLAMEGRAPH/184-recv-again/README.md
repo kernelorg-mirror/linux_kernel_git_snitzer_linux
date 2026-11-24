@@ -284,3 +284,12 @@ No KUnit case yet.
 [passes-bvec.sh](passes-bvec.sh): EF5C into `updates/`, the WRITE pass
 (t2-r1600) and the READ pass (t2-r1601), then `dmesg` since the swap
 for the overflow line.
+
+**The passes on EF5C (24 November, 15:03 to 15:11):** WRITE t2-r1600
+**PASS, 77.81 GB/s**, no drive stepped down; READ t2-r1601 **PASS,
+82.55 GB/s**, each drive 10.2 to 10.4, rings 23 and 22%, nfsd 26%; no
+new kernel warning, and **no `bio_vec array overflow` line since the
+swap** (every READ pass before it, on BEBF, FC56 and 3767, logged one).
+EF5C is running and in build 550's `updates/`
+(`…/sunrpc-184-bvec/stackF`), at the settled setting, until Mike
+decides.
