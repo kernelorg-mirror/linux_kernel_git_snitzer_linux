@@ -93,3 +93,24 @@ some 164 an nfsd CPU, so a cap of 256 would barely bind them: 128 is
 the lowest that keeps the gain with a margin, and the one that limits
 a READ pass.  [ab-recycle128-read.sh](ab-recycle128-read.sh): READ
 passes at 128, 0, 128, 0 (t2-r1549 to r1552).
+
+### READ passes at 128; 128 settled
+
+| run | recycle | GB/s | each drive | rings a / b | qdisc requeues a / b |
+|---|---|---|---|---|---|
+| t2-r1549 | 128 | 82.21 | 10.2 to 10.4 | 20 / 21% | +1.15 M / +1.56 M |
+| t2-r1550 | 0 | 82.11 | 10.1 to 10.4 | 19 / 20% | +0.97 M / +1.34 M |
+| t2-r1551 | 128 | 82.45 | 10.2 to 10.4 | 21 / 21% | +1.59 M / +1.45 M |
+| t2-r1552 | 0 | 82.09 | 10.2 to 10.3 | 20 / 22% | +1.41 M / +1.27 M |
+
+Every pass a PASS with no new kernel warning.  At 128 a READ pass reads
+as at 0, the recycle still at work (270 M pages reused in t2-r1549, 6500
+evicted), nothing like 1024's slow passes.  **Settled at 128 (Mike, 24
+November: "if 128 holds, settle it at 128 in settled.sh")**: settled.sh
+holds 128 at rest in every mode, the audit at the settled setting.
+
+Then (Mike: "256 was able to get 3.83 M IOPS though, did you test 256
+for READ?", "yes, settle 128 then queue the 256 tests"):
+[ab-recycle256.sh](ab-recycle256.sh), READ passes at 256, 128, 256, 128
+(t2-r1553 to r1556), then IOPS at 128, 256, 128, 256 (t2-r1557 to
+r1560).
