@@ -492,13 +492,18 @@ RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
 # sunrpc's svc_reply_recycle ("SUNRPC: Recycle a reply's pages on the CPU
 # that released them", 702d0bc4e9134, with its shrinker, aa8e665450a89;
 # FLAMEGRAPH round 178): the reply pages each CPU keeps for its next
-# calls once TCP lets them go.  1024 at rest since round 178 (Mike, 23
-# November: "hold it at 1024"), in every mode: 3.77 and 3.78 M IOPS at
-# settled-iops.sh against 3.62 and 3.67 at 0, 0.37 to 0.39 us less of
-# the server's CPU a READ, the WRITE and READ passes 77.92 and 82.33 GB/s
-# (t2-r1483 to r1488).  0, off, until then.  EXP_REPLY_RECYCLE holds a
-# run to another.  A sunrpc without it is not BAD while 0 is wanted.
-REPLY_RECYCLE=1024
+# calls once TCP lets them go.  128 at rest since FLAMEGRAPH round 181
+# (Mike, 24 November: "if 128 holds, settle it at 128 in settled.sh"),
+# in every mode: the IOPS sweep (t2-r1540 to r1548) kept the gain from
+# 64 on, 3.77 M at 128 against 3.68 and 3.69 at 0, 94% of the pages
+# reused; READ passes at 128 read 82.21 and 82.45 GB/s with the rings 20
+# and 21% (t2-r1549, r1551), at 0 82.11 and 82.09.  It was 1024 from
+# round 178 (Mike, 23 November: "hold it at 1024"; t2-r1483 to r1488),
+# which made READ passes run slow: 80.90 and 81.70 with the rings 26 to
+# 30% and twice the qdisc's requeues (t2-r1537, r1539).  0, off, before
+# round 178.  EXP_REPLY_RECYCLE holds a run to another.  A sunrpc without
+# it is not BAD while 0 is wanted.
+REPLY_RECYCLE=128
 REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
 [ -n "${EXP_REPLY_RECYCLE:-}" ] && REPLY_RECYCLE=$EXP_REPLY_RECYCLE
 # sunrpc's svc_rtc_balance, placing each rtc work item on the eligible CPU
