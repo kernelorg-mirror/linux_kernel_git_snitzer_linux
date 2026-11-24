@@ -17,7 +17,8 @@ KO=${SUNRPC_KO:-$O/sunrpc/sunrpc.ko}
 # NFSD_KO=path also puts that nfsd.ko in updates/, NFSD_KO=none takes it out
 NKO=${NFSD_KO:-}
 # STACK=dir puts every .ko in dir in updates/ (build-svcstack.sh's set, with
-# SUNRPC_KO=none), STACK=none takes the last such set out first
+# SUNRPC_KO=none) after taking out the set before it, STACK=none takes
+# the last such set out
 STK=${STACK:-}
 UPD=/lib/modules/$(uname -r)/updates
 UNITS="nfs-server nfs-mountd nfs-idmapd nfsdcld rpc-statd rpc-gssd gssproxy"
@@ -94,7 +95,10 @@ fi
 case "$STK" in
 "") ;;
 none) [ -e $UPD/.svcstack ] && (cd $UPD && xargs rm -f < .svcstack) && rm -f $UPD/.svcstack ;;
-*) mkdir -p $UPD; (cd "$STK" && ls *.ko) > $UPD/.svcstack; cp "$STK"/*.ko $UPD/ ;;
+# a set replaces the one before it, whose modules may not load against it
+*) mkdir -p $UPD
+   [ -e $UPD/.svcstack ] && (cd $UPD && xargs rm -f < .svcstack)
+   (cd "$STK" && ls *.ko) > $UPD/.svcstack; cp "$STK"/*.ko $UPD/ ;;
 esac
 if [ "$KO" != none ]; then
 	mkdir -p $UPD
