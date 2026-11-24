@@ -128,3 +128,20 @@ and loads at boot, so to go back put `stackA/`'s two modules in
 and `depmod -a` before nfsd starts).  The pool cases
 (`rtc_e2e_pool_*`, the service ceiling and the decay among them) read
 the count the commits move.
+
+**46 of 46 (24 November, 03:31)**: `svc_rtc_kunit` (suite
+`9E3B3B5FAFD006B5AE3F326`) on sunrpc BEBF and its stack's nfsd, every
+case passing, the pool cases among them, no kernel warning, the settled
+setting restored.  BEBF stays in `updates/`; 5C3E and 3B32 are in
+`kunit-svcrtc-182/stackA/`.
+
+Before the A/B, `swap-sunrpc.sh`'s `STACK=dir` was made to take out the
+set before it: from BEBF's eight modules back to A's two it would have
+left BEBF's lockd, auth_rpcgss and the rest in `updates/`, built
+against BEBF's export versions.
+
+[ab-parked.sh](ab-parked.sh): t2-r1560 to r1567, B and A in turns,
+profile-place.sh at settled-iops with parked.awk on each cycles record;
+then on B the WRITE pass (t2-r1568), the READ pass (r1569) and
+profile-parked.sh's miss record (r1570); then A and its miss record
+(r1571).  A stays in `updates/` after.
