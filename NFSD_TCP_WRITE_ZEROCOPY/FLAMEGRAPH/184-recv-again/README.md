@@ -297,3 +297,14 @@ decides.
 **Kept (Mike, 24 November: "keep EF5C and run 2 IOPS runs").**  Next:
 t2-r1602 and r1603, round 175's profile-place.sh at settled-iops on
 EF5C.
+
+**EF5C's IOPS (24 November, 15:15 to 15:25)**, no new kernel warning,
+the audit at the settled setting:
+
+| run | sunrpc | M IOPS (ports) | p99 ms a; b | server us a READ | client us a READ | passes a call | replies a batch |
+|---|---|---|---|---|---|---|---|
+| t2-r1602 | EF5C | 4.04 (1.99 / 2.05) | 3.06; 2.77 | 12.04 | 10.22 | 0.28 | 3.95 |
+| t2-r1603 | EF5C | 3.96 (2.05 / 1.91) | 2.90; 3.33 | 12.12 | 10.30 | 0.28 | 3.95 |
+
+**4.00 M IOPS at 12.08 us a READ**, as 3767's 4.01 M at 12.14: the
+batch's fix leaves the rate as it was.
