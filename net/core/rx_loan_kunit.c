@@ -3681,6 +3681,17 @@ static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 
 	if (page_pool_rx_region_exists())
 		kunit_skip(test, "a region exists");
+	/*
+	 * nvmet-tcp the only consumer: another's demand (a live kNFSd's), or
+	 * a listed NIC's rings, is in the carve but not in the expected size,
+	 * and the region a consumer's READs then hold outlives the case.
+	 * Checked before the case changes any region setting.
+	 */
+	nr = page_pool_rx_region_kunit_carve_size(1UL << 30);
+	if (nr)
+		kunit_skip(test,
+			   "another rx region consumer is registered (or NIC rings wait): carve %lu pages at no memory cap",
+			   nr);
 	rx_loan_kunit_region_save(test);
 	page_pool_rx_region_kunit_config(0, 0, false);
 	params.dev = kunit_device_register(test, "rx-loan-carve");
