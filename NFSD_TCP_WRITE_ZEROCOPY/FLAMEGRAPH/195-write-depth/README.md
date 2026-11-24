@@ -85,3 +85,58 @@ drive and the other three.  Also the window's wakes.
 `BT=window.bt wframe.sh <n>`: the framed WRITE pass of step 1, with
 the trace from the load's 5th second for 8 s and the budget's stats
 before and after it.  t2-r1631.
+
+## t2-r1631: a connection is paused on a window 31% of its time
+
+24 November, 23:20 to 23:22, EF5C at the settled setting, the trace
+from the load's 5th second for 8 s.  **77.79 GB/s, PASS**, no drive
+stepped down, no new kernel warning, "the settled setting" after.
+Frame: memory 126.4 GB/s (1.62 a byte), cache fills 92.1, Recv-Q 0.13
+MB a socket, the drives 9.3 writes in flight on average and at 0 in 6%
+of the samples, nfsd 14 running, 44 in I/O wait, 455 idle.
+
+| in the 8 s | |
+|---|---|
+| records admitted (budget stats) | 1.73 M |
+| **records refused by their target's window** (`target_paused`) | **0.80 M**, 46% of admissions |
+| pauses (a connection's first refusal to its next admission) | 442 k |
+| **a pause** | **180 us on average**; 64 to 512 us for 78% |
+| **paused in all** | **79.8 s of connection time: 31% of each of the 32 connections' 8 s** |
+| bytes unread behind a pause when it began | 128 to 256 KiB for 46%, 32 to 128 for 36% |
+| window wakes | 1.24 M |
+| copied, not loaned (budget stats) | 0.11 M |
+
+**The window is full nearly half the times a record arrives, though
+its drive has only 5.6 WRITEs on it on average.**  A record takes its
+place in the window at its first region skb, and keeps it until its
+pages come back after the drive's write: through its own receive (a
+512 KiB record at a connection's ~2.4 GB/s is about 210 us on the
+wire) as well as its time on the drive (about 300 us).  So of a
+drive's 10 places, about 4 are records still arriving, and the drive
+gets the rest: 5.6 WRITEs, 9.7 commands deep.
+
+**Each pause also stops its connection.**  The record waits unread at
+its first region skb, and the 128 to 256 KiB behind it on the
+connection (the next WRITEs, three in four for another drive) wait
+with it, 180 us on average, 31% of every connection's time.  With a
+port's four drives on the same 16 connections, a full window on one
+drive takes connections away from the other three.  That is how a
+drive runs dry (6% of the samples here) while nfsd has 455 threads
+idle and the client has hundreds of WRITEs queued.
+
+## Next: an A/B to take the pauses off the other drives
+
+Three ways, each against the settled setting in WRITE passes framed as
+these (drives' depth and time at 0, pauses, the region's peak):
+
+1. **`SRV_ALIAS=1`**: each drive mounted from its own server address,
+   so each has 16 connections of its own and a pause stops only its
+   own drive's WRITEs.  No code; four times the connections (128), each
+   with its held receive buffer, so the region's peak is the thing to
+   watch.
+2. **A window counted from a record's whole receipt**: its place taken
+   when the record is all in, not at its first skb, so the window
+   bounds the drive's WRITEs and not the ones still on the wire.  Code
+   in sunrpc's window, the region's peak to watch the same.
+3. **A larger window**: 14 against 10 (round 99: 0.5% faster, 6 MiB
+   more held).
