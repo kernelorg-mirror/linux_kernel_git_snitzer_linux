@@ -146,3 +146,14 @@ the stack `…/sunrpc-184-drain/stackC`).
 (47 cases; the A/B runs only on 47 of 47 and no kernel warning), then
 t2-r1585 DD0C, r1586 BEBF, r1587 DD0C, r1588 BEBF, and on DD0C the
 WRITE pass (t2-r1589) and the READ pass (t2-r1590).
+
+**The suite on DD0C (24 November, 13:50): 47 of 47**, with
+`rtc_real_send_full_resumed` and `rtc_e2e_pass_takes_next` passing.
+One kernel warning, not the NFS path: `xemi_tx_poll ... exceeded
+budget in poll` (`net/core/netpoll.c:151`), `xsl_emi` on `enaxsl1i0`
+as netconsole sent `settled.sh`'s lines from `step.sh`, as in round
+106.  ab-drain.sh stopped on it before the A/B, and its summary showed
+FC56's 46 of 47 beside DD0C's: kunit-svcrtc.sh read `dmesg` from the
+first run's first step.  It now reads from the last one's and prints
+each warning's line; ab-drain.sh takes `SUITE=skip` to run the A/B and
+the passes alone, as it did next.
