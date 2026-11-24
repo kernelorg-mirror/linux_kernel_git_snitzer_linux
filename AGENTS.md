@@ -637,7 +637,19 @@ holds, settle it at 128 in settled.sh"): `settled.sh` holds
 `sunrpc.svc_reply_recycle` at 128, so a sunrpc without it audits
 BAD.**  At 1024, from 23 November, READ passes ran slow (80.90 to 81.70
 GB/s, the rings 26 to 30%); at 128 they read 82.21 and 82.45 and IOPS
-keeps the gain (FLAMEGRAPH round 181).  Build 546's `updates/` holds sunrpc
+keeps the gain (FLAMEGRAPH round 181).  **Build 546's `updates/` holds
+the stack of eight with sunrpc BEBF since 24 November (Mike: "The
+change is a slam dunk.. it works.."):** `BEBFD8311197657450651EA`,
+built from `69663cadec80c` with `build-svcstack.sh` into
+`/var/tmp/zc-run-logs/svcstack-182-parked/stack`, 5C3E's source with
+FLAMEGRAPH round 182's two commits (each CPU's rtc free list on a line
+of its own, the parked count on those lines), and nfsd 3B32's source,
+lockd, auth_rpcgss and the rest built against it, since the change to
+`struct svc_rtc_pool` re-versions 289 of sunrpc's exports: so no other
+`sunrpc.ko` or `nfsd.ko` goes into `updates/` alone, and
+`swap-sunrpc.sh` with `STACK=` swaps the set whole.  The stack before
+it, sunrpc 5C3E and nfsd 3B32, is kept in
+`/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`.  Before that it held sunrpc
 5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-180-stime`: AC4A's
 source with FLAMEGRAPH round 180's `rq_stime` commit, its exports
