@@ -11,13 +11,15 @@
 # settings at their defaults; then nfsd and units back and settled.sh
 # apply.  It last ran 46 of 46 (24 November, 03:31, BEBF).  Every step
 # through step.sh; the plan for a crash is HANDOFF-kunit-all.md.
+# LD=, SR= and BSV= run it on another build (the record, the build dir,
+# the sunrpc srcversion running and in updates/).
 set -u
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
-LD=/var/tmp/zc-run-logs/kunit-svcrtc-184; mkdir -p $LD/results
+LD=${LD:-/var/tmp/zc-run-logs/kunit-svcrtc-184}; mkdir -p $LD/results
 U=/lib/modules/$(uname -r)/updates
-SR=/var/tmp/zc-run-logs/sunrpc-184-kunit/sunrpc
-BSV=FC56D9E8FBA1890A2C78E65 NSV=3B322B07C681FF4DDC51542
+SR=${SR:-/var/tmp/zc-run-logs/sunrpc-184-kunit/sunrpc}
+BSV=${BSV:-FC56D9E8FBA1890A2C78E65} NSV=3B322B07C681FF4DDC51542
 NK=$SR/svc_rtc_kunit.ko
 FG=/sys/module/kunit/parameters/filter_glob
 UNITS="nfs-server nfs-mountd nfs-idmapd nfsdcld rpc-statd rpc-gssd gssproxy"
