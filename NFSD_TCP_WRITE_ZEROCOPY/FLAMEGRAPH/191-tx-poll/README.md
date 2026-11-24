@@ -82,3 +82,35 @@ queues still drain at about 10 GB/s each.
 The drives' 12 reads in flight follow from this: the send bound
 admits a READ as a reply goes out, and the replies go out at what the
 NIC's four queues a port send.
+
+## iperf3 on today's four queues (Mike: "yes, run the iperf3 contrast on four queues")
+
+24 November, 22:05, `ZC=1 iperf-tx.sh ab 16 20` (iperf3 `-Z` forward
+from tardis2, 16 streams a port, 256 KiB writes) with 5 s of the
+mesh's counters in the window, into `/var/tmp/zc-run-logs/t2-iperf-tx-191/`;
+"the settled setting" after.
+
+| | wire GB/s | queues a port, GB/s each | DMA GB/s | memory GB/s, a byte | cache fills |
+|---|---|---|---|---|---|
+| iperf3 `-Z`, today | **99.35**: a 48.36, b 50.99 | a: 13.72, 0, 12.60, **22.04**; b: 14.47, 17.56, 11.35, 7.60 | 99.4 | 97.8, 0.98 | 7.7 |
+| round 104, `iperf-tx-2` | 100.32: a 50.68, b 49.64 | a: 12.0 to 13.3; b: 7.5 to 17.8 | | | |
+| round 104, `contrast-c4`: iperf3 with fio at 50 | 94.01 | | 144 | 119.8 | 57.9 |
+| NFS READ, t2-r1626 | 82.37: 41 a port | about 10.3 each | 164.7 | 106.3, 1.29 | 94.5 |
+
+**Four queues do not cap a port, and 10 GB/s does not cap a queue.**
+Port a carried 48.36 GB/s on three queues (its ring 1 had none of
+iperf3's streams), one of them at 22.04.  So the NIC sends NFS replies
+more slowly than iperf3's pages, from the same rings in the same
+shape.
+
+The difference is the other DMA beside them.  iperf3 alone is 99 GB/s
+of DMA, the NIC's reads only.  An NFS READ is 164.7, the drives'
+writes and the NIC's reads of the same bytes, the most this rig has
+carried.  Round 104's `contrast-c4`, the NIC sending while the drives
+wrote 50 GB/s elsewhere, carried 144 at 119.8 GB/s of memory.  At
+164.7 the NIC's reads run at what the drives' writes leave them, a
+queue drains at about 10 GB/s, and the replies behind it wait the 66
+us of t2-r1626.  This is round 104's "Why the queues drain slowly"
+again, at 82 GB/s instead of 73: the NIC reads faster the more of a
+reply it finds in the system cache (1.29 memory bytes a byte sent
+now, against 1.60 then).
