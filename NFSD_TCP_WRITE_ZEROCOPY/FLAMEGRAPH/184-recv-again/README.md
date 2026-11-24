@@ -85,3 +85,25 @@ FC56 stays in build 550's `updates/` (`…/sunrpc-183-again/stackB`:
 round 182's stack with sunrpc FC56) until Mike decides; BEBF's is
 `/var/tmp/zc-run-logs/svcstack-550-182/stack`.  Not yet run: the
 svc_rtc KUnit suite on FC56, and a case for the loop in it.
+
+**Kept (Mike, 24 November: "keep FC56, write the KUnit case and run
+the suite").**  FC56 stays in build 550's `updates/`; AGENTS.md's
+`updates/` paragraph says so.
+
+## The KUnit case and the suite
+
+`bb406d8381455` ("SUNRPC: test an rtc pass taking the next call in the
+svc_rtc suite"): the e2e fixture's receive leaves `XPT_DATA` set while
+calls are queued behind the one it returns, and
+`rtc_e2e_pass_takes_next` queues six: two passes (four, then two),
+every call on the fast path and every reply sent, nothing left
+pinned, busy or marked.  It sizes the pool to the budget, since a
+call's rqst is held until the pass sends its reply.  Built with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-kunit`
+(`svc_rtc_kunit.ko` `5177932C54AC077170DF476`; its `sunrpc.ko` is
+FC56, the same exports) with no warning.
+
+[kunit-svcrtc.sh](kunit-svcrtc.sh): round 182's run of the suite, on
+the running FC56 with no swap: 47 cases.  Its record is
+`/var/tmp/zc-run-logs/kunit-svcrtc-184/`; the plan for a crash is
+`HANDOFF-kunit-all.md`.
