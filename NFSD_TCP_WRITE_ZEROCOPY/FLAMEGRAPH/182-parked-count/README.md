@@ -80,7 +80,11 @@ READ on nfsd's CPUs, the two runs side by side:
   CPU's shard.  Every one of nfsd's 48 CPUs does both.
 - **The other counters cost more than the parked count**: nfsd's read
   stats (0.09 us, four L2 refills a READ), `sp_messages_arrived` (0.07)
-  and the DRC's stats (0.034, nearly two LLC misses a READ).
+  and the DRC's stats (0.034, nearly two LLC misses a READ).  These are
+  round 171's ("The per-CPU counters" in
+  `../171-profile-545/README.md`), **not pursued (Mike, 20 November:
+  "Not worth it")**: a per-CPU conversion grows the export's counters
+  with every export and client, for a small saving.
 
 ## The commits
 
