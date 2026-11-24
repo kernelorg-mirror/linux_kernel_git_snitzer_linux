@@ -7174,8 +7174,9 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 		 */
 		svc_tcp_release_ctxt(xprt, rqstp->rq_xprt_ctxt);
 		rqstp->rq_xprt_ctxt = NULL;
-		count = xdr_buf_to_bvec(bv + nvec + 1, cap - nvec - 1,
-					&rqstp->rq_res);
+		/* A reply that no longer fits ends the batch: no error. */
+		count = xdr_buf_to_bvec_nowarn(bv + nvec + 1, cap - nvec - 1,
+					       &rqstp->rq_res);
 		if (count < 0)
 			break;
 		markers[nb] = svc_tcp_reply_marker(rqstp);
