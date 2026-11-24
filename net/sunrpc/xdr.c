@@ -208,16 +208,20 @@ xdr_free_bvec(struct xdr_buf *buf)
 EXPORT_SYMBOL_IF_KUNIT(xdr_free_bvec);
 
 /**
- * xdr_buf_to_bvec - Copy components of an xdr_buf into a bio_vec array
+ * xdr_buf_to_bvec_nowarn - Copy an xdr_buf into a bio_vec array if it fits
  * @bvec: bio_vec array to populate
  * @bvec_size: element count of @bvec
  * @xdr: xdr_buf to be copied
  *
- * Returns the number of entries consumed in @bvec on success, or
- * -ESERVERFAULT when @xdr does not fit within @bvec_size entries.
+ * For a caller that packs several xdr_bufs into one array and stops
+ * when the next does not fit: that is not an error worth reporting.
+ *
+ * Returns the number of entries consumed in @bvec on success, -ENOSPC
+ * when @xdr does not fit within @bvec_size entries, or -EINVAL when its
+ * page description is inconsistent.
  */
-int xdr_buf_to_bvec(struct bio_vec *bvec, unsigned int bvec_size,
-		    const struct xdr_buf *xdr)
+int xdr_buf_to_bvec_nowarn(struct bio_vec *bvec, unsigned int bvec_size,
+			   const struct xdr_buf *xdr)
 {
 	const struct kvec *head = xdr->head;
 	const struct kvec *tail = xdr->tail;
@@ -276,8 +280,28 @@ int xdr_buf_to_bvec(struct bio_vec *bvec, unsigned int bvec_size,
 	return count;
 
 bvec_overflow:
-	pr_warn_once("%s: bio_vec array overflow\n", __func__);
-	return -ESERVERFAULT;
+	return -ENOSPC;
+}
+
+/**
+ * xdr_buf_to_bvec - Copy components of an xdr_buf into a bio_vec array
+ * @bvec: bio_vec array to populate
+ * @bvec_size: element count of @bvec
+ * @xdr: xdr_buf to be copied
+ *
+ * Returns the number of entries consumed in @bvec on success, or
+ * -ESERVERFAULT when @xdr does not fit within @bvec_size entries.
+ */
+int xdr_buf_to_bvec(struct bio_vec *bvec, unsigned int bvec_size,
+		    const struct xdr_buf *xdr)
+{
+	int ret = xdr_buf_to_bvec_nowarn(bvec, bvec_size, xdr);
+
+	if (ret == -ENOSPC) {
+		pr_warn_once("%s: bio_vec array overflow\n", __func__);
+		return -ESERVERFAULT;
+	}
+	return ret;
 }
 EXPORT_SYMBOL_GPL(xdr_buf_to_bvec);
 
