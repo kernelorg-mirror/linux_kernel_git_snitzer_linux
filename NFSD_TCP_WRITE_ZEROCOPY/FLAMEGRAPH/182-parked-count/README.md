@@ -185,3 +185,20 @@ miss record beside it), before its analysis and before it put 5C3E
 back; t2-r1571 never ran.  **BEBF stays in `updates/`**: the stack of
 eight from `$L/svcstack-182-parked/stack`, nfsd 3B32's source among
 them; 5C3E and 3B32 are in `$L/kunit-svcrtc-182/stackA/`.
+
+## Round 182 done
+
+- **Kept:** `52c001572229d` and `b405fb48c42fa` (code) and
+  `69663cadec80c` (KUnit tests), on tardis2 as the BEBF stack in build
+  546's `updates/`: 0.089 us a READ off the parked count's path in
+  every pair, `svc_rtc_kunit` 46 of 46, WRITE 77.86 and READ 82.32 GB/s.
+- **Fixed on the way:** `swap-sunrpc.sh`'s `STACK=` now replaces the set
+  before it (`6ef2ea6e70e5e`).
+- **Not a next round:** the stats counters beside the parked count in
+  the profile (round 171, "Not worth it").
+- **Next (Mike, 24 November: "we still need to try the rx_loan change
+  that I built a new kernel for with gitlab"):** the kernel with the
+  receive region's copy counters (`605737aaa7b73`, `8df8d481cef33`;
+  round 180's README).  `updates/` is per kernel, so BEBF loads only on
+  build 546: a kernel built from before `52c001572229d` boots without
+  round 182's commits.
