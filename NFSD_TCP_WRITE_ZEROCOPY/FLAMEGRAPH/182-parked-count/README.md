@@ -81,3 +81,35 @@ READ on nfsd's CPUs, the two runs side by side:
 - **The other counters cost more than the parked count**: nfsd's read
   stats (0.09 us, four L2 refills a READ), `sp_messages_arrived` (0.07)
   and the DRC's stats (0.034, nearly two LLC misses a READ).
+
+## The commits
+
+Mike, 24 November: "yes, write the two commits".  Asked what the first
+costs: no struct grows; the shard array, one a service, goes from 24 to
+64 bytes a possible CPU (1.5 to 4 KiB on tardis2's 64), and the second
+commit's count fits in that padding while the pool's `percpu_counter`
+(a 40-byte header and 64 per-CPU slots) goes.
+
+- `52c001572229d` (code) "SUNRPC: Give each CPU's rtc free list a cache
+  line of its own": `struct svc_rtc_shard`, cacheline-aligned, wraps
+  each CPU's `struct lwq`.
+- `b405fb48c42fa` (code) "SUNRPC: Count the rtc pool's parked calls on
+  the CPUs' free lists": an `atomic_t parked` in each shard; the park
+  adds to the shard of the CPU that took the rqst, the unpark to the
+  one that puts it back; `svc_rtc_pool_parked()` sums them for the fill
+  and the decay; the service ceiling is summed only while `pool->nr` is
+  at least the ceiling; the high water is taken at growth and decay
+  only.  Depends on the first.
+- `69663cadec80c` (KUnit tests) "SUNRPC: Sum the rtc pool's parked
+  calls over its shards in KUnit": the nine pool checks sum the shards
+  where they read the `percpu_counter`.  The suite does not build
+  between the second commit and this one.
+
+Built: sunrpc at the first commit (`$L/sunrpc-182-shard`, 38BE; 289 of
+its 465 exports re-versioned, since the struct reaches `struct
+svc_serv`), and the whole stack at the third with build-svcstack.sh
+(`$L/svcstack-182-parked/stack`: sunrpc **BEBF**
+`BEBFD8311197657450651EA`, nfsd 3B32's source against it, lockd,
+auth_rpcgss and the rest; every import at its version), no warning;
+`svc_xprt.o` and `svc_rtc_kunit.o` again with `W=1 -Werror`, clean.
+Nothing has run.
