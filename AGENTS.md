@@ -575,6 +575,14 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's reboot of 24 November into the gitlab kernel with
+the rx_loan copy counters, start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-rxloan.md`:** the boot's
+checks, round 182's stack rebuilt against that kernel into its
+`updates/` (Mike: "I need you to apply 182's changes to this new gitlab
+kernel in updates/"), the passes, then the copy counters' cost against
+round 179's 0.069 us a READ.
+
 **After tardis2's power reset of 22 November, late (the host crashed
 at 22:26 on a full root volume, and the boot after it lost both
 ports), start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-after-crash-1122.md`:**
