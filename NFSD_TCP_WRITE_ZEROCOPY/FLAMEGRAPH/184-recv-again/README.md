@@ -231,3 +231,7 @@ once a sunrpc load): t2-r1573 on BEBF (1174 s), t2-r1584 on FC56
 array and `xdr_buf_to_bvec()` returned `-ESERVERFAULT` for it.  The
 passes count only `WARNING:`, `BUG:` and `Oops`, so none counted it.
 Not yet looked into.
+
+**Kept (Mike, 24 November: "keep 3767, run another WRITE pass, then
+look into the bvec overflow").**  Next: a second WRITE pass on 3767,
+t2-r1597.
