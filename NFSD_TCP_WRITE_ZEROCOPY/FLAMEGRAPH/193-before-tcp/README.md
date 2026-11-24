@@ -79,3 +79,47 @@ reply's first page from the completion.  If the age at send is about
 30 us, the completion stamps are right and about 200 us lies between
 sendmsg and xmit; if it is about 220, the stamps are wrong.
 `BT=age-check.bt before-tcp.sh 1629`.
+
+## t2-r1629: the stamps are right; ~200 us is between sendmsg and xmit
+
+24 November, 22:33 to 22:38, EF5C at the settled setting.  **81.23
+GB/s, PASS**, no new kernel warning, "the settled setting" after.
+Frame: DMA 162.5 GB/s, memory 110.5 GB/s (1.36 a byte), cache fills
+94.4, below TCP 0.18 MB, Send-Q 0.69, **not sent 0.38 MB a socket**,
+the drives 11.0 reads in flight.
+
+| | mean | spread | samples |
+|---|---|---|---|
+| age at the reply's sendmsg | 78 us | 8 to 128 us for 94%; 0.5 to 4 ms for 4.6% | 2.49 M |
+| **sendmsg to xmit** | **197 us** | 64 to 512 us for 85% | 4.83 M |
+| age at xmit | 300 us | 128 to 512 for 77% | 4.81 M |
+| age at transmit completion | 357 us | 256 to 512 for 58% | 4.64 M |
+
+The completion stamps are right: at the send a reply's first page is
+mostly 8 to 128 us old, as round 193's trace has a READ from its
+completion to its sendmsg (30 us on average; nearly none over 256 us).
+The 4.6% at 0.5 to 4 ms are not seen there, so they are likely pages
+whose first stamp is not their own READ's, and they lift this mean
+from about 35 to 78.
+
+**The time is between sendmsg and xmit, about 200 us.**  Little's law
+on the frame says so too: 0.38 MB not sent and 0.18 below TCP a
+socket, at 2.54 GB/s a socket, wait about 150 and 70 us.  Round 190's
+"57 us unsent in TCP" (`../190-tx-wait/`) was its sampling: one send
+a socket at a time, started at a `tcp_push()` and ended when an skb
+reached that send's end, under-sampled the longer waits.  Its other
+stages stand.
+
+So a reply's data, from the drive's write to the NIC's read:
+
+| where | about |
+|---|---|
+| completion to sendmsg (round 193) | 30 us |
+| unsent in TCP, held by TSQ | 150 us |
+| below TCP to xmit | some of below TCP's 70 |
+| in the NIC's queue to its read (round 191) | up to 66 us |
+| **in all** | **about 250 to 300 us**, against the cache's ~360 us turnover |
+
+The wait is TCP's unsent backlog, held by TSQ until the NIC's queue
+drains, and the NIC's queue drains at what the drives' writes leave
+the NIC's reads (round 191).
