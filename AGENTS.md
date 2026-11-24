@@ -665,7 +665,7 @@ updates/"):** rebuilt against it with `build-svcstack.sh` into
 srcversions (sunrpc BEBF, nfsd 3B32, lockd E80C, auth_rpcgss E068).
 **Since 24 November, 14:05, its sunrpc is 3767** (FLAMEGRAPH round
 184; Mike: "keep 3767"): `37670ED6708B44455DA35C3`, built from
-`accce612fd649` with `build-sunrpc.sh` into
+`f6abd18635a83` with `build-sunrpc.sh` into
 `/var/tmp/zc-run-logs/sunrpc-184-count`, BEBF's source with round
 184's loop (an rtc pass takes the connection's next call itself, up to
 four) and its two fixes (a synchronous reply counted against the send
@@ -677,7 +677,7 @@ suite to let the send bound slip for synchronous calls;
 `…/sunrpc-183-again/stackB`).  BEBF's set stays in
 `/var/tmp/zc-run-logs/svcstack-550-182/stack`.  **Since 24 November,
 15:03, its sunrpc is EF5C** (round 184; Mike: "keep EF5C"):
-`EF5C4F276ACB7ADF5A4CCA3`, 3767's source with `22b8071260a85` (the
+`EF5C4F276ACB7ADF5A4CCA3`, 3767's source with `7d444f443f831` (the
 rtc reply batch no longer warns when full), built with
 `build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-bvec`, its
 exports BEBF's; the set is `…/sunrpc-184-bvec/stackF`, and 3767's
