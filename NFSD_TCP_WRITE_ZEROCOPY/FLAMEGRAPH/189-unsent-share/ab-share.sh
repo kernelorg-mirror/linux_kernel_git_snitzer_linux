@@ -2,7 +2,7 @@
 # ab-share.sh: FLAMEGRAPH round 189, the send bound with two limits
 # (Mike, 24 November: "start round 189 with that", after asking whether
 # what waits on the wire could be bounded too).  G is round 184's stackF
-# with sunrpc 2553 (b8c66b25cf6b1 on EF5C's source: a connection is held
+# with sunrpc B8E0 (b8c66b25cf6b1 and its fix 4d5c7af6a6cee on EF5C's source: a connection is held
 # at the bound when its bytes not yet transmitted reach a quarter of
 # svc_rtc_send_max, or they and its parked calls' promises reach all of
 # it; bytes on the wire awaiting their ACK are not counted), its exports
@@ -17,7 +17,7 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 LD=/var/tmp/zc-run-logs/ab-share-189; mkdir -p $LD
 NSV=3B322B07C681FF4DDC51542
 F=/var/tmp/zc-run-logs/sunrpc-184-bvec/stackF FSV=EF5C4F276ACB7ADF5A4CCA3
-G=/var/tmp/zc-run-logs/sunrpc-189-share/stack GSV=2553A1D5A6B920F03483287
+G=/var/tmp/zc-run-logs/sunrpc-189-share2/stack GSV=B8E015A82E2BDFF01A74C0D
 st() { ./step.sh $LD "$@"; }
 say() { echo "$(date +%T) $*"; }
 for n in 1621 1622 1623 1624; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
@@ -41,8 +41,8 @@ swapto() {	# swapto <F|G>
 	say "running sunrpc $sv, nfsd $NSV; $(./settled.sh audit rest 2>&1 | tail -1)"
 }
 swapto G || exit 1
-K=/var/tmp/zc-run-logs/kunit-svcrtc-189-2553.out
-LD=/var/tmp/zc-run-logs/kunit-svcrtc-189-2553 SR=/var/tmp/zc-run-logs/sunrpc-189-share/sunrpc BSV=$GSV \
+K=/var/tmp/zc-run-logs/kunit-svcrtc-189-b8e0.out
+LD=/var/tmp/zc-run-logs/kunit-svcrtc-189-b8e0 SR=/var/tmp/zc-run-logs/sunrpc-189-share2/sunrpc BSV=$GSV \
 	../FLAMEGRAPH/184-recv-again/kunit-svcrtc.sh > $K 2>&1
 say "suite: $(grep -E '^# sunrpc_svc_rtc:|^not ok [0-9]+ rtc|kernel warnings since' $K | tr '\n' ' ')"
 grep -q '^# sunrpc_svc_rtc: pass:47 fail:0 skip:0 total:47' $K || { say "the suite did not pass 47 of 47: no A/B"; swapto F; exit 1; }
