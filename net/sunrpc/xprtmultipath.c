@@ -37,10 +37,10 @@ static const struct rpc_xprt_iter_ops rpc_xprt_iter_roundrobin;
 
 /*
  * The policy of an nconnect switch: each CPU its own transport (Y), or
- * round-robin over the transports, skipping any that holds more than
- * the switch's average queue (N, the default).  Read when a transport is
- * added, and the round-robin's queue count is kept only under N, so it
- * is fixed at load.  xprt_numa_map takes effect only under Y.
+ * round-robin over the transports, taking the shortest-queued of the
+ * rotor's turn and up to three more transports at a per-pick stride (N,
+ * the default).  Read when a transport is added, so it is fixed at load.
+ * xprt_numa_map takes effect only under Y.
  */
 bool rpc_xprt_nconnect_percpu __read_mostly;
 module_param_named(nconnect_percpu, rpc_xprt_nconnect_percpu, bool, 0444);
@@ -223,7 +223,6 @@ struct rpc_xprt_switch *xprt_switch_alloc(struct rpc_xprt *xprt,
 		xprt->main = true;
 		RCU_INIT_POINTER(xps->xps_array, NULL);
 		xps->xps_iter_ops = &rpc_xprt_iter_singular;
-		atomic_long_set(&xps->xps_queuelen, 0);
 		RCU_INIT_POINTER(xps->xps_cpu_map, NULL);
 		rpc_sysfs_xprt_switch_setup(xps, xprt, gfp_flags);
 		rpc_xprt_numa_assign(xprt, xps);
@@ -890,9 +889,21 @@ struct rpc_xprt *xprt_switch_find_next_entry_roundrobin(struct rpc_xprt_switch *
 static DEFINE_PER_CPU(unsigned int, rpc_xprt_rotor[1 << RPC_XPRT_ROTOR_BITS]);
 
 /*
+ * Candidates compared per balanced pick. Two would cap any transport at
+ * 2/n of the picks, so a fast one could not take its share; four lift
+ * the cap to up to 4/n.
+ */
+#define RPC_XPRT_PICK_CHOICES	4
+
+/*
  * The first active transport from this CPU's rotor; with @balanced, the
- * first whose queue is no longer than the switch's average, else the first
- * active one. Without the array, the plain list round-robin.
+ * shortest-queued of it and up to three more at a stride drawn
+ * from the rotor value (a tie keeps the rotor's turn), so no
+ * switch-wide queue count is written per task. The extra candidates are
+ * not fixed to the array neighbours: a fixed pairing is correlated and
+ * lets a run of deep transports keep being picked. Only their queuelen
+ * is read, and only a candidate shorter than the best so far is checked
+ * for active. Without the array, the plain list round-robin.
  */
 static
 struct rpc_xprt *xprt_iter_next_entry_rotor(struct rpc_xprt_iter *xpi,
@@ -900,9 +911,9 @@ struct rpc_xprt *xprt_iter_next_entry_rotor(struct rpc_xprt_iter *xpi,
 {
 	struct rpc_xprt_switch *xps = rcu_dereference(xpi->xpi_xpswitch);
 	struct rpc_xprt_switch_array *a;
-	struct rpc_xprt *pos, *first = NULL;
-	unsigned long total = 0;
-	unsigned int i, j, n, nactive = 0;
+	struct rpc_xprt *pos, *first = NULL, *best;
+	unsigned int i, j, f = 0, n, r, s;
+	long bq, q;
 
 	if (xps == NULL)
 		return NULL;
@@ -919,26 +930,38 @@ struct rpc_xprt *xprt_iter_next_entry_rotor(struct rpc_xprt_iter *xpi,
 	n = a->n;
 	if (!n)
 		return NULL;
-	if (balanced) {
-		total = atomic_long_read(&xps->xps_queuelen);
-		nactive = READ_ONCE(xps->xps_nactive);
-	}
-	j = raw_cpu_inc_return(rpc_xprt_rotor[hash_ptr(xps,
+	r = raw_cpu_inc_return(rpc_xprt_rotor[hash_ptr(xps,
 						RPC_XPRT_ROTOR_BITS)]);
-	j = (j + raw_smp_processor_id()) % n;
+	j = (r + raw_smp_processor_id()) % n;
 	for (i = 0; i < n; i++) {
+		f = j;
 		pos = a->xprts[j];
 		if (++j == n)
 			j = 0;
-		if (!xprt_is_active(pos))
-			continue;
-		if (!balanced ||
-		    atomic_long_read(&pos->queuelen) * nactive <= total)
-			return pos;
-		if (!first)
+		if (xprt_is_active(pos)) {
 			first = pos;
+			break;
+		}
 	}
-	return first;
+	if (!first || !balanced || n == 1)
+		return first;
+	best = first;
+	bq = atomic_long_read(&first->queuelen);
+	s = 1 + hash_32(r, 32) % (n - 1);
+	for (i = 1, j = f; i < RPC_XPRT_PICK_CHOICES && bq; i++) {
+		j += s;
+		if (j >= n)
+			j -= n;
+		if (j == f)
+			continue;
+		pos = a->xprts[j];
+		q = atomic_long_read(&pos->queuelen);
+		if (q < bq && xprt_is_active(pos)) {
+			best = pos;
+			bq = q;
+		}
+	}
+	return best;
 }
 
 static
