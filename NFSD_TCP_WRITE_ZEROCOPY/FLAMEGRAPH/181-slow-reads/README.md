@@ -114,3 +114,20 @@ for READ?", "yes, settle 128 then queue the 256 tests"):
 [ab-recycle256.sh](ab-recycle256.sh), READ passes at 256, 128, 256, 128
 (t2-r1553 to r1556), then IOPS at 128, 256, 128, 256 (t2-r1557 to
 r1560).
+
+### 256 dropped; WRITE passes at 128
+
+| run | recycle | pass | GB/s | rings a / b | qdisc requeues a / b |
+|---|---|---|---|---|---|
+| t2-r1553 | 256 | READ | 80.16 | 27 / 30% | +2.48 M / +3.03 M |
+| t2-r1554 | 128 | READ | 82.36 | 20 / 22% | +1.60 M / +1.77 M |
+| t2-r1556 | 128 | WRITE | 77.96 | | |
+| t2-r1557 | 128 | WRITE | 77.93 | | |
+
+At 256 a READ pass runs slow as at 1024, the drives at 10.0 each, so
+**256 is dropped (Mike, 24 November: "ok, nevermind on 256.. clearly
+too slow for READ")**: ab-recycle256.sh was stopped in t2-r1555's rest
+before any load (its directory kept as `t2-r1555.stopped`), and its IOPS
+half never ran.  128's READ passes read 82.21, 82.45 and 82.36.  The
+WRITE passes at 128 (Mike: "please do some WRITE passes with 128") pass,
+no drive stepped down and no new kernel warning.
