@@ -36,3 +36,65 @@ at settled-iops with `RTC_SNAP=1`; F put back after.  The svc_rtc
 suite does not run on G or H (`rtc_e2e_pass_takes_next` counts passes
 for a budget of 4); the build kept gets the suite, with the case's
 budget matched, and the WRITE and READ passes.
+
+## The runs (24 November, 16:51 to 17:12): the budget stays at 4
+
+**Stopped after four runs (Mike: "ok, so clearly budget of 4 is best,
+please stop").**  t2-r1609 (F) had started its load at 17:12 and was
+stopped in it: its directory has no result.  t2-r1610 did not run.
+The host was then put back with `settled.sh apply` (the stopped run
+left settled-iops's values: 768 threads, `pool_mode` percpu, the
+sysctls, the drives' coalescing), and EF5C is running and in
+`updates/`; the client has no fio and no NFS mount.
+
+| run | stack | budget | M IOPS (ports) | p99 ms a; b | server us a READ | calls a pass | budget_exhausted, of passes |
+|---|---|---|---|---|---|---|---|
+| t2-r1605 | G | 8 | 3.71 (1.87 / 1.84) | 2.83; 2.87 | 13.28 | 7.56 | 59.9% |
+| t2-r1606 | F | 4 | 3.98 (1.98 / 2.00) | 2.90; 2.83 | 12.22 | 3.6 | 1.2% |
+| t2-r1607 | H | 16 | 3.59 (1.73 / 1.86) | 3.85; 3.46 | 13.37 | 6.91 | 62.9% |
+| t2-r1608 | G | 8 | 3.71 (1.85 / 1.86) | 2.87; 2.90 | 13.28 | 7.57 | 59% |
+
+No new kernel warning in any.  G's two runs agree to 0.01 M; F is
+EF5C's 3.93 to 4.04 again.
+
+**Why larger loses: the L2.**  nfsd's CPUs, from each run's 8 s of
+`perf stat`:
+
+| run | budget | IPC | L2 refills a READ | LLC read misses a READ | memory-stalled |
+|---|---|---|---|---|---|
+| t2-r1604 (round 184) | 4 | 1.194 | 351 | 125 | 29.4% |
+| t2-r1606 | 4 | 1.206 | 350 | 121 | 28.2% |
+| t2-r1605 | 8 | 1.090 | 476 | 174 | 35.9% |
+| t2-r1608 | 8 | 1.090 | 467 | 172 | 35.4% |
+| t2-r1607 | 16 | 1.079 | 463 | 225 | 36.3% |
+
+A pass that takes 8 or 16 calls before it sends holds that many calls'
+rqsts, pages and replies at once, and each call's working set no
+longer stays in the L2: every per-call function costs more
+(`svc_process_common`, `nfsd_fh_borrow`, `nfsd_exp_borrow`,
+`nfsd_setuser`, `nfsd_set_fh_dentry`, each +0.03 to +0.10 us a READ
+against t2-r1604).  The bigger batch does what it was for (TCP/IP send
+1.42 us a READ at 4, 1.08 at 8, 1.14 at 16; the workqueue 0.11, 0.05,
+0.07), but the misses cost more than that saves.  By stage, us a READ
+at 4 / 8 / 16: sunrpc (rtc, dispatch) 1.40 / 2.18 / 1.76, nfsd READ
+and XDR 1.33 / 1.51 / 1.54, softirq (other) 1.22 / 1.39 / 1.39.
+
+Two further costs, each in one arm only:
+
+- At 8, the pass's rqsts come from the pool's shared queue: in
+  `svc_rtc_pool_get()`, 0.62 us a READ (0.077 at 4), 0.25 of it
+  waiting on the lock in `__lwq_dequeue()`; the CPU's own free list
+  runs out with eight calls held.  At 16 it is 0.125, with no wait.
+- At 16, the scheduler: 0.24 us a READ (`finish_task_switch` 0.14),
+  the long passes switched out.
+
+`budget_exhausted` is the drain's own budget, `SVC_RTC_SEND_BUDGET`
+(8, `include/linux/sunrpc/svc_xprt.h`): at 8 and 16 a pass's own
+calls plus the READs completed meanwhile exceed it, and the pass
+kicks itself again.  That was not raised with the receive budget, but
+it would not have rescued them: the loss is in the calls' path, not in
+the passes (the workqueue stage fell).
+
+**Kept: `SVC_RTC_RECV_BUDGET` 4, as committed; G and H are not
+kept.**  Their builds stay in `/var/tmp/zc-run-logs/sunrpc-185-budget8`
+and `…-budget16`.
