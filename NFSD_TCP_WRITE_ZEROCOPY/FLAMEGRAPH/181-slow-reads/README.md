@@ -70,3 +70,26 @@ need to become an IOPS-only setting in settled-iops.sh".
 [sweep-recycle-iops.sh](sweep-recycle-iops.sh): IOPS profile runs at
 1024, 0, 256, 64, 512, 32, 128, 0, 1024 (t2-r1540 to r1548), the
 recycle's counters after each.
+
+### The sweep: t2-r1540 to r1548
+
+| recycle | runs | M IOPS | server us a READ | reused of kept | evicted | head busy |
+|---|---|---|---|---|---|---|
+| 0 | r1541, r1547 | 3.69, 3.68 | 13.36, 13.39 | | | |
+| 32 | r1545 | 3.74 | 13.18 | 62% | 72 M | 37 M |
+| 64 | r1543 | 3.77 | 12.90 | 80% | 38 M | 19.5 M |
+| 128 | r1546 | 3.77 | 13.07 | 94% | 11.4 M | 5.8 M |
+| 256 | r1542 | 3.83 | 12.87 | ~100% | 0.16 M | 0.12 M |
+| 512 | r1544 | 3.81 | 12.77 | ~100% | 0.01 M | 0.02 M |
+| 1024 | r1540, r1548 | 3.78, 3.79 | 13.04, 13.00 | ~100% | | |
+
+No new kernel warning in any; 0 and 1024 read the same at the start
+and the end, so the sweep did not drift.  The gain is there from 64
+(3.77 M against 3.68 and 3.69) and whole by 128; from 64 to 1024 the
+values differ by less than the runs' spread.  At 64 a fifth of the
+pages are evicted and the FIFO's head is often still with TCP; 256 and
+up reuse nearly every page.  READ passes at 1024 held about 7874 pages,
+some 164 an nfsd CPU, so a cap of 256 would barely bind them: 128 is
+the lowest that keeps the gain with a margin, and the one that limits
+a READ pass.  [ab-recycle128-read.sh](ab-recycle128-read.sh): READ
+passes at 128, 0, 128, 0 (t2-r1549 to r1552).
