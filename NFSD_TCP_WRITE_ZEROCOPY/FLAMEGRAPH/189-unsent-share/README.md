@@ -39,3 +39,23 @@ it (the A/B only on 47 of 47), then READ passes in turns, t2-r1621 G,
 r1622 F, r1623 G, r1624 F, each round 186's `frame.sh`; a G pass
 under 77.6 GB/s stops it.  F (EF5C) put back after.  If G holds and
 gains: the WRITE pass and IOPS runs.
+
+## The suite on 2553: the share was 0 for a bound of 1 byte
+
+The svc_rtc suite on 2553 (21:05): **46 of 47**, no kernel warning;
+`rtc_real_send_full_resumed` failed (`svc_rtc_kunit.c:2477`, no
+receive held back; then `:2391`, the client's read of the replies
+timed out), so the A/B did not run and F was put back (EF5C, "the
+settled setting").  The case sets the bound to 1 byte, and a quarter
+of 1 is 0 in integer division: a connection with nothing waiting for
+the NIC was over its share, `svc_tcp_has_wspace()` refused every
+enqueue, and the work item never ran.  A bound under four bytes
+deadlocked its connections; at 1.5 MiB the share is 384 KiB and the
+rig would not have met it.
+
+`4d5c7af6a6cee` ("SUNRPC: Do not hold an idle rtc connection at a
+bound of a few bytes") rounds the share up (`DIV_ROUND_UP`), so it is
+at least one byte.  sunrpc B8E0 (`B8E015A82E2BDFF01A74C0D`),
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-189-share2`, its
+exports EF5C's, the stack `…/sunrpc-189-share2/stack`;
+`ab-share.sh` now runs B8E0 as G, the suite first again.
