@@ -152,3 +152,50 @@ fix is the window counted from a record's receipt (step 4).
 (settled), r1633 A (`SRV_ALIAS=1`), r1634 S, r1635 A, with the budget's
 admissions and window refusals over each run and the region's pages in
 use.
+
+## t2-r1633: a server address a drive makes it worse (A/B stopped)
+
+24 November, 23:41 to 23:47.  Mike stopped the A/B after its first
+pair ("stop the A/B and start the receipt-time window"); t2-r1634 had
+begun its client's mounts and was cleaned up (unmounted, unexported,
+the client's scope and irqbalance back, no aliases left, "the settled
+setting").
+
+| | t2-r1632 S | t2-r1633 A (`SRV_ALIAS=1`) |
+|---|---|---|
+| GB/s | 77.70, PASS | **69.12, RERUN** |
+| drives' writes in flight | 9.7, at 0 in 2% | **4.6, at 0 in 11%** |
+| records admitted, refused by a window | 4.95 M, 2.17 M (44%) | 4.43 M, **4.41 M (99%)** |
+| region in use: median, at most | 3,260, 3,514 | **5,257, 5,820** |
+| connections | 32 | 128 |
+| memory, a byte | 1.57 | 1.75 |
+
+With 16 connections a drive, a drive has far more records arriving at
+once, each holding a place in its window from its first skb: nearly
+every record finds the window full, the drive gets 4.6 writes, and the
+region holds 60% more pages for records in transit.  So it is not an
+upper bound on taking the head-of-line wait away; it is the case where
+counting a record from its first skb costs most, and it points at the
+receipt-time window.
+
+## Step 4: the window counted from a record's receipt
+
+`d134470740d87` ("SUNRPC: Count a loaned record in its target's window
+once received"): a record is admitted at its first region skb while
+its target has a free place, and takes the place only at its
+publication (`svc_tcp_rx_publish()`), once all of it is received; the
+place goes back at its credit's return as before.  The window then
+bounds the records the drive has been given.  Records admitted
+together may take a target a few past the window as they are
+published, at most one for each connection arriving at it.  No struct
+changes: sunrpc 6A9D (`6A9D89128BB1D4E7612FBD4`), `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-195-window`, its exports EF5C's, the stack
+`…/sunrpc-195-window/stack` (stackF with that sunrpc).  No KUnit case
+covers the window.
+
+[ab-window.sh](ab-window.sh): 6A9D's stack (G) and the svc_rtc suite on
+it, then framed WRITE passes in turns, t2-r1636 G, r1637 F, r1638 G,
+r1639 F, with the budget's admissions and refusals and the region's
+pages in use; a G pass under 77.6 stops it.  EF5C (F) put back after.
+If G holds: a READ pass and IOPS on it, since the receive path is
+theirs too.
