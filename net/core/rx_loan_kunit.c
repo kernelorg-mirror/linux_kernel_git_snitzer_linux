@@ -3633,8 +3633,15 @@ static void rx_loan_kunit_carve_seen(void *arg)
 		seen->nr = page_pool_rx_region_kunit_carve_size(seen->ram);
 }
 
+/* A carve's allocation that fails, as on a fragmented host. */
+static struct page *rx_loan_kunit_no_pages(void *arg, unsigned long nr)
+{
+	return NULL;
+}
+
 static void rx_loan_kunit_carve_off(void *data)
 {
+	page_pool_rx_region_kunit_pages(NULL, NULL);
 	page_pool_rx_region_kunit_on_carve(NULL, NULL);
 }
 
@@ -3654,17 +3661,20 @@ KUNIT_ARRAY_PARAM(rx_loan_kunit_queues, rx_loan_kunit_queues,
 /*
  * The region a listed device's pools are carved, with no region yet and
  * none of its pools waiting: one listed device brings up its queues, each
- * a pool whose ring is 1024 pages, and nvmet-tcp, the only consumer, has
- * registered its demand (no rx_region_pages override), then takes its
- * first connection (rx_loan_region_carve()).  Whichever carve comes first,
- * at a pool's creation (page_pool_rx_region_get()) or at the connection,
- * it is sized for every ring of the device: the default write budget it
- * leaves once they are bound, the write partition less their ring pages
- * and RX_LOAN_REGION_WRITE_HEADROOM, is not 0, so lending is on, at each
+ * a pool whose ring is 1024 pages, and nvmet-tcp has registered its
+ * demand (no rx_region_pages override) beside what is already asked for
+ * (another consumer's demand, a live kNFSd's, and other listed devices'
+ * waiting rings, both counted), then takes its first connection
+ * (rx_loan_region_carve()).  Whichever carve comes first, at a pool's
+ * creation (page_pool_rx_region_get()) or at the connection, it is sized
+ * for every ring of the device: the default write budget it leaves once
+ * they are bound, the write partition less every waiting ring's pages and
+ * RX_LOAN_REGION_WRITE_HEADROOM, is not 0, so lending is on, at each
  * queue count.  The consumer's floor, its READ floor too as nvmet-tcp's
  * is, is one page: the tightest case of nvmet-tcp's, as in
- * rx_loan_region_write_default_size_test.  The carve is seen as it
- * starts, so the size is checked where no region can be allocated.
+ * rx_loan_region_write_default_size_test.  The carve is seen as it starts
+ * and its allocation fails: no region outlives the case for another
+ * consumer's READs to hold, and none they hold is freed or resized.
  */
 static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 {
@@ -3676,22 +3686,11 @@ static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 	};
 	struct rx_loan_kunit_carve *seen;
 	struct rx_loan_consumer *c;
-	unsigned long i, nr, nr_read;
+	unsigned long i, nr, nr_read, demand, nic;
 	struct page_pool *pool;
 
 	if (page_pool_rx_region_exists())
 		kunit_skip(test, "a region exists");
-	/*
-	 * nvmet-tcp the only consumer: another's demand (a live kNFSd's), or
-	 * a listed NIC's rings, is in the carve but not in the expected size,
-	 * and the region a consumer's READs then hold outlives the case.
-	 * Checked before the case changes any region setting.
-	 */
-	nr = page_pool_rx_region_kunit_carve_size(1UL << 30);
-	if (nr)
-		kunit_skip(test,
-			   "another rx region consumer is registered (or NIC rings wait): carve %lu pages at no memory cap",
-			   nr);
 	rx_loan_kunit_region_save(test);
 	page_pool_rx_region_kunit_config(0, 0, false);
 	params.dev = kunit_device_register(test, "rx-loan-carve");
@@ -3703,16 +3702,19 @@ static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			rx_loan_kunit_carve_off, NULL), 0);
 	page_pool_rx_region_kunit_on_carve(rx_loan_kunit_carve_seen, seen);
+	page_pool_rx_region_kunit_pages(rx_loan_kunit_no_pages, NULL);
 
+	demand = page_pool_rx_region_kunit_demand(&nic);
 	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, c);
 	KUNIT_ASSERT_EQ(test, rx_loan_consumer_register(c, NULL, "nvmet-tcp",
 							1), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			rx_loan_kunit_consumer_stop, c), 0);
-	nr = page_pool_rx_region_kunit_split_for(*q * params.pool_size,
-			c->floor, page_pool_rx_region_kunit_read_demand(),
-			seen->ram, &nr_read);
+	nr = page_pool_rx_region_kunit_split_for(nic + *q * params.pool_size,
+			demand + c->floor,
+			page_pool_rx_region_kunit_read_demand(), seen->ram,
+			&nr_read);
 
 	for (i = 0; i < *q; i++) {
 		pool = page_pool_create(&params);
@@ -3726,7 +3728,8 @@ static void rx_loan_region_write_pool_carve_test(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, seen->nr, nr,
 			    "%lu queues: not sized for every ring", *q);
 	KUNIT_EXPECT_GT_MSG(test, seen->nr - nr_read,
-			    *q * params.pool_size + RX_LOAN_REGION_WRITE_HEADROOM,
+			    nic + *q * params.pool_size +
+			    RX_LOAN_REGION_WRITE_HEADROOM,
 			    "%lu queues: default write budget 0", *q);
 }
 

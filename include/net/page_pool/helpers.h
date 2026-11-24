@@ -393,6 +393,7 @@ unsigned long page_pool_rx_region_kunit_split_for(unsigned long nic,
 						  unsigned long ram,
 						  unsigned long *nr_read);
 unsigned long page_pool_rx_region_kunit_read_demand(void);
+unsigned long page_pool_rx_region_kunit_demand(unsigned long *nic);
 void page_pool_rx_region_kunit_params(unsigned int *pages,
 				      unsigned int *read_pages, bool *failed);
 void page_pool_rx_region_kunit_config(unsigned int pages,

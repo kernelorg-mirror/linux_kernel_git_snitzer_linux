@@ -2469,6 +2469,17 @@ unsigned long page_pool_rx_region_kunit_read_demand(void)
 }
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_read_demand);
 
+/*
+ * The write demand the registered consumers ask for now, and in *@nic the
+ * rings of the listed devices' pools that wait for a region.
+ */
+unsigned long page_pool_rx_region_kunit_demand(unsigned long *nic)
+{
+	*nic = READ_ONCE(rx_region_nic);
+	return READ_ONCE(rx_region_demand);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_demand);
+
 /* The overrides and the failure flag, for a test to restore later. */
 void page_pool_rx_region_kunit_params(unsigned int *pages,
 				      unsigned int *read_pages, bool *failed)
