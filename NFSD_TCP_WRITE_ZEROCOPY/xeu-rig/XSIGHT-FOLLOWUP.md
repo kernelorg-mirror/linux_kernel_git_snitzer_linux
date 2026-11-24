@@ -545,9 +545,48 @@ miss, 3.5% of them).  Every softirq on nfsd's CPUs is one of these IPIs.
 
 **Decides.**  Questions 1 to 3 go in the next reply (X7).  4 is done.
 
+### X10. Sent READ data written back to DRAM (from FLAMEGRAPH rounds 190 to 194, 24 November)
+
+**What we measured (tardis2, READ passes at 81 to 82 GB/s, EF5C at the
+settled setting).**  The drives write 82.2 GB/s into the mesh and the
+NIC reads 84.9; the memory takes 101.9 GB/s of requests, of which the
+system cache's evictions, 66.6, are the drives' data written back to
+DRAM, nearly all of it replies the NIC has read or is about to (round
+192).  The NIC sends these replies at about 10 GB/s a TX queue, where
+it sends iperf3's pages at up to 22 on the same four queues (round 191;
+iperf3 99.35 GB/s on both ports against NFS's 82): the NIC's reads
+share the memory with the drives' writes and their write-backs, 164.7
+GB/s of DMA in all.  From the host we cannot drop a sent reply's dirty
+lines: `dc ivac` (`dcache_inval_poc()`) at EL2 costs as much memory
+traffic as leaving the line to be evicted, 1.84 against 1.83 a line
+(round 194, a test module at rest), and 4.1 us per 256 KiB.  The
+account is `../SLC_WRITEBACK_RESEARCH.md`.
+
+**Questions (only the E1 can answer them).**
+
+1. **A NIC read that invalidates.**  Can the E1's PCIe nodes issue
+   CHI's ReadOnceMakeInvalid (or the like) for the NIC's TX DMA reads,
+   for all of them or for a marked region or stream (a memory
+   attribute, a TLP processing hint, an SMMU attribute), so that a line
+   the NIC has read is dropped without a write-back?
+2. **A discard for the CPU.**  Can the E1 be set so that `dc ivac`
+   invalidates without writing back, or does it offer another cache
+   maintenance operation that discards lines the kernel knows are
+   dead?
+3. **The system cache's policy for device traffic.**  How does it
+   allocate and replace for PCIe writes and reads, and are there
+   settings (no-allocate reads, partitioning, MPAM for devices) that
+   keep a reply resident until the NIC reads it, or evict a line the
+   NIC has read first?
+4. **Mixed DMA.**  What memory ceiling do they see with devices
+   writing and reading at once?  We measure about 120 to 125 GB/s of
+   memory traffic for mixed DMA (round 104), against 148 one way.
+
+**Decides.**  These go in the next reply (X7), if Mike agrees.
+
 ### X7. The reply
 
-Once X1 to X5 have results (and X9's questions 1 to 3 with them): draft `../xsight-reply-2.txt` from the
+Once X1 to X5 have results (and X9's questions 1 to 3 and X10's with them): draft `../xsight-reply-2.txt` from the
 checklist's "For the reply to them", in the note's style (results
 first, then each point with its evidence, short questions). Leading
 it: rx_ip_align restated around the payload (X3), and the DRAM being
