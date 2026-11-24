@@ -67,3 +67,21 @@ asks of anything that holds pages longer):
    on 54 MiB held against 48, so it grows the region's footprint.
 3. **Counting first**: how often and how long a record waits on its
    target's window, and on which connections, before either.
+
+## Step 2: counting the window's waits (Mike: "yes, count the window waits first")
+
+The receive budget's stats already count them: `target_paused` 7.47 M
+against 140.5 M records admitted since the boot, about 5%
+(`/sys/module/sunrpc/parameters/svc_tcp_rx_budget_stats`).
+[window.bt](window.bt) times them: a refused `svc_tcp_rx_target_admit()`
+(compiled `.isra.0`, so only its return value is read) pauses a record
+unread on its connection; the connection is the one the thread is
+receiving from (`svc_tcp_recvfrom()`'s `rq_xprt`, or the rtc work's
+`svc_rtc_recv_step()`).  A pause runs from its first refusal to the
+connection's next admission, and the bytes received and unread on the
+connection when it begins are the WRITEs held behind it, for its own
+drive and the other three.  Also the window's wakes.
+
+`BT=window.bt wframe.sh <n>`: the framed WRITE pass of step 1, with
+the trace from the load's 5th second for 8 s and the budget's stats
+before and after it.  t2-r1631.
