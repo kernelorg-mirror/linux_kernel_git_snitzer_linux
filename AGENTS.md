@@ -655,7 +655,14 @@ of its own, the parked count on those lines), and nfsd 3B32's source,
 lockd, auth_rpcgss and the rest built against it, since the change to
 `struct svc_rtc_pool` re-versions 289 of sunrpc's exports: so no other
 `sunrpc.ko` or `nfsd.ko` goes into `updates/` alone, and
-`swap-sunrpc.sh` with `STACK=` swaps the set whole.  The stack before
+`swap-sunrpc.sh` with `STACK=` swaps the set whole.  **Build 550's `updates/` (the gitlab kernel with the rx_loan copy
+counters, built at `9677f79cfb4c2`) holds the same eight since 24
+November (Mike: "apply 182's changes to this new gitlab kernel in
+updates/"):** rebuilt against it with `build-svcstack.sh` into
+`/var/tmp/zc-run-logs/svcstack-550-182/stack` from the tree reset to
+`origin/kernel-7.3/hs-7.3.3-16.canary`, whose sunrpc, nfsd and
+`include/` are `69663cadec80c`'s; same source, so the same
+srcversions (sunrpc BEBF, nfsd 3B32, lockd E80C, auth_rpcgss E068).  The stack before
 it, sunrpc 5C3E and nfsd 3B32, is kept in
 `/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`.  Before that it held sunrpc
 5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with
