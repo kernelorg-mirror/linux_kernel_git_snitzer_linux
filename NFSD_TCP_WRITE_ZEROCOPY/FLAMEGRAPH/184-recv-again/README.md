@@ -293,3 +293,7 @@ swap** (every READ pass before it, on BEBF, FC56 and 3767, logged one).
 EF5C is running and in build 550's `updates/`
 (`…/sunrpc-184-bvec/stackF`), at the settled setting, until Mike
 decides.
+
+**Kept (Mike, 24 November: "keep EF5C and run 2 IOPS runs").**  Next:
+t2-r1602 and r1603, round 175's profile-place.sh at settled-iops on
+EF5C.
