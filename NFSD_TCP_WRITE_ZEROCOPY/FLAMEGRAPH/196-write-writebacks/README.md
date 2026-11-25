@@ -1,0 +1,72 @@
+# Round 196: WRITE's write-backs to DRAM
+
+Mike, 25 November: "start round 196 on WRITE's write-backs to DRAM",
+after round 195 (`../195-write-depth/README.md`) found the record hold
+writes 78.07 to 78.19 GB/s at 1.75 bytes of memory a byte written
+against EF5C's 1.60, with copies and cache fills unchanged, and the
+memory at 98% of the 140 GB/s it carries with both directions mixed
+while nfsd's CPUs are two thirds idle.
+
+## Why a WRITE's data is written back for nothing
+
+1. The NIC's DMA writes a WRITE's payload into a receive-region page.
+   It lands in the 32 MiB system cache; DRAM still holds the page's
+   old contents, so the lines are dirty.
+2. nfsd lends the page to the drive, and the drive's DMA reads it.
+   As the NIC's read on the READ side (round 194), that read leaves
+   the lines dirty.
+3. When the drive completes, the data is on media and the page goes
+   back to the region: the data is dead, but only sunrpc knows it.
+4. When the cache needs room, the coherence rule makes it write every
+   dirty line to DRAM, data already on the drive included.
+
+The write-back is saved only when the NIC writes the page again while
+its lines are still cached: the region hands out its free pages last
+in, first out, so the page a ring refills with next is the one freed
+last.  A line evicted before the drive reads it costs more: written
+back, then read from DRAM by the drive.
+
+## Invalidating the pages at completion (Mike's question)
+
+Mike: "can we update the appropriate sunrpc receive-region completion
+code to immediately invalidate the associated pages as soon as safely
+possible?"
+
+Not with what the CPU has on this mesh.  Round 194's test
+(`../194-writebacks/`) found `dc ivac` performed as clean and
+invalidate: invalidated dirty lines still went to DRAM (1.84 bytes a
+line against 1.83 without), and it costs 4.1 us per 256 KiB, about
+8 us a 512 KiB WRITE.  At a WRITE's completion it would write back now
+what the cache would write back later, and also the lines the NIC
+would have overwritten while cached, which today cost nothing: it can
+only add traffic.  That test's lines were dirty in the system cache
+after leaving the core's L2, the state a drive-read page is in, so
+its result carries over; it has not been run on device-written lines.
+A discard that does not write back is X10's question 2 to Xsight
+(`../../xeu-rig/XSIGHT-FOLLOWUP.md`), and a drive read that
+invalidates (CHI ReadOnceMakeInvalid on the drives' DMA reads, as X10's
+question 1 asks for the NIC's) would be a WRITE-side question to add,
+through Mike.
+
+What sunrpc does control is how long a page's data stays in flight:
+from the NIC's write to the drive's read (the more data waiting at the
+drives, the more of it evicted before the read), and from the drive's
+completion to the page's next refill (the sooner, the more of it
+overwritten while cached).  The round measures both before changing
+either.
+
+## The plan
+
+1. **Split the 1.60** (`mesh-w.sh`): one WRITE pass on EF5C with round
+   192's mesh counters.  The evictions are the write-backs; memory
+   requests less evictions are the DRAM reads, nearly all the drives'
+   (the CPU reads only the 6% of records copied); the PCIe beats give
+   the NIC's writes and the drives' reads.  Write-backs beyond the
+   DRAM reads are lines evicted after the drive's read, written back
+   for nothing; the DRAM reads are lines evicted before it.
+2. **A page's age**: from the NIC's write (the record's region skbs)
+   to the drive's command, to its completion, to the page's return to
+   the region and its next refill, against the cache's turnover.
+3. Then a change that shortens whichever of those the counters say
+   costs the most, judged by memory a byte written beside the region
+   and the rate.
