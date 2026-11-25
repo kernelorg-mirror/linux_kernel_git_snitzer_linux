@@ -4908,33 +4908,37 @@ static const char *nfsd4_op_name(unsigned opnum)
 }
 
 /*
- * Payload pages a decoded COMPOUND's READ returns, for region confinement:
- * the READ or READ_PLUS count plus one page for the direct-I/O alignment
- * pad.  Only a READ that is the COMPOUND's last op may be read direct (see
- * nfsd_direct_read_ok()), and only the first READ could use the pages, so
- * a COMPOUND is confined only when its last op is its one READ or
- * READ_PLUS: SEQUENCE, PUTFH, READ is; PUTFH, READ, GETATTR is not.
- * nfsd4_last_compound_op() is valid only while ops run, hence the index
- * test.  (Linux NFSv4.2 clients read with READ_PLUS.)
+ * Payload pages a decoded COMPOUND's READs return, for region confinement:
+ * each non-empty READ or READ_PLUS count plus one page for the direct-I/O
+ * alignment pad, summed and clamped to the reply room (design §3.3, §2.5).
+ * The non-empty READs are counted into rq_rx_region_reads, which
+ * nfsd_iter_read() uses to leave each READ behind a page (§2.4).  (Linux
+ * NFSv4.2 clients read with READ_PLUS.)
  */
 static unsigned int nfsd4_read_pages(struct svc_rqst *rqstp)
 {
 	struct nfsd4_compoundargs *argp = rqstp->rq_argp;
-	struct nfsd4_op *last;
-	unsigned int i;
+	long room = rqstp->rq_page_end - rqstp->rq_next_page - 1;
+	unsigned int i, reads = 0;
+	unsigned long pages = 0;
 	u32 count;
 
-	if (!argp->opcnt)
+	for (i = 0; i < argp->opcnt; i++) {
+		if (argp->ops[i].opnum != OP_READ &&
+		    argp->ops[i].opnum != OP_READ_PLUS)
+			continue;
+		count = min_t(u32, argp->ops[i].u.read.rd_length,
+			      svc_max_payload(rqstp));
+		if (!count)
+			continue;
+		pages += DIV_ROUND_UP(count, PAGE_SIZE) + 1;
+		reads++;
+	}
+	rqstp->rq_rx_region_reads = reads;
+	/* The reply pages are their own array: never without room. */
+	if (WARN_ON_ONCE(room <= 0))
 		return 0;
-	last = &argp->ops[argp->opcnt - 1];
-	if (last->opnum != OP_READ && last->opnum != OP_READ_PLUS)
-		return 0;
-	for (i = 0; i < argp->opcnt - 1; i++)
-		if (argp->ops[i].opnum == OP_READ ||
-		    argp->ops[i].opnum == OP_READ_PLUS)
-			return 0;
-	count = min_t(u32, last->u.read.rd_length, svc_max_payload(rqstp));
-	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
+	return min_t(unsigned long, pages, room);
 }
 
 static const struct svc_procedure nfsd_procedures4[2] = {

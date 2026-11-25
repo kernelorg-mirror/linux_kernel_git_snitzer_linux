@@ -1856,25 +1856,48 @@ EXPORT_SYMBOL_GPL(svc_rqst_rx_region_unconfine);
  *
  * Swaps the next @n reply page slots for region pages, saving the pages
  * they held.  Each READ fills its own slots when it runs, so slots other
- * operations already encoded into are never touched.
+ * operations already encoded into are never touched.  A first slot that
+ * rq_res.page_len already writes into (a READ after other page data) is
+ * used as is when it holds a region page (an earlier READ's last), else
+ * its bytes so far are copied into the region page that replaces it, and
+ * rq_res_stream follows the copy.
  *
- * Return: false when too few region pages are left; the READ then uses
- * the request's own pages.
+ * Return: false when too few region pages are left.
  */
 bool svc_rqst_rx_region_fill(struct svc_rqst *rqstp, unsigned int n)
 {
 	unsigned int slot = rqstp->rq_next_page - rqstp->rq_respages;
-	unsigned int i;
+	unsigned int base = rqstp->rq_res.page_len & ~PAGE_MASK;
+	struct xdr_stream *xdr = &rqstp->rq_res_stream;
+	unsigned int i = 0;
+	struct page *old;
+	long delta;
 
-	if (!svc_rqst_rx_region_held(rqstp) ||
-	    rqstp->rq_rx_region_used + n > rqstp->rq_rx_region_count ||
+	if (!svc_rqst_rx_region_held(rqstp))
+		return false;
+	if (n && base && test_bit(slot, rqstp->rq_rx_region_map)) {
+		i = 1;
+		slot++;
+	}
+	if (rqstp->rq_rx_region_used + n - i > rqstp->rq_rx_region_count ||
 	    n > rqstp->rq_page_end - rqstp->rq_next_page)
 		return false;
-	for (i = 0; i < n; i++, slot++) {
-		rqstp->rq_rx_region_saved[slot] = rqstp->rq_respages[slot];
+	for (; i < n; i++, slot++) {
+		old = rqstp->rq_respages[slot];
+		rqstp->rq_rx_region_saved[slot] = old;
 		rqstp->rq_respages[slot] =
 			rqstp->rq_rx_region_pages[rqstp->rq_rx_region_used++];
 		__set_bit(slot, rqstp->rq_rx_region_map);
+		if (i || !base)
+			continue;
+		memcpy(page_address(rqstp->rq_respages[slot]),
+		       page_address(old), base);
+		if (xdr->page_ptr != &rqstp->rq_respages[slot])
+			continue;
+		delta = page_address(rqstp->rq_respages[slot]) -
+			page_address(old);
+		xdr->p = (__be32 *)((char *)xdr->p + delta);
+		xdr->end = (__be32 *)((char *)xdr->end + delta);
 	}
 	return true;
 }

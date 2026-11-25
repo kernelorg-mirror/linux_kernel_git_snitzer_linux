@@ -902,15 +902,23 @@ struct rx_loan_tx_waiter_ops {
 
 /*
  * A READ waiting for @need of the READ partition's pages on the one list of
- * them all, oldest first, holding none.  Only the oldest is woken, and, once
- * woken, must retry (rx_loan_tx_retry()) or leave (rx_loan_tx_unwait()).
- * @need must be within rx_loan_tx_span().  The owner serialises its calls
- * and unwaits before it frees @w.
+ * them all, oldest first, holding none.  A served-type waiter (@pages set)
+ * is served at a give: @need pages taken into @pages, @w unlinked, then
+ * woken.  A kick-type one is woken only as the oldest and, once woken, must
+ * retry (rx_loan_tx_retry()) or leave (rx_loan_tx_unwait()).  @need must be
+ * within rx_loan_tx_span() (a pass lowers it if the span shrank, to 0 if
+ * none is left).  The owner serialises its calls and unwaits before it
+ * frees @w.
  */
 struct rx_loan_tx_waiter {
 	struct list_head	node;	/* initialised by the owner */
 	unsigned int		need;	/* pages */
 	bool			kicked;	/* woken, not yet retried */
+	/*
+	 * NULL: kicked, answers by rx_loan_tx_retry() (nvmet).  Else the
+	 * serve pass takes @need pages into it at the kick (kNFSd).
+	 */
+	struct page		**pages;
 	const struct rx_loan_tx_waiter_ops *ops;
 };
 
@@ -934,6 +942,9 @@ int rx_loan_tx_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 void rx_loan_kunit_tx_region(struct page **pages, unsigned int n);
 unsigned int rx_loan_kunit_tx_free(void);
 void rx_loan_kunit_tx_escape(unsigned int n);
+void rx_loan_kunit_tx_give_in_window(struct page **pages, unsigned int n);
+bool rx_loan_kunit_tx_window_finish(void);
+unsigned int rx_loan_kunit_tx_depth_take(void);
 void rx_loan_kunit_tx_age(struct rx_loan_tx *tx);
 struct rx_loan_tx_chain;
 bool rx_loan_txs_alloc(unsigned long nr, void **txs, u32 **links,

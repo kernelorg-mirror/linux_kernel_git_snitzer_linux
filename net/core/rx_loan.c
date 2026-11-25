@@ -3142,6 +3142,10 @@ void rx_loan_kunit_txs_reset(void)
 EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_txs_reset);
 #endif
 
+#if IS_ENABLED(CONFIG_KUNIT)
+static void rx_loan_kunit_tx_missed(void);
+#endif
+
 static unsigned int __rx_loan_tx_take_pages(struct page **pages,
 					    unsigned int n)
 {
@@ -3152,6 +3156,7 @@ static unsigned int __rx_loan_tx_take_pages(struct page **pages,
 		spin_lock_bh(&rx_loan_kunit_tx_lock);
 		if (rx_loan_kunit_tx_nfree < n) {
 			spin_unlock_bh(&rx_loan_kunit_tx_lock);
+			rx_loan_kunit_tx_missed();
 			return 0;
 		}
 		for (i = 0; i < n; i++)
@@ -3166,52 +3171,169 @@ static unsigned int __rx_loan_tx_take_pages(struct page **pages,
 /*
  * READs waiting for READ-partition pages, oldest first.  A waiter holds no
  * pages, only credit, and takes all it needs or none, so whoever holds pages
- * waits for no waiter.  Only the oldest tries; leaving the list wakes the
- * next.  Pages freed are not handed over: the oldest is woken to retry, by
- * every give and by every other taker's failed take, which may have held,
- * on its way back, pages the oldest missed.
+ * waits for no waiter.  Pages freed are not handed to a fresh taker: every
+ * give, and every other taker's failed take (which may have held, on its way
+ * back, pages the oldest missed), runs a serve pass over the head.  A
+ * served-type waiter (@pages set) is served there, oldest first, until one
+ * does not fit; a kick-type one (nvmet) is woken to retry and stops the pass.
  */
 /* Read by every give; written only as waiters come and go, under shortage. */
 static __read_mostly LIST_HEAD(rx_loan_tx_waiters);
+#if IS_ENABLED(CONFIG_KUNIT)
+static unsigned int rx_loan_kunit_tx_depth, rx_loan_kunit_tx_depth_max;
+#endif
+static void rx_loan_tx_give_pages(struct page **pages, unsigned int n);
+/* Taken before any region shard lock (or the KUnit stand-in lock), never under. */
 static DEFINE_SPINLOCK(rx_loan_tx_wait_lock);
 
 /*
- * The oldest waiter, pinned for its wake, rx_loan_tx_wait_lock held; NULL if
- * there is none or its last wake has yet to be answered by a retry.  One
- * whose pin declines is being released: dropped.
+ * One serve pass per CPU at a time: a give or unwait from a wake of this
+ * CPU's pass (a dead served waiter freed by its own wake) only sets @again,
+ * and the outer pass runs once more, instead of nesting a pass on the stack.
+ * Sound because local_bh_disable() keeps every other serve off this CPU
+ * while @serving is set: true with PREEMPT_RT not set (it is not here); on
+ * PREEMPT_RT, BH-off is a per-CPU lock that a preempting task may share, and
+ * this marker would need a per-task or locked owner instead.
  */
-static struct rx_loan_tx_waiter *rx_loan_tx_pin_oldest_locked(void)
+static DEFINE_PER_CPU(bool, rx_loan_tx_serving);
+static DEFINE_PER_CPU(bool, rx_loan_tx_again);
+
+/*
+ * Serve the head of the list, rx_loan_tx_wait_lock held.  Served waiters go,
+ * unlinked, onto @served; returns the kick-type waiter pinned for its wake,
+ * or NULL.  A waiter whose pin declines is being released: dropped.
+ */
+static struct rx_loan_tx_waiter *
+rx_loan_tx_serve_locked(struct list_head *served)
 {
 	struct rx_loan_tx_waiter *w;
+	unsigned long span;
 
 	while ((w = list_first_entry_or_null(&rx_loan_tx_waiters,
 					     struct rx_loan_tx_waiter, node))) {
-		if (w->kicked)
-			return NULL;
-		if (w->ops->pin(w)) {
-			WRITE_ONCE(w->kicked, true);
-			return w;
+		if (!w->pages) {
+			/* Kicked and unanswered: it retries or leaves. */
+			if (w->kicked)
+				return NULL;
+			if (w->ops->pin(w)) {
+				WRITE_ONCE(w->kicked, true);
+				return w;
+			}
+			list_del_init(&w->node);
+			continue;
 		}
-		list_del_init(&w->node);
+		/* An escape shrinks the span inside a give, which then kicks. */
+		span = rx_loan_tx_span();
+		if (w->need > span)
+			w->need = span;
+		/* Span 0: unlinked unserved (need 0); its replay meets the gate. */
+		if (w->need && !__rx_loan_tx_take_pages(w->pages, w->need))
+			return NULL;	/* the oldest does not fit: stop */
+		if (unlikely(!w->ops->pin(w))) {
+			if (w->need)
+				rx_loan_tx_give_pages(w->pages, w->need);
+			list_del_init(&w->node);
+			continue;
+		}
+		list_move_tail(&w->node, served);
 	}
 	return NULL;
 }
 
-/* READ-partition pages may be free again: wake the oldest waiter, if any. */
+static void rx_loan_tx_serve(void)
+{
+	struct rx_loan_tx_waiter *w, *tmp, *kicked;
+	LIST_HEAD(served);
+
+	local_bh_disable();
+	if (__this_cpu_read(rx_loan_tx_serving)) {
+		/* Inside this CPU's pass's wakes: fold into it. */
+		__this_cpu_write(rx_loan_tx_again, true);
+		local_bh_enable();
+		return;
+	}
+	__this_cpu_write(rx_loan_tx_serving, true);
+#if IS_ENABLED(CONFIG_KUNIT)
+	rx_loan_kunit_tx_depth_max = max(rx_loan_kunit_tx_depth_max,
+					 ++rx_loan_kunit_tx_depth);
+#endif
+	do {
+		__this_cpu_write(rx_loan_tx_again, false);
+		spin_lock(&rx_loan_tx_wait_lock);
+		kicked = rx_loan_tx_serve_locked(&served);
+		spin_unlock(&rx_loan_tx_wait_lock);
+		list_for_each_entry_safe(w, tmp, &served, node) {
+			list_del_init(&w->node);
+			w->ops->wake(w);
+		}
+		if (kicked)
+			kicked->ops->wake(kicked);
+	} while (__this_cpu_read(rx_loan_tx_again));
+#if IS_ENABLED(CONFIG_KUNIT)
+	rx_loan_kunit_tx_depth--;
+#endif
+	__this_cpu_write(rx_loan_tx_serving, false);
+	local_bh_enable();
+}
+
+/* READ-partition pages may be free again: serve the oldest waiters, if any. */
 static void rx_loan_tx_kick(void)
 {
-	struct rx_loan_tx_waiter *w;
-
-	/* Pages, then the list: pairs with the barrier in rx_loan_tx_try(). */
+	/* Pages, then the list: pairs with rx_loan_tx_try(), rx_loan_tx_wait(). */
 	smp_mb();
 	if (likely(list_empty(&rx_loan_tx_waiters)))
 		return;
-	spin_lock_bh(&rx_loan_tx_wait_lock);
-	w = rx_loan_tx_pin_oldest_locked();
-	spin_unlock_bh(&rx_loan_tx_wait_lock);
-	if (w)
-		w->ops->wake(w);
+	rx_loan_tx_serve();
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/*
+ * A give on another CPU in the window after a join's failed take: arm with
+ * pages the test holds; the next stand-in take that misses puts them back
+ * (no kick) and, as rx_loan_tx_kick() would, then reads the list.  Whether
+ * that give would have kicked is kept for rx_loan_kunit_tx_window_finish(),
+ * which runs the kick once the joiner has returned (it may hold the lock).
+ */
+static struct page **rx_loan_kunit_tx_window;
+static unsigned int rx_loan_kunit_tx_window_n;
+static bool rx_loan_kunit_tx_window_kick;
+
+void rx_loan_kunit_tx_give_in_window(struct page **pages, unsigned int n)
+{
+	rx_loan_kunit_tx_window_n = n;
+	WRITE_ONCE(rx_loan_kunit_tx_window, pages);
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_tx_give_in_window);
+
+static void rx_loan_kunit_tx_missed(void)
+{
+	struct page **pages = xchg(&rx_loan_kunit_tx_window, NULL);
+
+	if (!pages)
+		return;
+	rx_loan_tx_give_pages(pages, rx_loan_kunit_tx_window_n);
+	smp_mb();
+	rx_loan_kunit_tx_window_kick = !list_empty(&rx_loan_tx_waiters);
+}
+
+/* Run the windowed give's kick; true if it had one to run. */
+bool rx_loan_kunit_tx_window_finish(void)
+{
+	bool kick = xchg(&rx_loan_kunit_tx_window_kick, false);
+
+	if (kick)
+		rx_loan_tx_kick();
+	return kick;
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_tx_window_finish);
+
+/* The deepest nesting of rx_loan_tx_serve() passes since the last call (1). */
+unsigned int rx_loan_kunit_tx_depth_take(void)
+{
+	return xchg(&rx_loan_kunit_tx_depth_max, 0);
+}
+EXPORT_SYMBOL_IF_KUNIT(rx_loan_kunit_tx_depth_take);
+#endif
 
 /* Take @n READ-partition pages into @pages: all of them, or none (0). */
 unsigned int rx_loan_tx_take_pages(struct page **pages, unsigned int n)
@@ -3240,19 +3362,16 @@ EXPORT_SYMBOL_GPL(rx_loan_tx_waited);
  */
 void rx_loan_tx_unwait(struct rx_loan_tx_waiter *w)
 {
-	struct rx_loan_tx_waiter *next = NULL;
-	bool oldest;
+	bool oldest = false;
 
 	spin_lock_bh(&rx_loan_tx_wait_lock);
 	if (!list_empty(&w->node)) {
 		oldest = list_is_first(&w->node, &rx_loan_tx_waiters);
 		list_del_init(&w->node);
-		if (oldest)
-			next = rx_loan_tx_pin_oldest_locked();
 	}
 	spin_unlock_bh(&rx_loan_tx_wait_lock);
-	if (next)
-		next->ops->wake(next);
+	if (oldest)
+		rx_loan_tx_serve();
 }
 EXPORT_SYMBOL_GPL(rx_loan_tx_unwait);
 
@@ -3284,21 +3403,57 @@ static unsigned int rx_loan_tx_try(struct rx_loan_tx_waiter *w,
  * @w: the waiter, not on the list
  * @pages: filled with @w->need pages on success
  *
- * Return: @w->need, with @w off the list, if it is the oldest and the pages
- * came back since it last tried; else 0: @w waits for its wake.
+ * A served-type @w (@w->pages set, @pages == @w->pages) is listed, then
+ * takes if it is the oldest, in one hold of the list lock, so a give that
+ * read the list empty left its pages for this take, and one that read it
+ * listed serves it after the hold: taken here or served by a pass, never
+ * both nor neither.  From the join on, a pass on another CPU may serve and
+ * wake @w; its owner touches @w only on its own success.
+ *
+ * The oldest is clamped to rx_loan_tx_span() first, as a pass clamps it.
+ *
+ * Return: @w->need (so clamped), with @w off the list, if it is the oldest
+ * and the pages came back since it last tried; else 0: @w waits for its
+ * wake (with no span left, a pass from this call wakes it, served 0).
  */
 unsigned int rx_loan_tx_wait(struct rx_loan_tx_waiter *w, struct page **pages)
 {
-	bool oldest;
+	unsigned int got = 0;
+	bool oldest, serve = false;
 
 	spin_lock_bh(&rx_loan_tx_wait_lock);
-	if (WARN_ON_ONCE(!list_empty(&w->node))) {
+	if (WARN_ON_ONCE(!list_empty(&w->node)) ||
+	    WARN_ON_ONCE(w->pages && w->pages != pages)) {
 		spin_unlock_bh(&rx_loan_tx_wait_lock);
 		return 0;
 	}
 	WRITE_ONCE(w->kicked, false);
-	oldest = list_empty(&rx_loan_tx_waiters);
 	list_add_tail(&w->node, &rx_loan_tx_waiters);
+	oldest = list_is_first(&w->node, &rx_loan_tx_waiters);
+	if (w->pages) {
+		/* The list, then pages: pairs with rx_loan_tx_kick(). */
+		smp_mb();
+		if (oldest) {
+			/*
+			 * As the pass: the span may have shrunk since @w->need
+			 * was set, and with nothing outstanding no give would
+			 * come to clamp it (review M1).  Span 0: a pass serves
+			 * it 0, its replay meets the gate.
+			 */
+			w->need = min_t(unsigned long, w->need,
+					rx_loan_tx_span());
+			if (w->need)
+				got = __rx_loan_tx_take_pages(pages, w->need);
+			else
+				serve = true;
+		}
+		if (got)
+			list_del_init(&w->node);
+		spin_unlock_bh(&rx_loan_tx_wait_lock);
+		if (serve)
+			rx_loan_tx_serve();
+		return got;
+	}
 	spin_unlock_bh(&rx_loan_tx_wait_lock);
 	return oldest ? rx_loan_tx_try(w, pages) : 0;
 }

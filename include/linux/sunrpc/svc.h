@@ -401,19 +401,29 @@ struct svc_sock;
 
 /*
  * A READ parked by svc_defer_rx_region() (svcsock.c): for region credit,
- * oldest ticket first, or for room in its connection's share.
+ * oldest ticket first, for room in its connection's share, or, holding
+ * credit, for READ-partition pages.  The one owner of its credit, share
+ * and pages until its send takes them or svc_rx_region_park_drop()
+ * returns them.
  */
 struct svc_rx_region_park {
 	struct list_head	node;	/* on its connection's share waiters */
 	/* on the budget's FIFO: its ticket, and once granted, its credit */
 	struct rx_loan_waiter	w;
+	/* on the page FIFO (@paged), served into @pages at a give */
+	struct rx_loan_tx_waiter pw;
+	struct page		**pages;
 	struct svc_sock		*svsk;
 	__be32			xid;
 	unsigned int		count;	/* region pages */
 	unsigned int		share;	/* the connection's, at admission */
+	unsigned int		got;	/* pages held in @pages */
+	/* share bias held while a copied WRITE payload is parked (§4) */
+	unsigned int		extra;
 	bool			parked;
 	bool			shared;	/* @count reserved in the share */
 	bool			granted;
+	bool			paged;	/* @pw is or was on the page FIFO */
 };
 
 /*
@@ -466,6 +476,7 @@ struct svc_rqst {
 	struct page		**rq_rx_region_pages; /* region pages held, in order */
 	unsigned int		rq_rx_region_count;
 	unsigned int		rq_rx_region_used;    /* installed so far */
+	unsigned int		rq_rx_region_reads;   /* non-empty READs still to run */
 	unsigned long		*rq_rx_region_map;    /* rq_respages slots holding them */
 	struct page		**rq_rx_region_saved; /* displaced, by slot */
 
@@ -633,6 +644,10 @@ struct svc_deferred_req {
 	void			*xprt_ctxt;
 	struct cache_deferred_req handle;
 	struct svc_rx_region_park rx_region;	/* parked for region pages */
+	/* a region park's copied WRITE payload, on page->lru (§4) */
+	struct list_head	arg_pages;
+	unsigned int		arg_page_len;
+	unsigned int		arg_head_len;	/* of @args; the tail follows */
 	int			argslen;
 	__be32			args[];
 };

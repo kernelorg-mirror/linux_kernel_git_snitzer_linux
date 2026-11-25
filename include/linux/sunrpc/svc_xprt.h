@@ -578,8 +578,15 @@ int	svc_xprt_names(struct svc_serv *serv, char *buf, const int buflen);
 void	svc_add_new_perm_xprt(struct svc_serv *serv, struct svc_xprt *xprt);
 void	svc_age_temp_xprts_now(struct svc_serv *, struct sockaddr *);
 void	svc_xprt_deferred_close(struct svc_xprt *xprt);
-struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp);
+bool svc_defer_rx_region_fits(struct svc_rqst *rqstp,
+			      unsigned int arg_page_len);
+struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp,
+					     struct list_head *arg_pages,
+					     unsigned int arg_page_len);
 void	svc_revisit_rx_region(struct svc_deferred_req *dr);
+#if IS_ENABLED(CONFIG_KUNIT)
+int	svc_deferred_kunit_recv(struct svc_rqst *rqstp);
+#endif
 
 static inline void svc_xprt_get(struct svc_xprt *xprt)
 {

@@ -3472,6 +3472,16 @@ void svc_reply_recycle_exit(void)
 	svc_reply_recycle_free(svc_reply_recycle_pcp);
 }
 
+static void svc_deferred_free_pages(struct list_head *pages)
+{
+	struct page *page, *next;
+
+	list_for_each_entry_safe(page, next, pages, lru) {
+		list_del(&page->lru);
+		put_page(page);
+	}
+}
+
 static void free_deferred(struct svc_xprt *xprt, struct svc_deferred_req *dr)
 {
 	if (!dr)
@@ -3480,6 +3490,7 @@ static void free_deferred(struct svc_xprt *xprt, struct svc_deferred_req *dr)
 	xprt->xpt_ops->xpo_release_ctxt(xprt, dr->xprt_ctxt);
 	if (dr->rx_region.parked && xprt->xpt_ops->xpo_rx_region_park_free)
 		xprt->xpt_ops->xpo_rx_region_park_free(&dr->rx_region);
+	svc_deferred_free_pages(&dr->arg_pages);
 	kfree(dr);
 }
 
@@ -5759,7 +5770,40 @@ static void svc_revisit(struct cache_deferred_req *dreq, int too_many)
  * Save the request off for later processing. Only a Call that fits
  * entirely in rq_arg.head[0] can be deferred.
  */
-static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp);
+static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp, gfp_t gfp,
+					    struct list_head *arg_pages,
+					    unsigned int arg_page_len);
+
+/*
+ * Whether __svc_defer() can make a new deferral for @rqstp: on TCP the
+ * call is head, payload and tail, and a __GFP_NOFAIL one fits order 1.
+ */
+static bool __svc_defer_fits(struct svc_rqst *rqstp, gfp_t gfp,
+			     unsigned int arg_page_len)
+{
+	size_t head = rqstp->rq_arg.head[0].iov_len;
+	size_t tail = arg_page_len ? rqstp->rq_arg.tail[0].iov_len : 0;
+
+	return rqstp->rq_arg.len <= head + arg_page_len + tail &&
+	       !WARN_ON_ONCE((gfp & __GFP_NOFAIL) &&
+			     sizeof(struct svc_deferred_req) + head + tail >
+			     (PAGE_SIZE << 1));
+}
+
+/**
+ * svc_defer_rx_region_fits - Whether a first park of @rqstp can be made
+ * @rqstp: RPC transaction context
+ * @arg_page_len: its payload's length in bytes, 0 if none
+ *
+ * A caller that releases the payload before svc_defer_rx_region() asks
+ * first, so a refusal leaves the call untouched.
+ */
+bool svc_defer_rx_region_fits(struct svc_rqst *rqstp,
+			      unsigned int arg_page_len)
+{
+	return __svc_defer_fits(rqstp, GFP_KERNEL | __GFP_NOFAIL, arg_page_len);
+}
+EXPORT_SYMBOL_GPL(svc_defer_rx_region_fits);
 
 static struct cache_deferred_req *svc_defer(struct cache_req *req)
 {
@@ -5773,13 +5817,17 @@ static struct cache_deferred_req *svc_defer(struct cache_req *req)
 	}
 	if (!test_bit(RQ_USEDEFERRAL, &rqstp->rq_flags))
 		return NULL;
-	dr = __svc_defer(rqstp);
+	if (rqstp->rq_arg.page_len)
+		return NULL; /* if more than a page, give up FIXME */
+	dr = __svc_defer(rqstp, GFP_KERNEL, NULL, 0);
 	return dr ? &dr->handle : NULL;
 }
 
 /**
  * svc_defer_rx_region - Park a request until region pages are free
  * @rqstp: RPC transaction context, its call decoded and nothing run yet
+ * @arg_pages: at its first park, the copy of its WRITE payload, or NULL
+ * @arg_page_len: the payload's length in bytes, 0 if none
  *
  * Unlike cache deferral this ignores RQ_USEDEFERRAL, which NFSv4 decoding
  * clears: no operation has run, so replaying the call is safe.  The parked
@@ -5788,16 +5836,24 @@ static struct cache_deferred_req *svc_defer(struct cache_req *req)
  * marked RQ_DROPME and the caller sends no reply; svc_revisit_rx_region()
  * replays it.
  *
- * Return: the parked request, or NULL if it cannot be parked.
+ * The deferral cannot fail: the call (head and tail) is in one head page,
+ * so it is allocated __GFP_NOFAIL at order 1 at most, and a replay reuses
+ * it.  The payload pages, if any, are owned by the deferral from here on.
+ *
+ * Return: the parked request, or NULL for a work item (RQ_RTC_TRY), which
+ * cannot sleep and is marked RQ_RTC_MISS.
  */
-struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp)
+struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp,
+					     struct list_head *arg_pages,
+					     unsigned int arg_page_len)
 {
-	/* A work item does not park (__svc_defer() allocates GFP_KERNEL). */
+	/* A work item does not park (__svc_defer() may sleep). */
 	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
 		svc_rtc_miss(rqstp, SVC_RTC_FB_REGION_PARK);
 		return NULL;
 	}
-	return __svc_defer(rqstp);
+	return __svc_defer(rqstp, GFP_KERNEL | __GFP_NOFAIL, arg_pages,
+			   arg_page_len);
 }
 EXPORT_SYMBOL_GPL(svc_defer_rx_region);
 
@@ -5811,26 +5867,53 @@ void svc_revisit_rx_region(struct svc_deferred_req *dr)
 }
 EXPORT_SYMBOL_GPL(svc_revisit_rx_region);
 
-static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp)
+/* Swap @dr's payload pages with the thread's rq_pages[1..k]. */
+static void svc_deferred_swap_pages(struct svc_rqst *rqstp,
+				    struct svc_deferred_req *dr)
+{
+	struct page **pp = rqstp->rq_pages + 1;
+	struct page *page;
+	LIST_HEAD(swapped);
+
+	while (!list_empty(&dr->arg_pages)) {
+		page = list_first_entry(&dr->arg_pages, struct page, lru);
+		list_del(&page->lru);
+		list_add_tail(&(*pp)->lru, &swapped);
+		*pp++ = page;
+	}
+	list_splice(&swapped, &dr->arg_pages);
+}
+
+static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp, gfp_t gfp,
+					    struct list_head *arg_pages,
+					    unsigned int arg_page_len)
 {
 	struct svc_deferred_req *dr;
 
-	if (rqstp->rq_arg.page_len)
-		return NULL; /* if more than a page, give up FIXME */
 	if (rqstp->rq_deferred) {
 		dr = rqstp->rq_deferred;
 		rqstp->rq_deferred = NULL;
+		/* A re-park: the payload goes back to the deferral. */
+		if (dr->arg_page_len)
+			svc_deferred_swap_pages(rqstp, dr);
 	} else {
-		size_t size;
+		size_t head = rqstp->rq_arg.head[0].iov_len;
+		size_t tail = arg_page_len ? rqstp->rq_arg.tail[0].iov_len : 0;
+		size_t size = sizeof(struct svc_deferred_req) + head + tail;
 
-		if (rqstp->rq_arg.len > rqstp->rq_arg.head[0].iov_len)
+		if (!__svc_defer_fits(rqstp, gfp, arg_page_len)) {
+			if (arg_pages)
+				svc_deferred_free_pages(arg_pages);
 			return NULL;
-
-		/* FIXME maybe discard if size too large */
-		size = sizeof(struct svc_deferred_req) + rqstp->rq_arg.len;
-		dr = kmalloc(size, GFP_KERNEL);
+		}
+		dr = kmalloc(size, gfp);
 		if (dr == NULL)
 			return NULL;
+		INIT_LIST_HEAD(&dr->arg_pages);
+		if (arg_pages)
+			list_splice_init(arg_pages, &dr->arg_pages);
+		dr->arg_page_len = arg_page_len;
+		dr->arg_head_len = head;
 
 		dr->rx_region.parked = false;
 		dr->handle.owner = rqstp->rq_server;
@@ -5840,10 +5923,12 @@ static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp)
 		dr->daddr = rqstp->rq_daddr;
 		dr->daddrlen = rqstp->rq_daddrlen;
 		dr->secure = test_bit(RQ_SECURE, &rqstp->rq_flags);
-		dr->argslen = rqstp->rq_arg.len >> 2;
+		dr->argslen = (head + tail) >> 2;
 
-		memcpy(dr->args, rqstp->rq_arg.head[0].iov_base,
-		       dr->argslen << 2);
+		memcpy(dr->args, rqstp->rq_arg.head[0].iov_base, head);
+		if (tail)
+			memcpy((char *)dr->args + head,
+			       rqstp->rq_arg.tail[0].iov_base, tail);
 	}
 	dr->xprt_ctxt = rqstp->rq_xprt_ctxt;
 	rqstp->rq_xprt_ctxt = NULL;
@@ -5869,6 +5954,19 @@ static noinline int svc_deferred_recv(struct svc_rqst *rqstp)
 	rqstp->rq_arg.head[0].iov_len = dr->argslen << 2;
 	rqstp->rq_arg.page_len = 0;
 	rqstp->rq_arg.len     = dr->argslen << 2;
+	if (dr->arg_page_len) {
+		/* A region park's copied payload: head, pages, tail (§4). */
+		struct xdr_buf *arg = &rqstp->rq_arg;
+
+		svc_deferred_swap_pages(rqstp, dr);
+		arg->head[0].iov_len = dr->arg_head_len;
+		arg->pages = rqstp->rq_pages + 1;
+		arg->page_base = 0;
+		arg->page_len = dr->arg_page_len;
+		arg->tail[0].iov_base = (char *)dr->args + dr->arg_head_len;
+		arg->tail[0].iov_len = (dr->argslen << 2) - dr->arg_head_len;
+		arg->len = (dr->argslen << 2) + dr->arg_page_len;
+	}
 	rqstp->rq_prot        = dr->prot;
 	memcpy(&rqstp->rq_addr, &dr->addr, dr->addrlen);
 	rqstp->rq_addrlen     = dr->addrlen;
@@ -5884,8 +5982,17 @@ static noinline int svc_deferred_recv(struct svc_rqst *rqstp)
 
 	dr->xprt_ctxt = NULL;
 	svc_xprt_received(rqstp->rq_xprt);
-	return dr->argslen << 2;
+	return rqstp->rq_arg.len;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* KUnit: receive the deferral in rqstp->rq_deferred, as a replay does. */
+int svc_deferred_kunit_recv(struct svc_rqst *rqstp)
+{
+	return svc_deferred_recv(rqstp);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_deferred_kunit_recv);
+#endif
 
 
 static struct svc_deferred_req *svc_deferred_dequeue(struct svc_xprt *xprt)

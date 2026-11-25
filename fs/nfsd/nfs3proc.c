@@ -1902,6 +1902,7 @@ static unsigned int nfsd3_read_pages(struct svc_rqst *rqstp)
 	struct READ3args_wrapper *argp = rqstp->rq_argp;
 	u32 count = min_t(u32, argp->xdrgen.count, svc_max_payload(rqstp));
 
+	rqstp->rq_rx_region_reads = 1;
 	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
 }
 

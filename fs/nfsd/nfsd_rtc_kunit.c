@@ -2037,7 +2037,208 @@ static void nfsd_rtc_switch_write_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, nfsd_io_cache_write, (u64)NFSD_IO_DIRECT);
 }
 
+/* @n region pages held by t->rq[0] for @reads non-empty READs (§2.4). */
+static struct page **rtcn_hold(struct rtcn *t, unsigned int n,
+			       unsigned int reads)
+{
+	struct svc_rqst *r = t->rq[0];
+	struct page **pg = kunit_kcalloc(t->test, n, sizeof(*pg), GFP_KERNEL);
+	unsigned int j;
+
+	KUNIT_ASSERT_NOT_NULL(t->test, pg);
+	for (j = 0; j < n; j++) {
+		pg[j] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		KUNIT_ASSERT_NOT_NULL(t->test, pg[j]);
+		r->rq_rx_region_pages[j] = pg[j];
+	}
+	r->rq_rx_region_count = n;
+	r->rq_rx_region_used = 0;
+	r->rq_rx_region_reads = reads;
+	/* opaque to nfsd: non-NULL means held */
+	r->rq_rx_region_tx = kunit_kzalloc(t->test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(t->test, r->rq_rx_region_tx);
+	return pg;
+}
+
+static void rtcn_unhold(struct rtcn *t, struct page **pg, unsigned int n)
+{
+	struct svc_rqst *r = t->rq[0];
+	unsigned int j;
+
+	r->rq_rx_region_tx = NULL;
+	svc_rqst_rx_region_uninstall(r, true);
+	for (j = 0; j < n; j++)
+		put_page(pg[j]);
+}
+
+/* rq_res.pages[@first, @last] are region pages; bytes from @at match. */
+static void rtcn_expect_region(struct rtcn *t, unsigned int first,
+			       unsigned int at, loff_t offset, u32 count)
+{
+	struct svc_rqst *r = t->rq[0];
+	unsigned int slot = r->rq_res.pages - r->rq_respages;
+	unsigned int k, last = (at + count - 1) >> PAGE_SHIFT;
+	u8 *got = kunit_kzalloc(t->test, count, GFP_KERNEL);
+	u32 done = 0, len;
+
+	KUNIT_ASSERT_NOT_NULL(t->test, got);
+	for (k = first; k <= last; k++) {
+		KUNIT_EXPECT_TRUE(t->test, test_bit(slot + k, r->rq_rx_region_map));
+		len = min_t(u32, count - done, PAGE_SIZE - ((at + done) & ~PAGE_MASK));
+		memcpy(got + done, page_address(r->rq_res.pages[k]) +
+		       ((at + done) & ~PAGE_MASK), len);
+		done += len;
+	}
+	KUNIT_EXPECT_EQ(t->test, memcmp(got, t->data + offset, count), 0);
+}
+
+/*
+ * Case 11 (design §3.1): a held READ that cannot go direct (no alignment,
+ * below the alignment, a rounded-out span larger than its region pages,
+ * buffered or dontcache export) is read buffered into its region pages.
+ * The span rows (align 2 pages, 3-page READ rounds to 4) go direct with 4
+ * region pages and buffered with 3 (the held bound in
+ * nfsd_direct_read_ok()).  RED: the base serves it from ordinary pages
+ * (nfsd_rx_region_read_unconfined()).
+ */
+static void nfsd_rtc_region_buffered(struct kunit *test)
+{
+	static const struct {
+		u32 align, count; int mode; bool direct; unsigned int n;
+	} c[] = {
+		{ 0, 2 * PAGE_SIZE + 52, NFSD_IO_DIRECT, false, 4 },
+		{ RTCN_ALIGN, 100, NFSD_IO_DIRECT, false, 4 },
+		{ 2 * PAGE_SIZE, 3 * PAGE_SIZE, NFSD_IO_DIRECT, true, 4 },
+		{ 2 * PAGE_SIZE, 3 * PAGE_SIZE, NFSD_IO_DIRECT, false, 3 },
+		{ 0, PAGE_SIZE + 8, NFSD_IO_BUFFERED, false, 4 },
+		{ 0, PAGE_SIZE + 8, NFSD_IO_DONTCACHE, false, 4 },
+		{ RTCN_ALIGN, 2 * PAGE_SIZE, NFSD_IO_BUFFERED, true, 4 },
+	};
+	struct rtcn *t = test->priv;
+	struct rtcn_res *resp;
+	struct page **pg;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		t->nf.nf_dio_read_offset_align = c[i].align;
+		nfsd_io_cache_read = c[i].mode;
+		resp = rtcn_prep(t, 0, false, c[i].count);
+		pg = rtcn_hold(t, c[i].n, 1);
+		resp->status = nfsd_iter_read(t->rq[0], resp->fh, &t->nf, 0,
+					      &resp->count, &resp->eof, true);
+		KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+		KUNIT_EXPECT_EQ(test, resp->count, c[i].count);
+		KUNIT_EXPECT_EQ(test, !!(t->flags & IOCB_DIRECT), c[i].direct);
+		rtcn_expect_region(t, 0, t->rq[0]->rq_res.page_base, 0,
+				   c[i].count);
+		rtcn_unhold(t, pg, c[i].n);
+	}
+	t->nf.nf_dio_read_offset_align = RTCN_ALIGN;
+	nfsd_io_cache_read = NFSD_IO_DIRECT;
+}
+
+/*
+ * Case 12 (design §3.2): a v4 COMPOUND's second READ starts in the first's
+ * last region page, which it uses as is; a READ after non-READ page data
+ * gets that fragment copied into its first region page.  RED: the base
+ * reads both into ordinary pages.
+ */
+static void nfsd_rtc_region_partial(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[0];
+	struct rtcn_res *resp;
+	unsigned long count;
+	struct page **pg;
+	u32 eof;
+	u8 *frag;
+
+	resp = rtcn_prep(t, 0, false, PAGE_SIZE + 100);
+	pg = rtcn_hold(t, 3, 2);
+	resp->status = nfsd_iter_read(r, resp->fh, &t->nf, 0, &resp->count,
+				      &resp->eof, false);
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, resp->count, PAGE_SIZE + 100);
+	r->rq_res.page_len = PAGE_SIZE + 100;
+	count = 200;
+	KUNIT_EXPECT_EQ(test, nfsd_iter_read(r, resp->fh, &t->nf, 0, &count,
+					     &eof, false), nfs_ok);
+	KUNIT_EXPECT_EQ(test, count, 200UL);
+	KUNIT_EXPECT_EQ(test, r->rq_rx_region_used, 2U);
+	KUNIT_EXPECT_TRUE(test, r->rq_res.pages[1] == pg[1]);
+	rtcn_expect_region(t, 0, 0, 0, PAGE_SIZE + 100);
+	rtcn_expect_region(t, 1, PAGE_SIZE + 100, 0, 200);
+	rtcn_unhold(t, pg, 3);
+
+	/* 100 bytes of non-READ data in an ordinary page, then a READ. */
+	rtcn_prep(t, 0, false, 200);
+	pg = rtcn_hold(t, 2, 1);
+	frag = page_address(r->rq_res.pages[0]);
+	memset(frag, 0x6b, 100);
+	r->rq_res.page_len = 100;
+	count = 200;
+	KUNIT_EXPECT_EQ(test, nfsd_iter_read(r, resp->fh, &t->nf, 8, &count,
+					     &eof, true), nfs_ok);
+	KUNIT_EXPECT_EQ(test, count, 200UL);
+	KUNIT_EXPECT_TRUE(test, r->rq_res.pages[0] == pg[0]);
+	KUNIT_EXPECT_NULL(test, memchr_inv(page_address(pg[0]), 0x6b, 100));
+	rtcn_expect_region(t, 0, 100, 8, 200);
+	rtcn_unhold(t, pg, 2);
+}
+
+/*
+ * Case 16 (design §2.4): two READs, region pages for one largest READ
+ * (scaled: 3 pages, READs of 3 pages): READ 1 is clamped short to leave
+ * READ 2 a page, READ 2 gets that page; both fills succeed, no error,
+ * neither short READ reports eof.  A third READ finds no page left:
+ * nfserr_resource, its count and the pages untouched.  RED: the base gives
+ * READ 1 every page and serves READ 2 unconfined.
+ */
+static void nfsd_rtc_region_multi_clamp(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[0];
+	struct rtcn_res *resp;
+	unsigned long count;
+	struct page **pg, **next;
+	u32 eof;
+
+	resp = rtcn_prep(t, 0, false, 3 * PAGE_SIZE);
+	pg = rtcn_hold(t, 3, 2);
+	resp->eof = 1;
+	resp->status = nfsd_iter_read(r, resp->fh, &t->nf, 0, &resp->count,
+				      &resp->eof, false);
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, resp->count, 2 * PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, resp->eof, 0U);
+	KUNIT_EXPECT_EQ(test, r->rq_rx_region_reads, 1U);
+	rtcn_expect_region(t, 0, 0, 0, 2 * PAGE_SIZE);
+	r->rq_res.page_len = 2 * PAGE_SIZE;
+	count = 3 * PAGE_SIZE;
+	eof = 1;
+	KUNIT_EXPECT_EQ(test, nfsd_iter_read(r, resp->fh, &t->nf, 0, &count,
+					     &eof, false), nfs_ok);
+	KUNIT_EXPECT_EQ(test, count, PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, eof, 0U);
+	KUNIT_EXPECT_EQ(test, r->rq_rx_region_used, 3U);
+	KUNIT_EXPECT_EQ(test, r->rq_rx_region_reads, 0U);
+	rtcn_expect_region(t, 2, 2 * PAGE_SIZE, 0, PAGE_SIZE);
+	/* READ 3: no region page left, not even a partial first one. */
+	r->rq_res.page_len = 3 * PAGE_SIZE;
+	next = r->rq_next_page;
+	count = 2 * PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, nfsd_iter_read(r, resp->fh, &t->nf, 0, &count,
+					     &eof, false), nfserr_resource);
+	KUNIT_EXPECT_EQ(test, count, 2 * PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, r->rq_rx_region_used, 3U);
+	KUNIT_EXPECT_PTR_EQ(test, r->rq_next_page, next);
+	rtcn_unhold(t, pg, 3);
+}
+
 static struct kunit_case nfsd_rtc_cases[] = {
+	KUNIT_CASE(nfsd_rtc_region_buffered),
+	KUNIT_CASE(nfsd_rtc_region_partial),
+	KUNIT_CASE(nfsd_rtc_region_multi_clamp),
 	KUNIT_CASE(nfsd_rtc_sync_hit),
 	KUNIT_CASE(nfsd_rtc_async_complete),
 	KUNIT_CASE(nfsd_rtc_file_miss),

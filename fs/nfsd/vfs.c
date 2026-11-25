@@ -1248,19 +1248,14 @@ static u64 nfsd_direct_read_prep(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	kiocb->ki_pos = dio_start;
 
 	/*
-	 * A confined READ reads into region pages, in its own reply slots.
-	 * If they cannot hold the aligned span (an alignment larger than a
-	 * page), it reads into ordinary pages, unconfined and counted.  The
-	 * region fills the slots from rq_next_page, so start it at @page.
+	 * A confined READ reads into region pages, in its own reply slots;
+	 * nfsd_direct_read_ok() checked the aligned span fits what is left.
+	 * The region fills the slots from rq_next_page, so start it at @page.
 	 */
 	rqstp->rq_next_page = page;
-	if (svc_rqst_rx_region_held(rqstp) &&
-	    !svc_rqst_rx_region_fill(rqstp,
-				     min_t(unsigned long,
-					   DIV_ROUND_UP(dio_end - dio_start, PAGE_SIZE),
-					   rqstp->rq_page_end - page)) &&
-	    !svc_rqst_rx_region_used(rqstp))
-		svc_rqst_rx_region_unconfine(rqstp, true);
+	WARN_ON_ONCE(svc_rqst_rx_region_held(rqstp) &&
+		     !svc_rqst_rx_region_fill(rqstp,
+				DIV_ROUND_UP(dio_end - dio_start, PAGE_SIZE)));
 
 	v = 0;
 	total = dio_end - dio_start;
@@ -1345,6 +1340,18 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				    eof, host_err, storage_start);
 }
 
+/*
+ * Region pages a held READ may use: those not used yet, less one for each
+ * non-empty READ of the COMPOUND still to run (§2.4).
+ */
+static unsigned int nfsd_rx_region_left(const struct svc_rqst *rqstp)
+{
+	unsigned int keep = rqstp->rq_rx_region_used + rqstp->rq_rx_region_reads;
+
+	return rqstp->rq_rx_region_count > keep ?
+	       rqstp->rq_rx_region_count - keep : 0;
+}
+
 static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				struct nfsd_file *nf, loff_t offset,
 				unsigned long count, struct page **page,
@@ -1386,6 +1393,13 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 						    offset_align);
 		return false;
 	}
+	/* Held: the span must fit the region pages this READ may use (§2.4) */
+	if (svc_rqst_rx_region_held(rqstp) &&
+	    DIV_ROUND_UP(dio_len, PAGE_SIZE) > nfsd_rx_region_left(rqstp)) {
+		trace_nfsd_read_dio_range_too_large(rqstp, fhp, offset, count,
+						    offset_align);
+		return false;
+	}
 	return true;
 }
 
@@ -1393,25 +1407,46 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 static DEFINE_XARRAY(nfsd_rx_region_warned);
 
 /*
- * A confined READ that cannot be read direct into its region pages (a file
- * without direct I/O, a READ smaller than the direct-I/O alignment, Q-F) is
- * served from ordinary pages, as an unconfined READ is; its region pages
- * go back if no READ used them yet.  A file without direct I/O is warned
- * about once per filesystem.
+ * A held READ, clamped to the region pages it may use (§2.4): read direct
+ * where nfsd_direct_read_ok() allows, else buffered into those pages (§3).
+ * Returns nfserr_resource when no page is left for it, else nfs_ok, and
+ * true in *@direct when the caller reads direct.  A file without direct
+ * I/O is warned about once per filesystem.
  */
-static void nfsd_rx_region_read_unconfined(struct svc_rqst *rqstp,
-					   struct svc_fh *fhp,
-					   struct nfsd_file *nf)
+static __be32 nfsd_rx_region_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				  struct nfsd_file *nf, loff_t offset,
+				  unsigned long *count, struct page **page,
+				  unsigned int base, bool dio_ok, bool *direct)
 {
 	unsigned long key = fhp->fh_dentry->d_sb->s_dev;
+	unsigned int first, left;
+	unsigned long room;
 
-	if (!svc_rqst_rx_region_used(rqstp))
-		svc_rqst_rx_region_unconfine(rqstp, true);
+	*direct = false;
+	if (!*count)
+		return nfs_ok;
+	if (rqstp->rq_rx_region_reads)
+		rqstp->rq_rx_region_reads--;
+	left = nfsd_rx_region_left(rqstp);
+	first = base && test_bit(page - rqstp->rq_respages,
+				 rqstp->rq_rx_region_map);
+	if (!left && !first)
+		return nfserr_resource;
+	room = (unsigned long)(left + first) * PAGE_SIZE - base;
+	*count = min(*count, room);
+	if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, page, dio_ok)) {
+		*direct = true;
+		return nfs_ok;
+	}
 	if (!nf->nf_dio_read_offset_align &&
 	    !xa_load(&nfsd_rx_region_warned, key) &&
 	    !xa_insert(&nfsd_rx_region_warned, key, xa_mk_value(1), GFP_KERNEL))
-		pr_warn("nfsd: %s: no direct I/O, READs are served unconfined\n",
+		pr_warn("nfsd: %s: no direct I/O, READs are copied into the region\n",
 			fhp->fh_dentry->d_sb->s_id);
+	rqstp->rq_next_page = page;
+	WARN_ON_ONCE(!svc_rqst_rx_region_fill(rqstp,
+				DIV_ROUND_UP(base + *count, PAGE_SIZE)));
+	return nfs_ok;
 }
 
 /**
@@ -1481,6 +1516,7 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	unsigned int base = next & ~PAGE_MASK;
 	struct file *file = nf->nf_file;
 	u64 storage_start = nfsd_storage_read_bytes();
+	bool held = svc_rqst_rx_region_held(rqstp);
 	unsigned long v, total;
 	struct iov_iter iter;
 	struct kiocb kiocb;
@@ -1493,22 +1529,27 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * A READ confined to region pages is served by direct I/O whatever
 	 * the export's read I/O mode says (D6), wherever nfsd_direct_read_ok()
 	 * allows it: not below the alignment (Q-F), not after earlier page data,
-	 * and for NFSv4 only as the COMPOUND's last op (@dio_ok).
+	 * for NFSv4 only as the COMPOUND's last op (@dio_ok), and only within
+	 * its region pages; else it is read buffered into them.
 	 */
-	if (svc_rqst_rx_region_held(rqstp)) {
-		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, page,
-					dio_ok))
+	if (held) {
+		bool direct;
+		__be32 err = nfsd_rx_region_read(rqstp, fhp, nf, offset, count,
+						 page, base, dio_ok, &direct);
+
+		if (err)
+			return err;
+		if (direct)
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
 						count, page, eof,
 						storage_start);
-		nfsd_rx_region_read_unconfined(rqstp, fhp, nf);
 	}
 
 	switch (nfsd_read_io_mode(fhp->fh_export)) {
 	case NFSD_IO_BUFFERED:
 		break;
 	case NFSD_IO_DIRECT:
-		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
+		if (!held && nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
 					page, dio_ok))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
 						count, page, eof,
