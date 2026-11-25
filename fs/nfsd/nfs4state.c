@@ -5403,14 +5403,20 @@ static u32 nfsd4_construct_sequence_response(struct nfsd4_session *session,
 					     struct nfsd4_sequence *seq)
 {
 	struct nfs4_client *clp = session->se_client;
-	u32 target;
+	u32 held, target;
 
 	KUNIT_STATIC_STUB_REDIRECT(nfsd4_construct_sequence_response, session,
 				   seq);
 
-	/* One load for both fields, after the caller's generation load (P5) */
-	target = READ_ONCE(session->se_target_maxslots);
-	seq->maxslots_response = max(target, seq->maxslots);
+	/*
+	 * RFC 8881 2.10.6.1: sr_highest_slotid is the table this server
+	 * holds (it accepts every slot below maxreqs), never the client's
+	 * sa_highest_slotid echoed back, and the target never exceeds it.
+	 * Both loads follow the caller's generation load (P5).
+	 */
+	held = READ_ONCE(session->se_fchannel.maxreqs);
+	target = min(READ_ONCE(session->se_target_maxslots), held);
+	seq->maxslots_response = held;
 	seq->target_maxslots = target;
 
 	switch (READ_ONCE(clp->cl_cb_state)) {
@@ -5470,7 +5476,7 @@ static struct nfsd4_slot *nfsd4_lock_slot(struct nfsd4_session *ses,
  */
 static bool nfsd4_sequence_ack_shrink(struct nfsd4_session *ses,
 				      struct nfsd4_slot *slot,
-				      const struct nfsd4_sequence *seq,
+				      struct nfsd4_sequence *seq,
 				      u32 target, u16 gen)
 {
 	struct nfsd_net *nn = net_generic(ses->se_client->net, nfsd_net_id);
@@ -5485,6 +5491,8 @@ static bool nfsd4_sequence_ack_shrink(struct nfsd4_session *ses,
 		return false;
 	if (ses->se_target_maxslots == target && ses->se_slot_gen == gen) {
 		free_session_slots(ses, target);
+		/* The reply publishes the table this shrink left (F1F2) */
+		seq->maxslots_response = ses->se_fchannel.maxreqs;
 		retired = true;
 	}
 	spin_unlock(&nn->client_lock);

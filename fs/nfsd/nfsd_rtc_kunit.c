@@ -6380,7 +6380,10 @@ static void nfsd_rtc_v4_slot_replace_race(struct kunit *test)
  * R5's client: slot 0 (the test thread) acknowledges shrinks, a kthread
  * uses the top granted slot, another shrinks the target, and a rogue one
  * sends on any slot.  @limit is the slots the client may use: a reply
- * raises it, and an acknowledgement lowers it to the announced target,
+ * raises it to no more than min(sr_highest_slotid, sr_target_highest_slotid)
+ * + 1, as nfs41_set_max_slotid_locked() caps the Linux client's table (RFC
+ * 8881 2.10.6.1: the requester does not use slots above the target), and
+ * an acknowledgement lowers it to the announced target,
  * but only while no request is in flight above that target.  @gen is the
  * client's table generation, as the Linux client keeps it (fs/nfs/
  * nfs4session.c): nfs41_update_target_slotid() applies the target of
@@ -6450,7 +6453,8 @@ static void rtcs_top_reply(struct rtcs_top *x, struct rtcs *r,
 		x->target = seq->target_maxslots;
 		x->gen++;
 	}
-	limit = min_t(u32, max(x->limit, seq->maxslots_response),
+	limit = min_t(u32, max(x->limit, min(seq->maxslots_response,
+					     seq->target_maxslots)),
 		      RTCS_CEILING);
 	if (x->gen != sent) {
 		x->stale += limit > x->limit;
@@ -6603,6 +6607,45 @@ static int rtcs_rogue_task(void *data)
 		udelay(get_random_u32_below(RTCS_RACE_DELAY_US));
 	}
 	return 0;
+}
+
+/*
+ * F1F2 (RFC 8881 2.10.6.1): a SEQUENCE reply's sr_highest_slotid is the
+ * table the server holds (maxreqs - 1 on the wire), never the request's
+ * sa_highest_slotid echoed back, and its sr_target_highest_slotid is
+ * min(se_target_maxslots, maxreqs).  Slot 0 is not the top, so nothing
+ * grows the table.
+ */
+static void nfsd_rtc_v4_slot_reply_highest(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcs *s = rtcs_setup_slots(test, 2);
+	u32 n = s->seq;
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), 2U);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->maxslots_response, 2U);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->target_maxslots, 2U);
+
+	/* sa_highest_slotid above the table: the reply carries the table */
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 7), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->maxslots_response, 2U);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->target_maxslots, 2U);
+
+	/* A target above the table is clamped to the table */
+	spin_lock(&nn->client_lock);
+	WRITE_ONCE(s->ses->se_target_maxslots, s->ses->se_fchannel.maxreqs + 2);
+	spin_unlock(&nn->client_lock);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 7), nfs_ok);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->maxslots_response, 2U);
+	KUNIT_EXPECT_EQ(test, rtcs_top_seq(s)->target_maxslots, 2U);
+	spin_lock(&nn->client_lock);
+	WRITE_ONCE(s->ses->se_target_maxslots, s->ses->se_fchannel.maxreqs);
+	spin_unlock(&nn->client_lock);
+
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), 2U);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
 }
 
 /* R5's client on a new session, growth up to RTCS_CEILING */
@@ -8208,6 +8251,7 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_destroy_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_force_expire_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_replace_race),
+	KUNIT_CASE(nfsd_rtc_v4_slot_reply_highest),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stale),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_regrow),
