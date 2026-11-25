@@ -763,3 +763,100 @@ gain fields private to svcsock.c, to be checked with
 window case on it, then framed WRITE passes in turns against EF5C with
 `DEPTH=1` and the per-ring lines, the held count and wait beside the
 pauses, and a READ pass on it.
+
+## Step 10: the slow ring looked for, then the record hold built and A/B'd (Mike: "design the window pause that holds only the refused record, then chase port a's ring 1", "build the record-hold change and run its A/B")
+
+### The slow ring: polled late, not short of pages
+
+From t2-r1673's counters, and the three dropping rings of t2-r1676:
+
+- **The dropping ring receives about 21.6 frames for each frame it
+  sends, against 16.1 to 16.3 on every other ring** (t2-r1676's three:
+  18.3 to 18.6 against 16.6).  It sends fewer ACKs for what it
+  receives: it is polled later and merges more into each GRO packet.
+- Its page_pool goes to its slow path more (67k against 48k to 51k)
+  and its returns find its recycle ring full more (132k against 104k to
+  110k), but the slow path hands it pages: no `pp` drop on any ring.
+- Its CPU is not busy on average (CPU 2: 73% idle in t2-r1673), and
+  the flows on it are no different (two in t2-r1673; two on a ring
+  that did not drop in t2-r1670).
+
+`twoport.sh` (`317940878a12d`) now has, for each ring, the frames
+received for each sent and its CPU's softnet counts (net_rx_action's
+time squeezes; `processed` counts only the backlog, not a ring's
+frames), each ring's drops, slow allocations and frames every second
+(`ring-sec-<port>.tsv`), and with `NAPI=1` 3 s of each ring's NAPI
+polls.  [catch-ring.sh](catch-ring.sh) ran t2-r1678 (77.82), r1679
+(77.88) and r1680 (77.84), all PASS and no ring in the state (each
+ring 16.2 to 16.3 frames a frame sent; 123k to 130k polls in 3 s, 7 to
+9% of them at their whole budget), and was stopped for the A/B.
+
+**The A/B's t2-r1682 (EF5C) caught it, on port b's ring 0 (CPU 56)**:
+17,255 of 17,680 tail drops, 21.7 frames a frame sent, slow
+allocations 64k against 48k to 51k, **no time squeeze on any ring
+CPU**, and drops of 1,050 to 1,830 every second from the window's
+first second (the load's 25th), while ring 1 beside it dropped 0 to 10
+a second.  So the state is in place before the window and steady, a
+ring polled late without net_rx_action running out of budget.  The
+NAPI probe was off in the A/B; the next look is a pass in the state
+with it on (`NAPI=1`), for the dropping ring's poll gaps.
+
+### The record hold
+
+`a9b19fecebeec` ("SUNRPC: Hold a record its target's window refuses,
+not its connection"), as step 9 designed it: a connection's first
+refused record is read on and held, the connection released at its
+publication, its thread waiting on the target's FIFO by ticket and
+handed the place by the record returning it; one held record a
+connection, a second refusal pausing as before; a work item's pass
+never holds or sleeps; a wait looks for a place itself every second.
+`svc_tcp_rx_budget_stats` counts `target_held` and `target_held_us`.
+A field in `struct svc_sock` re-versions 289 of sunrpc's exports, so
+the stack is built whole: `build-svcstack.sh` into
+`/var/tmp/zc-run-logs/svcstack-195-hold`, sunrpc 6526
+(`65261B76A4CB25B674026CA`), nfsd 3B32's source.  No KUnit case covers
+the window or the hold yet.  The svc_rtc suite on 6526: **47 of 47**,
+no kernel warning (`/var/tmp/zc-run-logs/kunit-svcrtc-195-6526.out`).
+
+[ab-hold.sh](ab-hold.sh), 25 November, 16:31 to 16:51, framed WRITE
+passes with `DEPTH=1`; no drive stepped down and no new kernel warning
+in any; EF5C put back after, "the settled setting":
+
+| | t2-r1681 H | t2-r1682 F | t2-r1683 H | t2-r1684 F |
+|---|---|---|---|---|
+| sunrpc | 6526 | EF5C | 6526 | EF5C |
+| GB/s | **78.08** PASS | 76.15 RERUN (the slow ring) | **78.15** PASS | 77.70 PASS |
+| drives idle, mean depth | 2.95%, 10.2 | 5.07%, 9.1 | 2.89%, 10.3 | 3.27%, 9.5 |
+| 16 or more deep | 23.5% | 6.7% | 23.5% | 5.6% |
+| records admitted | 5.00 M | 4.89 M | 5.03 M | 4.94 M |
+| connections paused by a window | 0.55 M | 2.11 M | 0.56 M | 2.14 M |
+| records held, their mean wait | 1.53 M, 95 us | | 1.56 M, 95 us | |
+| region in use: median, at most | 3,529, 4,212 | 3,793, 5,517 | 3,541, 4,103 | **3,239, 3,576** |
+| memory GB/s, a byte | 136.6, 1.75 | 123.5, 1.62 | 136.8, 1.75 | 124.6, 1.60 |
+| tail drops, the most on a ring | 1,521, 257 | 17,680, 17,255 | 1,747, 338 | 429, 78 |
+
+READ on H, t2-r1685: **82.13 GB/s PASS**, no new kernel warning, no
+ring drop (EF5C's t2-r1677: 82.50; local fio 104.58, iperf3 `-Z`
+98.31; the READ check does not frame memory, so DMA and memory a byte
+are not measured for it).
+
+- **The hold writes 78.08 and 78.15, the round's first passes over 78**,
+  against 77.70 here and 77.70 to 77.94 in the round's other EF5C
+  passes: about 0.4 GB/s, three times the receipt-time window's gain.
+  The pauses fall by three quarters.
+- **It holds more of the region**: median 3,529 to 3,541 against 3,239
+  (+9%), at most 4,103 to 4,212 against 3,576 (+15 to 18%), and the
+  memory carries 0.15 more bytes a byte written (1.75 against 1.60).
+  AGENTS.md leaves a change that holds more of the region to Mike.
+- **Where the gain comes from is the drives' depth**, as with the
+  receipt-time window: a held record reaches its drive a wake after
+  its place frees rather than a wire time later, so more of the window
+  is at the drive (16 or more deep four times as often); the idle time
+  moves less (2.9% against 3.3%).
+- The rings drop about four times as much as EF5C's clean pass (1,521
+  and 1,747 against 429), none in the slow state: the connections read
+  on and bring more at once.
+
+`a9b19fecebeec` stays at the tip, and the stack in
+`/var/tmp/zc-run-logs/svcstack-195-hold/stack`, until Mike decides on
+the region; nothing of it is in `updates/`.
