@@ -5740,15 +5740,17 @@ claim:
 	 * fairly quick growth without grossly over-shooting what
 	 * the client might use.
 	 *
-	 * Bound that growth by the service's thread ceiling:
-	 * slots beyond the nfsd thread count cannot raise this
-	 * client's throughput, only deepen its backlog.  Cap each
-	 * session independently, since a session cannot use
-	 * another's slots; a shared budget would let idle sessions
-	 * pin an active client small.  Compare against the
-	 * configured maximum, not the running thread count, so a
-	 * client resuming from idle can grow back before the pool
-	 * scales up.
+	 * The bound is NFSD_MAX_SLOTS_PER_SESSION, not the nfsd
+	 * thread count.  A slot is a reply cache entry held for the
+	 * whole round trip; a thread is held only while the
+	 * COMPOUND runs.  When the round trip is much longer than
+	 * the service time, as on a fast network with a busy
+	 * client, a client limited to one slot per thread leaves
+	 * most threads idle.  Requests beyond the running threads
+	 * wait on their transport, as NFSv3 requests do.  Memory
+	 * is bounded by the cap, GFP_NOWAIT here, and the slot
+	 * shrinker.  Cap each session independently, since a
+	 * session cannot use another's slots.
 	 *
 	 * Do not grow the table in the call that retired slots.  A
 	 * rebuilt slot has no cached reply, so a retransmit on it
@@ -5767,9 +5769,7 @@ claim:
 	    seq->slotid == READ_ONCE(session->se_fchannel.maxreqs) - 1 &&
 	    target > seq->slotid) {
 		int s = seq->slotid + 1;
-		int ceiling = min_t(int, NFSD_MAX_SLOTS_PER_SESSION,
-				    svc_serv_maxthreads(rqstp->rq_server));
-		int cnt = min(DIV_ROUND_UP(s, 5), ceiling - s);
+		int cnt = min(DIV_ROUND_UP(s, 5), NFSD4_SLOT_CEILING - s);
 		struct nfsd4_slot *new;
 		void *prev_slot;
 		bool locked = cnt > 0 && spin_trylock(&nn->client_lock);
@@ -11885,6 +11885,13 @@ unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff)
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reap_clients);
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/*
+ * The slot suites hold growth off (0) or small; their exits restore the
+ * release bound, so nfsd serving after the suites grows as without them.
+ */
+int nfsd4_kunit_slot_ceiling = NFSD_MAX_SLOTS_PER_SESSION;
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_slot_ceiling);
+
 /*
  * One thread parks at the armed point until the case releases it.  It
  * spins: at NFSD4_KUNIT_PARK_SLOT, NFSD4_KUNIT_PARK_CLIENT,

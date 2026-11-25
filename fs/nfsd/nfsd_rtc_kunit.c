@@ -3715,8 +3715,22 @@ static struct kunit_case nfsd_rtc_v4_cases[] = {
 	{}
 };
 
+static int rtcv4_suite_init(struct kunit_suite *suite)
+{
+	WRITE_ONCE(nfsd4_kunit_slot_ceiling, 0);
+	return 0;
+}
+
+static void rtcv4_suite_exit(struct kunit_suite *suite)
+{
+	WRITE_ONCE(nfsd4_kunit_slot_ceiling, NFSD_MAX_SLOTS_PER_SESSION);
+}
+
+/* No case grows a session: the slot suite owns growth (RTCS_CEILING) */
 static struct kunit_suite nfsd_rtc_v4_suite = {
 	.name		= "sunrpc-nfsd-rtc-v4",
+	.suite_init	= rtcv4_suite_init,
+	.suite_exit	= rtcv4_suite_exit,
 	.init		= rtcn_init,
 	.exit		= rtcn_exit,
 	.test_cases	= nfsd_rtc_v4_cases,
@@ -5708,12 +5722,15 @@ static void nfsd_rtc_v4_slot_laundromat_race(struct kunit *test)
 /*
  * Commit 2 (slots and done path off client_lock): K1, K8-K12, K14.
  *
- * A thread ceiling above the slot count, so the top slot can grow the
- * table: the test service has no thread maximum (no growth) otherwise.
- * svc_serv_maxthreads() returns sv_maxthreads, which only
- * svc_set_pool_threads() publishes, so a case sets it with pool 0's maximum.
+ * A growth ceiling above the slot count, so the top slot can grow the
+ * table: the slot suites run with growth off (ceiling 0) otherwise.
  */
 #define RTCS_CEILING	8
+
+static void rtcs_set_ceiling(int ceiling)
+{
+	WRITE_ONCE(nfsd4_kunit_slot_ceiling, ceiling);
+}
 
 /* A deferred put of a case's session pin: an assert abort drops it too */
 static void rtcs_pin_put(void *ses)
@@ -5952,7 +5969,7 @@ static void nfsd_rtc_v4_slot_shrink_stop(struct kunit *test)
 /*
  * K11: the slot table changes shape only under client_lock, taken by
  * trylock from inside the slot lock.  With the lock held elsewhere, a
- * SEQUENCE on the top slot below the thread ceiling and one acknowledging
+ * SEQUENCE on the top slot below the growth ceiling and one acknowledging
  * a shrink both complete and leave the table as it was; unlocked, the
  * same requests grow and shrink it.
  */
@@ -5964,8 +5981,7 @@ static void nfsd_rtc_v4_slot_shape_trylock(struct kunit *test)
 
 	rtcs_need_smp(test);
 	s = rtcs_setup_slots(test, 2);
-	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
-	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	rtcs_set_ceiling(RTCS_CEILING);
 	pin = rtcs_get(s);
 	KUNIT_ASSERT_PTR_EQ(test, pin, s->ses);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcs_pin_put, pin),
@@ -5988,12 +6004,50 @@ static void nfsd_rtc_v4_slot_shape_trylock(struct kunit *test)
 	RTCS_EXPECT_STATUS(test, rtcs_status(s), nfs_ok);
 	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 3U);
 	/* No ceiling: the acknowledging SEQUENCE, now on the top, grows nothing */
-	s->r->rq_server->sv_pools[0].sp_nrthrmax = 0;
-	s->r->rq_server->sv_maxthreads = 0;
+	rtcs_set_ceiling(0);
 	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
 	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
 	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
 	kunit_release_action(test, rtcs_pin_put, pin);
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/*
+ * S1: a session grows to NFSD_MAX_SLOTS_PER_SESSION, not to the nfsd thread
+ * count.  The service's thread maximum is 4; each SEQUENCE on the top slot
+ * (the slot's first, seqid 1) grows the table until the cap stops it.
+ */
+static void nfsd_rtc_v4_slot_grow_to_cap(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 1);
+	struct svc_serv *serv = s->r->rq_server;
+	unsigned int nrthrmax = serv->sv_pools[0].sp_nrthrmax;
+	unsigned int maxthreads = serv->sv_maxthreads;
+	u32 n = s->seq, top, i;
+
+	serv->sv_pools[0].sp_nrthrmax = 4;
+	serv->sv_maxthreads = 4;
+	rtcs_set_ceiling(NFSD_MAX_SLOTS_PER_SESSION);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	for (i = 0; i < 100; i++) {
+		top = READ_ONCE(s->ses->se_fchannel.maxreqs) - 1;
+		if (top)
+			RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, top, 1, top),
+					   nfs_ok);
+		else
+			RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0),
+					   nfs_ok);
+		if (READ_ONCE(s->ses->se_fchannel.maxreqs) == top + 1)
+			break;
+	}
+	rtcs_set_ceiling(0);
+	serv->sv_pools[0].sp_nrthrmax = nrthrmax;
+	serv->sv_maxthreads = maxthreads;
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs),
+			(u32)NFSD_MAX_SLOTS_PER_SESSION);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots,
+			(u32)NFSD_MAX_SLOTS_PER_SESSION);
 	rtcs_expect_free(test, s, n, false);
 	s->seq = n;
 }
@@ -6020,8 +6074,7 @@ static void nfsd_rtc_v4_slot_ack_stale(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, 1)));
 
 	/* A grow on the top slot: same generation, larger target */
-	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
-	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	rtcs_set_ceiling(RTCS_CEILING);
 	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
 	KUNIT_ASSERT_EQ(test, s->ses->se_fchannel.maxreqs, 2U);
 	KUNIT_ASSERT_EQ(test, s->ses->se_target_maxslots, 2U);
@@ -6738,8 +6791,7 @@ static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
 {
 	struct rtcs *s = rtcs_setup_slots(test, RTCS_TOP_SLOTS);
 
-	s->r->rq_server->sv_pools[0].sp_nrthrmax = RTCS_CEILING;
-	s->r->rq_server->sv_maxthreads = RTCS_CEILING;
+	rtcs_set_ceiling(RTCS_CEILING);
 	spin_lock_init(&x->lock);
 	x->s = s;
 	x->p = rtcs_peer(test, s);
@@ -6750,7 +6802,7 @@ static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
 
 /*
  * R5: the top slot against the shrinker and the acknowledgement, with
- * growth (thread ceiling RTCS_CEILING) and a rogue client thread on
+ * growth (ceiling RTCS_CEILING) and a rogue client thread on
  * slots being freed (KASAN: a slot is used only while it is the table's).
  * No BADSLOT on a slot the client was granted and did not give back (r3
  * item 4), maxreqs >= target under client_lock throughout, slot 0 always
@@ -8331,6 +8383,7 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_gen_order),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stop),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shape_trylock),
+	KUNIT_CASE(nfsd_rtc_v4_slot_grow_to_cap),
 	KUNIT_CASE(nfsd_rtc_v4_slot_done_cache_order),
 	KUNIT_CASE(nfsd_rtc_v4_slot_ack_stale),
 	KUNIT_CASE(nfsd_rtc_v4_slot_destroy_race),
@@ -8387,9 +8440,18 @@ static int rtcs_suite_init(struct kunit_suite *suite)
 	return 0;
 }
 
+/* Each case starts with growth off; one that grows sets RTCS_CEILING */
+static int rtcs_case_init(struct kunit *test)
+{
+	rtcs_set_ceiling(0);
+	return 0;
+}
+
 static struct kunit_suite nfsd_rtc_v4_slot_suite = {
 	.name		= "sunrpc-nfsd-rtc-v4-slot",
 	.suite_init	= rtcs_suite_init,
+	.suite_exit	= rtcv4_suite_exit,
+	.init		= rtcs_case_init,
 	.test_cases	= nfsd_rtc_v4_slot_cases,
 };
 

@@ -1148,7 +1148,11 @@ void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
 void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at);
 bool nfsd4_kunit_park_wait(unsigned long end);
 void nfsd4_kunit_park_release(void);
+/* Session slot growth bound; a case drives it to keep its table small */
+extern int nfsd4_kunit_slot_ceiling;
+#define NFSD4_SLOT_CEILING	READ_ONCE(nfsd4_kunit_slot_ceiling)
 #else
 #define nfsd4_kunit_park(at)	do { } while (0)
+#define NFSD4_SLOT_CEILING	NFSD_MAX_SLOTS_PER_SESSION
 #endif
 #endif   /* NFSD4_STATE_H */
