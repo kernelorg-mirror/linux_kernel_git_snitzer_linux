@@ -329,3 +329,37 @@ So the receipt-time window is a real gain of about 0.14 GB/s at window
 does not reach the drives' 3% idle and 14% shallow time, which is
 where 78 to 81.6 lies.  Its commit stays off the branch, on
 `kernel-7.3/canary.pre-drop-195`, until Mike decides.
+
+## Step 6: the client's steering (Mike: "are you using XTS and RDS on the client?", "yes, run both client steering A/Bs")
+
+The client's two data ports (ens3np0 192.168.1.106 on node 0, ens6np0
+192.168.0.106 on node 1; mlx5, 48 channels each), as they are at rest:
+
+| | |
+|---|---|
+| XPS | on, mlx5's own map: tx-i on one CPU each (ens3np0 tx-0 on CPU 0; ens6np0's from CPU 24) |
+| RPS, RFS | off (no `rps_cpus`; `rps_sock_flow_entries` 0, `rps_flow_cnt` 0) |
+| aRFS | off (`ntuple-filters` off) |
+| irqbalance | active at rest; `twoport.sh` stops it for a run and starts it after |
+| a channel's interrupt on its tx queue's XPS CPU | **1 of 48 on ens3np0, 0 of 48 on ens6np0** (comp0 on CPU 8, comp1 on 21, comp2 on 11, ...) |
+
+So a sent skb is completed and freed on another CPU than the one that
+sent it, and the server's ACKs and replies are handled on a CPU RSS and
+irqbalance chose, with nothing steering them to the CPU that consumes
+them.  The rig has never set or measured the client's steering.
+
+- [zc-steer.sh](zc-steer.sh), on the client as `/root/zc-steer.sh`:
+  `save` (the interrupts' affinities, ntuple, the RFS table and flow
+  counts at rest, into `/root/zc-steer-saved.txt`, taken 25 November),
+  `align` (each `mlx5_comp<i>` on tx-i's XPS CPU), `arfs` (align, ntuple
+  on, 32768 socket flow entries, 1024 a receive queue), `restore`.
+  Checked at rest: align and restore move comp0 and comp1 to CPUs 0 and
+  1 and back to 8 and 21, ntuple off, the table empty.
+- `twoport.sh` has `CLI_PREP` and `CLI_UNPREP`: a command run on the
+  client once its irqbalance is stopped, before the mounts, and one in
+  the cleanup before the end audit and the irqbalance restart.
+- [ab-steer.sh](ab-steer.sh): B the client as it is, L aligned, R
+  aligned and aRFS, restored after every run.  Framed WRITE passes
+  (`DEPTH=1`) in turns, t2-r1652 B, r1653 L, r1654 R, r1655 B, r1656 L,
+  r1657 R; then READ passes (round 186's `frame.sh`), t2-r1658 B, r1659
+  L, r1660 R.

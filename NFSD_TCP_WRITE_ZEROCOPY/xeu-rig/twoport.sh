@@ -98,6 +98,10 @@
 #                    CLIENT-SUNRPC.md)
 #   CLI_IRQB=keep    leave the client's irqbalance running (it is stopped for the run
 #                    and started again after it, so the NICs' interrupts stay put)
+#   CLI_PREP=<cmd>   run <cmd> on the client once its irqbalance is stopped, before
+#                    the mounts (an A/B's client setting, such as its interrupts'
+#                    placement), and CLI_UNPREP=<cmd> in the cleanup, before the end
+#                    audit and the irqbalance restart (FLAMEGRAPH round 195)
 #   PIN=0            leave the client's writers unpinned (PIN=1, the default since
 #                    7 November: each port's writers on the client CPUs of its NIC's
 #                    NUMA node, about 6% more on 514, t2-r209 to t2-r214)
@@ -250,6 +254,7 @@ cleanup() {
 	# moved nfsd: the settled CPU layout back, and the host as the run left it.
 	"$RIG/settled.sh" place $PORTS
 	[ -n "${MAXBLK:-}" ] && "$RIG/settled.sh" apply > $OUT/maxblk-back.txt 2>&1	# max_block_size back, nfs-server restarted
+	[ -n "${PREPPED:-}" ] && { cl "${CLI_UNPREP:-true}" > $OUT/cli-unprep.txt 2>&1 || { echo "the client's CLI_UNPREP failed:"; cat $OUT/cli-unprep.txt; }; }
 	sleep 2
 	"$RIG/settled.sh" audit rest > $OUT/audit-end.txt 2>&1 || { echo "the host is not at the settled setting after the run:"; grep -E 'BAD|FAILED' $OUT/audit-end.txt; }
 	puppet_resume	# the client's puppet agent on again, if this run turned it off
@@ -301,6 +306,11 @@ cl "echo $CLI_SCOPE > $WQS" && [ "$(cl "cat $WQS")" = $CLI_SCOPE ] || { echo "th
 cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && continue; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
 	{ [ $CLI_STRICT = 0 ] || { echo "the client's rpciod and xprtiod not made strict: is its sunrpc.ko the one in updates/ (WQ_SYSFS)? CLI_STRICT=0 runs without"; exit 1; }; }
 [ $CLI_IRQB = stop ] && [ "${SAVE[cirqb]}" = active ] && { cl "systemctl stop irqbalance" || { echo "the client's irqbalance not stopped"; exit 1; }; }
+if [ -n "${CLI_PREP:-}" ]; then
+	PREPPED=1
+	cl "$CLI_PREP" > $OUT/cli-prep.txt 2>&1 || { echo "the client's CLI_PREP failed:"; cat $OUT/cli-prep.txt; exit 1; }
+	echo "client prep: $CLI_PREP ($(tail -1 $OUT/cli-prep.txt))" | tee -a geometry.txt
+fi
 echo "client: kernel $(cl "uname -r"), writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && echo per-cpu || cat \$d/affinity_strict 2>/dev/null || echo -; done | paste -sd/") (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
 echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}" | tee -a geometry.txt
 
