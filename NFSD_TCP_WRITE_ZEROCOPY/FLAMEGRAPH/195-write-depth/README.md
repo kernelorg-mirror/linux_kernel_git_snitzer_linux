@@ -259,3 +259,15 @@ both tests"):
 t2-r1640 F (EF5C), r1641 G (6A9D) at window 10, r1642 G at 8, r1643 F,
 r1644 G at 10, r1645 G at 8.  6A9D's stack is the one of step 4 (its
 commit kept on `kernel-7.3/canary.pre-drop-195`).
+
+**t2-r1640 is not usable for the depth, and the A/B was restarted.**
+`drive-lat.bt`'s time at each depth raced: each drive's last event
+time is written from several CPUs at once, a later CPU's time came
+before an earlier one's, and the sums wrapped (`@depth_us[16]` at 2.9
+x 10^18).  Its command latencies are sound (2.33 M of 2.39 M commands
+matched, 275 us on average, 64 to 512 us for 98%).  The pass read
+76.20 GB/s (RERUN) under the trace.  The trace now times commands only,
+and `depth.py` samples each drive's writes in flight every 2 ms
+(`DEPTH=1` in `wframe.sh`, on CPU 55).  The A/B is t2-r1646 to r1651 in
+the same order; t2-r1641 was stopped before it wrote anything and was
+cleaned up (no client load, mounts or exports left).
