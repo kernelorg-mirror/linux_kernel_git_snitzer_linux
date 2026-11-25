@@ -599,9 +599,12 @@ and r1691) split it: of the drives' 79.3 GB/s of reads, about 59 come
 from DRAM (75%; 84% with the deeper queues), so most of a WRITE's data
 is evicted before the drive reads it and makes two trips, while the
 write-backs of data the drive has already read are only about 5.6 GB/s
-(0.6 with the deeper queues).  So question 5 would save little on its
-own; for WRITEs question 3 matters more: a policy that keeps the
-NIC's writes resident until a drive reads them.
+(0.6 with the deeper queues).  Question 5 would save those 5.6 GB/s,
+4.5% of the memory's traffic on a memory near its ceiling, and likely
+more: a line dropped as the drive reads it frees room in the cache at
+once, so other WRITEs' data still waiting for a drive is evicted less
+often before it is read.  Question 3 asks for the rest: a policy that
+keeps the NIC's writes resident until a drive reads them.
 
 5. **A drive read that invalidates.**  As question 1 asks for the
    NIC's TX reads: can the E1's PCIe nodes issue ReadOnceMakeInvalid
