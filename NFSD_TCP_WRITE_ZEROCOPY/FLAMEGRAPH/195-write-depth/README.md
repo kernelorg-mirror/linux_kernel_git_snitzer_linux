@@ -199,3 +199,38 @@ r1639 F, with the budget's admissions and refusals and the region's
 pages in use; a G pass under 77.6 stops it.  EF5C (F) put back after.
 If G holds: a READ pass and IOPS on it, since the receive path is
 theirs too.
+
+## t2-r1636 to r1639: deeper drives, the same rate; dropped
+
+24 to 25 November, 23:50 to 00:06.  The svc_rtc suite on 6A9D: **47 of
+47**, no kernel warning (`/var/tmp/zc-run-logs/kunit-svcrtc-195-6a9d.out`).
+All four passes PASS, no drive stepped down, no new kernel warning;
+EF5C put back after, "the settled setting".
+
+| | t2-r1636 G | t2-r1637 F | t2-r1638 G | t2-r1639 F |
+|---|---|---|---|---|
+| sunrpc | 6A9D | EF5C | 6A9D | EF5C |
+| GB/s | 77.88 | 77.86 | 77.91 | 77.94 |
+| drives' writes in flight, at 0 | 11.0, 4% | 9.7, 6% | 10.6, 4% | 9.3, 6% |
+| records admitted, refused by a window | 5.01 M, 0.77 M (15%) | 5.00 M, 2.21 M (44%) | 5.01 M, 0.76 M (15%) | 5.02 M, 2.26 M (45%) |
+| region in use: median, at most | 3,466, 3,795 | 3,255, 3,512 | 3,456, 3,883 | 3,275, 3,489 |
+| memory GB/s, a byte | 132.4, 1.70 | 123.2, 1.58 | 133.2, 1.71 | 124.8, 1.60 |
+| nfsd in I/O wait | 49 | 42 | 48 | 43 |
+
+The change does what it was for: the windows refuse a third as many
+records, and the drives run 1 to 1.5 writes deeper.  The rate does not
+move (77.88 and 77.91 against 77.86 and 77.94), while the region holds
+about 6% more pages and the memory carries 0.12 more bytes a byte
+written.  **Dropped** (AGENTS.md: a change that holds more of the
+region is not kept without a gain): `d134470740d87` is off the branch,
+without a revert; the tip before is kept as
+`kernel-7.3/canary.pre-drop-195`.  The code is as before the round;
+6A9D's build stays in `/var/tmp/zc-run-logs/sunrpc-195-window`.
+
+**So the drives' depth is not what holds the WRITE pass under 78.**
+The drives write 9.7 to 9.8 GB/s at 9.3 deep and at 11.  Local fio's
+81.6 was 1 MiB writes 128 deep a drive; the pass gives each drive
+512 KiB WRITEs (wsize 512 KiB), each two loaned 256 KiB commands of
+about 34 segments, about 10 deep.  The next measure is local fio in
+the pass's own shape (512 KiB, 4 to 32 deep a drive) beside 1 MiB, to
+see whether the drives themselves stop near 9.8 in it.
