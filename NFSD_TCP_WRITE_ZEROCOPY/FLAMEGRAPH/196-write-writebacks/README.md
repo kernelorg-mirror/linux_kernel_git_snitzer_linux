@@ -70,3 +70,45 @@ either.
 3. Then a change that shortens whichever of those the counters say
    costs the most, judged by memory a byte written beside the region
    and the rate.
+
+## 1. The mesh on both stacks (25 November, 20:00)
+
+`mesh-ab.sh`: `mesh-w.sh` on EF5C (t2-r1690) and on the record hold
+(t2-r1691, sunrpc 6526), 8 s of the mesh's counters in each pass's
+full-rate seconds, at 64 bytes an event.  The counters were multiplexed
+(each live 18 to 36% of the 8 s) and are scaled.
+
+| | t2-r1690 EF5C | t2-r1691 hold | hold less EF5C |
+|---|---|---|---|
+| WRITE GB/s | 77.83 PASS | 78.17 PASS | +0.34 |
+| NIC's writes into the mesh (`rnid_s0_wdata_beats`) | 78.9 | 79.4 | |
+| drives' reads (`rnid_s0_rdata_beats`) | 79.3 | 79.8 | |
+| memory requests (`hnf_mc_reqs`) | 124.4 | 134.8 | +10.4 |
+| evictions, the write-backs (`hnf_slc_eviction`) | 65.0 | 67.7 | +2.7 |
+| DRAM reads, requests less evictions | **59.4** | **67.1** | **+7.7** |
+| drives' reads from DRAM | 75% | 84% | |
+| write-backs after the drives' read (evictions less DRAM reads) | 5.6 | 0.6 | -5.0 |
+| NIC's writes overwritten while cached (writes less evictions) | 13.9 | 11.7 | |
+| cache fills (`hnf_cache_fill`) | 90.9 | 90.6 | |
+
+- **Most of a WRITE's data is evicted before the drive reads it.**  On
+  EF5C three quarters of what the drives read comes from DRAM: the
+  data is written back while still needed and read back, two trips
+  where a byte that stayed cached would make none.
+- **The write-backs of data already on the drive are small**: about
+  5.6 GB/s on EF5C and 0.6 on the hold.  That is all a discard (a CPU
+  invalidate, or a drive read that invalidates, X10's question 5)
+  could save.  An eviction of a clean line writes nothing, and if
+  `hnf_slc_eviction` counts them the write-backs are fewer and the
+  DRAM reads more; neither changes this.
+- **The hold's 10.4 GB/s more is nearly all DRAM reads** (+7.7) and
+  the write-backs that go with them (+2.7): with the drives' queues
+  deeper, a WRITE's data waits longer before the drive reads it, and
+  84% of it is read from DRAM.  No discard recovers that; Mike's
+  condition for keeping `a9b19fecebeec` (fix the invalidate) does not
+  reach its cost.
+- **The cost is time**: from the NIC's write to the drive's read, the
+  data outlives the cache (the region holds about 53 MB at EF5C's
+  median against the 32 MiB cache).  Step 2, a page's age, measures
+  that wait and where it is spent: on the wire, in the receive, in
+  nfsd, or queued at the drive.
