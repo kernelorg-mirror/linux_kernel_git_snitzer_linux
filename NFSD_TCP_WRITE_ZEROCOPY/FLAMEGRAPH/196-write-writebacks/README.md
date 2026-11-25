@@ -95,12 +95,16 @@ full-rate seconds, at 64 bytes an event.  The counters were multiplexed
   EF5C three quarters of what the drives read comes from DRAM: the
   data is written back while still needed and read back, two trips
   where a byte that stayed cached would make none.
-- **The write-backs of data already on the drive are small**: about
-  5.6 GB/s on EF5C and 0.6 on the hold.  That is all a discard (a CPU
-  invalidate, or a drive read that invalidates, X10's question 5)
-  could save.  An eviction of a clean line writes nothing, and if
-  `hnf_slc_eviction` counts them the write-backs are fewer and the
-  DRAM reads more; neither changes this.
+- **The write-backs of data already on the drive are about 5.6 GB/s
+  on EF5C** (0.6 on the hold), 4.5% of the memory's traffic on a
+  memory near its ceiling (Mike: "5.6 GB/s on EF5C would be a solid
+  savings").  A discard (a CPU invalidate, or a drive read that
+  invalidates, X10's question 5) saves those directly, and likely
+  more: a line dropped as the drive reads it frees room at once, so
+  other WRITEs' data still waiting for a drive is evicted less often
+  before it is read.  The counters cannot size that second effect.  An
+  eviction of a clean line writes nothing, and if `hnf_slc_eviction`
+  counts them the write-backs are fewer and the DRAM reads more.
 - **The hold's 10.4 GB/s more is nearly all DRAM reads** (+7.7) and
   the write-backs that go with them (+2.7): with the drives' queues
   deeper, a WRITE's data waits longer before the drive reads it, and
