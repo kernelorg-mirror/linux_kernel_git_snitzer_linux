@@ -610,8 +610,16 @@ static bool svc_xprt_ready(struct svc_xprt *xprt)
  * smp_mb__after_atomic().  The enqueue stores its transport with
  * lwq_enqueue() (a cmpxchg) before it loads the idle lists and the map.
  * So either the waker sees the thread, on its list or in the map, or the
- * thread's walk, which covers its whole node whenever the waker reads
- * the map, sees the transport, as before the map.  A thread that joins a
+ * transport waits on its pool: the waker reads the map only when that
+ * pool's own list is empty, so its threads are running and look at it
+ * before they sleep, and a pool without threads is in the block of a
+ * pool whose threads look at it.  The thread's look before it sleeps
+ * covers only those blocks and the SVC_POOL_STEAL_SPAN nearest pools,
+ * so in this race the transport waits for its own pool rather than for
+ * an idle sibling: never longer than that pool's current request, or
+ * the next enqueue on the node that finds no idle thread in its own
+ * pool (that claim walks the node).  Sleepers do not time out while the
+ * pool cannot shrink, so no timeout bounds it.  A thread that joins a
  * non-empty list relies on the bit its predecessor set.  The clearing
  * side is the delicate one: svc_pool_idle_del() clears the bit only when
  * its removal left the list empty, then, after smp_mb__after_atomic(),
@@ -1064,6 +1072,13 @@ svc_pool_steal_scan(struct svc_pool *pools, const struct svc_pool_ext *ext,
  * @ext: their per-pool state
  * @self: the pool of the looking thread
  *
+ * Looks only at the pools @self serves and the SVC_POOL_STEAL_SPAN
+ * nearest ring members of its own node: an enqueue after the thread went
+ * idle finds it through the idle maps, and work queued before that stays
+ * on a pool whose own threads look at it before they sleep.  A claim
+ * (RQ_WAKING) still sends the thread over the whole node and the others
+ * (svc_xprt_steal()).
+ *
  * Returns the nearest such pool with queued transports or rtc calls
  * handed to a thread, or NULL.
  */
@@ -1071,7 +1086,7 @@ VISIBLE_IF_KUNIT struct svc_pool *
 svc_pool_steal_source(struct svc_pool *pools, const struct svc_pool_ext *ext,
 		      unsigned int self)
 {
-	return svc_pool_steal_scan(pools, ext, self, NULL, SVC_STEAL_ANY, true);
+	return svc_pool_steal_scan(pools, ext, self, NULL, SVC_STEAL_ANY, false);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_steal_source);
 
@@ -3778,15 +3793,16 @@ static bool svc_alloc_arg(struct svc_rqst *rqstp)
 }
 
 /*
- * One idle period's steal walks.  The walk over the whole node runs at
- * most once per period: before the thread sleeps (svc_thread_sibling_work()),
- * or after it was claimed or slept, when the work may have come anywhere
- * on the node; the walks after it in the same period try the pool it
- * found, then only the SVC_POOL_STEAL_SPAN nearest ring members.
+ * One idle period's steal walks.  The walk over the whole node (and the
+ * other nodes) runs at most once per period, after the thread was claimed
+ * or slept, when the work may have come anywhere; the look before the
+ * thread sleeps (svc_thread_sibling_work()) and the walks after either in
+ * the same period try the pool found, then only the SVC_POOL_STEAL_SPAN
+ * nearest ring members.
  */
 struct svc_steal_cycle {
-	struct svc_pool		*found;		/* where the full walk saw work */
-	bool			walked;		/* the full walk has run */
+	struct svc_pool		*found;		/* where a walk saw work */
+	bool			walked;		/* no full walk is due */
 };
 
 /* Is there work this thread may take from a sibling pool? */
@@ -3997,7 +4013,8 @@ static bool svc_thread_wait_for_work(struct svc_rqst *rqstp, long timeo,
 		/* Once per idle period, after svc_pool_idle_add(): an
 		 * enqueue on a sibling pool either sees this thread on the
 		 * idle list or in the idle map and claims it, or its work
-		 * is seen here (see svc_pool_idle_add()).
+		 * is seen here or by its own pool's running threads (see
+		 * svc_pool_idle_add()).
 		 */
 		if (svc_thread_sibling_work(rqstp, cyc))
 			goto dequeue_self;

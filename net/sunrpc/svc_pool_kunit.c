@@ -456,9 +456,8 @@ static void svc_pool_node_wrap_test(struct kunit *test)
 	svc_pool_test_xprts(test, rig, 5, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							0), &rig->pools[5]);
-	/* pool 9's node has no work, so it looks near its place in node 0 */
-	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
-							9), &rig->pools[5]);
+	/* before sleeping, pool 9 looks only on its own node */
+	KUNIT_EXPECT_NULL(test, svc_pool_steal_source(rig->pools, rig->ext, 9));
 	svc_pool_test_xprts(test, rig, 11, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							6), &rig->pools[11]);
@@ -678,6 +677,7 @@ static void svc_pool_no_cross_beyond_window_test(struct kunit *test)
 	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 24, 2, NULL);
 	struct svc_serv *serv = svc_pool_test_serv(test, rig);
 	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
+	struct svc_xprt *x13, *got;
 	struct svc_rqst *near, *remote;
 	unsigned int from = UINT_MAX;
 
@@ -691,22 +691,27 @@ static void svc_pool_no_cross_beyond_window_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &near->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &remote->rq_flags));
 	/* pool 10's thread takes pool 0's work before other nodes' work */
-	svc_pool_test_xprts(test, rig, 13, 1);
+	x13 = svc_pool_test_xprts(test, rig, 13, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_xprt_steal(rig->pools, rig->ext, 10,
 						 &from), &x[0]);
 	KUNIT_EXPECT_EQ(test, from, 0U);
 	/* with that thread claimed, the other node's thread is */
 	svc_pool_enqueue_xprt(serv, &rig->pools[0], &x[1]);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &remote->rq_flags));
-	/* pool 12's own thread is claimed, pool 13's work has none: taken */
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							3), &rig->pools[0]);
 	lwq_dequeue(&rig->pools[0].sp_xprts, struct svc_xprt, xpt_ready);
-	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
-							3), &rig->pools[13]);
-	/* an unclaimed idle thread of pool 13 serves it: left alone */
-	svc_pool_test_idle(test, rig, 13);
+	/* before sleeping, pool 3 looks only on its own node */
 	KUNIT_EXPECT_NULL(test, svc_pool_steal_source(rig->pools, rig->ext, 3));
+	/* claimed, pool 12's own thread is busy, pool 13's work has none: taken */
+	from = UINT_MAX;
+	got = svc_xprt_steal(rig->pools, rig->ext, 3, &from);
+	KUNIT_EXPECT_PTR_EQ(test, got, x13);
+	KUNIT_EXPECT_EQ(test, from, 13U);
+	/* an unclaimed idle thread of pool 13 serves it: left alone */
+	svc_pool_test_xprts(test, rig, 13, 1);
+	svc_pool_test_idle(test, rig, 13);
+	KUNIT_EXPECT_NULL(test, svc_xprt_steal(rig->pools, rig->ext, 3, &from));
 }
 
 static void svc_pool_share_test(struct kunit *test)
