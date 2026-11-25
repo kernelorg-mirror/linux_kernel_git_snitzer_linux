@@ -363,3 +363,49 @@ them.  The rig has never set or measured the client's steering.
   (`DEPTH=1`) in turns, t2-r1652 B, r1653 L, r1654 R, r1655 B, r1656 L,
   r1657 R; then READ passes (round 186's `frame.sh`), t2-r1658 B, r1659
   L, r1660 R.
+
+### t2-r1652 to r1660: the client's steering costs, it does not help
+
+25 November, 00:55 to 01:30, EF5C at the settled setting, the client
+restored after every run (`client after: irqbalance active, ntuple off,
+entries 0`; the server's end audit "the settled setting").
+
+WRITE passes (`DEPTH=1`):
+
+| | B (as it is) | L (aligned) | R (aligned + aRFS) |
+|---|---|---|---|
+| GB/s | 76.14 (r1652)*, **77.77** (r1655) | 77.46 (r1653), 77.48 (r1656) | 77.30 (r1654), 77.59 (r1657) |
+| verdict | RERUN, PASS | RERUN, RERUN | RERUN, RERUN |
+| drives idle | 4.80%, **3.10%** | 3.62%, 3.51% | 3.63%, 3.30% |
+| 1 to 4 deep | 16.9%, 14.2% | 15.6%, 15.4% | 15.9%, 15.4% |
+| memory, a byte | 123.6 1.62, 123.9 1.59 | 121.7 1.57, 122.5 1.58 | 120.7 1.56, 123.2 1.59 |
+| client CPUs busy | 42%, 42% | 63%, 65% | 53%, 46% |
+
+\* t2-r1652 was a slow pass (Recv-Q 0.74 MB a socket against 0.11 to
+0.13 in all the others).
+
+READ passes (round 186's frame), beside round 104's contrast (local fio
+104.58 GB/s, iperf3 `-Z` 98.31, mixed memory about 140):
+
+| | B (r1658) | L (r1659) | R (r1660) |
+|---|---|---|---|
+| GB/s | **82.42** PASS | 68.34 FAIL | 77.04 FAIL |
+| DMA | 164.8 | 136.7 | 154.1 |
+| memory, a byte sent | 102.5, 1.24 | 57.9, 0.85 | 84.7, 1.10 |
+| cache fills | 93.9 | 77.7 | 87.8 |
+| a socket: below TCP, Send-Q, not sent (MB) | 0.16, 0.52, 0.25 | 0.05, 0.36, 0.33 | 0.08, 0.42, 0.19 |
+| drives' reads in flight | 12.5 | 7.1 | 10.3 |
+| client CPUs busy | 79% | 85% | 83% |
+
+- **The client's steering does not leave the drives idle on WRITEs.**
+  Aligned or aRFS, they idle as much or a little more (3.3 to 3.6%
+  against 3.1%), and every L and R pass is under the mark.
+- **Aligning the interrupts with XPS puts them on the CPUs the pinned
+  fio jobs run on.**  WRITEs cost the client 21 to 23 points of CPU
+  more.  READs, where the client receives 82 GB/s, lose 14 GB/s: the
+  client cannot keep up, the server has less below TCP and the drives
+  run shallower.  aRFS takes back half of it (77.04), not all.
+- irqbalance's placement, the interrupts away from the writers, is the
+  better one on this client.  Nothing is changed; `zc-steer.sh` and
+  `CLI_PREP`/`CLI_UNPREP` stay for later client A/Bs.  The client's
+  saved state at rest is `/root/zc-steer-saved.txt`.
