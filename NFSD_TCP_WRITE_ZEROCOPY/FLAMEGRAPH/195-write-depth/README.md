@@ -234,3 +234,28 @@ The drives write 9.7 to 9.8 GB/s at 9.3 deep and at 11.  Local fio's
 about 34 segments, about 10 deep.  The next measure is local fio in
 the pass's own shape (512 KiB, 4 to 32 deep a drive) beside 1 MiB, to
 see whether the drives themselves stop near 9.8 in it.
+
+## Step 5: did the receipt-time window move the limit? (Mike: "are you certain that you didn't give up on receipt-time window too quickly?")
+
+Taken again, the A/B fits a limit moved more than a depth that does not
+matter.  The time at 0 (4% against 6% of the samples) is 8 samples
+against 12 out of 192, too few to tell.  At the same 9.7 GB/s a drive
+11 deep against 9.5 means each write takes about 13% longer on the
+drive (Little's law).  And with 6A9D the memory carried 132 to 133
+GB/s against 123 to 125 (1.70 bytes a byte against 1.58), past round
+104's ~120 to 125 for mixed DMA; round 98 found a full memory slows the
+drives.  The receipt-time window holds 6% more of the region, so more
+of the records' pages leave the cache.  Two tests (Mike: "yes, run
+both tests"):
+
+1. **The drives' idle time and command latency, exactly**:
+   [drive-lat.bt](drive-lat.bt), each data drive's time at each queue
+   depth (block issue to completion, as round 98's `driveidle.bt`) and
+   each command's latency.
+2. **The receipt-time window at 8**: about EF5C's pages held, with the
+   refusals still a third as many.
+
+[ab-idle.sh](ab-idle.sh): framed WRITE passes with the trace in turns,
+t2-r1640 F (EF5C), r1641 G (6A9D) at window 10, r1642 G at 8, r1643 F,
+r1644 G at 10, r1645 G at 8.  6A9D's stack is the one of step 4 (its
+commit kept on `kernel-7.3/canary.pre-drop-195`).
