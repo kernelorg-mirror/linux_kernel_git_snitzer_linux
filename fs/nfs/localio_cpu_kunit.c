@@ -4456,6 +4456,119 @@ static void slot_c1_cap_4096_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/*
+ * C2: do_renew_lease() takes no cl_lock; under concurrent renewers
+ * cl_last_renewal never moves backwards and ends at the latest timestamp
+ * any renewer stored.
+ */
+#define SLOT_TEST_RENEWERS	4
+#define SLOT_TEST_RENEWS	20000U
+
+struct slot_test_renew {
+	struct nfs_client	*clp;
+	unsigned long		base, max;
+	struct completion	done;
+};
+
+static int slot_test_renew_thread(void *data)
+{
+	struct slot_test_renew *r = data;
+	unsigned int i;
+
+	for (i = 0; i < SLOT_TEST_RENEWS; i++) {
+		unsigned long t = r->base + get_random_u32_below(1U << 20);
+
+		do_renew_lease(r->clp, t);
+		if (time_after(t, r->max))
+			r->max = t;
+	}
+	complete(&r->done);
+	return 0;
+}
+
+static void slot_c2_renew_monotonic_test(struct kunit *test)
+{
+	struct nfs_client *clp = kunit_kzalloc(test, sizeof(*clp), GFP_KERNEL);
+	struct slot_test_renew r[SLOT_TEST_RENEWERS];
+	unsigned long base = jiffies, last, now, max;
+	unsigned int i, started, back = 0;
+	bool running;
+
+	KUNIT_ASSERT_NOT_NULL(test, clp);
+	clp->cl_last_renewal = base;
+	for (started = 0; started < SLOT_TEST_RENEWERS; started++) {
+		struct slot_test_renew *p = &r[started];
+
+		p->clp = clp;
+		p->base = p->max = base;
+		init_completion(&p->done);
+		if (IS_ERR(kthread_run(slot_test_renew_thread, p, "c2-renew")))
+			break;
+	}
+	last = base;
+	do {
+		now = READ_ONCE(clp->cl_last_renewal);
+		back += time_before(now, last);
+		last = now;
+		for (running = false, i = 0; i < started; i++)
+			running |= !completion_done(&r[i].done);
+		cond_resched();
+	} while (running);
+	for (max = base, i = 0; i < started; i++) {
+		wait_for_completion(&r[i].done);
+		if (time_after(r[i].max, max))
+			max = r[i].max;
+	}
+	KUNIT_ASSERT_EQ(test, started, SLOT_TEST_RENEWERS);
+	KUNIT_EXPECT_EQ(test, back, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_last_renewal), max);
+}
+
+static int slot_test_renew_once(void *data)
+{
+	struct slot_test_renew *r = data;
+
+	do_renew_lease(r->clp, r->max);
+	complete(&r->done);
+	return 0;
+}
+
+/*
+ * C2: a renewer bound to another CPU completes while the case holds
+ * cl_lock (a do_renew_lease() that took cl_lock would time out here).
+ */
+static void slot_c2_renew_no_cl_lock_test(struct kunit *test)
+{
+	struct nfs_client *clp;
+	struct slot_test_renew r = {};
+	struct task_struct *task;
+	unsigned int ms;
+	bool done;
+
+	if (num_online_cpus() < 2)	/* first: the renewer must run while this CPU spins */
+		kunit_skip(test, "needs two online CPUs");
+	clp = kunit_kzalloc(test, sizeof(*clp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clp);
+	spin_lock_init(&clp->cl_lock);
+	clp->cl_last_renewal = jiffies;
+	r.clp = clp;
+	r.max = clp->cl_last_renewal + 1;
+	init_completion(&r.done);
+	task = kthread_create(slot_test_renew_once, &r, "c2-renew1");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	migrate_disable();
+	kthread_bind(task, cpumask_any_but(cpu_online_mask, raw_smp_processor_id()));
+	spin_lock(&clp->cl_lock);
+	wake_up_process(task);
+	for (ms = 0; !(done = completion_done(&r.done)) && ms < 1000; ms++)
+		mdelay(1);
+	spin_unlock(&clp->cl_lock);
+	migrate_enable();
+	wait_for_completion(&r.done);
+	KUNIT_EXPECT_TRUE(test, done);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_last_renewal), r.max);
+}
+
 static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_noop_reply_test),
 	KUNIT_CASE(slot_target_clause_test),
@@ -4463,6 +4576,8 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_outlier_then_repeats_test),
 	KUNIT_CASE(slot_server_clause_test),
 	KUNIT_CASE(slot_c1_cap_4096_test),
+	KUNIT_CASE(slot_c2_renew_monotonic_test),
+	KUNIT_CASE(slot_c2_renew_no_cl_lock_test),
 	KUNIT_CASE(slot_max_clause_test),
 	KUNIT_CASE(slot_low_outlier_repairs_max_test),
 	KUNIT_CASE(slot_grow_under_use_test),

@@ -1058,7 +1058,7 @@ int nfs4_init_ds_session(struct nfs_client *clp, unsigned long lease_time,
 	if (!session ||
 	    test_and_clear_bit(NFS4_SESSION_INITING, &session->session_state)) {
 		clp->cl_lease_time = lease_time;
-		clp->cl_last_renewal = jiffies;
+		do_renew_lease(clp, jiffies);	/* lock-free: forward only */
 	}
 	spin_unlock(&clp->cl_lock);
 

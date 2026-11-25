@@ -779,13 +779,26 @@ static bool _nfs4_is_integrity_protected(struct nfs_client *clp)
 	return (flavor == RPC_AUTH_GSS_KRB5I) || (flavor == RPC_AUTH_GSS_KRB5P);
 }
 
+/*
+ * cl_last_renewal is the latest send time of a reply that renewed the lease.
+ * Every SEQUENCE reply lands here, and nearly all of them carry a jiffies
+ * timestamp no later than the stored one, so the common case is one read.
+ * A later timestamp is stored by try_cmpxchg(), which only ever moves the
+ * value forward; a racing store fails the compare and is re-checked, so the
+ * result is the same maximum the lock gave.  Every writer after the client is
+ * published goes through here (nfs4_init_ds_session included), so no store
+ * moves the value backwards; nfs4_alloc_client()'s is before publication.
+ */
 void do_renew_lease(struct nfs_client *clp, unsigned long timestamp)
 {
-	spin_lock(&clp->cl_lock);
-	if (time_before(clp->cl_last_renewal,timestamp))
-		clp->cl_last_renewal = timestamp;
-	spin_unlock(&clp->cl_lock);
+	unsigned long last = READ_ONCE(clp->cl_last_renewal);
+
+	do {
+		if (!time_before(last, timestamp))
+			return;
+	} while (!try_cmpxchg(&clp->cl_last_renewal, &last, timestamp));
 }
+EXPORT_SYMBOL_IF_KUNIT(do_renew_lease);
 
 void renew_lease(const struct nfs_server *server, unsigned long timestamp)
 {
