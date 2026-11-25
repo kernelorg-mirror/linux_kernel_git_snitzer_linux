@@ -1,24 +1,29 @@
 // age.bt: FLAMEGRAPH round 196, step 2, a loaned WRITE page's age.
-// One page in eight (by its struct page address), from sunrpc's first
-// borrow of it off the socket (B, the nearest point to the NIC's write
-// the host sees), to the start of the drive command whose first page it
-// is (C), to that command's completion (D, nvme_unmap_data, on both the
-// single and batched paths), to the page's return to the region (E),
-// and from E to its next borrow (the page's reuse, ring time included).
-// The drive's DMA read of the page lies somewhere in C to D.  Pages not
-// first in a command get B and E only (their B to E is counted apart).
+// One page in eight (by its struct page address).  B is sunrpc's
+// latest borrow of the page off the socket, restamped at every borrow
+// (the nearest point to the NIC's write the host sees; a 16 KiB page
+// holds two 8 KiB receive buffers, so B is its later half's).  C is the
+// start of the drive command whose first page it is, D that command's
+// completion (nvme_unmap_data, on both the single and batched paths):
+// the drive's DMA read of the page lies somewhere in C to D.  Then D to
+// the page's next borrow: the drive done to the NIC's next write into
+// the page, ring time included.  A region page recycles inside
+// page_pool through the region's stack (inlined), so its return is not
+// traced: t2-r1692's first version stamped the first borrow and cleared
+// it at rx_region_page_put, which a page in use seldom reaches, and its
+// ages ran stale across uses.
 config = { max_map_keys = 65536 }
 
 kprobe:svc_tcp_rx_borrow_segment
 {
 	$p = (uint64)arg2;
-	if ((($p >> 6) & 7) == 0 && !@b[$p]) {
-		@b[$p] = nsecs;
-		if (@e[$p]) {
-			@reuse_us = hist((nsecs - @e[$p]) / 1000);
-			@reuse = stats((nsecs - @e[$p]) / 1000);
-			delete(@e[$p]);
+	if ((($p >> 6) & 7) == 0) {
+		if (@d[$p]) {
+			@reuse_us = hist((nsecs - @d[$p]) / 1000);
+			@reuse = stats((nsecs - @d[$p]) / 1000);
+			delete(@d[$p]);
 		}
+		@b[$p] = nsecs;
 	}
 }
 
@@ -32,6 +37,7 @@ kprobe:blk_mq_start_request
 			@b_to_cmd_us = hist((nsecs - @b[$p]) / 1000);
 			@b_to_cmd = stats((nsecs - @b[$p]) / 1000);
 			@cpage[(uint64)$rq] = $p;
+			@cb[(uint64)$rq] = @b[$p];
 			@ct[(uint64)$rq] = nsecs;
 		}
 	}
@@ -41,34 +47,18 @@ kprobe:nvme_unmap_data
 {
 	$rq = (uint64)arg0;
 	if (@ct[$rq]) {
-		$p = @cpage[$rq];
 		@cmd_us = hist((nsecs - @ct[$rq]) / 1000);
 		@cmd = stats((nsecs - @ct[$rq]) / 1000);
-		@b_to_done = stats((nsecs - @b[$p]) / 1000);
-		@d[$p] = nsecs;
+		@b_to_done_us = hist((nsecs - @cb[$rq]) / 1000);
+		@b_to_done = stats((nsecs - @cb[$rq]) / 1000);
+		@d[@cpage[$rq]] = nsecs;
 		delete(@ct[$rq]);
+		delete(@cb[$rq]);
 		delete(@cpage[$rq]);
-	}
-}
-
-kprobe:rx_region_page_put
-{
-	$p = (uint64)arg1;
-	if (@b[$p]) {
-		if (@d[$p]) {
-			@done_to_free_us = hist((nsecs - @d[$p]) / 1000);
-			@done_to_free = stats((nsecs - @d[$p]) / 1000);
-			@b_to_free_first = stats((nsecs - @b[$p]) / 1000);
-			delete(@d[$p]);
-		} else {
-			@b_to_free_other = stats((nsecs - @b[$p]) / 1000);
-		}
-		@e[$p] = nsecs;
-		delete(@b[$p]);
 	}
 }
 
 END
 {
-	clear(@b); clear(@d); clear(@e); clear(@ct); clear(@cpage);
+	clear(@b); clear(@d); clear(@ct); clear(@cb); clear(@cpage);
 }
