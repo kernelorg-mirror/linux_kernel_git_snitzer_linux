@@ -188,6 +188,30 @@ ringdrop() { ethtool -S $1 | awk '/rx_hw_tail_drop_packets/{s+=$2} END{print s+0
 rxbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{s+=$2} END{print s+0}'; }
 txbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_tx_bytes:$/{s+=$2} END{print s+0}'; }
 ringshare() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{print $2}' | tr '\n' ' '; }
+# ringstats <port>: each of the port's rings over the window, from the
+# whole ethtool -S taken at its start and end (srv-ethtool-<port>.0 and
+# .1) and the CPU of each ring's interrupt (srv-irqs-<port>.txt): its
+# share of the frames received, and what it dropped and why (tail: the
+# ring had no buffer for a frame; pp: its page_pool had none; sw: the
+# driver dropped it), with the page_pool's slow allocations, empty
+# caches, refills and returns that found the ring full.  FLAMEGRAPH
+# round 195: t2-r1652 and r1664 dropped on port a for the whole pass,
+# and the rig had only the port's sum.
+ringstats() {
+	paste srv-ethtool-$1.0 srv-ethtool-$1.1 | awk -v p=$1 -v irqs="$(cat srv-irqs-$1.txt 2>/dev/null)" '
+	$1 ~ /^ring_[0-9]+_rx_/ && $1 == $3 {
+		k = $1; sub(/:$/, "", k); r = k; sub(/^ring_/, "", r); sub(/_.*/, "", r); k = substr(k, length("ring_" r "_rx_") + 1)
+		d[r, k] = $4 - $2; if (r + 1 > nr) nr = r + 1
+	}
+	END {
+		n = split(irqs, a, " "); for (i = 1; i <= n; i++) { split(a[i], b, "="); cpu[b[1]] = b[2] }
+		for (r = 0; r < nr; r++) t += d[r, "packets"]
+		printf "rings of %s in the window:", p
+		for (r = 0; r < nr; r++)
+			printf "%s ring %d (CPU %s) %.0f%%, drops tail %d pp %d sw %d, pp slow %d empty %d refill %d, ring full %d", (r ? ";" : ""), r, (cpu["Rx-" r] != "" ? cpu["Rx-" r] : "-"), (t ? 100 * d[r, "packets"] / t : 0), d[r, "hw_tail_drop_packets"], d[r, "hw_pp_drop_packets"], d[r, "sw_dropped"], d[r, "pp_alloc_slow"], d[r, "pp_alloc_empty"], d[r, "pp_alloc_refill"], d[r, "pp_recycle_ring_full"]
+		print ""
+	}'
+}
 cretr() { cl "awk '/^Tcp:/ && !h {for (i = 1; i <= NF; i++) if (\$i == \"RetransSegs\") c = i; h = 1; next} /^Tcp:/ {print \$c}' /proc/net/snmp"; }
 
 SP=/sys/module/sunrpc/parameters
@@ -562,6 +586,11 @@ ss -tmi '( sport = :2049 )' > ss-server.txt 2>&1
 cl "ss -tmi '( dport = :2049 )'" > ss-client.txt 2>&1
 declare -A F0 T0 B0 S0 TB0 X0
 R0=$(cretr)
+for p in $PORTS; do
+	ethtool -S ${DEV[$p]} > srv-ethtool-$p.0 2>&1
+	awk -v d=${DEV[$p]} '$NF ~ ("^" d "-Rx-[0-9]+$") {sub(/:/, "", $1); n = $NF; sub(/^.*-Rx-/, "Rx-", n); printf "%s=%s\n", n, $1}' /proc/interrupts |
+		while IFS== read -r n i; do echo -n "$n=$(cat /proc/irq/$i/effective_affinity_list) "; done > srv-irqs-$p.txt
+done
 for p in $PORTS; do d=${DEV[$p]}; F0[$p]=$(fifo $d); T0[$p]=$(ringdrop $d); B0[$p]=$(rxbytes $d); X0[$p]=$(txbytes $d); TB0[$p]=$(now); S0[$p]=$(ringshare $d); done
 N0=$(nfsdc); TN0=$(now)
 mpstat -P ALL $W 1 > srv-mpstat.txt 2>&1 &
@@ -610,6 +639,7 @@ for p in $PORTS; do
 		     if (rmax > 0.05) printf " and reading %.1f to %.1f", rmin, rmax
 		     printf ", busiest %.0f%% busy\n", umax}'
 done > drives.txt
+for p in $PORTS; do ethtool -S ${DEV[$p]} > srv-ethtool-$p.1 2>&1; done
 {
 	echo "port dev fio_GBps wire_GBps fifo_drops ring_drops ring_shares window_s"
 	for p in $PORTS; do
@@ -760,6 +790,7 @@ for q in sys.argv[1:]:
             if t and qc:
                 print("client NIC of %s: %.1f%% of its packets sent from the far node's CPUs" % (q, 100 * far / t))
 EOF
+for p in $PORTS; do ringstats $p; done | tee -a summary.txt
 region_sampled() {
 	echo "region pages in use, sampled every ${REGION_MS:-20} ms, the slots and caches free (a lower bound of the peak): $(awk 'NR > 1 {h[++n] = $2} END {asort(h); printf "median %d, 99th percentile %d, at most %d", h[int(n / 2) + 1], h[int(n * 0.99) + 1], h[n]}' region-sec.tsv)" | tee -a summary.txt
 }
