@@ -10,17 +10,20 @@
 # R that and aRFS.  Framed WRITE passes (wframe.sh, DEPTH=1: each drive
 # sampled every 2 ms) in turns, t2-r1652 B, r1653 L, r1654 R, r1655 B,
 # r1656 L, r1657 R; then READ passes (round 186's frame.sh), t2-r1658 B,
-# r1659 L, r1660 R.  EF5C at the settled setting throughout.
+# r1659 L, r1660 R.  EF5C at the settled setting throughout.  RUNS=
+# gives other runs: A aRFS alone (irqbalance's placement), X that with
+# XPS cleared (Mike: "what about only enabling aRFS (so don't use XPS)?").
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
 say() { echo "$(date +%T) $*"; }
-for n in $(seq 1652 1660); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+RUNS=${RUNS:-1652:B:w 1653:L:w 1654:R:w 1655:B:w 1656:L:w 1657:R:w 1658:B:r 1659:L:r 1660:R:r}
+for n in $(for r in $RUNS; do echo ${r%%:*}; done); do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/module/sunrpc/srcversion)" = EF5C4F276ACB7ADF5A4CCA3 ] || { say "sunrpc is not EF5C"; exit 1; }
 $SSHC 'test -x /root/zc-steer.sh && test -e /root/zc-steer-saved.txt' || { say "the client has no zc-steer.sh or saved state"; exit 1; }
-prep() { case $1 in B) echo "";; L) echo "/root/zc-steer.sh align";; R) echo "/root/zc-steer.sh arfs";; esac; }
-for r in 1652:B:w 1653:L:w 1654:R:w 1655:B:w 1656:L:w 1657:R:w 1658:B:r 1659:L:r 1660:R:r; do
+prep() { case $1 in B) echo "";; L) echo "/root/zc-steer.sh align";; R) echo "/root/zc-steer.sh arfs";; A) echo "/root/zc-steer.sh arfsonly";; X) echo "/root/zc-steer.sh arfsnoxps";; esac; }
+for r in $RUNS; do
 	n=${r%%:*} s=${r#*:}; k=${s#*:}; s=${s%%:*}
 	p=$(prep $s)
 	say "t2-r$n: $s ($([ $k = w ] && echo WRITE || echo READ)), client prep: ${p:-none}"

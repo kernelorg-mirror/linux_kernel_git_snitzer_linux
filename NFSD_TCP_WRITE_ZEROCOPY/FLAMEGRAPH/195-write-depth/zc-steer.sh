@@ -13,7 +13,13 @@
 #   arfs     align, and accelerated RFS: ntuple on, 32768 socket flow
 #            entries, 1024 a receive queue, so the NIC steers each
 #            connection's receive to the queue of the CPU that consumes it
-#   restore  everything as saved
+#   arfsonly accelerated RFS as arfs, the interrupts left where irqbalance
+#            put them (Mike: "what about only enabling aRFS")
+#   arfsnoxps arfsonly, and every transmit queue's XPS map cleared, so
+#            the transmit queue is chosen by the flow's hash (Mike: "so
+#            don't use XPS")
+#   restore  everything as saved (XPS from /root/zc-steer-xps.txt, saved
+#            at rest by savexps)
 # irqbalance is stopped by twoport.sh before CLI_PREP and started after
 # CLI_UNPREP.  Each mode ends with one line saying what it did.
 set -u
@@ -37,7 +43,7 @@ align() {
 	done
 	echo "aligned $n interrupts to their queues' XPS CPUs"
 }
-case ${1:?save, align, arfs or restore} in
+case ${1:?save, savexps, align, arfs, arfsonly, arfsnoxps or restore} in
 save)
 	[ -e $S ] && { echo "$S exists; not overwriting"; exit 1; }
 	{
@@ -52,6 +58,24 @@ save)
 	;;
 align)
 	align || exit 1
+	;;
+savexps)
+	X=/root/zc-steer-xps.txt
+	[ -e $X ] && { echo "$X exists; not overwriting"; exit 1; }
+	for d in $DEVS; do for q in /sys/class/net/$d/queues/tx-*; do echo "$q $(cat $q/xps_cpus)"; done; done > $X
+	echo "saved $(wc -l < $X) transmit queues' XPS maps to $X"
+	;;
+arfsonly|arfsnoxps)
+	for d in $DEVS; do ethtool -K $d ntuple on || exit 1; done
+	echo 32768 > /proc/sys/net/core/rps_sock_flow_entries
+	for d in $DEVS; do for q in /sys/class/net/$d/queues/rx-*; do echo 1024 > $q/rps_flow_cnt; done; done
+	x=kept
+	if [ $1 = arfsnoxps ]; then
+		[ -e /root/zc-steer-xps.txt ] || { echo "no saved XPS maps"; exit 1; }
+		for d in $DEVS; do for q in /sys/class/net/$d/queues/tx-*; do echo 0 > $q/xps_cpus || exit 1; done; done
+		x="cleared on $(for d in $DEVS; do for q in /sys/class/net/$d/queues/tx-*; do [ -z "$(tr -d ',0' < $q/xps_cpus)" ] && echo; done; done | wc -l) queues"
+	fi
+	echo "aRFS only: ntuple $(for d in $DEVS; do ethtool -k $d | awk '/^ntuple-filters:/ {printf "%s ", $2}'; done)entries $(cat /proc/sys/net/core/rps_sock_flow_entries), XPS $x"
 	;;
 arfs)
 	align || exit 1
@@ -70,6 +94,7 @@ restore)
 		entries) echo $a > /proc/sys/net/core/rps_sock_flow_entries ;;
 		esac
 	done < $S
+	[ -e /root/zc-steer-xps.txt ] && while read -r q m; do echo $m > $q/xps_cpus; done < /root/zc-steer-xps.txt
 	echo "restored $(grep -c '^irq' $S) interrupts, ntuple, the RFS table and $(grep -c '^flow' $S) queues' flow counts"
 	;;
 esac
