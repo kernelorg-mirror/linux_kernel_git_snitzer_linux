@@ -116,3 +116,66 @@ full-rate seconds, at 64 bytes an event.  The counters were multiplexed
   median against the 32 MiB cache).  Step 2, a page's age, measures
   that wait and where it is spent: on the wire, in the receive, in
   nfsd, or queued at the drive.
+
+## 2. A page's age (25 November, 23:35)
+
+`age-w.sh` with `age.bt`, one WRITE pass on EF5C, one region page in
+eight.  The probes cost the pass its rate (76.20 GB/s both times, the
+borrow probe firing for every segment) and raise the region in use
+(median 4,316 pages against about 3,240 untraced): the ages are of a
+slower pass and if anything long.
+
+**t2-r1692, the first version, is not used** but for the command time:
+it stamped a page's first borrow and cleared it at
+`rx_region_page_put`, but a page in use recycles inside page_pool
+through the region's stack (inlined, not traceable) and seldom reaches
+it, so its stamps ran stale across uses (ages in milliseconds).
+t2-r1693 restamps at every borrow and times the reuse from the
+command's completion to the page's next borrow.
+
+| t2-r1693 | mean | spread |
+|---|---|---|
+| borrow to the drive command (B to C) | 147 us | 45% 64 to 128, 46% 128 to 256 |
+| the command, start to completion (C to D) | 227 us | 32 to 512, none over |
+| borrow to completion (B to D) | **377 us** | 78% 256 to 512, 16% 128 to 256 |
+| completion to the page's next borrow | about 280 us at the median | 77% under 512 |
+
+The cache's turnover is its 32 MiB over the fills, 90.9 GB/s in
+t2-r1690: **about 370 us**.
+
+- **A WRITE's data is as old as the cache's turnover by the time its
+  command completes**, and the drive's read lies somewhere inside the
+  command: so much of it is read at an age near or past the
+  turnover, as the mesh's 75% of the drives' reads from DRAM says.
+- **B to C has two humps, the record's two commands.**  A 512 KiB
+  WRITE is two 256 KiB commands (the drives' MDTS), and nfsd starts
+  only when the whole record has been read: the first command's first
+  page waits for the rest of the record to arrive, about 214 us at a
+  connection's 2.4 GB/s (78 GB/s over 32 connections), the second's
+  for half of it, plus about 40 us of receive, decode and nfsd (round
+  195's gaps).  The humps sit at 128 to 256 and 64 to 128.
+- **C to D is the drive's queue**: at about nine commands deep, a
+  command waits for the ones ahead of it.
+- **Most of the drives' write-backs of dead data happen before the
+  page is reused**: 280 us from completion to the next borrow, again
+  near the turnover, so a line still cached at the drive's read is
+  mostly evicted dirty before the NIC writes the page again (the 5.6
+  GB/s).
+
+**What would make the data younger at the drive's read**, each to be
+judged by memory a byte written, the region and the rate:
+
+1. **256 KiB WRITEs** (`TWO_WSIZE`, the client's wsize, with the
+   window doubled to 20 to keep the bytes in flight): one command a
+   WRITE, the record read off its connection in half the time, so the
+   first command's data waits about 107 us less before nfsd starts.
+   Round 99 took 1 MiB to 512 KiB on the same reasoning and gained
+   both rate and memory (77.9 to 78.1 against 74.8 to 75.0, 1.76
+   bytes a byte against 1.87 at window 7).  No kernel change.
+2. **Submitting the first command before the record's end**: nfsd
+   writing a WRITE's first 256 KiB while its second is still arriving.
+   A large change in nfsd and sunrpc, for the same ~107 us on the first
+   half; only worth it if 1 shows the age matters and 1 costs too much
+   in CPU.
+3. **A shallower drive queue** shortens C to D, but round 195 found
+   the rate in the drives' depth: it trades rate for memory directly.
