@@ -577,7 +577,9 @@ account is `../SLC_WRITEBACK_RESEARCH.md`.
    allocate and replace for PCIe writes and reads, and are there
    settings (no-allocate reads, partitioning, MPAM for devices) that
    keep a reply resident until the NIC reads it, or evict a line the
-   NIC has read first?
+   NIC has read first?  For WRITEs the same the other way: keep the
+   NIC's writes into the receive region resident until a drive reads
+   them, and evict first a line a drive has read.
 4. **Mixed DMA.**  What memory ceiling do they see with devices
    writing and reading at once?  We measure about 120 to 125 GB/s of
    memory traffic for mixed DMA (round 104), against 148 one way.
@@ -591,9 +593,15 @@ on media and the page is about to be refilled by the NIC.  Two-port
 WRITE passes at 77.7 GB/s carry 124.6 GB/s of memory, 1.60 bytes a
 byte written; a change that keeps the drives' queues deeper writes
 78.1 but at 136.7 GB/s, 1.75 a byte, near the ~140 the memory carries
-with both directions mixed, with the CPUs two thirds idle.  How much of
-it is write-backs after the drives' reads is being measured with the
-mesh's counters (round 196, `../FLAMEGRAPH/196-write-writebacks/`).
+with both directions mixed, with the CPUs two thirds idle.  The mesh's
+counters (round 196, `../FLAMEGRAPH/196-write-writebacks/`, t2-r1690
+and r1691) split it: of the drives' 79.3 GB/s of reads, about 59 come
+from DRAM (75%; 84% with the deeper queues), so most of a WRITE's data
+is evicted before the drive reads it and makes two trips, while the
+write-backs of data the drive has already read are only about 5.6 GB/s
+(0.6 with the deeper queues).  So question 5 would save little on its
+own; for WRITEs question 3 matters more: a policy that keeps the
+NIC's writes resident until a drive reads them.
 
 5. **A drive read that invalidates.**  As question 1 asks for the
    NIC's TX reads: can the E1's PCIe nodes issue ReadOnceMakeInvalid
