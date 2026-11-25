@@ -449,3 +449,37 @@ r1666 X, then READ t2-r1667 B, r1668 A, r1669 X.
   table, XPS maps), unmounted, its scope and irqbalance back, the
   exports removed, `settled.sh apply` "the settled setting", nothing
   left running.  The pass's directory is `t2-r1665-stopped`.
+
+#### The slow B passes are the server's port a dropping, not the client (Mike: "check the client's irq placement in the slow B passes")
+
+The runs record no client interrupt affinities, but they record the
+client's per-CPU load (`cli-mpstat.txt`), its fio jobs' CPUs
+(`cli-fio-cpu.txt`) and its queues' counters (`cli-ethtool-*`).  The
+client is the same in the slow passes as in the fast: softirq and irq
+365 to 381 CPU-% in all of t2-r1646, r1649, r1652, r1655, r1661 and
+r1664; no client CPU over 52% busy; 11 to 13 receive queues carrying
+the traffic, the busiest 12 to 18%.  The fio jobs move over 40 to 44 of
+the 48 CPUs in every pass, so there is no placement that keeps
+interrupts off them.
+
+What differs is the **server's port a**:
+
+| | port a GB/s | port b | port a ring drops | FIFO drops | TCPOFOQueue a second | zero windows advertised a second | drives of a |
+|---|---|---|---|---|---|---|---|
+| t2-r1652 | **37.22** | 38.91 | **16,750** | **1,192** | **1,800 to 3,300** | **4 to 48** | 9.3 to 9.4 |
+| t2-r1664 | **37.28** | 38.88 | **15,018** | **504** | **2,000 to 2,600** | **17 to 48** | 9.3 to 9.4 |
+| t2-r1655, r1661, r1646 | 38.90 | 38.80 to 38.87 | 237 to 332 | 0 | 25 to 84 | 0 | 9.7 to 9.8 |
+
+From the pass's first second to its last, port a's NIC drops about
+1,500 frames a second.  The flows refill by retransmission, the
+segments after each hole wait in TCP's out-of-order queue (the 0.67
+and 0.74 MB Recv-Q of the slow passes), and the server advertises
+zero windows.  Port a's ring CPUs are not busier (CPU 0 38 to 44% busy
+against 46% in t2-r1655), and its placement, rings (4 x 128) and flows
+(16 placed) are those of the fast passes.  The rig records no per-ring
+drops, so which of port a's rings drops is not known.
+
+Of 108 two-port passes over 36 GB/s a port since t2-r1300, three have
+a port over 5,000 ring drops, all tonight: t2-r1640 (port b, 21,841,
+76.20 GB/s), t2-r1652 and t2-r1664 (port a).  The port is opened again
+for every run, so the state is the run's, not the boot's.
