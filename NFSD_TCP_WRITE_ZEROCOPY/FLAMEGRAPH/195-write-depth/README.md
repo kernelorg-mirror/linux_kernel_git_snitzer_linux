@@ -422,3 +422,30 @@ the 96 maps at rest into the client's `/root/zc-steer-xps.txt`, and
 map cleared and back to CPU 0, ens6np0's to CPU 24).  `ab-steer.sh`
 takes `RUNS=`: WRITE t2-r1661 B, r1662 A, r1663 X, r1664 B, r1665 A,
 r1666 X, then READ t2-r1667 B, r1668 A, r1669 X.
+
+#### t2-r1661 to r1664, stopped (Mike: "stop these runs")
+
+| | B (r1661) | A, aRFS only (r1662) | X, aRFS, no XPS (r1663) | B (r1664) |
+|---|---|---|---|---|
+| WRITE GB/s | **77.75** PASS | 69.51 RERUN | 73.71 RERUN | 76.15 RERUN |
+| drives idle | 3.26% | **11.09%** | 6.75% | 4.89% |
+| 1 to 4 deep | 14.3% | 33.2% | 23.0% | 17.5% |
+| drives' mean depth | 9.6 | 6.0 | 8.0 | 9.0 |
+| nfsd threads in I/O wait | 42 | 26 | 33 | 41 |
+| Recv-Q a socket | 0.13 MB | 0.08 | 0.12 | **0.67** |
+| client CPUs busy | 43% | 50% | 48% | 41% |
+
+- **aRFS on its own costs WRITEs 8 GB/s**, the drives idle 11% and
+  shallow a third of the time: the client sends less.  Clearing XPS
+  takes back half of it.  Neither is kept.
+- **t2-r1664, B, is slow the way t2-r1652 was** (76.15 and 76.14, the
+  server's sockets holding 0.67 and 0.74 MB unread against 0.08 to 0.13
+  in every other pass).  Every run restarts the client's irqbalance,
+  which may place its interrupts differently each time, so B is not one
+  placement: a guess, not checked.
+- Stopped in t2-r1665 (A): the loop, `twoport.sh` (its cleanup ran on
+  the signal) and the pass's samplers ended by hand, the client
+  restored (`zc-steer.sh restore`: interrupts, ntuple off, the RFS
+  table, XPS maps), unmounted, its scope and irqbalance back, the
+  exports removed, `settled.sh apply` "the settled setting", nothing
+  left running.  The pass's directory is `t2-r1665-stopped`.
