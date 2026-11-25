@@ -573,3 +573,59 @@ then whether the client had them sent.  The next trace adds
 `sunrpc:svcsock_data_ready` and the window's pauses for the drive's
 connections during each gap, and the client's per-connection send
 queues.
+
+### t2-r1672: a drive's next WRITE waits behind its connection
+
+25 November, 02:14, `EXTRA=1 gaps.sh 1672 0.25`: WRITE pass 77.65 GB/s
+PASS (perf recording 0.25 s of it), 78,621 write commands, 1,392 gaps;
+the drives empty 4.02% of the traced time, the split of t2-r1671 again
+(the WRITE that ended a gap on the wire for 76.2% of the idle time,
+receiving 8.3, in nfsd 6.5).  350,614 data_ready events and 15,666
+window pauses.
+
+**All the data_ready events are on 32 connections.**  A port's four
+drives are mounted from one server address (`a: /hs/nvme0 mounted from
+192.168.1.213`, and nvme1 to nvme3 the same), so the client's NFS
+mounts share one `nfs_client` and its 16 connections (`nconnect 16`):
+each connection carries WRITEs for all four of its port's drives, one
+record after another.  At 39 GB/s a port that is about 2.4 GB/s a
+connection, so a 512 KiB WRITE takes about 210 us to arrive, longer
+than the median gap (29 us).
+
+The gaps whose WRITE was on the wire, by its connection when the drive
+went empty:
+
+| | of their idle time | of them | of all the idle time |
+|---|---|---|---|
+| **its connection had data arriving, not queued for this WRITE** | 50.0% | 78.8% | about 38% |
+| **paused by the window** | 38.0% | 5.5% | about 29% |
+| nothing on its connection until after | 12.0% | 15.7% | about 9% |
+
+From the drive going empty to the WRITE's connection being queued:
+median 31 us (90th percentile 97) when data was already arriving, 26
+(152) when it came after.
+
+What this says, with the caveat that it is 0.25 s of one pass:
+
+- **The common case is the connection, not the client and not nfsd.**
+  The WRITE for the empty drive was on a connection that was receiving
+  other records: a connection is read one record at a time, and a
+  record for another drive ahead of it holds the connection until it is
+  in.  The data the drive needs is on the wire, queued behind other
+  drives' data.
+- **The window's pauses are few but long**: 5.5% of these gaps, 38% of
+  their time.  A paused connection holds every record behind the
+  refused one, whatever drive each is for, so one drive's window starves
+  the other three's WRITEs on that connection.  The earlier A/B (the
+  receipt-time window, a third as many refusals) left the idle time
+  where it was, so fewer pauses alone do not remove it; that the
+  pauses cost here is a measured share of one trace.
+- **Little of it is the client sending nothing** (about 9% of the idle
+  time).
+
+So the drives go empty because four drives' WRITEs share 16 ordered
+streams: the one a drive needs next is often behind others.  More
+connections a port (nconnect), or the window pausing only the refused
+record and not its connection, are the two levers this points at;
+SRV_ALIAS (one address a drive) was the third, worse in its A/B and
+ruled out for general use (Mike).
