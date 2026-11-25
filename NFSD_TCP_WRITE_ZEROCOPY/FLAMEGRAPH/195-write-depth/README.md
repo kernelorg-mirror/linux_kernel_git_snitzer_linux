@@ -271,3 +271,61 @@ and `depth.py` samples each drive's writes in flight every 2 ms
 (`DEPTH=1` in `wframe.sh`, on CPU 55).  The A/B is t2-r1646 to r1651 in
 the same order; t2-r1641 was stopped before it wrote anything and was
 cleaned up (no client load, mounts or exports left).
+
+## t2-r1646 to r1651: the window does not cause the drives' idle time
+
+25 November, 00:24 to 00:44, framed WRITE passes with each drive's
+writes in flight sampled every 2 ms (about 4,000 samples a drive) and
+each command timed.  Before it, the pass t2-r1641 of the stopped first
+A/B ran on after its script was stopped (TaskStop ended the script, not
+its children), and the restart swapped sunrpc under it: it is set aside
+as `t2-r1641-orphan-discarded`, and `settled.sh apply` put back the two
+sunrpc settings it left (`svc_tcp_rx_budget_pages`,
+`svc_tcp_rx_want_eighths`).  All six passes PASS, no drive stepped
+down, no new kernel warning.
+
+| | t2-r1646 F | r1647 G 10 | r1648 G 8 | r1649 F | r1650 G 10 | r1651 G 8 |
+|---|---|---|---|---|---|---|
+| GB/s | 77.71 | 77.94 | 77.71 | 77.78 | **78.02** | 77.83 |
+| **drives idle** | **3.18%** | **3.18%** | **3.50%** | **3.47%** | **3.07%** | **3.40%** |
+| 1 to 4 deep | 14.9% | 13.9% | 14.6% | 14.6% | 13.5% | 14.1% |
+| 5 to 8 | 20.9% | 20.9% | 21.9% | 21.3% | 21.1% | 22.0% |
+| 9 to 15 | 55.6% | 40.4% | 49.2% | 55.9% | 40.2% | 49.8% |
+| 16 or more | 5.4% | **21.6%** | 10.7% | 4.8% | **22.1%** | 10.8% |
+| mean depth | 9.4 | 10.1 | 9.4 | 9.4 | 10.1 | 9.4 |
+| a command, issue to completion | 264 us | **291** | 264 | 260 | **293** | 264 |
+| window refusals | 45% | 15% | 24% | 44% | 15% | 25% |
+| region in use: median | 3,249 | 3,440 | 3,284 | 3,252 | 3,434 | 3,296 |
+| memory GB/s, a byte | 126.3, 1.63 | 134.9, 1.73 | 126.7, 1.63 | 127.4, 1.64 | 135.4, 1.74 | 129.2, 1.66 |
+
+With t2-r1632 and r1636 to r1639 (same builds, window 10, without the
+2 ms sampling):
+
+| | WRITE passes | mean |
+|---|---|---|
+| EF5C | 77.70, 77.86, 77.94, 77.71, 77.78 | 77.80 |
+| 6A9D at window 10 | 77.88, 77.91, 77.94, 78.02 | **77.94** |
+| 6A9D at window 8 | 77.71, 77.83 | 77.77 |
+
+**What this answers (Mike: "Did it move the bottleneck such that drives
+being idle didn't improve?"):**
+
+- **The idle time is the same in every build, 3.1 to 3.5%, and the
+  shallow time (1 to 4 deep) 13.5 to 14.9%.**  Neither comes from the
+  window's refusals: a third as many refusals leave them where they
+  are.  Whatever leaves a drive empty or shallow is elsewhere.
+- **At window 10 the receipt-time window puts the extra depth where the
+  drives are already busy**: 16 or more deep four times as often, each
+  command 10% longer (291 to 293 us against 260 to 264).  That is the
+  limit moved, as Mike asked: the drives given more do not complete
+  more each, beside about 8 GB/s more memory traffic (1.73 bytes a byte
+  against 1.63).  The net is a small, steady gain, 77.94 against 77.80
+  (0.2%), for about 6% more of the region.
+- **At window 8 it holds EF5C's pages and memory and gives EF5C's
+  rate**, with half the refusals.
+
+So the receipt-time window is a real gain of about 0.14 GB/s at window
+10, bought with region pages, which AGENTS.md leaves to Mike; and it
+does not reach the drives' 3% idle and 14% shallow time, which is
+where 78 to 81.6 lies.  Its commit stays off the branch, on
+`kernel-7.3/canary.pre-drop-195`, until Mike decides.
