@@ -409,3 +409,16 @@ READ passes (round 186's frame), beside round 104's contrast (local fio
   better one on this client.  Nothing is changed; `zc-steer.sh` and
   `CLI_PREP`/`CLI_UNPREP` stay for later client A/Bs.  The client's
   saved state at rest is `/root/zc-steer-saved.txt`.
+
+### aRFS alone, with and without XPS (Mike: "what about only enabling aRFS (so don't use XPS)?")
+
+In R the alignment did the harm: it put the interrupts on the fio CPUs.
+`zc-steer.sh` has two more modes, the interrupts left where irqbalance
+put them: `arfsonly` (A: ntuple on, 32768 socket flow entries, 1024 a
+receive queue) and `arfsnoxps` (X: that, every transmit queue's XPS map
+cleared, so the queue is chosen by the flow's hash).  `savexps` saved
+the 96 maps at rest into the client's `/root/zc-steer-xps.txt`, and
+`restore` puts them back; checked at rest (comp0 stays on CPU 8, tx-0's
+map cleared and back to CPU 0, ens6np0's to CPU 24).  `ab-steer.sh`
+takes `RUNS=`: WRITE t2-r1661 B, r1662 A, r1663 X, r1664 B, r1665 A,
+r1666 X, then READ t2-r1667 B, r1668 A, r1669 X.
