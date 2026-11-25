@@ -1,0 +1,51 @@
+/*
+ * drive-lat.bt: FLAMEGRAPH round 195, the eight data drives' queues
+ * (block:block_rq_issue to block_rq_complete, as round 98's
+ * driveidle.bt): the time each drive spends with 0, 1, ... 16 or more
+ * commands issued and not completed, summed over the eight, and each
+ * command's time from issue to completion, with its size.  A drive at
+ * 0 is idle.  The data drives are 259:0 to 259:6 and 259:10 on tardis2
+ * (dev_t (259 << 20) | minor); the root drive is left out.
+ */
+BEGIN { @t0 = nsecs; }
+
+tracepoint:block:block_rq_issue
+/(args->dev >> 20) == 259 && ((args->dev & 0xfffff) <= 6 || (args->dev & 0xfffff) == 10)/
+{
+	$d = args->dev;
+	if (@last[$d]) {
+		$q = @inflight[$d];
+		@depth_us[$q > 16 ? 16 : $q] = sum((nsecs - @last[$d]) / 1000);
+	}
+	@last[$d] = nsecs;
+	@inflight[$d]++;
+	@issued = count();
+	@cmd_kb = hist(args->bytes / 1024);
+	@iss[$d, args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/(args->dev >> 20) == 259 && ((args->dev & 0xfffff) <= 6 || (args->dev & 0xfffff) == 10)/
+{
+	$d = args->dev;
+	if (@last[$d]) {
+		$q = @inflight[$d];
+		@depth_us[$q > 16 ? 16 : $q] = sum((nsecs - @last[$d]) / 1000);
+	}
+	@last[$d] = nsecs;
+	if (@inflight[$d] > 0) { @inflight[$d]--; }
+	if (@iss[$d, args->sector]) {
+		$l = nsecs - @iss[$d, args->sector];
+		@lat_us = hist($l / 1000);
+		@lat_sum += $l; @lat_n++;
+		delete(@iss[$d, args->sector]);
+	}
+}
+
+END
+{
+	printf("traced_us %d; commands %d, mean latency %d us\n", (nsecs - @t0) / 1000,
+	       @lat_n, @lat_n ? @lat_sum / @lat_n / 1000 : 0);
+	clear(@last); clear(@t0); clear(@iss); clear(@inflight);
+	clear(@lat_sum); clear(@lat_n);
+}
