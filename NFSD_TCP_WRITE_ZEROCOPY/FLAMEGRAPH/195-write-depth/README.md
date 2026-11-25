@@ -629,3 +629,13 @@ connections a port (nconnect), or the window pausing only the refused
 record and not its connection, are the two levers this points at;
 SRV_ALIAS (one address a drive) was the third, worse in its A/B and
 ruled out for general use (Mike).
+
+## Step 8: more connections a port (Mike: "yes, run the nconnect A/B")
+
+The client in this tree allows nconnect up to 128 (`NFS_MAX_CONNECTIONS`
+in `fs/nfs/internal.h`, against upstream's 16).  [ab-nconn.sh](ab-nconn.sh):
+framed WRITE passes (`DEPTH=1`) at `NCONN` 16 and 32 a port in turns,
+t2-r1673 16, r1674 32, r1675 16, r1676 32, then READ passes, t2-r1677
+16, r1678 32; each with the flows placed, the region's pages in use,
+the client's CPU and the rings' tail drops.  A 32 pass that does not
+place 32 flows a port stops it.
