@@ -483,3 +483,24 @@ Of 108 two-port passes over 36 GB/s a port since t2-r1300, three have
 a port over 5,000 ring drops, all tonight: t2-r1640 (port b, 21,841,
 76.20 GB/s), t2-r1652 and t2-r1664 (port a).  The port is opened again
 for every run, so the state is the run's, not the boot's.
+
+#### Each ring's drops in the rig (Mike: "yes, add the per-ring drop counters to the rig")
+
+`twoport.sh` (d458e95d3efdf) keeps each server port's whole `ethtool -S`
+at the window's start and end (`srv-ethtool-<port>.0`, `.1`) and its
+rings' interrupt CPUs (`srv-irqs-<port>.txt`), and `summary.txt` has a
+line a port, `rings of <port> in the window:`: each ring's interrupt
+CPU, its share of the frames, its tail drops (no buffer on the ring),
+page_pool drops and driver drops, and its page_pool's slow allocations,
+empty caches, refills and returns that found the ring full.  The first
+run with it, t2-r1670, WRITE pass 77.80 GB/s PASS, the port's sums
+unchanged (243 and 198 ring drops):
+
+    rings of a in the window: ring 0 (CPU 0) 26%, drops tail 66 pp 0 sw 0,
+      pp slow 51444 empty 51444 refill 443364, ring full 108965; ring 1
+      (CPU 2) 25%, drops tail 37 ...; ring 2 (CPU 4) 24%, drops tail 64
+      ...; ring 3 (CPU 6) 25%, drops tail 79 ...
+
+At the normal rate each ring drops 40 to 80 frames in 10 s; the next
+time a port drops 15,000 the line says which ring, and whether its
+page_pool ran empty.
