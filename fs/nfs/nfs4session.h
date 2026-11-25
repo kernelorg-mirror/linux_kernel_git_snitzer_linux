@@ -11,9 +11,21 @@
 /* maximum number of slots to use */
 #define NFS4_DEF_SLOT_TABLE_SIZE (64U)
 #define NFS4_DEF_CB_SLOT_TABLE_SIZE (16U)
-#define NFS4_MAX_SLOT_TABLE (1024U)
+/*
+ * The most slots one session uses, whatever the server grants.  One session
+ * moves at most slots / round-trip requests per second (Little's law), so
+ * this bounds the IOPS of a single mount: 1024 slots allow 3.15M/s only at a
+ * 325 us round trip.  4096 is twice nfsd's per-session maximum and allows 3M/s
+ * up to a 1.36 ms round trip.  Only the bitmap and chunk pointers (1 KiB per
+ * table) are fixed; slot structs are allocated a chunk at a time as the
+ * server raises the target (nfs41_set_max_slotid_locked), so memory follows
+ * the grant.
+ */
+#define NFS4_MAX_SLOT_TABLE (4096U)
 #define NFS4_MAX_SLOTID (NFS4_MAX_SLOT_TABLE - 1U)
 #define NFS4_NO_SLOT ((u32)-1)
+/* NFSv4.0 has no session: its transport slot table is fully populated at setup */
+#define NFS40_SLOT_TABLE_SIZE (1024U)
 
 #if IS_ENABLED(CONFIG_NFS_V4)
 
@@ -67,6 +79,7 @@ struct nfs4_slot_table {
 						   target_highest_slotid */
 	unsigned long	slot_tbl_state;		/* DRAINING, LOWERING */
 	u32		nws;			/* stripe count, at most NFS4_SLOT_NWS_MAX */
+	u32		nchunks;		/* populated chunks; written under slot_tbl_lock */
 	struct nfs4_slot_ws *ws;		/* privileged, then by-CPU stripes (NFS4_SLOT_WS_*) */
 	/* chunk[w]: BITS_PER_LONG slots, the slots of used_slots word w */
 	struct nfs4_slot *chunk[SLOT_TABLE_SZ];
@@ -77,7 +90,6 @@ struct nfs4_slot_table {
 	unsigned long   used_slots[SLOT_TABLE_SZ] ____cacheline_aligned; /* used/unused bitmap */
 	/* cold */
 	spinlock_t	slot_tbl_lock ____cacheline_aligned;
-	u32		nchunks;		/* populated chunks; under slot_tbl_lock */
 	u32		nlowering;		/* lowers waiting for or inside their grace period */
 	struct nfs4_slot_ws drain_ws;		/* non-privileged tasks parked by DRAINING */
 };
@@ -218,11 +230,22 @@ static inline bool nfs4_slot_tbl_empty(const struct nfs4_slot_table *tbl)
 	return nfs4_slot_find(tbl, 0, NFS4_MAX_SLOT_TABLE, true) == NFS4_MAX_SLOT_TABLE;
 }
 
-/* The highest used slot (sa_highest_slotid), else NFS4_MAX_SLOT_TABLE: find_last_bit(). */
+/*
+ * The highest used slot (sa_highest_slotid), else NFS4_MAX_SLOT_TABLE: find_last_bit().
+ * Only populated words can hold a set bit, so the scan starts at nchunks, not at the
+ * table maximum.  A bit is set only in a chunk the setter saw installed (Invariant G):
+ * nfs4_slot_chunk_install_locked() stores nchunks before nfs41_set_max_slotid_locked()
+ * publishes the raised limit with smp_store_release() (B12), and a setter claims only
+ * below a limit it loaded.  Every setter of used_slots is test_and_set_bit() (B4, B7,
+ * B24), a value-returning atomic RMW and so fully ordered on every architecture; no
+ * set_bit() sets one.  The setter's and the caller's own sets thus order the nchunks
+ * store before this load, so a bit the word reads below could observe lies in a chunk
+ * this read of nchunks already counts.
+ */
 static_assert(NFS4_MAX_SLOT_TABLE % BITS_PER_LONG == 0);	/* whole words, as find_last_bit() */
 static inline u32 nfs4_slot_last_used(const struct nfs4_slot_table *tbl)
 {
-	u32 w = SLOT_TABLE_SZ;
+	u32 w = READ_ONCE(tbl->nchunks);
 
 	while (w-- > 0) {
 		unsigned long v = READ_ONCE(tbl->used_slots[w]);

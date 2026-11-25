@@ -4422,12 +4422,47 @@ static void slot_stress_test(struct kunit *test)
 		KUNIT_EXPECT_GT(test, t->reps[c], 0U);
 }
 
+/*
+ * C1: a session's table reaches NFS4_MAX_SLOT_TABLE (4096) slots and stops
+ * there, whatever the server grants; the NFSv4.0 table stays at 1024.
+ */
+static void slot_c1_cap_4096_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct nfs4_slot reply_slot = {};
+	struct nfs4_slot *slot;
+
+	KUNIT_EXPECT_EQ(test, NFS4_MAX_SLOT_TABLE, 4096U);
+	KUNIT_EXPECT_EQ(test, NFS40_SLOT_TABLE_SIZE, 1024U);
+	slot_test_set_limit(tbl, NFS4_MAX_SLOTID);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), NFS4_MAX_SLOTID);
+
+	/* A grant past the cap leaves the table at the cap */
+	reply_slot.generation = READ_ONCE(tbl->generation);
+	slot_test_reply(tbl, &reply_slot, 2 * NFS4_MAX_SLOT_TABLE - 1,
+			2 * NFS4_MAX_SLOT_TABLE - 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), NFS4_MAX_SLOTID);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->server_highest_slotid),
+			NFS4_MAX_SLOTID);
+
+	/* The top slot exists; none above it */
+	spin_lock(&tbl->slot_tbl_lock);
+	slot = nfs4_lookup_slot(tbl, NFS4_MAX_SLOTID);
+	KUNIT_EXPECT_FALSE(test, IS_ERR_OR_NULL(slot));
+	if (!IS_ERR_OR_NULL(slot))
+		KUNIT_EXPECT_EQ(test, slot->slot_nr, NFS4_MAX_SLOTID);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(nfs4_lookup_slot(tbl, NFS4_MAX_SLOT_TABLE)));
+	spin_unlock(&tbl->slot_tbl_lock);
+	slot_test_put_table(tbl);
+}
+
 static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_noop_reply_test),
 	KUNIT_CASE(slot_target_clause_test),
 	KUNIT_CASE(slot_d_clause_test),
 	KUNIT_CASE(slot_outlier_then_repeats_test),
 	KUNIT_CASE(slot_server_clause_test),
+	KUNIT_CASE(slot_c1_cap_4096_test),
 	KUNIT_CASE(slot_max_clause_test),
 	KUNIT_CASE(slot_low_outlier_repairs_max_test),
 	KUNIT_CASE(slot_grow_under_use_test),

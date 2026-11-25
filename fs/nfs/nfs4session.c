@@ -115,7 +115,7 @@ static void nfs4_slot_chunk_install_locked(struct nfs4_slot_table *tbl,
 {
 	lockdep_assert_held(&tbl->slot_tbl_lock);
 	WRITE_ONCE(tbl->chunk[tbl->nchunks], chunk);
-	tbl->nchunks++;
+	WRITE_ONCE(tbl->nchunks, tbl->nchunks + 1);	/* nfs4_slot_last_used reads it lock-free */
 }
 
 /* A grown or retired slot restarts at this sequence id (upstream's nfs4_alloc_slot value). Defined once. */
@@ -493,6 +493,7 @@ struct nfs4_slot *nfs4_lookup_slot(struct nfs4_slot_table *tbl, u32 slotid)
 		return nfs4_slot_at(tbl, slotid);
 	return ERR_PTR(-E2BIG);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_lookup_slot);
 
 /*
  * nfs4_slot_seqid_in_use - test if a slot sequence id is still in use
