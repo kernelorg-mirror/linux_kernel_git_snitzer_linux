@@ -1121,6 +1121,8 @@ struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
 					      struct nfs4_sessionid *sid);
 void nfsd4_kunit_put_session(struct nfsd4_session *ses);
 int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec);
+struct wait_queue_head *nfsd4_kunit_close_wq(void);
+void nfsd4_kunit_close_wq_wake(void);
 struct kunit;
 void nfsd4_kunit_reduce_in_response(struct kunit *test);
 void nfsd4_kunit_ack_shrink(struct nfsd4_session *ses, u32 slotid, u32 highest,

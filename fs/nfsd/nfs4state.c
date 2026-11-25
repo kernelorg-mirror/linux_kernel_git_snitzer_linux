@@ -115,6 +115,21 @@ enum nfsd4_st_mutex_lock_subclass {
 static DECLARE_WAIT_QUEUE_HEAD(close_wq);
 
 /*
+ * Wake move_to_close_lru() after an sc_count decrement.  Every non-final
+ * stid put, one per stateid-bearing READ or WRITE, comes here, and only a
+ * 4.0 CLOSE ever waits, so look for a sleeper before taking the global
+ * close_wq.lock.  The smp_mb() in wq_has_sleeper() orders the decrement
+ * before the list load and pairs with the barrier the waiter issues after
+ * queueing itself in prepare_to_wait_event(): either this sees the waiter,
+ * or the waiter's condition check sees the decrement.
+ */
+static void nfsd4_close_wq_wake(void)
+{
+	if (wq_has_sleeper(&close_wq))
+		wake_up_all(&close_wq);
+}
+
+/*
  * A waitqueue where a writer to clients/#/ctl destroying a client can
  * wait for cl_rpc_users to drop to 0 and then for the client to be
  * unhashed.
@@ -1422,7 +1437,7 @@ nfs4_put_stid(struct nfs4_stid *s)
 	might_lock(&clp->cl_lock);
 
 	if (!refcount_dec_and_lock(&s->sc_count, &clp->cl_lock)) {
-		wake_up_all(&close_wq);
+		nfsd4_close_wq_wake();
 		return;
 	}
 	idr_remove(&clp->cl_stateids, s->sc_stateid.si_opaque.so_id);
@@ -1855,7 +1870,7 @@ static void put_ol_stateid_locked(struct nfs4_ol_stateid *stp,
 	WARN_ON_ONCE(!list_empty(&stp->st_locks));
 
 	if (!refcount_dec_and_test(&s->sc_count)) {
-		wake_up_all(&close_wq);
+		nfsd4_close_wq_wake();
 		return;
 	}
 
@@ -11775,6 +11790,19 @@ int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec)
 	return reduce_session_slots(ses, dec);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reduce_slots);
+
+/* close_wq and the wake every non-final stid put makes (S2) */
+struct wait_queue_head *nfsd4_kunit_close_wq(void)
+{
+	return &close_wq;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_close_wq);
+
+void nfsd4_kunit_close_wq_wake(void)
+{
+	nfsd4_close_wq_wake();
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_close_wq_wake);
 
 /* Once: shrink by one slot, then build the response (K9). */
 static u32 nfsd4_kunit_reduce_stub(struct nfsd4_session *session,

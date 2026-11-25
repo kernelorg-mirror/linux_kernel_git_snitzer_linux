@@ -6648,6 +6648,91 @@ static void nfsd_rtc_v4_slot_reply_highest(struct kunit *test)
 	s->seq = n;
 }
 
+/*
+ * S2: a non-final stid put wakes close_wq only when a CLOSE sleeps there.
+ * @cond is the sleeper's condition (the stid count it waits for).
+ */
+struct rtcs_close {
+	struct completion	done;
+	bool			cond;
+};
+
+static int rtcs_close_wake_task(void *data)
+{
+	struct rtcs_close *c = data;
+
+	nfsd4_kunit_close_wq_wake();
+	complete(&c->done);
+	return 0;
+}
+
+static int rtcs_close_wait_task(void *data)
+{
+	struct rtcs_close *c = data;
+
+	wait_event(*nfsd4_kunit_close_wq(), READ_ONCE(c->cond));
+	complete(&c->done);
+	return 0;
+}
+
+/*
+ * No sleeper: the wake returns without close_wq.lock, which the case holds
+ * while the waker runs on another CPU (bound there, so it never waits on
+ * this one, which the held lock keeps from scheduling).
+ */
+static void nfsd_rtc_v4_close_wq_no_sleeper(struct kunit *test)
+{
+	struct wait_queue_head *wq = nfsd4_kunit_close_wq();
+	struct rtcs_close c = {};
+	struct task_struct *task;
+	unsigned int ms;
+	bool done;
+
+	rtcs_need_smp(test);
+	KUNIT_ASSERT_FALSE(test, waitqueue_active(wq));
+	init_completion(&c.done);
+	task = rtcs_kthread(test, rtcs_close_wake_task, &c, "rtcs-closewq");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	migrate_disable();
+	kthread_bind(task, cpumask_any_but(cpu_online_mask,
+					   raw_smp_processor_id()));
+	spin_lock_irq(&wq->lock);
+	wake_up_process(task);
+	for (ms = 0; !(done = completion_done(&c.done)) && ms < 1000; ms++)
+		mdelay(1);
+	spin_unlock_irq(&wq->lock);
+	migrate_enable();
+	wait_for_completion(&c.done);
+	KUNIT_EXPECT_TRUE(test, done);
+}
+
+/* A queued sleeper whose condition now holds is woken */
+static void nfsd_rtc_v4_close_wq_sleeper(struct kunit *test)
+{
+	struct wait_queue_head *wq = nfsd4_kunit_close_wq();
+	unsigned long end = jiffies + 10 * HZ;
+	struct rtcs_close c = {};
+	struct task_struct *task;
+	bool woke;
+
+	KUNIT_ASSERT_FALSE(test, waitqueue_active(wq));
+	init_completion(&c.done);
+	task = rtcs_kthread(test, rtcs_close_wait_task, &c, "rtcs-closewq");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	wake_up_process(task);
+	while (!waitqueue_active(wq) && time_before(jiffies, end))
+		msleep(1);
+	KUNIT_EXPECT_TRUE(test, waitqueue_active(wq));
+	WRITE_ONCE(c.cond, true);
+	nfsd4_kunit_close_wq_wake();
+	woke = wait_for_completion_timeout(&c.done, 10 * HZ);
+	KUNIT_EXPECT_TRUE(test, woke);
+	if (!woke) {
+		wake_up_all(wq);
+		wait_for_completion(&c.done);
+	}
+}
+
 /* R5's client on a new session, growth up to RTCS_CEILING */
 static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
 {
@@ -8252,6 +8337,8 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_force_expire_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_replace_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_reply_highest),
+	KUNIT_CASE(nfsd_rtc_v4_close_wq_no_sleeper),
+	KUNIT_CASE(nfsd_rtc_v4_close_wq_sleeper),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stale),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_regrow),
