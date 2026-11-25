@@ -523,3 +523,53 @@ connection not yet queued), queued (no thread had taken it), receiving
 WRITE started, its command not issued).  Checked at rest on `dd`
 writes to `/hs/nvme0` with 20 ms pauses: the pauses are found as gaps
 and given to `dd`.
+
+### t2-r1671: most of the idle time, the next WRITE had not reached nfsd
+
+25 November, 02:03, `gaps.sh 1671`: WRITE pass 77.56 GB/s (RERUN, perf
+recording every CPU for 1 s of it), no drive stepped down, no port
+dropping (37 to 82 tail drops a ring).  1.012 s traced, 307,996 write
+commands.  The first analysis said the drives were empty 0.35% of the
+time: 49 commands were issued a second time before they completed
+(requeued), `gaps.py` counted each as a new one and the drives' depth
+drifted up, hiding their gaps.  Counted once (the fix is in `gaps.py`),
+on the same trace:
+
+- **The drives are empty 3.19% of the time**, as `depth.py`'s 2 ms
+  samples said (3.1 to 3.5%): 1.66 to 5.54% a drive (nvme5 5.54,
+  nvme6 4.35, nvme4 3.54; nvme2 1.66).
+- **5,114 gaps in the second, short ones:** median 29 us, 90th
+  percentile 100, 99th 294, longest 3.9 ms; gaps over 100 us hold 44%
+  of the idle time.
+
+Where the WRITE whose command ended each gap was when the drive went
+empty:
+
+| | of the idle time | of the gaps |
+|---|---|---|
+| **wire: its connection not yet queued for a thread** | **73.6%** | 34.5% |
+| receive: a thread had it, `svc_process` not reached | 7.8% | 12.8% |
+| nfsd: the WRITE started, its command not issued | 7.2% | 37.0% |
+| queued: no thread had taken it | 4.8% | 6.1% |
+| another thread's command (a kworker's) | 4.3% | 4.3% |
+| decode | 2.4% | 5.3% |
+
+The WRITEs that ended a gap took, median and 90th percentile: queued 6
+and 13 us, receive 11 and 19, decode 3 and 6, from the WRITE's start to
+its command 19 and 28.  So once a drive's next WRITE is at the server,
+nfsd takes about 40 us to give it to the drive; the many short gaps
+are mostly that (nfsd 37% of the gaps).  **Three quarters of the idle
+time, and nearly all of the long gaps, are spent with nothing for the
+drive at nfsd at all: the data had not arrived, or had arrived and its
+connection had not been queued.**  The sockets' Recv-Q is low
+(0.11 to 0.14 MB in the passes at this setting), so it is mostly the
+first: each drive's 16 connections at times all go quiet, though the
+client has hundreds of WRITEs issued for it.
+
+Not yet known: whether bytes for the drive's connections arrived during
+a "wire" gap and waited unqueued (a paused record, the loan window's
+refusal, which pauses its connection unread), or nothing arrived, and
+then whether the client had them sent.  The next trace adds
+`sunrpc:svcsock_data_ready` and the window's pauses for the drive's
+connections during each gap, and the client's per-connection send
+queues.

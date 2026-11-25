@@ -11,6 +11,8 @@
 #   decode   svc_process reached, nfsd's WRITE not started
 #   nfsd     the WRITE started, its command not yet issued
 # The first 5 ms are left out (commands issued before the trace began).
+# A command issued again before it completes (requeued) is counted once:
+# the first form counted it twice and t2-r1671's depth drifted up.
 import sys, re, collections
 DEVS = {}	# 259,minor -> nvmeN, from sysfs
 import os
@@ -22,7 +24,8 @@ for d in range(8):
         pass
 ev = []
 line = re.compile(r'^\s*(.+?)\s+(\d+)\s+\[(\d+)\]\s+([\d.]+):\s+(\S+):\s*(.*)$')
-for l in open(sys.argv[1], errors='replace'):
+import gzip
+for l in (gzip.open if sys.argv[1].endswith('.gz') else open)(sys.argv[1], 'rt', errors='replace'):
     m = line.match(l)
     if not m:
         continue
@@ -40,7 +43,7 @@ conn_of_dev = collections.defaultdict(collections.Counter)
 stepsat = []
 busy = collections.Counter()
 rq = re.compile(r'^(\d+,\d+)\s+(\S+)\s+(?:\d+\s+)?\(.*?\)\s+(\d+)\s+\+\s+(\d+)')
-nissue = 0
+nissue = 0; reissued = 0
 for t, e, pid, comm, rest in ev:
     if e in ('block:block_rq_issue', 'block:block_rq_complete'):
         m = rq.match(rest)
@@ -53,7 +56,11 @@ for t, e, pid, comm, rest in ev:
         if e == 'block:block_rq_issue':
             if infl[dev] == 0 and dev in last_done and last_done[dev] >= tstart:
                 gaps.append((dev, last_done[dev], t, pid, comm, dict(th.get(pid, {}))))
-            iss[k] = t; infl[dev] += 1; nissue += 1
+            if k in iss:	# issued again (requeued): the same command
+                reissued += 1
+            else:
+                infl[dev] += 1
+            iss[k] = t; nissue += 1
             if pid in th and 'client' in th[pid]:
                 conn_of_dev[dev][th[pid]['client']] += 1
         else:
@@ -74,7 +81,7 @@ for t, e, pid, comm, rest in ev:
             th[pid]['ws'] = t
 # the total time each drive was empty, from tstart
 span = tend - tstart
-print('traced %.3f s (from 5 ms in), %d write commands issued, %d gaps' % (span, nissue, len(gaps)))
+print('traced %.3f s (from 5 ms in), %d write commands issued (%d of them issued again, not counted twice), %d gaps' % (span, nissue, reissued, len(gaps)))
 tot = collections.Counter(); cnt = collections.Counter(); lens = []
 where_t = collections.Counter(); where_n = collections.Counter()
 perdev = collections.defaultdict(list)
