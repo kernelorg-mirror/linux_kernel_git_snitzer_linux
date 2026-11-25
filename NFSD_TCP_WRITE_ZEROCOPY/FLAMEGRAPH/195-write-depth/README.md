@@ -504,3 +504,22 @@ unchanged (243 and 198 ring drops):
 At the normal rate each ring drops 40 to 80 frames in 10 s; the next
 time a port drops 15,000 the line says which ring, and whether its
 page_pool ran empty.
+
+## Step 7: the drives' idle gaps, and what nfsd was doing (Mike: "catch the drives' idle gaps and see what nfsd was doing")
+
+The drives are empty 3.1 to 3.5% of a pass, 1 to 4 deep another 14%,
+whatever the loan window or the client's steering.  [gaps.sh](gaps.sh)
+runs a WRITE pass and from the load's 6th second records every CPU for
+1 s with perf: each drive command's issue and completion, nfsd's WRITE
+start and done, sunrpc's connection enqueue and dequeue (with the time
+the connection waited queued) and `svc_process`.  [gaps.py](gaps.py)
+rebuilds each drive's exact depth from the commands (by device and
+sector, in one thread: no race, unlike `drive-lat.bt`'s first form),
+finds every gap from a drive's last command done to its next issue,
+and follows the WRITE whose command ended the gap back through its
+nfsd thread: where it was when the drive went empty, on the wire (its
+connection not yet queued), queued (no thread had taken it), receiving
+(a thread had it, `svc_process` not reached), decoding, or in nfsd (the
+WRITE started, its command not issued).  Checked at rest on `dd`
+writes to `/hs/nvme0` with 20 ms pauses: the pauses are found as gaps
+and given to `dd`.
