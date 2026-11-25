@@ -9,7 +9,9 @@
 # $L/t2-r<n>/: mem.txt, srv-ss.txt, inflight.tsv, nfsd-state.tsv,
 # frame.txt.  BT=<file.bt> also runs that trace (this directory's) from
 # the load's 5th second for 8 s, with the receive budget's stats before
-# and after it, into <file>.txt and budget-stats.txt.
+# and after it, into <file>.txt and budget-stats.txt.  DEPTH=1 also
+# samples each drive's writes in flight every 2 ms (depth.py, on CPU 55)
+# from the load's 5th second for 8 s, into depth.txt.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
@@ -49,8 +51,16 @@ if [ -n "${BT:-}" ]; then
 	) &
 	bp=$!
 fi
+dp=
+if [ "${DEPTH:-0}" = 1 ]; then
+	(
+		for i in $(seq 3000); do [ -f $W ] && [ $(wc -l < $W) -ge 5 ] && break; sleep 0.2; done
+		taskset -c 55 $D/depth.py 8 2 > $O/depth.txt 2>&1
+	) &
+	dp=$!
+fi
 ./write-check.sh $n
-wait $fp; wait $ip; [ -n "$bp" ] && wait $bp
+wait $fp; wait $ip; [ -n "$bp" ] && wait $bp; [ -n "$dp" ] && wait $dp
 gb=$(grep -m1 '^total' $O/run.log | grep -oE '[0-9.]+')
 mem=$(awk -F, '$3 ~ /hnf_mc_reqs/ {printf "%.1f", $1 * 64 / 5e9}' $O/mem.txt)
 fill=$(awk -F, '$3 ~ /hnf_cache_fill/ {printf "%.1f", $1 * 64 / 5e9}' $O/mem.txt)

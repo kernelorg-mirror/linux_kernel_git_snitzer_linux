@@ -4,11 +4,11 @@
 # didn't give up on receipt-time window too quickly?", then "yes, run
 # both tests").  G is 6A9D's stack (d134470740d87, dropped from the
 # branch, kept on kernel-7.3/canary.pre-drop-195), F is stackF (EF5C).
-# Framed WRITE passes (wframe.sh, BT=drive-lat.bt: each data drive's
-# time at each queue depth and each command's latency, from the load's
-# 5th second for 8 s) in turns: t2-r1640 F, r1641 G at window 10, r1642
-# G at window 8 (TARGET_WINDOW=8: about EF5C's pages held), r1643 F,
-# r1644 G at 10, r1645 G at 8.  The budget's admissions and window
+# Framed WRITE passes (wframe.sh; BT=drive-lat.bt, each data drive
+# command's latency, and DEPTH=1, each drive's writes in flight every
+# 2 ms, both from the load's 5th second for 8 s) in turns: t2-r1646 F, r1647 G at window 10, r1648
+# G at window 8 (TARGET_WINDOW=8: about EF5C's pages held), r1649 F,
+# r1650 G at 10, r1651 G at 8.  The budget's admissions and window
 # refusals over each, the region's pages in use.  6A9D passed the
 # svc_rtc suite (47 of 47) on 24 November.  F is put back after.
 set -u
@@ -20,7 +20,7 @@ F=/var/tmp/zc-run-logs/sunrpc-184-bvec/stackF FSV=EF5C4F276ACB7ADF5A4CCA3
 G=/var/tmp/zc-run-logs/sunrpc-195-window/stack GSV=6A9D89128BB1D4E7612FBD4
 st() { ./step.sh $LD "$@"; }
 say() { echo "$(date +%T) $*"; }
-for n in 1640 1641 1642 1643 1644 1645; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+for n in 1646 1647 1648 1649 1650 1651; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "a client is connected"; exit 1; }
 for s in F G; do
@@ -41,18 +41,18 @@ swapto() {	# swapto <F|G>
 	say "running sunrpc $sv, nfsd $NSV; $(./settled.sh audit rest 2>&1 | tail -1)"
 }
 S=/sys/module/sunrpc/parameters/svc_tcp_rx_budget_stats
-for r in 1640:F:10 1641:G:10 1642:G:8 1643:F:10 1644:G:10 1645:G:8; do
+for r in 1646:F:10 1647:G:10 1648:G:8 1649:F:10 1650:G:10 1651:G:8; do
 	n=${r%%:*} s=${r#*:}; w=${s#*:}; s=${s%%:*}
 	swapto $s || exit 1
 	say "t2-r$n: $s, sunrpc $(cat /sys/module/sunrpc/srcversion), window $w"
 	a=$(cat $S)
-	TARGET_WINDOW=$w BT=drive-lat.bt ../FLAMEGRAPH/195-write-depth/wframe.sh $n > $LD/wframe-$n.out 2>&1
+	TARGET_WINDOW=$w BT=drive-lat.bt DEPTH=1 ../FLAMEGRAPH/195-write-depth/wframe.sh $n > $LD/wframe-$n.out 2>&1
 	b=$(cat $S)
 	d=$(printf '%s\n%s\n' "$a" "$b" | awk 'NR == 1 {for (i = 1; i < NF; i += 2) v[$i] = $(i + 1); next} {for (i = 1; i < NF; i += 2) if ($i == "admitted" || $i == "target_paused" || $i == "copies") printf "%s +%d ", $i, $(i + 1) - v[$i]}')
 	say "t2-r$n $s: $(grep -E 'write check' $LD/wframe-$n.out | sed 's/.*write check: //')"
 	say "t2-r$n $s: $(cut -d'|' -f2- $L/t2-r$n/frame.txt 2>/dev/null)"
 	say "t2-r$n $s: $d| $(grep -m1 'region pages in use, sampled' $L/t2-r$n/run/summary.txt | sed 's/.*lower bound of the peak): /region in use: /')"
-	say "t2-r$n $s: drives $(awk '/^traced_us/ {split($2, a, ";"); t = a[1]; m = $0; sub(/.*mean latency /, "", m)} /^@depth_us\[/ {k = $1; gsub(/[^0-9]/, "", k); v[k] = $2; s += $2} END {printf "idle %.1f%%, at 1 to 4 %.1f%%, at 16 or more %.1f%% of their time; a command %s", 100 * v[0] / s, 100 * (v[1] + v[2] + v[3] + v[4]) / s, 100 * v[16] / s, m}' $L/t2-r$n/drive-lat.txt)"
+	say "t2-r$n $s: drives $(head -1 $L/t2-r$n/depth.txt | sed 's/.*all eight: //'); a command $(grep -m1 '^traced_us' $L/t2-r$n/drive-lat.txt | sed 's/.*mean latency //')"
 done
 swapto F || exit 1
 say "after: sunrpc $(cat /sys/module/sunrpc/srcversion), nfsd $(cat /sys/module/nfsd/srcversion); $(./settled.sh audit rest 2>&1 | tail -1)"
