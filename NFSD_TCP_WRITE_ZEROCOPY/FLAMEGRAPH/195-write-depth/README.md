@@ -681,3 +681,85 @@ place 32 flows a port stops it.
   in its own command line, and never ended: the mistake AGENTS.md
   warns of.  The pass itself had ended; the host was checked directly
   (no pass left, nothing mounted or exported, "the settled setting").
+
+## Step 9: a window refusal that holds only the refused record (design; Mike: "design the window pause that holds only the refused record")
+
+Today a record refused by its target's window
+(`svc_tcp_rx_target_admit()` false at its first region skb) pauses its
+connection: `svc_tcp_recv_skb()` stops at that skb, the transport waits
+on the target's FIFO, and every record behind it on that connection,
+for any of the port's four drives, waits unread with it.  With the
+held receive buffer at 512 KiB (`TWO_RCVBUF`), one 512 KiB WRITE, the
+refused record's rest is mostly still on the client, so once a place
+frees it still takes about 210 us to arrive before nfsd can issue it.
+
+### The change
+
+1. **Read the refused record on, and hold it.**  At a refusal, if the
+   connection holds no refused record already, the record is marked
+   held (`state->target_hold = t`, `svsk->sk_rx_target_held = true`)
+   and read on as an admitted one: the budget's admission and charge
+   are as now, so every page it borrows is still bounded by the
+   budget (64 WRITEs).  It takes no place in the window.
+2. **One held record a connection.**  A refusal on a connection that
+   already holds one pauses the connection as now.  So the change adds
+   at most one record a connection (32 on the rig) to what is borrowed.
+3. **Release the connection, then wait for the place.**  At the record's
+   publication `svc_tcp_recvfrom()` calls `svc_xprt_received()` as
+   now, so another thread reads the connection's next record, and then,
+   before returning the record, the thread waits for a place: a waiter
+   on its stack (task, ticket, target) goes on the target's FIFO in
+   ticket order, among the paused connections.
+4. **A returned place is handed to the oldest waiter.**
+   `svc_tcp_rx_target_wake()` takes the place for a held record itself
+   (`inflight` raised by the waker, the record counted), clears the
+   connection's `sk_rx_target_held` and wakes the thread; a paused
+   connection is enqueued as now.  The record goes to nfsd fully
+   received, so the drive gets it a wake (about 10 us) after the
+   place frees, not a wire time later.
+5. **Only nfsd threads hold.**  An rtc pass (READs only today) never
+   holds a record: it pauses as now (`current_work()` is its work
+   item).
+6. **Teardown and the window's change.**  The places come back as the
+   target's records in flight complete, whatever this connection does,
+   so the wait ends.  A thread asked to stop
+   (`svc_thread_should_stop()`), or a window set to 0, takes its place
+   over the window and goes on; a transport closed meanwhile sends its
+   reply into a closed socket, as any call does.
+
+Counters: `target_held` (records held) and `target_held_wait_us`
+beside `target_paused` in `svc_tcp_rx_budget_stats`.  KUnit: the
+window has no case today; this adds one for the hold, the second
+refusal's pause, the hand-off in ticket order and the stop.
+
+### What it costs and what it can gain
+
+- **The region**: a held record's pages are borrowed for its wait
+  (today part of them sits in the socket's skbs, the rest on the
+  client), and its connection reading on lets the next record come.
+  At most one record more a connection: 32 records of 32 pages, 1,024
+  pages over the baseline's 3,562 peak in the worst case; the budget
+  bounds it in any case.  The region rule applies: the A/B reports the
+  peak beside the rate, and a raised peak is Mike's to decide.
+- **Threads**: at most 32 of nfsd's 512 asleep holding a record.
+- **The drives' depth stays at the window** (a held record is not
+  issued), unlike the receipt-time window, which put the extra depth
+  on drives already busy and lengthened their commands by 10%.
+- **The gain is uncertain, and the evidence leans small.**  In
+  t2-r1672's trace the window's pauses held about 29% of the drives'
+  idle time (3.2%), which would put the ceiling near 0.9% of the
+  drives' time, about 0.7 GB/s.  But the receipt-time window cut the
+  refusals by two-thirds and left the idle time where it was (step
+  5), so taking pauses away has not, so far, emptied the drives
+  less.  What the hold does differently is release the connection on
+  every first refusal while keeping the drives at the window.  It
+  does nothing for the larger share, the 38% where the drive's next
+  WRITE is behind other drives' records on an unpaused connection.
+
+The A/B, if built: sunrpc from EF5C's source with the change (no struct
+change that re-versions exports: `struct svc_sock` and the rx state
+gain fields private to svcsock.c, to be checked with
+`build-sunrpc.sh`'s symvers compare), the svc_rtc suite and the new
+window case on it, then framed WRITE passes in turns against EF5C with
+`DEPTH=1` and the per-ring lines, the held count and wait beside the
+pauses, and a READ pass on it.
