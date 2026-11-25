@@ -860,3 +860,77 @@ are not measured for it).
 `a9b19fecebeec` stays at the tip, and the stack in
 `/var/tmp/zc-run-logs/svcstack-195-hold/stack`, until Mike decides on
 the region; nothing of it is in `updates/`.
+
+## 11. Three more WRITE checks on the hold (25 November, evening)
+
+Mike: "inclined to keep it, but do run 3 more WRITE checks".
+`checks-hold.sh`, plain `write-check.sh` passes on H (sunrpc 6526), no
+probe:
+
+| | t2-r1686 | t2-r1687 | t2-r1688 |
+|---|---|---|---|
+| GB/s | **78.07** PASS | **78.07** PASS | **78.19** PASS |
+| records admitted | 5.01 M | 5.01 M | 5.05 M |
+| connections paused | 0.57 M | 0.55 M | 0.57 M |
+| records held, their mean wait | 1.55 M, 95 us | 1.54 M, 92 us | 1.57 M, 95 us |
+| tail drops, the most on a ring | 1,293, 245 | 1,523, 410 | 1,822, 276 |
+
+Five passes on the hold, 78.07 to 78.19, none in the slow ring state
+(three EF5C passes in a row missed it too, t2-r1678 to r1680, so this
+does not show the hold avoids it).
+
+**The cost is memory, not copies.** The copies are the same share on
+both stacks (6.25% of records: 312,508 of 5.00 M on H in t2-r1681,
+308,955 of 4.94 M on F in t2-r1684), and the cache fills are flat (90.6
+against 91.5), so the 12 GB/s more memory (136.7 against 124.6, 1.75
+against 1.60 a byte) is most likely more of the data in flight going to
+DRAM and back, the write-back round 194 found for READs; no WRITE pass
+has counted it.  136.7 GB/s is 98% of the 140 the memory carries with
+both directions mixed (round 104), while nfsd's CPUs are about two
+thirds idle (29.6% busy on F, 32.5 to 33.3% on H, under the depth
+probe).  Mike asked whether memory a byte written should be an
+invariant beside the CPU; the proposal is a rule as the region's, a
+WRITE change not raising it by more than the passes' spread (about
+0.02), for Mike to decide.  The host is back on EF5C (`updates/` holds
+it again); the hold stays at the tip.
+
+## 12. A profile of the two-port WRITE (t2-r1689)
+
+`wprofile.sh 1689` on H: one `write-check.sh` at `WARM=5 RUNTIME=20`
+(78.00 GB/s under the probe) with 8 s of `perf record -a -g` at 999 Hz
+in its full-rate seconds, each sample charged by `stages-w.awk`.
+1,191,361 WRITEs in the 8 s (149 k a second, 512 KiB each).
+
+The samples are not time here: they make 234 us a WRITE on nfsd's CPUs
+and 78 on the rings', where mpstat over the run has 15.7 nfsd CPUs and
+3.0 ring CPUs busy, 105 and 20 us a WRITE.  So the shares are read,
+and turned into time with mpstat's busy, as `flame.sh` does:
+
+| stage | share of nfsd's | us a WRITE | share of the rings' |
+|---|---|---|---|
+| RPC receive (socket) | 19.0% | 20.0 | |
+| TCP/IP send | 13.4% | 14.1 | |
+| TCP/IP receive (RPS) | 12.5% | 13.1 | 23.1% |
+| block, NVMe, iomap | 10.0% | 10.5 | |
+| nfsd WRITE and XDR | 9.2% | 9.7 | |
+| sunrpc (rtc, dispatch) | 8.1% | 8.5 | |
+| XFS | 6.3% | 6.6 | |
+| skb and page free | 5.0% | 5.3 | 12.0% |
+| scheduler, wakeups | 5.0% | 5.2 | |
+| softirq (other) | 3.6% | 3.8 | 23.7% |
+| NIC driver (xeu) | 1.0% | 1.1 | 37.7% |
+
+- **ACKs are 9% of nfsd's CPU**: `tcp_send_ack` from `__tcp_cleanup_rbuf`
+  as the receive reads (7.4%) and from `__tcp_ack_snd_check` (1.6%);
+  the replies' `tcp_sendmsg` is 7.1%.  The qdisc lock under
+  `__dev_xmit_skb` is 1.9%.
+- **Locks are about 10% of nfsd's leaves**: `_raw_spin_lock` 4.0%
+  (half the qdisc's), `_raw_spin_unlock_irqrestore` 3.7% (2.1% from
+  `wake_up_process`), the slow path 1.0%.
+- The loan's own table (`rx_loan_table_release`,
+  `__rx_loan_table_append_ref`, `rx_loan_prefetch_pages`) is 3.4%.
+- The rings: `handle_softirqs` 20%, `xeu_tx_poll` 7.9%,
+  `napi_build_skb` 7.0%, `xeu_rx_poll` 6.9%, GRO about 12%.
+
+Files: `/var/tmp/zc-run-logs/t2-r1689/` (`stages.txt`, `leaf-*.txt`,
+`nfsd.svg`, `rings.svg`), the record in `/dev/shm/zc-w195-1689.data`.
