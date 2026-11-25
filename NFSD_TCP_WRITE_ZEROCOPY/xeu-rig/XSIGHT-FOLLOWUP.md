@@ -545,7 +545,7 @@ miss, 3.5% of them).  Every softirq on nfsd's CPUs is one of these IPIs.
 
 **Decides.**  Questions 1 to 3 go in the next reply (X7).  4 is done.
 
-### X10. Sent READ data written back to DRAM (from FLAMEGRAPH rounds 190 to 194, 24 November)
+### X10. Sent READ data, and WRITE data on the drives, written back to DRAM (from FLAMEGRAPH rounds 190 to 196, 24 and 25 November)
 
 **What we measured (tardis2, READ passes at 81 to 82 GB/s, EF5C at the
 settled setting).**  The drives write 82.2 GB/s into the mesh and the
@@ -581,6 +581,28 @@ account is `../SLC_WRITEBACK_RESEARCH.md`.
 4. **Mixed DMA.**  What memory ceiling do they see with devices
    writing and reading at once?  We measure about 120 to 125 GB/s of
    memory traffic for mixed DMA (round 104), against 148 one way.
+
+**The WRITE side (FLAMEGRAPH rounds 195 and 196, 25 November; added at
+Mike's request).**  WRITEs have the same waste the other way round: the
+NIC's DMA writes a WRITE's payload into the system cache, the drive's
+DMA reads it from there, and the lines stay dirty after the drive has
+the data, so they are written back to DRAM though the data is already
+on media and the page is about to be refilled by the NIC.  Two-port
+WRITE passes at 77.7 GB/s carry 124.6 GB/s of memory, 1.60 bytes a
+byte written; a change that keeps the drives' queues deeper writes
+78.1 but at 136.7 GB/s, 1.75 a byte, near the ~140 the memory carries
+with both directions mixed, with the CPUs two thirds idle.  How much of
+it is write-backs after the drives' reads is being measured with the
+mesh's counters (round 196, `../FLAMEGRAPH/196-write-writebacks/`).
+
+5. **A drive read that invalidates.**  As question 1 asks for the
+   NIC's TX reads: can the E1's PCIe nodes issue ReadOnceMakeInvalid
+   (or the like) for the NVMe drives' DMA reads of a WRITE's data, for
+   all of them or for a marked region or stream, so that a line the
+   drive has read is dropped without a write-back?  Nearly all the
+   data the drives read for a WRITE lies in the receive region, a
+   fixed range of pages set aside at boot (the 6% of WRITEs copied
+   are not in it), so a per-range attribute would do.
 
 **Decides.**  These go in the next reply (X7), if Mike agrees.
 
