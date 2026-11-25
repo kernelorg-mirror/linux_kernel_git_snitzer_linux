@@ -44,6 +44,8 @@ stepsat = []
 busy = collections.Counter()
 rq = re.compile(r'^(\d+,\d+)\s+(\S+)\s+(?:\d+\s+)?\(.*?\)\s+(\d+)\s+\+\s+(\d+)')
 nissue = 0; reissued = 0
+arr = collections.defaultdict(list); pauses = collections.defaultdict(list); npause = 0
+enqs = collections.defaultdict(list)
 for t, e, pid, comm, rest in ev:
     if e in ('block:block_rq_issue', 'block:block_rq_complete'):
         m = rq.match(rest)
@@ -68,6 +70,10 @@ for t, e, pid, comm, rest in ev:
                 del iss[k]; infl[dev] -= 1
                 if infl[dev] == 0:
                     last_done[dev] = t
+    elif e == 'sunrpc:svc_xprt_enqueue':
+        m = re.search(r'client=(\S+)', rest)
+        if m:
+            enqs[m.group(1)].append(t)
     elif e == 'sunrpc:svc_xprt_dequeue':
         m = re.search(r'client=(\S+).*?wakeup-us=(\d+)\s+qtime-us=(\d+)', rest)
         if m:
@@ -76,6 +82,14 @@ for t, e, pid, comm, rest in ev:
         m = re.search(r'xid=(0x[0-9a-f]+).*proc=(\S+)', rest)
         if m and pid in th:
             th[pid]['proc'] = t; th[pid]['xid'] = m.group(1); th[pid]['op'] = m.group(2)
+    elif e == 'sunrpc:svcsock_data_ready':
+        m = re.search(r'addr=(\S+)', rest)
+        if m:
+            arr[m.group(1)].append(t)
+    elif e.startswith('probe:zc_admit'):
+        m = re.search(r'ret=(-?\d+)', rest)
+        if m and pid in th and 'client' in th[pid] and (int(m.group(1)) & 0xff) == 0:
+            pauses[th[pid]['client']].append(t); npause += 1
     elif e == 'nfsd:nfsd_write_start':
         if pid in th:
             th[pid]['ws'] = t
@@ -132,3 +146,36 @@ for dev, te, tn, pid, comm, s in gaps:
 print('the WRITEs that ended a gap, each step, median and 90th percentile, us:')
 for k, v in br['all'].items():
     v.sort(); print('  %-38s %6.0f %6.0f' % (k, v[len(v) // 2], v[int(0.9 * len(v))]))
+
+# The gaps whose WRITE was on the wire, split by what its connection did
+# (only with gaps.sh's EXTRA=1: data_ready and the window's pauses).
+import bisect
+if arr:
+    print('data_ready events %d on %d connections; window pauses %d' % (sum(map(len, arr.values())), len(arr), npause))
+    split_t = collections.Counter(); split_n = collections.Counter(); after = []; waited = []
+    for dev, te, tn, pid, comm, s2 in gaps:
+        if not s2 or 'deq' not in s2 or not (s2.get('ws') and s2['ws'] >= s2['deq']):
+            continue
+        enq = s2['deq'] - s2['qtime'] / 1e6
+        if enq <= te:
+            continue
+        c = s2['client']; g = tn - te
+        pz = pauses.get(c, []); i = bisect.bisect_right(pz, te)
+        en = enqs.get(c, [])
+        paused = i > 0 and (bisect.bisect_right(en, te) == bisect.bisect_right(en, pz[i - 1]))
+        a = arr.get(c, []); j = bisect.bisect_right(a, te)
+        before = a[j - 1] if j > 0 else None; first = a[j] if j < len(a) else None
+        if paused:
+            w = 'paused by the window'
+        elif first is not None and first <= enq and (before is None or te - before > 50e-6):
+            w = 'its data arrived after'; after.append((enq - te) * 1e6)
+        else:
+            w = 'its data had arrived, not queued'; waited.append((enq - te) * 1e6)
+        split_t[w] += g; split_n[w] += 1
+    tt = sum(split_t.values()) or 1; tn_ = sum(split_n.values()) or 1
+    print('the gaps whose WRITE was on the wire, by its connection when the drive went empty:')
+    for w in sorted(split_t, key=lambda k: -split_t[k]):
+        print('  %-34s %5.1f%% of their idle time, %5.1f%% of them' % (w, 100 * split_t[w] / tt, 100 * split_n[w] / tn_))
+    for nm, v in (('arrived after: the drive empty to the queueing, us', after), ('had arrived: the drive empty to the queueing, us', waited)):
+        if v:
+            v.sort(); print('  %s: median %.0f, 90th percentile %.0f' % (nm, v[len(v) // 2], v[int(0.9 * len(v))]))
