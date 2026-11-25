@@ -1,0 +1,74 @@
+// age.bt: FLAMEGRAPH round 196, step 2, a loaned WRITE page's age.
+// One page in eight (by its struct page address), from sunrpc's first
+// borrow of it off the socket (B, the nearest point to the NIC's write
+// the host sees), to the start of the drive command whose first page it
+// is (C), to that command's completion (D, nvme_unmap_data, on both the
+// single and batched paths), to the page's return to the region (E),
+// and from E to its next borrow (the page's reuse, ring time included).
+// The drive's DMA read of the page lies somewhere in C to D.  Pages not
+// first in a command get B and E only (their B to E is counted apart).
+config = { max_map_keys = 65536 }
+
+kprobe:svc_tcp_rx_borrow_segment
+{
+	$p = (uint64)arg2;
+	if ((($p >> 6) & 7) == 0 && !@b[$p]) {
+		@b[$p] = nsecs;
+		if (@e[$p]) {
+			@reuse_us = hist((nsecs - @e[$p]) / 1000);
+			@reuse = stats((nsecs - @e[$p]) / 1000);
+			delete(@e[$p]);
+		}
+	}
+}
+
+kprobe:blk_mq_start_request
+{
+	$rq = (struct request *)arg0;
+	if (($rq->cmd_flags & 0xff) == 1 && $rq->bio) {
+		$bio = $rq->bio;
+		$p = (uint64)$bio->bi_io_vec[$bio->bi_iter.bi_idx].bv_page;
+		if (@b[$p]) {
+			@b_to_cmd_us = hist((nsecs - @b[$p]) / 1000);
+			@b_to_cmd = stats((nsecs - @b[$p]) / 1000);
+			@cpage[(uint64)$rq] = $p;
+			@ct[(uint64)$rq] = nsecs;
+		}
+	}
+}
+
+kprobe:nvme_unmap_data
+{
+	$rq = (uint64)arg0;
+	if (@ct[$rq]) {
+		$p = @cpage[$rq];
+		@cmd_us = hist((nsecs - @ct[$rq]) / 1000);
+		@cmd = stats((nsecs - @ct[$rq]) / 1000);
+		@b_to_done = stats((nsecs - @b[$p]) / 1000);
+		@d[$p] = nsecs;
+		delete(@ct[$rq]);
+		delete(@cpage[$rq]);
+	}
+}
+
+kprobe:rx_region_page_put
+{
+	$p = (uint64)arg1;
+	if (@b[$p]) {
+		if (@d[$p]) {
+			@done_to_free_us = hist((nsecs - @d[$p]) / 1000);
+			@done_to_free = stats((nsecs - @d[$p]) / 1000);
+			@b_to_free_first = stats((nsecs - @b[$p]) / 1000);
+			delete(@d[$p]);
+		} else {
+			@b_to_free_other = stats((nsecs - @b[$p]) / 1000);
+		}
+		@e[$p] = nsecs;
+		delete(@b[$p]);
+	}
+}
+
+END
+{
+	clear(@b); clear(@d); clear(@e); clear(@ct); clear(@cpage);
+}
