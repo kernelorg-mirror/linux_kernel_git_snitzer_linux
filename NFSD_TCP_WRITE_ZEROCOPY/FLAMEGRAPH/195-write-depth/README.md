@@ -639,3 +639,45 @@ t2-r1673 16, r1674 32, r1675 16, r1676 32, then READ passes, t2-r1677
 16, r1678 32; each with the flows placed, the region's pages in use,
 the client's CPU and the rings' tail drops.  A 32 pass that does not
 place 32 flows a port stops it.
+
+### t2-r1673 to r1677: more connections overrun the rings; one ring's drops found
+
+25 November, 02:22 to 02:39, EF5C at the settled setting.
+
+| | t2-r1673, 16 | r1674, 32 | **r1675, 16** | r1676, 32 |
+|---|---|---|---|---|
+| WRITE GB/s | 76.21 RERUN | 74.74 RERUN | **77.76 PASS** | 73.06 RERUN |
+| drives idle | 4.62% | 5.76% | **3.26%** | 7.80% |
+| 1 to 4 deep | 17.7% | 19.1% | 14.8% | 22.1% |
+| flows placed a port | 16 | 32 | 16 | 32 |
+| tail drops (all rings) | 17,922 | 9,958 | 447 | 27,666 |
+| FIFO drops a / b | 466 / 0 | 5,751 / 3,708 | 0 / 0 | |
+| region: median, at most | 3,912, 5,550 | 3,968, 4,479 | 3,245, 3,562 | 5,509, **8,939** |
+| memory, a byte | 123.2, 1.62 | 127.4, 1.70 | 124.9, 1.61 | 124.0, 1.70 |
+| Recv-Q a socket | 0.69 MB | 0.21 | 0.12 | 0.61 |
+| client CPUs busy | 42% | 42% | 43% | 40% |
+
+- **nconnect 32 is worse**: 73 to 75 GB/s, the drives idle 5.8 to 7.8%.
+  Twice the connections bring more at once: every ring of both ports
+  drops (960 to 1,480 tail drops a ring in t2-r1674), the NIC's FIFO
+  too, and the region's peak reaches 8,939 pages, 2.5 times the
+  baseline's, which the region rule does not allow.  Not kept; the
+  A/B was stopped after the WRITE passes (Mike's rule on runs that
+  decide nothing), with t2-r1677's READ at 16 left to finish: **82.50
+  GB/s PASS**, DMA 165.0, memory 102.5 GB/s, 1.24 a byte, no tail drop
+  (local fio 104.58, iperf3 `-Z` 98.31).
+- **t2-r1673 is the slow state again, and the per-ring line finds it
+  on one ring: port a's ring 1 (CPU 2) has 17,569 of the port's 17,711
+  tail drops**, with the same share of frames as the others (24%).
+  Its page_pool went to its slow path 67,213 times against 47,943 to
+  51,110 on rings 0, 2 and 3, refilled less (388,941 against 407,709
+  to 424,317), and its returns found its recycle ring full 131,665
+  times against 103,929 to 109,608.  The ring runs short of buffers
+  while pages returned for it overflow its recycle ring: where the
+  returned pages go (the region's slots or released), not the ring's
+  CPU, is the next look.  The state also holds more of the region
+  (median 3,912 against 3,245).
+- The watch on t2-r1677's end looked for "read-check.sh 1677", which is
+  in its own command line, and never ended: the mistake AGENTS.md
+  warns of.  The pass itself had ended; the host was checked directly
+  (no pass left, nothing mounted or exported, "the settled setting").
