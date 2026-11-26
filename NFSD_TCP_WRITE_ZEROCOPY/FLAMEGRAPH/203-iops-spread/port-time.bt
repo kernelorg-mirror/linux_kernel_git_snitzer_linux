@@ -1,0 +1,26 @@
+// port-time.bt: FLAMEGRAPH round 203, a 4 KiB READ's time on the server
+// by port (the server address its connection is on), keyed by its
+// svc_rqst: t0 svc_process() entry, t1 nfsd_rtc_read() entry (the READ
+// submitted), t2 svc_rtc_complete() (its I/O done, from the bio's
+// completion), t3 svc_rtc_process_resume() return (the reply encoded and
+// queued).  decode = t1 - t0, io = t2 - t1 (submit, block layer, drive
+// and completion), reply = t3 - t2.  Only READs that complete async.
+fentry:sunrpc:svc_process { @t0[args.rqstp] = nsecs; }
+fentry:nfsd:nfsd_rtc_read /has_key(@t0, args.rqstp)/ { @t1[args.rqstp] = nsecs; }
+fentry:sunrpc:svc_rtc_complete /has_key(@t1, args.rqstp)/ { @t2[args.rqstp] = nsecs; }
+fexit:sunrpc:svc_rtc_process_resume
+{
+	$r = args.rqstp;
+	if (has_key(@t2, $r)) {
+		$l = (struct sockaddr_in *)((uint64)$r->rq_xprt + offsetof(struct svc_xprt, xpt_local));
+		$p = ntop($l->sin_addr.s_addr);
+		$t0 = (uint64)@t0[$r]; $t1 = (uint64)@t1[$r]; $t2 = (uint64)@t2[$r];
+		@n[$p] = count();
+		@decode_ns[$p] = avg($t1 - $t0);
+		@io_ns[$p] = avg($t2 - $t1);
+		@reply_ns[$p] = avg(nsecs - $t2);
+		@io_us[$p] = hist(($t2 - $t1) / (uint64)1000);
+	}
+	delete(@t0, $r); delete(@t1, $r); delete(@t2, $r);
+}
+END { clear(@t0); clear(@t1); clear(@t2); }
