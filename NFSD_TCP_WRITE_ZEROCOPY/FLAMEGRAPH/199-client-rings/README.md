@@ -102,3 +102,22 @@ All eight passes by ring size:
 its memory; 256 saves 17% and 1.25 bytes a byte for about 1.1 GB/s.
 Next (Mike: "run a WRITE check and IOPS at rx 256 and 512"):
 `passes-rings.sh`, t2-r1718 to r1723.
+
+## Step 4: the WRITE pass and IOPS at 256 and 512
+
+`passes-rings.sh`, 26 November, 16:41 to 17:04; no new kernel warning,
+the audit at the settled setting after each IOPS run.
+
+| run | client RX ring | pass | result | p99 ms a; b | client drops | server retransmits |
+|---|---|---|---|---|---|---|
+| t2-r1718 | 256 | WRITE | 78.78 GB/s PASS | | 0 | 0 |
+| t2-r1719 | 256 | IOPS, files written | 4.00 M (2.00 / 2.00) | 2.80; 2.80 | 0 | 2 |
+| t2-r1720 | 256 | IOPS, files kept | 3.91 M (2.03 / 1.88) | 2.74; 3.26 | 0 | 3 |
+| t2-r1721 | 512 | WRITE | 78.50 GB/s PASS | | 0 | 0 |
+| t2-r1722 | 512 | IOPS, files written | 3.96 M (1.97 / 1.99) | 2.80; 2.93 | 0 | 3 |
+| t2-r1723 | 512 | IOPS, files kept | 3.91 M (1.94 / 1.97) | 2.97; 2.90 | 0 | 1 |
+
+Against 1024 (step 1, round 196): WRITE 78.79 to 78.92, IOPS 3.77
+(files written), 3.95 and 3.96.  Neither size moves WRITEs or IOPS
+outside their spread; the first run on written files is not low at
+either (4.00 and 3.96 against 3.77 at 1024, one run each).
