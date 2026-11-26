@@ -61,3 +61,19 @@ each load; no new kernel warning:
 settle it"):** `settled.sh` holds `net.ipv4.tcp_limit_output_bytes`
 at 131072 on tardis2.  `settled-iops.sh` keeps its own 1 MiB (round
 126), so the IOPS setting is as it was.
+
+## Step 3: the send bound at 1.25 MiB
+
+Mike, 26 November: "continue 201 with A/B for: Lower the send bound,
+svc_rtc_send_max, from 1.5 MiB per connection to 1.25 MiB".  At 128
+KiB below TCP each socket's 0.79 to 0.85 MB of Send-Q is about 0.42
+not sent, 0.16 below TCP and 0.21 sent and awaiting the client's ACK,
+all of it waiting on the NIC's drain; the bound is what a connection
+may have promised at once, from each READ's submit.  Round 106 found
+1 MiB slower than 1.5 (73.59 and 75.18 against 79.03, before the rtc
+pass took a connection's next call), and nothing between has run;
+rounds 187 to 189 found the drives' depth follows the transmit rate
+however the bound counts, so a lower bound may cut the wait at no
+cost in rate.  [ab-bound.sh](ab-bound.sh): framed READ passes, 1.5
+MiB (A: t2-r1734, r1736) and 1.25 MiB (B: t2-r1735, r1737), at the
+settled 128 KiB and the client's rings at 256.
