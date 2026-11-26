@@ -643,9 +643,14 @@ declare -A SYSCTL=(
 # EXP_TCP_LOB holds a run (and apply) to another net.ipv4.tcp_limit_output_bytes:
 # the bytes a socket may have below TCP, in the qdisc and the NIC (TCP small
 # queues; FLAMEGRAPH round 105: READs on the base held 2.75 MB a socket there).
-# 256 KiB on tardis2 since 17 November (Mike; round 105's base), 4 MiB
-# elsewhere.
-[ $HOST = tardis2 ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=262144
+# 128 KiB on tardis2 since 26 November (Mike: "yes, run WRITE and IOPS
+# at 128K, then settle it"; FLAMEGRAPH round 201): with the client's RX
+# rings at 256 the READ pass's rings run 26 to 28% busy against 30 to
+# 35% at 256 KiB, at the same rate (82.32 and 81.84 against 82.34 and
+# 80.46), the bytes below TCP waiting in the socket instead; WRITE 78.89,
+# IOPS 3.89 and 3.95 M at it (t2-r1731 to r1733).  256 KiB from 17
+# November (round 105's base), 4 MiB elsewhere.
+[ $HOST = tardis2 ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=131072
 TCP_LOB_SETTLED=${SYSCTL[net.ipv4.tcp_limit_output_bytes]}
 [ -n "${EXP_TCP_LOB:-}" ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=$EXP_TCP_LOB
 # EXP_SYSCTL holds a run (and apply) to other values of any of the sysctls
