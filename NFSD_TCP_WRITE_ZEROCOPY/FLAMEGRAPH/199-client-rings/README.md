@@ -43,3 +43,36 @@ READ passes with the rings at 1024 (A) and 256 (B) in turns, the
 client's memory traffic and drops beside the rate.  `settled.sh` does
 not audit the client's ring size, so the script puts 1024 back on any
 exit and prints it.
+
+## Step 2's result: 256 entries save the client a byte a byte
+
+26 November, 15:57 to 16:20; all PASS, no new kernel warning, the
+audit at the settled setting after.  Client memory is 5 s of the
+client's `uncore_imc` CAS counts, reads and writes together; drops are
+the client ports' `rx_out_of_buffer` and `rx_discards_phy`.
+
+| run | client RX ring | GB/s | client busy | client us a READ | client memory | a byte read | client drops | server retransmits |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1710 | 1024 | 82.70 | 78% | 118.7 | 332.8 | 4.02 | 1,125 | 1,127 |
+| t2-r1711 | 256 | 81.60 | 64% | 98.7 | 225.9 | 2.77 | 4 | 4 |
+| t2-r1712 | 1024 | 82.72 | 78% | 118.6 | 329.9 | 3.99 | 528 | 529 |
+| t2-r1713 | 256 | 81.93 | 65% | 99.8 | 230.0 | 2.81 | 0 | 0 |
+
+- **At 1024 the client's memory takes four bytes a byte read**, half
+  reads and half writes (t2-r1710: 166.6 GB/s each): the NIC's write
+  to DRAM, `memcpy`'s read of it, and the read and write-back of fio's
+  buffer.  Only the first is the data's delivery; the rest is TCP's
+  copy, which only placement by the NIC removes (`NVIDIA_DDP_RPC_NFS.md`,
+  NVIDIA's firmware).
+- **At 256 it takes 2.79 (-31%), and the client 99 us of CPU a READ
+  against 119 (-17%):** more of the NIC's writes are still in the LLC
+  when the copy reads them.  The drops all but end with it (0 and 4
+  against 528 and 1,125), and with them the server's retransmissions.
+- **The rate is 0.95 GB/s lower** (81.60 and 81.93 against 82.70 and
+  82.72), both pairs alike.
+
+Mike, 26 November: "256 is a solid advance to reduce client CPU and
+leverage the cache more.. unfortunately it isn't able to translate to
+a faster result yet.. but I think its the correct way forward ...
+saving over a byte per byte is a big win".  Next (his "try rx 512
+too"): `ab-rings-512.sh`, 512 and 256 in turns, t2-r1714 to r1717.
