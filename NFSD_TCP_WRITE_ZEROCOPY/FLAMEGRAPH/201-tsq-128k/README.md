@@ -198,3 +198,20 @@ candidates: the send bound at 1 MiB on this stack (round 106's 1 MiB
 was before the rtc pass, 128 KiB below TCP and the client's rings at
 256), and the client's ACKs (round 202), the part of each socket's
 Send-Q sent and awaiting the client.
+
+## Step 7: the send bound at 1 MiB starves the connections
+
+`ab-bound1m.sh`, 26 November, 19:47 to 19:58:
+
+| run | bound | GB/s | server memory | a byte sent | cache fills | below TCP a socket | Send-Q a socket (not sent) | drives' reads in flight | rings a / b | nfsd's CPUs | server retransmits |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1744 | 1.25 MiB | 81.58 PASS | 97.3 | 1.19 | 93.8 | 0.09 MB | 0.37 MB (0.19) | 13.7 | 23 / 22% | 28% | 1 |
+| t2-r1745 | 1 MiB | **71.32 FAIL** | 75.6 | 1.06 | 81.1 | 0.05 MB | 0.24 MB (0.13) | 12.6 | 19 / 19% | 25% | 56 |
+
+No new kernel warning; 1048576 read back during t2-r1745's load.  At 1
+MiB the sockets hold a third less and the memory a byte falls, but the
+drives run no deeper and the rate falls 10 GB/s: the connections
+starve, as round 106 found at 1 MiB on the base.  **Stopped after the
+one pair** (a fall of 10 GB/s needs no second): t2-r1746 was stopped
+in its rest, before any load, its directory removed, and t2-r1747
+never ran; the settled setting after (1.25 MiB).  1.25 MiB stays.
