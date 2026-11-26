@@ -121,3 +121,12 @@ Against 1024 (step 1, round 196): WRITE 78.79 to 78.92, IOPS 3.77
 (files written), 3.95 and 3.96.  Neither size moves WRITEs or IOPS
 outside their spread; the first run on written files is not low at
 either (4.00 and 3.96 against 3.77 at 1024, one run each).
+
+**Settled at 256 (Mike, 26 November: "settle the client's rx rings at
+256 in settled.sh"):** `settled.sh`'s `CLI_RX_RING` 256, audited on
+both client ports (`EXP_CLI_RX_RING` holds a run to another size),
+set on the client with `ethtool -G` and at its boot by
+`/etc/udev/rules.d/99-zc-rx-ring.rules` there (`udevadm test` runs it
+for `ens3np0`).  This round's scripts put 1024 back at their end, as
+it was settled when they ran: run again, they leave the client off
+the setting.
