@@ -702,6 +702,16 @@ declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/now
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
 CLI_MTU=9000
 CLI_WQ_SCOPE_REST=cache_shard
+# The client ports' RX rings, 256 entries a channel since 26 November
+# (Mike: "settle the client's rx rings at 256"; FLAMEGRAPH round 199):
+# against mlx5's 1024 the READ pass costs the client 99 us of CPU a
+# 256 KiB READ against 119 and 2.75 bytes of its memory a byte read
+# against 4.0, its drops all but end, for a rate about 1.1 GB/s lower
+# (81.56 to 81.93 against 82.70 and 82.72); WRITEs and IOPS are as at
+# 1024.  Set on the client by its udev rule
+# /etc/udev/rules.d/99-zc-rx-ring.rules (at boot); EXP_CLI_RX_RING
+# holds a run to another size.
+CLI_RX_RING=256
 SRV_QDISC=fq_codel	# under the mq of each server port; apply puts it back (round 07 tries pfifo_fast)
 GRO_MAX=65536	# each server port's gro_max_size and gro_ipv4_max_size (round 09 tries BIG TCP)
 gro_max() { ip -d link show $1 | grep -oE 'gro_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
@@ -859,6 +869,7 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ -n "${EXP_XEU_RELEASE:-}" ] && OFF="$OFF xeu_release=$EXP_XEU_RELEASE"
 	[ -n "${EXP_RINGS:-}" ] && [ "$EXP_RINGS" != "$RINGS" ] && OFF="$OFF rings=$EXP_RINGS"
 	[ -n "${EXP_QDISC:-}" ] && [ "$EXP_QDISC" != fq_codel ] && OFF="$OFF client_qdisc=$EXP_QDISC"
+	[ -n "${EXP_CLI_RX_RING:-}" ] && [ "$EXP_CLI_RX_RING" != "$CLI_RX_RING" ] && OFF="$OFF client_rx_ring=$EXP_CLI_RX_RING"
 	[ -n "${EXP_QDISC_A:-}" ] && [ "$EXP_QDISC_A" != fq_codel ] && OFF="$OFF client_qdisc_a=$EXP_QDISC_A"
 	[ -n "${EXP_QDISC_B:-}" ] && [ "$EXP_QDISC_B" != fq_codel ] && OFF="$OFF client_qdisc_b=$EXP_QDISC_B"
 	return 0
@@ -982,7 +993,7 @@ audit_sysctl() {
 
 audit_client() {	# read only: nothing on the client is changed from here
 	local out k p
-	out=$($SSHC "for k in ${!CLI_SYSCTL[*]}; do echo \"\$k \$(sysctl -n \$k | tr -s ' \\t' '  ')\"; done; for d in ${CLI_DEV[*]}; do echo \"qdisc_\$d \$(tc qdisc show dev \$d | awk '\$1 == \"qdisc\" && \$2 != \"mq\" {print \$2}' | sort -u | paste -sd,)\"; echo \"pause_\$d \$(ethtool -a \$d | awk '/^RX:/ {r = \$2} /^TX:/ {t = \$2} END {print r \"/\" t}')\"; done" 2>/dev/null) ||
+	out=$($SSHC "for k in ${!CLI_SYSCTL[*]}; do echo \"\$k \$(sysctl -n \$k | tr -s ' \\t' '  ')\"; done; for d in ${CLI_DEV[*]}; do echo \"qdisc_\$d \$(tc qdisc show dev \$d | awk '\$1 == \"qdisc\" && \$2 != \"mq\" {print \$2}' | sort -u | paste -sd,)\"; echo \"pause_\$d \$(ethtool -a \$d | awk '/^RX:/ {r = \$2} /^TX:/ {t = \$2} END {print r \"/\" t}')\"; echo \"ring_\$d \$(ethtool -g \$d | awk '/^RX:/ {v = \$2} END {print v}')\"; done" 2>/dev/null) ||
 		{ bad "client reachable at $CLIMGMT" no yes; return; }
 	for k in $(printf '%s\n' "${!CLI_SYSCTL[@]}" | sort); do
 		want "client sysctl $k" "$(awk -v k=$k '$1 == k {$1 = ""; sub(/^ /, ""); print}' <<< "$out")" "${CLI_SYSCTL[$k]}"
@@ -991,6 +1002,7 @@ audit_client() {	# read only: nothing on the client is changed from here
 		local eq=EXP_QDISC_$(tr a-z A-Z <<< $p)
 		want "client ${CLI_DEV[$p]} qdisc" "$(awk -v k=qdisc_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "${!eq:-${EXP_QDISC:-fq_codel}}"
 		want "client ${CLI_DEV[$p]} pause rx/tx" "$(awk -v k=pause_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" off/off
+		want "client ${CLI_DEV[$p]} RX ring" "$(awk -v k=ring_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "${EXP_CLI_RX_RING:-$CLI_RX_RING}"
 	done
 	# the kernel, its command line, workqueues and modules (CLI_KERNEL above)
 	out=$($SSHC "echo kernel \$(uname -r); echo cmdline \$(cat /proc/cmdline); \
