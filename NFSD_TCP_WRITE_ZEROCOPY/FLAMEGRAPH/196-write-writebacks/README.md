@@ -255,5 +255,9 @@ iperf3 carries (98.31).  The WRITEs repeat step 3's B: five passes
 at 256 KiB now read 78.76 to 78.92, every one above 78.7, against
 EF5C's 77.70 to 77.94 at 512 KiB, with the region's median 6% and
 its peak 5 to 6% below; no ring went into the slow state in any of
-them.  Nothing is left to run before the setting goes into
-`common.sh`, which is Mike's to decide.
+them.
+
+**Kept (Mike, 26 November: "yes, put the 256K wsize and window 20 in
+common.sh"):** `common.sh`'s `TWO_WSIZE` is 262144 and `TWO_WINDOW`
+20 on tardis2, so every `write-check.sh` and `read-check.sh` runs
+them from here on.

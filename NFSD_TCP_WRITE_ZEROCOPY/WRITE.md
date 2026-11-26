@@ -89,9 +89,10 @@ against it.  For WRITEs on tardis2:
   and `read-check.sh` run `twoport.sh` with `WRITES=$TWO_WRITES
   BUDGET_PAGES=8198`: a budget of 8198 pages, 64 loaned 1 MiB WRITEs
   (`common.sh`'s `TWO_WRITES`, 64 on tardis2 since 12 November, round
-  94), reserve 130, a window of 10 loaned WRITEs an export
+  94), reserve 130, a window of 20 loaned WRITEs an export
   (`TWO_WINDOW`), the held receive buffer 512 KiB (`TWO_RCVBUF`; 750
-  KiB at rest), wsize 512 KiB (`TWO_WSIZE`).  Also
+  KiB at rest), wsize 256 KiB (`TWO_WSIZE`; window 10 and wsize 512
+  KiB until 26 November, FLAMEGRAPH round 196).  Also
   `svc_tcp_rx_want_eighths` 6, spare 64 MiB, the region 32768 pages,
   `page_pool.rx_region_stack` 96.  AGENTS.md: the loan path is kept as
   fast as it can be, and the region's footprint is not to grow.
@@ -146,7 +147,8 @@ against it.  For WRITEs on tardis2:
    on build 469: what they are, and what build 541 makes of them.
 4. **The client's RPCs in flight**: the pass's fio writes 8 MiB at a
    time, and the two-port runs mount with wsize 512 KiB on tardis2
-   (`TWO_WSIZE`), so each is 16 WRITE RPCs: 16 jobs at iodepth 16 make
+   (`TWO_WSIZE`), so each is 16 WRITE RPCs (32 at 256 KiB, the wsize
+   since 26 November): 16 jobs at iodepth 16 make
    up to 4,096 RPCs a port on 16 transports, far past the 64 a
    transport at which build 541's per-CPU map spills to round-robin.
    Which transport each WRITE takes on build 541 is worth reading

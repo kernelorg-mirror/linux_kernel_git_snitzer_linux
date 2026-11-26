@@ -43,17 +43,26 @@ declare -A PFS=([a]="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" [b]="/hs/nvme4 /hs
 # TWO_WSIZE: round 99's 512 KiB WRITEs at window 10 carry 77.9 to 78.1
 # GB/s against 1 MiB's 74.8 to 75.0 at 7, on 48 MiB held at the median
 # against 55, a drive empty 3.0% of the time against 6.7% (window 14 is
-# 0.5% faster on 54 MiB, 7 2% slower on 40).  0 elsewhere: tardis1's
-# kernel has no window.
+# 0.5% faster on 54 MiB, 7 2% slower on 40).  20 on tardis2 since 26
+# November (Mike), with TWO_WSIZE: FLAMEGRAPH round 196's 256 KiB WRITEs
+# at window 20, the same bytes in flight a target, write 78.76 to 78.92
+# GB/s over five passes (t2-r1695, r1697, r1699 to r1701) against 512
+# KiB's 77.70 to 77.94 at 10, at 1.56 to 1.57 bytes through memory a
+# byte against 1.60, the region's median 6% and peak 5% lower, and a
+# drive empty 1.7% of the time against 3.3%, for nfsd's CPUs 43 to 44%
+# busy against 28 to 30%; the READ pass reads as before (82.08,
+# t2-r1698).  0 elsewhere: tardis1's kernel has no window.
 # TWO_WSIZE is the two-port client mounts' wsize (twoport.sh's WSIZE=),
-# their rsize staying 1 MiB: 512 KiB on tardis2 since 12 November
-# (Mike), a WRITE's record read off its connection in half the time.
+# their rsize staying 1 MiB: 512 KiB on tardis2 from 12 November
+# (Mike), a WRITE's record read off its connection in half the time;
+# 256 KiB since 26 November (Mike, round 196, with TWO_WINDOW 20), one
+# drive command a WRITE (the drives' MDTS) and half the time again.
 # The client's mount option and not nfsd's max_block_size, which caps
 # a READ too and cost reads 12% (48.5 GB/s against 55.2, t2-r593..r596).
 # TWO_NCONN is 16 on tardis2 since 17 November (Mike; FLAMEGRAPH round
 # 105's base, settled with the send bound), 12 from 3 November to then.
 case $HOST in
-tardis2) TWO_RCVBUF=524288; TWO_NCONN=16; TWO_WRITES=64; TWO_WINDOW=10; TWO_WSIZE=524288 ;;
+tardis2) TWO_RCVBUF=524288; TWO_NCONN=16; TWO_WRITES=64; TWO_WINDOW=20; TWO_WSIZE=262144 ;;
 *)       TWO_RCVBUF=393216; TWO_NCONN=16; TWO_WRITES=128; TWO_WINDOW=0; TWO_WSIZE=1048576 ;;
 esac
 DEFWHICH=$(tr -d ' ' <<< "$PORTS")	# a script's default ports: "ab" or "a"
