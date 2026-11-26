@@ -11,17 +11,14 @@ AGENTS.md.
 |---|---|---|---|
 | READ pass | 83 GB/s | **81.6 to 82.3** (80.9 to 82.3 with probes on) | t2-r1741 to r1744, r1750, r1752 |
 | WRITE pass | 78 GB/s | **78.8 to 78.9** (met) | t2-r1718, r1731, r1738 |
-| IOPS | 4.0 M | **3.77 to 4.00 M, median 3.95** (24 November's 3.59 to 4.08, median 3.90, the same stack) | t2-r1719 to r1723, r1732, r1733, r1739, r1740 |
+| IOPS | 4.0 M | **3.89 to 4.04 M, mean 3.95** (the settled EF5C stack, 24 and 26 November) | t2-r1719 to r1723, r1732, r1733, r1739, r1740 |
 
-IOPS has not dropped since round 184: it is the same spread.  On 24
-November, on sunrpc 3767 and EF5C, runs read 3.59 to 4.08 (median
-about 3.90; t2-r1591 4.08 and t2-r1602 4.04 the top two, t2-r1605 to
-r1615 3.59 to 3.98); on 26 November, through every setting settled
-that day, 3.77 to 4.00 (median about 3.95, t2-r1707 to r1740).  So
-4.04 and 4.08 are the top of a spread of about 0.1 M from run to run,
-not a level since lost, and the settings of 26 November changed IOPS
-by nothing that spread can show.  The first IOPS run after its files
-are written can read low (3.77, t2-r1707).
+IOPS has not dropped since round 184.  On the settled EF5C stack with
+nothing else on the hosts it reads 3.89 to 4.04 M, mean 3.95, sd 0.04
+(12 runs, 24 and 26 November); the lower figures of 24 November were
+older stacks, round 185's A/B of other budgets and traced runs.  4.04
+and 4.08 (3767) are the top of that 1% spread, not a level since lost.
+The account is "The spread from run to run" at the end of `IOPS.md`.
 
 ## The host (tardis2) and the client, as left
 

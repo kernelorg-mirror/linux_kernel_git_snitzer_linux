@@ -416,3 +416,55 @@ Ideas Mike may take up later; none is planned.
    the entry's fill, not on every reply, so a policy change takes effect
    within `fh_borrow_ttl` (2 s); and each entry grows by a `kstat`
    (about 150 bytes, 48 entries a thread).
+
+## The spread from run to run (26 November)
+
+Mike, 26 November: "find what causes the run-to-run IOPS spread".
+Every IOPS run since t2-r1570 (40 runs, 24 and 26 November, both
+ports summed from each run's `summary.txt`), grouped by what it ran
+(the rounds' READMEs):
+
+| ran | runs | M IOPS | mean | sd |
+|---|---|---|---|---|
+| sunrpc BEBF (round 182's stack) | 10 | 3.79 to 3.90 | 3.854 | 0.028 |
+| sunrpc DD0C | 1 | 3.82 | | |
+| sunrpc FC56 | 3 | 3.89 to 3.96 | 3.933 | 0.038 |
+| sunrpc 3767 | 2 | 3.94 to 4.08 | 4.010 | |
+| round 185's receive-budget A/B (t2-r1605, r1607, r1608; not settled) | 3 | 3.59 to 3.71 | 3.670 | |
+| EF5C, traced or profiled (t2-r1604, r1611 to r1615) | 6 | 3.83 to 3.97 | 3.902 | 0.047 |
+| EF5C, the client's rings at 1024, first run after the files are written (t2-r1707) | 1 | 3.77 | | |
+| **EF5C, settled, nothing else on the hosts** (t2-r1602, r1603, r1708, r1709, r1719, r1720, r1722, r1723, r1732, r1733, r1739, r1740) | 12 | **3.89 to 4.04** | **3.954** | **0.040** |
+
+- **Most of the "3.59 to 4.08" was not one setting.**  The lows were
+  round 185's A/B of other budgets, the older stacks (BEBF a full 0.1
+  M below EF5C), traced or profiled runs, and one run at 1024 rings
+  just after its files were written.  On the settled stack untouched,
+  IOPS is 3.95 M with a spread of 1% (sd 0.04 M), the 26 November
+  settings included; 4.04 (t2-r1602) is its top.
+- **A run is low from its first second to its last** (the wire per
+  second, `wire-sec.tsv`): whatever sets it is fixed when the run's
+  connections are made, not a dip in the run.
+- **Not the server's placement**: in every run each port's 48 flows
+  are on its four rings 12 to a ring, each flow carries within 4 to
+  11% of the others' bytes, and the RFS entries flows share (8 to 24)
+  do not follow the rate.  Ring drops and retransmits do not follow it
+  either (r -0.36 and -0.42 on the settled runs).
+- **What does follow it is the client's wait** (r -0.79 on the settled
+  runs, -0.9 over all 40): its CPUs' iowait is 5.0 to 5.5% in the best
+  runs and 7 to 8% in the slow ones, and over all 40 its CPUs busy
+  track IOPS at r +0.92.  fio's jobs wait longer for their replies in
+  a slow run, so the time the server takes to answer is what varies,
+  for all the connections alike.
+- **The two ports trade off** (r -0.50 between port a's and port b's
+  IOPS on the settled runs, each sd 0.035 to 0.044 M): when one port
+  carries more, the other carries less, as when both draw on one thing
+  the server shares between them: nfsd's 48 CPUs (8 to 55) or the
+  drives (each port's four at 100% busy, 2.0 to 2.1 GB/s each).
+
+**So:** on the settled stack, a run at 4.0 M or more is the top of a
+1% spread (mean 3.95); clearing 4.0 reliably needs about 0.1 M more
+from the stack (as BEBF to EF5C gave), not luck in the placement.  To
+find which of the shared things sets a run's level: per run, the
+drives' completion time (iostat's `r_await`, not recorded by the IOPS
+runs now) and nfsd's time a READ on each port, set against the
+client's wait.
