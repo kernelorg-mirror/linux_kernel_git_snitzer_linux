@@ -56,11 +56,23 @@ mostly where interrupts are enabled again (`handle_softirqs` 26%,
 `_raw_spin_unlock_irqrestore` 9%): without pseudo-NMI, time with
 interrupts off is charged there.
 
-**Nothing has moved since round 186**: the drives are the limit at
-100% busy and 11.7 deep, the send bound holding the depth, and both
-hosts have CPU to spare.  Of round 186's two candidates, the first,
-the drives' depth apart from the replies' backlog, was rounds 187 to
-189 (each dropped: 61.59, 75.76 GB/s and round 189's).  The second,
-the client's mlx5 receive rings (48 channels of 1024 entries) sized
-so the data stays in the LLC until the client copies it, has not been
-tried.
+**Nothing has moved since round 186, and the drives are not the
+limit** (Mike, 26 November): alone they read 104.58 GB/s and the
+ports send 98.31; their 100% busy at 10.3 GB/s a drive is a symptom.
+What limits the READ pass is the memory under both devices at once:
+165.2 GB/s of DMA on 109.7 GB/s of memory, the drives' writes landing
+in the 32 MiB system cache and most of them evicted to DRAM before or
+after the NIC reads them (round 192: 66.6 of 101.9 GB/s of the
+memory's requests are those write-backs, nearly all dead replies),
+the NIC's reads sharing the memory with them (round 191: about 10
+GB/s a TX queue against iperf3's 22).  The host cannot drop a dead
+line without writing it back (round 194, `dc ivac`); what would is
+the E1's, `xeu-rig/XSIGHT-FOLLOWUP.md`'s X10, which Xsight has to
+take up.
+
+Round 186's two candidates: the drives' depth apart from the replies'
+backlog was rounds 187 to 189 (each dropped: 61.59, 75.76 GB/s and
+round 189's), more depth meaning more of the cache held and more
+write-backs.  The client's mlx5 receive rings (48 channels of 1024
+entries) have not been tried; they are the client's memory, not the
+server's, which is where the limit is.
