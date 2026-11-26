@@ -281,7 +281,7 @@ declare -A REST=(
 	[svc_tcp_rx_copy_below]=1024
 	[svc_tcp_spare_bytes_max]=67108864
 	[svc_tcp_rx_want_eighths]=6	# FLAMEGRAPH round 25 (26 October): three quarters of the open window
-	[svc_tcp_rx_target_window]=0	# at rest; a two-port loan run's is common.sh's TWO_WINDOW (10 on tardis2)
+	[svc_tcp_rx_target_window]=0	# at rest; a two-port loan run's is common.sh's TWO_WINDOW (20 on tardis2)
 )
 # Settings a later kernel no longer has: held where the kernel has them, and
 # reported, not failed, where it does not.  svc_tcp_rx_copy_unlocked was
