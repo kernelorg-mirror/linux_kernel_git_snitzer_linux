@@ -16,3 +16,32 @@ has not run under 256 KiB).
 t2-r1728, r1730), the client's rings at the settled 256; the client's
 memory, the CPUs busy and the server's retransmissions beside each.
 `settled.sh apply` puts 256 KiB back after each B pass.
+
+## Result (26 November, 18:10 to 18:31): 128 KiB saves the rings
+
+All PASS, no new kernel warning, 131072 read back during each B
+load, the settled setting after.
+
+| run | TSQ | GB/s | server memory | a byte sent | cache fills | below TCP a socket | Send-Q a socket (not sent) | drives' reads in flight | rings a / b | nfsd's CPUs | client memory, reads / writes | server retransmits |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1727 | 256 KiB | 82.34 | 122.8 | 1.49 | 93.9 | 0.27 MB | 0.81 MB (0.35) | 11.6 | 30 / 33% | 26% | 120.9 / 116.9 | 0 |
+| t2-r1728 | 128 KiB | 82.32 | 122.9 | 1.49 | 93.6 | 0.16 MB | 0.79 MB (0.42) | 11.4 | 25 / 28% | 25% | 118.8 / 112.6 | 0 |
+| t2-r1729 | 256 KiB | 80.46 | 126.8 | 1.58 | 91.6 | 0.28 MB | 0.90 MB (0.44) | 9.8 | 34 / 35% | 26% | 113.8 / 104.6 | 4 |
+| t2-r1730 | 128 KiB | 81.84 | 124.4 | 1.52 | 93.0 | 0.17 MB | 0.85 MB (0.46) | 10.8 | 26 / 28% | 25% | 119.3 / 113.0 | 2 |
+
+- **The rings' CPUs run 26 to 28% busy at 128 KiB against 30 to 35%**
+  in both pairs, nfsd's a point less.
+- **What waits below TCP moves into the socket, not out of it:** 0.16
+  to 0.17 MB below TCP against 0.27 to 0.28, the not sent 0.42 to 0.46
+  against 0.35 to 0.44, the Send-Q as before; the memory a byte sent
+  follows the run (1.49 to 1.58 on either side), as round 105 found:
+  the limit sets where the bytes wait, not how many.
+- **The rate is the runs' spread** (82.32 and 81.84 against 82.34 and
+  80.46); t2-r1729's slow pass had every sign of the memory limit at
+  once: the Send-Q up, 1.58 bytes a byte, the drives 9.8 deep.
+
+Mike, 26 November: "the server cpu reduction on the rings is helpful
+with 128K.  If the waiting in the socket can be reduced, that will be a
+win overall".  The levers for the socket's wait are set out in the
+report: the send bound under 1.5 MiB, `tcp_notsent_lowat`, the
+client's ACKs (round 202), and the drain itself (X10).
