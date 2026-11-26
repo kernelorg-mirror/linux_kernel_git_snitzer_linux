@@ -76,3 +76,29 @@ leverage the cache more.. unfortunately it isn't able to translate to
 a faster result yet.. but I think its the correct way forward ...
 saving over a byte per byte is a big win".  Next (his "try rx 512
 too"): `ab-rings-512.sh`, 512 and 256 in turns, t2-r1714 to r1717.
+
+## Step 3: 512 entries against 256
+
+`ab-rings-512.sh`, 26 November, 16:20 to 16:41; all PASS, no new
+kernel warning.
+
+| run | client RX ring | GB/s | client busy | client us a READ | client memory | a byte read | client drops | server retransmits |
+|---|---|---|---|---|---|---|---|---|
+| t2-r1714 | 512 | 83.21 | 73% | 110.4 | 300.4 | 3.61 | 2,390 | 2,390 |
+| t2-r1715 | 256 | 81.56 | 63% | 97.2 | 220.5 | 2.70 | 41 | 42 |
+| t2-r1716 | 512 | 82.69 | 73% | 111.1 | 299.1 | 3.62 | 74 | 74 |
+| t2-r1717 | 256 | 81.69 | 64% | 98.6 | 222.6 | 2.72 | 0 | 1 |
+
+All eight passes by ring size:
+
+| client RX ring | passes | GB/s | client us a READ | client memory a byte read |
+|---|---|---|---|---|
+| 1024 (at rest) | 2 | 82.70, 82.72 | 118.7 | 4.0 |
+| 512 | 2 | 83.21, 82.69 | 110.8 | 3.6 |
+| 256 | 4 | 81.56 to 81.93 | 98.6 | 2.75 |
+
+512 reads as 1024 does (t2-r1714's 83.21 is the spread, t2-r1716
+82.69) for 7% less of the client's CPU and 0.4 bytes a byte less of
+its memory; 256 saves 17% and 1.25 bytes a byte for about 1.1 GB/s.
+Next (Mike: "run a WRITE check and IOPS at rx 256 and 512"):
+`passes-rings.sh`, t2-r1718 to r1723.
