@@ -1,14 +1,14 @@
 #!/bin/bash
-# cack-passes2.sh: FLAMEGRAPH round 202, steps 2 and 3 again, with
-# cack.bt counting ACKs at __tcp_transmit_skb (t2-r1752 and r1753 ran
-# the first cack.bt, whose __tcp_send_ack probe never fired).  From (Mike, 26 November:
-# "yes, install bpftrace on the client and trace the ACKs, then try 2").
-# READ passes (read-check.sh) with the client's RX rings at the settled
-# 256 (t2-r1752) and at 512 (EXP_CLI_RX_RING=512, t2-r1753).  From each
-# load's 20th second, 8 s of cack.bt on the client (why each of its ACKs
-# goes, with its READs counted in the same window) and of ack-srv.bt on
-# the server (the ACKs it takes and what they acknowledge).  The rings go
-# back to 256 at the end, or on any exit.
+# cack-passes2.sh: FLAMEGRAPH round 202, steps 2 and 3 again (Mike, 26
+# November: "yes, install bpftrace on the client and trace the ACKs,
+# then try 2"), with cack.bt counting ACKs at __tcp_transmit_skb:
+# t2-r1750 and r1751 ran the first cack.bt, whose __tcp_send_ack probe
+# never fired.  READ passes (read-check.sh) with the client's RX rings at
+# the settled 256 (t2-r1752) and at 512 (EXP_CLI_RX_RING=512, t2-r1753).
+# From each load's 20th second, 8 s of cack.bt on the client (why each of
+# its ACKs goes) and of ack-srv.bt on the server (the ACKs it takes and
+# what they acknowledge), a count a READ from the pass's rate.  The rings
+# go back to 256 at the end, or on any exit.
 set -u
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
