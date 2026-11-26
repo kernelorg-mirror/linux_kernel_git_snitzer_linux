@@ -261,3 +261,49 @@ them.
 common.sh"):** `common.sh`'s `TWO_WSIZE` is 262144 and `TWO_WINDOW`
 20 on tardis2, so every `write-check.sh` and `read-check.sh` runs
 them from here on.
+
+## Step 5: a WRITE profile at 256 KiB
+
+Mike, 26 November: "collect a WRITE profile at 256K to pick the next
+round".  Round 195's `wprofile.sh` at the new `common.sh` setting:
+t2-r1702, 78.67 GB/s PASS (with the probe), 8 s of `perf record` at
+999 Hz, 2,403,594 WRITEs.  mpstat has nfsd's CPUs 43.5% busy (20.9 of
+48) and the rings' 17.8% (2.8 of 16); perf's samples overstate them
+(36.8 and 10.9 CPUs), so the figures below are scaled by mpstat, and
+given a MiB written so that 256 KiB and 512 KiB WRITEs compare.  The
+512 KiB profile beside it is round 195's t2-r1689, on the record hold
+that was dropped (no EF5C WRITE profile at 512 KiB exists).
+
+| stage, nfsd us a MiB written | 512 KiB (t2-r1689) | 256 KiB (t2-r1702) |
+|---|---|---|
+| RPC receive (socket) | 40.2 | 54.4 |
+| TCP/IP send | 28.3 | 36.9 |
+| nfsd WRITE and XDR | 19.4 | 32.4 |
+| TCP/IP receive | 26.4 | 29.1 |
+| block, NVMe, iomap | 21.2 | 25.7 |
+| sunrpc (rtc, dispatch) | 17.2 | 21.8 |
+| XFS | 13.3 | 17.9 |
+| scheduler, wakeups | 10.5 | 13.4 |
+| fh_verify, export, DRC | 4.4 | 7.6 |
+| auth and creds | 3.2 | 6.0 |
+| everything else | 27.2 | 33.4 |
+| **all of nfsd** | **211** | **279** |
+| the rings | 40.3 | 38.0 |
+
+nfsd pays a third more a byte (+67 us a MiB) for twice the RPCs; the
+rings pay the same.  Of nfsd's samples at 256 KiB:
+
+- **Replies, 16.8%** (`svc_send`): `svc_tcp_combine_sends` 10.8%, the
+  loan's release at send 4.5% (`svc_tcp_rx_release_refs` 3.1%,
+  `__svc_tcp_rx_reset` 1.5%); `__dev_xmit_skb`, the qdisc's lock, is
+  4.8% of nfsd across all sends.
+- **TCP's pure ACKs, 7.0%**: 5.5% the window updates
+  `__tcp_cleanup_rbuf` sends once a record is read, 1.4%
+  `__tcp_ack_snd_check`.  One for each record, so twice as many a
+  byte at 256 KiB; the reply that follows 300 us or more later carries
+  an ACK of its own.
+- **A WRITE's fixed costs:** `fh_verify` 4.5%, the DRC's lookup 2.7%
+  (an NFSv3 WRITE is `RC_REPLBUFF`, so every one is searched for and
+  inserted), auth 2.0%, the loan table 4.1%, locks about 9% at the
+  leaf (`_raw_spin_lock` 3.4%, `_raw_spin_unlock_irqrestore` 3.1%,
+  `queued_spin_lock_slowpath` 1.7%).
