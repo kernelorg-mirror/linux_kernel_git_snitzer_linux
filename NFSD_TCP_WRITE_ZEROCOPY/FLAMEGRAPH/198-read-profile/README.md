@@ -21,3 +21,46 @@ measured on its own, none of record: t2-r1704 with the server's
 samples charged to stages (round 160's `stages.awk`, which round 186
 did not use for the READ pass), t2-r1705 the client's (round 161's
 `cstages.awk`, as t2-r1617), and t2-r1706 round 186's `frame.sh`.
+
+## The three passes (26 November, 06:27 to 06:44): round 186 again
+
+All PASS, no new kernel warning, settled after.
+
+| run | measured | GB/s | each drive | busiest drive | rings a / b | nfsd's CPUs | client |
+|---|---|---|---|---|---|---|---|
+| t2-r1704 | server profiled | 82.38 | 10.2 to 10.4 | 100% | 23 / 23% | 26% | 79% |
+| t2-r1705 | client profiled | 82.72 | 10.3 to 10.4 | 100% | 25 / 23% | 26% | 78% |
+| t2-r1706 | framed | 82.58 | 10.2 to 10.4 | 100% | 22 / 26% | 22% | 78% |
+
+The frame, beside round 186's and the contrast runs (the full table
+is round 186's):
+
+| run | drives GB/s | DMA | memory | a byte sent | cache fills | below TCP a socket | Send-Q a socket | drives' reads in flight |
+|---|---|---|---|---|---|---|---|---|
+| `contrast-c1`, local fio alone | 104.58 | 104.6 | 103.9 | | 106.3 | | | up to 64 |
+| `contrast-c2`, iperf3 `-Z` alone | (wire 98.31) | 98.3 | 97.6 | 0.99 | 7.0 | | | |
+| t2-r1618 (round 186) | 82.28 | 164.6 | 107.9 | 1.31 | 94.4 | 0.18 MB | 0.64 MB | 11.7 |
+| **t2-r1706** | **82.58** | **165.2** | **109.7** | **1.33** | **94.4** | **0.18 MB** | **0.61 MB** | **11.8** |
+
+**The client**, t2-r1705 against t2-r1617: 125.3 us of CPU a 256 KiB
+READ against 125.9; TCP/IP receive 66.1 against 66.6, the NFS client
+24.5 against 24.6, mlx5 11.9 against 12.2, `memcpy` 51.7 (41%)
+against 51.9.
+
+**The server**, t2-r1704, charged to stages (perf's samples overstate
+nfsd's CPUs about twice and the rings' three times against mpstat, so
+the shares are what to read): of 110.8 us sampled a READ, TCP/IP send
+23.5% (nfsd 18.5, the rings 7.5), softirq 13.9% (mostly the rings'),
+xeu 11.3%, block and NVMe 7.6%, sunrpc 6.9%.  The rings' leaves are
+mostly where interrupts are enabled again (`handle_softirqs` 26%,
+`_raw_spin_unlock_irqrestore` 9%): without pseudo-NMI, time with
+interrupts off is charged there.
+
+**Nothing has moved since round 186**: the drives are the limit at
+100% busy and 11.7 deep, the send bound holding the depth, and both
+hosts have CPU to spare.  Of round 186's two candidates, the first,
+the drives' depth apart from the replies' backlog, was rounds 187 to
+189 (each dropped: 61.59, 75.76 GB/s and round 189's).  The second,
+the client's mlx5 receive rings (48 channels of 1024 entries) sized
+so the data stays in the LLC until the client copies it, has not been
+tried.
