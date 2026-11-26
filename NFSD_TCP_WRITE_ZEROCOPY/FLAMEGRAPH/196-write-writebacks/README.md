@@ -234,3 +234,26 @@ after; not the wsize's.
 20, the WRITE pass's shape: Mike's to decide.**  Before keeping it: a
 READ pass to show nothing moved (the rsize is not changed, so it
 should not), and plain `write-check.sh` passes at the new setting.
+
+## Step 4: the passes at 256 KiB WRITEs
+
+Mike, 26 November: "yes, run the READ pass and write checks at 256K".
+`checks-256k.sh` on EF5C at the settled setting, `WSIZE=262144
+TARGET_WINDOW=20` given to the checks (`common.sh` unchanged):
+
+| run | pass | GB/s | tail drops (most on a ring) | region median, 99th, at most |
+|---|---|---|---|---|
+| t2-r1698 | READ | 82.08 PASS | 0 (0) | |
+| t2-r1699 | WRITE | 78.79 PASS | 60 (24) | 3,067, 3,288, 3,371 |
+| t2-r1700 | WRITE | 78.79 PASS | 44 (14) | 3,052, 3,301, 3,347 |
+| t2-r1701 | WRITE | 78.92 PASS | 49 (15) | 3,044, 3,289, 3,362 |
+
+No drive stepped down and no new kernel warning in any.  The READ
+reads as before (82.13 on t2-r1685, 82.21 and 82.45 in round 181):
+78% of what fio reads from the drives (104.58) and 83% of what
+iperf3 carries (98.31).  The WRITEs repeat step 3's B: five passes
+at 256 KiB now read 78.76 to 78.92, every one above 78.7, against
+EF5C's 77.70 to 77.94 at 512 KiB, with the region's median 6% and
+its peak 5 to 6% below; no ring went into the slow state in any of
+them.  Nothing is left to run before the setting goes into
+`common.sh`, which is Mike's to decide.
