@@ -575,6 +575,14 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**Where READ stands (26 November, 21:00), start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-read-1126.md`:** the marks, today's
+four settled settings (256 KiB WRITEs at window 20, the client's RX
+rings at 256, `tcp_limit_output_bytes` 128 KiB, `svc_rtc_send_max`
+1.25 MiB), the limit (each drive command slowed by the memory once the
+bytes in flight exceed the system cache), what has been tried, and
+X10's email to Xsight early next week.
+
 **After tardis2's reboot of 24 November into the gitlab kernel with
 the rx_loan copy counters, start at
 `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-rxloan.md`:** the boot's
