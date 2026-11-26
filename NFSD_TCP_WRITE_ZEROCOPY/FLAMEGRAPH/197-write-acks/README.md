@@ -26,3 +26,43 @@ with the window left to the client as a share of the clamp and the
 bytes unacknowledged, and counts the ACKs sent outside it.
 `ack-w.sh <n>` runs it for 8 s inside a `write-check.sh` pass on EF5C
 at `common.sh`'s setting.
+
+## Step 1's result: the ACKs open a window the client waits on
+
+t2-r1703, 78.74 GB/s PASS with the probes; 3,500,780 WRITEs counted
+from the probes' start to their end (attach included, so the counts a
+WRITE below are lower bounds).
+
+| | count | a WRITE, at least |
+|---|---|---|
+| `__tcp_cleanup_rbuf` calls | 6,095,862 | 1.74 |
+| pure ACKs it sent: the delayed ACK's test, more than one mss unacked | 3,929,130 | 1.12 |
+| the window's test | 153,709 | 0.04 |
+| neither test as taken at entry | 75,849 | 0.02 |
+| pure ACKs sent outside it | 385,474 | 0.11 |
+
+- **The clamp is less than one record:** `window_clamp` averages 238
+  KiB on the 512 KiB held buffer, and the window offered (`rcv_wnd`)
+  186 KiB, against a 256 KiB WRITE.  A connection cannot carry one
+  whole record without an ACK from the server on the way.
+- **94% of the reads' ACKs are the delayed ACK the softirq held**: an
+  ACK was scheduled and 32 to 256 KiB was unacknowledged (the bulk),
+  held because with the data still queued the window could not be
+  raised; the read frees it and the ACK goes.
+- **The client was waiting for them:** when the read's ACK went, the
+  window left to the client was under 5% of the clamp for 27% of them
+  and under half for 79%.
+- The connections are in pingpong mode (`icsk_ack.pingpong` 4 or more
+  on all but a few hundred calls), from the replies.
+
+**So the read's ACK is not waste, and suppressing it would stall the
+client**: it is how the window reopens when the record is read, and
+the reply, 300 us or more later, comes too late to carry it.  Moving
+it to the softirq (the next segment's `__tcp_ack_snd_check`) would
+only move its cost to the rings.  Fewer ACKs would need a window of
+more than one record, which is more of the region held on the wire
+(AGENTS.md: the footprint is not to grow).  The lever left is each
+send's cost: every pure ACK and reply goes through `__dev_xmit_skb`
+(4.8% of nfsd's samples), and each port has 4 transmit queues, each
+an `fq_codel` under `mq`, for 24 of nfsd's CPUs a port, 6 CPUs to a
+qdisc's lock.
