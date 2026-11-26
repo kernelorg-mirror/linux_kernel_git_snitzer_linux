@@ -41,7 +41,7 @@
 #                             0.3 ms lower (round 120, t2-r1009 to r1014;
 #                             Mike, 18 November: "worth adding to
 #                             settled-iops.sh")          EXP_RTC_SEND_MORE
-#   net.ipv4.tcp_limit_output_bytes 1 MiB  (settled on tardis2: 256 KiB)
+#   net.ipv4.tcp_limit_output_bytes 1 MiB  (settled on tardis2: 128 KiB)
 #                             4 MiB took 0.2 us less server CPU a READ
 #                             (round 125, t2-r1030 to r1033); under the
 #                             rebalancer every size from 256 KiB to 4 MiB

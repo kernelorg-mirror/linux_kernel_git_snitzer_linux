@@ -45,3 +45,19 @@ with 128K.  If the waiting in the socket can be reduced, that will be a
 win overall".  The levers for the socket's wait are set out in the
 report: the send bound under 1.5 MiB, `tcp_notsent_lowat`, the
 client's ACKs (round 202), and the drain itself (X10).
+
+## Step 2: the passes at 128 KiB, and settled
+
+`passes-lob.sh`, 26 November, 18:36 to 18:46, 131072 read back during
+each load; no new kernel warning:
+
+| run | pass | result | p99 ms a; b |
+|---|---|---|---|
+| t2-r1731 | WRITE | 78.89 GB/s PASS, no drive stepped down | |
+| t2-r1732 | IOPS, files written (TSQ held to 128 KiB over settled-iops's 1 MiB) | 3.89 M (1.94 / 1.96) | 2.77; 2.80 |
+| t2-r1733 | IOPS, files kept | 3.95 M (1.99 / 1.96) | 2.77; 2.90 |
+
+**Settled (Mike, 26 November: "yes, run WRITE and IOPS at 128K, then
+settle it"):** `settled.sh` holds `net.ipv4.tcp_limit_output_bytes`
+at 131072 on tardis2.  `settled-iops.sh` keeps its own 1 MiB (round
+126), so the IOPS setting is as it was.
