@@ -654,7 +654,13 @@ keeps the NIC's writes resident until a drive reads them.
    that the drives' commands keep the 0.28 ms they take alone?  Are
    there mesh or PCIe counters that show that wait?
 
-**Decides.**  These go in the next reply (X7), if Mike agrees.
+**Decides.**  Not yet (Mike, 26 November: "I don't have context at
+this moment to pass judgement on what goes into X7, etc.  Please just
+record the raw info so we don't loose context, later we will need to
+take a focused pass at drafting a succinct email to send to Xsight
+early next week that really focuses primarily on X10").  This section
+is the raw record, questions 1 to 6 with their measurements; what goes
+into the email, and in what form, is for that pass.
 
 ### X7. The reply
 
