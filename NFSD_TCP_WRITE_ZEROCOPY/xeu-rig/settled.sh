@@ -552,9 +552,17 @@ FH_BORROW_SLOTS=${EXP_FH_BORROW_SLOTS:-}
 # what reached the socket (t2-r840: 67.75 at 512 KiB).  A sunrpc whose
 # rtc_stats has no send_nospace lacks the write-space fix, and audits BAD
 # with the bound set.  0 elsewhere.
+# 1.25 MiB on tardis2 since 26 November (Mike: "yes, run WRITE and IOPS
+# at 1.25 MiB, then settle it"; FLAMEGRAPH round 201), with
+# tcp_limit_output_bytes 128 KiB and the client's RX rings at 256: the
+# READ pass's Send-Q a socket 0.38 to 0.47 MB against 0.83 to 0.87, the
+# memory 1.21 to 1.30 bytes a byte sent against 1.50 to 1.52, the drives
+# 12.6 to 14.3 deep against 10.7, at the same rate (82.99 and 81.55
+# against 82.24 and 81.96); WRITE 78.82, IOPS 3.96 and 3.96 M at it
+# (t2-r1734 to r1740).
 # EXP_RTC_SEND_MAX holds a run (and apply) to other bytes, 0 for none.
 RTC_SEND_MAX=0
-[ $HOST = tardis2 ] && RTC_SEND_MAX=1572864
+[ $HOST = tardis2 ] && RTC_SEND_MAX=1310720
 RTC_SEND_MAX_SETTLED=$RTC_SEND_MAX
 [ -n "${EXP_RTC_SEND_MAX:-}" ] && RTC_SEND_MAX=$EXP_RTC_SEND_MAX
 # Receive Flow Steering: a flow table of 32768 on tardis2 since 17
