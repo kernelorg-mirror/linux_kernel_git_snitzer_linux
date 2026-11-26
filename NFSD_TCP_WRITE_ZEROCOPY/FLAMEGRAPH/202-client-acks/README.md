@@ -19,3 +19,33 @@ of [ack-srv.bt](ack-srv.bt) on the server (each ACK it takes on port
 the client a perf probe at `tcp_send_ack` (each ACK charged to its
 caller) with its OutSegs, DelayedACKs and TCPAckCompressed, a count a
 client NFS READ.
+
+## Step 1's result: at 256 the client sends a third more ACKs a READ
+
+26 November, 20:03 to 20:14; both PASS with the probes on (t2-r1748
+80.29 GB/s at 256, t2-r1749 81.48 at 1024), no new kernel warning, the
+rings back at 256 and the settled setting after.  The client's READ
+count ran over a longer window than 8 s (`perf record -g` on about
+700 k probe hits a second is slow to stop), so the server's 8 s of
+ACKs are set against the READs the rate gives in 8 s (GB/s x 8 / 256
+KiB), and the client's OutSegs against its own READ count over the
+same window.
+
+| run | client RX ring | server ACKs a READ | of them acknowledging nothing | bytes a pure ACK acknowledges | client OutSegs a READ | client ACKs by caller |
+|---|---|---|---|---|---|---|
+| t2-r1748 | 256 | 2.33 | 0.46 (20%) | 118 KB | 2.63 | `tcp_recvmsg_locked` 78%, `tcp_release_cb` 12%, `tcp_v4_do_rcv` 10% |
+| t2-r1749 | 1024 | 1.73 | 0.23 (13%) | 152 KB | 1.87 | 74%, 19%, 7% |
+
+- **At 256 the server takes 35% more ACKs a READ**, each acknowledging
+  less (118 KB against 152), and **twice as many that acknowledge
+  nothing new** (0.46 a READ against 0.23): window updates or
+  duplicates, each an ACK's work on the server's rings for no data.
+- **Nearly all are sent from the client's read**, `tcp_recvmsg_locked`
+  (its `tcp_cleanup_rbuf` once the NFS client has read): copying
+  faster, it reads more often and opens the window more often.  None
+  is delayed or compressed (DelayedACKs and TCPAckCompressed 0.00 a
+  READ).
+- Every ACK the server takes is pure (`end_seq == seq`); none rides on
+  a READ call.  The probe's own count of the client's ACKs (0.60 to
+  0.68 a READ, against OutSegs' 1.6 to 0.9 past the calls) misses
+  some, so only its split by caller is read.
