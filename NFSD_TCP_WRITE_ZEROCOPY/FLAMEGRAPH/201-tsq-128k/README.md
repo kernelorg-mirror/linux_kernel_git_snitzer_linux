@@ -77,3 +77,33 @@ however the bound counts, so a lower bound may cut the wait at no
 cost in rate.  [ab-bound.sh](ab-bound.sh): framed READ passes, 1.5
 MiB (A: t2-r1734, r1736) and 1.25 MiB (B: t2-r1735, r1737), at the
 settled 128 KiB and the client's rings at 256.
+
+## Step 3's result: 1.25 MiB halves the sockets' wait, the rate as before
+
+26 November, 18:48 to 19:09; all PASS, no new kernel warning, the
+bound read back during each load, the settled setting after.
+
+| run | bound | GB/s | ports a / b | server memory | a byte sent | cache fills | below TCP a socket | Send-Q a socket (not sent) | drives' reads in flight | each drive | rings a / b | nfsd's CPUs | server retransmits |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1734 | 1.5 MiB | 82.24 | 41.05 / 41.19 | 123.7 | 1.50 | 93.7 | 0.17 MB | 0.83 MB (0.47) | 10.7 | 10.2 to 10.3 | 27 / 28% | 27% | 9 |
+| t2-r1735 | 1.25 MiB | 82.99 | 41.23 / 41.76 | 107.9 | 1.30 | 95.8 | 0.10 MB | 0.47 MB (0.24) | 12.6 | 10.3 to 10.5 | 23 / 26% | 28% | 150 |
+| t2-r1736 | 1.5 MiB | 81.96 | 40.91 / 41.05 | 124.3 | 1.52 | 93.0 | 0.17 MB | 0.87 MB (0.51) | 10.6 | 10.2 to 10.3 | 26 / 30% | 26% | 0 |
+| t2-r1737 | 1.25 MiB | 81.55 | 40.75 / 40.80 | 98.7 | 1.21 | 94.5 | 0.09 MB | 0.38 MB (0.20) | 14.3 | 10.2 to 10.3 | 23 / 26% | 29% | 62 |
+
+- **The sockets' wait halves:** the Send-Q 0.38 to 0.47 MB a socket
+  against 0.83 to 0.87, not sent 0.20 to 0.24 against 0.47 to 0.51,
+  below TCP 0.09 to 0.10 against 0.17.
+- **The memory a byte sent falls to 1.21 to 1.30 against 1.50 to
+  1.52** (98.7 to 107.9 GB/s against 123.7 to 124.3), at or under what
+  the client's rings at 1024 gave (1.33, t2-r1706).
+- **The drives run deeper, 12.6 and 14.3 against 10.6 and 10.7:** the
+  bound's budget, no longer spent on replies waiting for the NIC,
+  goes to the drives, as rounds 187 to 189 wanted.
+- **The rings' CPUs run 23 to 26% against 26 to 30%**; nfsd's a point
+  or two more.
+- **The rate is not moved: 82.99 and 81.55 against 82.24 and 81.96**
+  (means 82.27 and 82.10).  In t2-r1737 the drives held 14.3 reads in
+  flight yet read 10.2 to 10.3 GB/s each, against 12.6 for 10.3 to 10.5
+  in t2-r1735: each read took longer, at less memory traffic, so the
+  wait moved from the sockets to the drives.  The retransmissions (150
+  and 62 against 9 and 0) are too few to cost the rate.
