@@ -61,8 +61,18 @@ the reply, 300 us or more later, comes too late to carry it.  Moving
 it to the softirq (the next segment's `__tcp_ack_snd_check`) would
 only move its cost to the rings.  Fewer ACKs would need a window of
 more than one record, which is more of the region held on the wire
-(AGENTS.md: the footprint is not to grow).  The lever left is each
+(AGENTS.md: the footprint is not to grow).  What is left is each
 send's cost: every pure ACK and reply goes through `__dev_xmit_skb`
-(4.8% of nfsd's samples), and each port has 4 transmit queues, each
-an `fq_codel` under `mq`, for 24 of nfsd's CPUs a port, 6 CPUs to a
-qdisc's lock.
+(4.8% of nfsd's samples), with each port's 4 transmit queues under
+`fq_codel`.  That has been tried, and is not a candidate again:
+`pfifo_fast` saved nothing for WRITEs (round 07) or 4 KiB READs
+(round 135), `noqueue` dropped sends (round 31), and more transmit
+queues or XPS spread were not kept (round 32, Mike: "its not helpful
+and it bloats the region use").
+
+**Round 197 ends here, no change** (Mike, 26 November: "we already
+tried pfifo_fast in a previous round").  Of round 196's other
+candidates the DRC is off the table for anything but changes that
+keep its behaviour exactly (round 100, Mike's decision of 13
+November), and the rest have rounds of their own (`fh_verify` 110 and
+113, the loan's release 16, 24 and 38).
