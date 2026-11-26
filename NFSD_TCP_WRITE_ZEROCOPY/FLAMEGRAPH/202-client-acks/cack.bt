@@ -7,9 +7,11 @@
 // the clamp).  Every ACK sent (__tcp_send_ack, which tcp_send_ack and the
 // delayed-ACK timer call) is counted by which test sent it, or as sent
 // outside the read, with what it newly acknowledges (rcv_nxt - rcv_wup)
-// and the window left to the server as a share of the clamp.  READs are
-// counted at nfs:nfs_initiate_read.
-tracepoint:nfs:nfs_initiate_read { @reads = count(); }
+// and the window left to the server as a share of the clamp.  An ACK is
+// taken where it leaves, __tcp_transmit_skb with no data in the skb
+// (t2-r1750: __tcp_send_ack is inlined on the client's build and its
+// probe never fired); READs are set from the pass's rate, since
+// nfs:nfs_initiate_read fires about twice a READ RPC.
 
 kprobe:__tcp_cleanup_rbuf
 {
@@ -38,12 +40,13 @@ kprobe:__tcp_cleanup_rbuf
 
 kretprobe:__tcp_cleanup_rbuf { delete(@c[tid]); delete(@r[tid]); }
 
-kprobe:__tcp_send_ack
+kprobe:__tcp_transmit_skb
 {
 	$sk = (struct sock *)arg0;
-	if ($sk->__sk_common.skc_dport == 0x0108) {
+	$skb = (struct sk_buff *)arg1;
+	if ($sk->__sk_common.skc_dport == 0x0108 && $skb->len == 0) {
 		$tp = (struct tcp_sock *)$sk;
-		$un = (uint64)($tp->rcv_nxt - $tp->rcv_wup);
+		$un = (uint64)((uint32)arg4 - $tp->rcv_wup);
 		$win = (int64)$tp->rcv_wup + $tp->rcv_wnd - $tp->rcv_nxt;
 		$win = $win < 0 ? 0 : $win;
 		$pct = $tp->window_clamp ? (uint64)$win * 100 / $tp->window_clamp : 0;
@@ -57,7 +60,7 @@ kprobe:__tcp_send_ack
 		@acks_new_kib[$k] = hist($un / 1024);
 		if ($un == 0) { @acks_nothing_new[$k] = count(); }
 		@win_left_pct[$k] = lhist($pct, 0, 101, 10);
-		if (!@c[tid]) { @outside_by[kstack(3)] = count(); }
+		if (!@c[tid]) { @outside_by[kstack(4)] = count(); }
 	}
 }
 
