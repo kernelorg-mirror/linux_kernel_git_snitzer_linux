@@ -179,3 +179,58 @@ judged by memory a byte written, the region and the rate:
    in CPU.
 3. **A shallower drive queue** shortens C to D, but round 195 found
    the rate in the drives' depth: it trades rate for memory directly.
+
+## 3. 256 KiB WRITEs (25 to 26 November, 23:52 to 00:05)
+
+Mike: "yes, run the 256K wsize A/B".  `ab-wsize.sh`, framed passes
+(round 195's `wframe.sh`, `DEPTH=1`) on EF5C in turns: A, the settled
+512 KiB at window 10; B, 256 KiB (the client's wsize) at window 20,
+the same bytes in flight a target.  The budget stays 8198 pages.
+
+| | t2-r1694 A | t2-r1695 B | t2-r1696 A | t2-r1697 B |
+|---|---|---|---|---|
+| GB/s | 75.12 RERUN (slow ring) | **78.76** PASS | 75.65 (slow ring) | **78.91** PASS |
+| memory GB/s, a byte | 122.8, 1.63 | 123.8, **1.57** | 121.4, 1.60 | 123.1, **1.56** |
+| cache fills | 88.8 | 99.3 | 89.6 | 98.7 |
+| region in use: median, at most | 4,544, 7,630 | **3,060, 3,388** | 3,722, 6,899 | **3,055, 3,318** |
+| drives idle, mean depth | 5.83%, 8.9 | 1.67%, 9.9 | 5.33%, 8.9 | 1.69%, 9.8 |
+| 16 or more deep | 7.2% | 27.0% | 6.5% | 27.3% |
+| records admitted | 4.82 M | 10.00 M | 4.79 M | 10.20 M |
+| window pauses | 2.09 M | 2.71 M | 1.98 M | 2.78 M |
+| nfsd CPUs, ring CPUs busy | 27.7%, 19.5% | 43.3%, 21.5% | 27.9%, 19.6% | 44.2%, 21.6% |
+| tail drops, the most on a ring | 34,010, 17,763 | 62, 17 | 39,136, 38,711 | 70, 14 |
+
+Both A passes had a ring in the slow state (round 195's), so A is set
+beside round 195's clean EF5C passes as well: t2-r1684, 77.70 GB/s at
+1.60 a byte, region median 3,239 and at most 3,576, the drives idle
+3.27%, nfsd's CPUs 29.6% busy, 429 tail drops; t2-r1690, 77.83 at
+1.60.  t2-r1696's check said FAIL for one new kernel line, the xeu
+mailbox's `RM message [a1:00.0] send timed out ...
+XSL_MSG_GET_LINK_CONFIG failed, error: 110` in the run's setup, known
+since t2-r1500 (`../../PORT-DEAD-AFTER-BOOT.md`), both ports answering
+after; not the wsize's.
+
+- **256 KiB WRITEs write 78.76 and 78.91**, the most of any pass on
+  this rig, against EF5C's clean 77.70 to 77.94 at 512 KiB.
+- **With less memory and less of the region**: 1.56 to 1.57 bytes a
+  byte written against 1.60, the region's median 3,055 to 3,060
+  against 3,239 (-6%) and its peak 3,318 to 3,388 against 3,576
+  (-5%).  Where the record hold gained rate by keeping data in flight
+  longer, this gains it by the data reaching the drive younger.
+- **The drives are kept deeper and nearly never empty** (idle 1.7%
+  against 3.3%, 16 or more deep 27% of the time against 6%): each
+  WRITE is one command, and a record is ready for nfsd in half the
+  time.
+- **No ring went into the slow state in either B pass** (62 and 70
+  tail drops), while both A passes in this session did.  Two passes
+  each do not show the slow state is the wsize's.
+- **The cost is CPU**: twice the RPCs, nfsd's CPUs 43 to 44% busy
+  against 28 to 30% (about 7 more CPUs of the 48), the rings 21.5%
+  against 19.5%; the cache fills rise about 10 GB/s with the memory
+  flat, likely the CPUs' own touches of twice the headers and
+  replies.  CPU is what WRITEs have to spare (round 195's profile).
+
+**The setting is `common.sh`'s `TWO_WSIZE` 262144 and `TWO_WINDOW`
+20, the WRITE pass's shape: Mike's to decide.**  Before keeping it: a
+READ pass to show nothing moved (the rsize is not changed, so it
+should not), and plain `write-check.sh` passes at the new setting.
