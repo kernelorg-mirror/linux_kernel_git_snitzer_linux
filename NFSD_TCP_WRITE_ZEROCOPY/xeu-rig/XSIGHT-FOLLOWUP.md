@@ -545,7 +545,7 @@ miss, 3.5% of them).  Every softirq on nfsd's CPUs is one of these IPIs.
 
 **Decides.**  Questions 1 to 3 go in the next reply (X7).  4 is done.
 
-### X10. Sent READ data, and WRITE data on the drives, written back to DRAM (from FLAMEGRAPH rounds 190 to 196, 24 and 25 November)
+### X10. Sent READ data, and WRITE data on the drives, written back to DRAM (from FLAMEGRAPH rounds 190 to 201, 24 to 26 November)
 
 **What we measured (tardis2, READ passes at 81 to 82 GB/s, EF5C at the
 settled setting).**  The drives write 82.2 GB/s into the mesh and the
@@ -561,6 +561,38 @@ lines: `dc ivac` (`dcache_inval_poc()`) at EL2 costs as much memory
 traffic as leaving the line to be evicted, 1.84 against 1.83 a line
 (round 194, a test module at rest), and 4.1 us per 256 KiB.  The
 account is `../SLC_WRITEBACK_RESEARCH.md`.
+
+**The drives slowed under NFS (FLAMEGRAPH round 201, 26 November;
+added at Mike's request).**  On the setting since then (the NFS
+socket's bytes in flight bounded lower: 1.25 MiB a connection, 128 KiB
+below TCP), a READ pass reads 82.19 GB/s with each drive 12.3 to 15.3
+commands deep, 10.2 GB/s a drive and 0.31 to 0.39 ms a 256 KiB read
+(iostat), the drives writing 82.4 GB/s into the mesh and the NIC
+reading 85.1, the memory taking 97.6 GB/s of requests of which 64.9
+are the system cache's evictions (t2-r1742).  The same drives read
+locally with fio, all eight at once and nothing else running, 256 KiB
+reads (`../FLAMEGRAPH/201-tsq-128k/depth-fio.sh`):
+
+| | GB/s, all eight | each drive | commands in flight | each read | memory |
+|---|---|---|---|---|---|
+| fio, 8 deep | 80.99 | 10.0 to 10.2 | 7.7 | 0.200 ms | 0.6 GB/s |
+| fio, 14 deep | 100.39 | 12.5 to 12.6 | 13.5 | 0.280 ms | 11.7 GB/s |
+| fio, 32 deep | 104.96 | 13.1 | 31.3 | 0.627 ms | 74.9 GB/s |
+| fio, 64 deep | 105.11 | 13.1 | 63.0 | 1.260 ms | 105.0 GB/s |
+| NFS READ, t2-r1742 | 82.19 | 10.2 | 12.3 to 15.3 | 0.31 to 0.39 ms | 96.7 GB/s |
+
+At the depth NFS gives them, the drives read 12.5 GB/s alone and 10.2
+under NFS: each 256 KiB read takes 0.28 ms alone and about 0.36 with
+the NIC's reads and the write-backs beside it.  The memory follows
+what is in flight against the 32 MiB system cache: fio 14 deep holds
+8 x 14 x 256 KiB = 28 MiB and the memory carries 11.7 GB/s, 32 deep
+holds 64 MiB and it carries 74.9; NFS holds about 26 MiB on the drives
+and about 11 MB in its sockets waiting for the NIC, about 37 MB, and
+the memory carries 96.7.  So it is not the drives (105 GB/s alone) nor
+the ports (98.31 with iperf3) that hold the READ at 82, but each drive
+command slowed by about a quarter once the drives' writes and the
+NIC's reads exceed the system cache together, and question 6 asks
+what the E1 does to a device's write then.
 
 **Questions (only the E1 can answer them).**
 
@@ -614,6 +646,13 @@ keeps the NIC's writes resident until a drive reads them.
    data the drives read for a WRITE lies in the receive region, a
    fixed range of pages set aside at boot (the 6% of WRITEs copied
    are not in it), so a per-range attribute would do.
+6. **A device write when the system cache is full of dirty lines.**
+   What does a PCIe write (the NVMe drives' DMA of READ data) wait on
+   when the system cache must first write a dirty line back to admit
+   it, and can device writes be set to bypass the cache or to allocate
+   only into a share of it (write no-allocate, a partition, MPAM), so
+   that the drives' commands keep the 0.28 ms they take alone?  Are
+   there mesh or PCIe counters that show that wait?
 
 **Decides.**  These go in the next reply (X7), if Mike agrees.
 
