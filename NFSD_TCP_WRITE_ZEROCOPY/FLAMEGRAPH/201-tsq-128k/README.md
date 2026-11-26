@@ -107,3 +107,22 @@ bound read back during each load, the settled setting after.
   in t2-r1735: each read took longer, at less memory traffic, so the
   wait moved from the sockets to the drives.  The retransmissions (150
   and 62 against 9 and 0) are too few to cost the rate.
+
+## Step 4: the passes at 1.25 MiB, and settled
+
+`passes-bound.sh`, 26 November, 19:12 to 19:23, 1310720 read back
+during each load; no new kernel warning:
+
+| run | pass | result | p99 ms a; b |
+|---|---|---|---|
+| t2-r1738 | WRITE | 78.82 GB/s PASS, no drive stepped down | |
+| t2-r1739 | IOPS, files written | 3.96 M (1.97 / 1.99) | 2.90; 2.87 |
+| t2-r1740 | IOPS, files kept | 3.96 M (1.96 / 2.00) | 2.77; 2.87 |
+
+The audit on the script's exit read one item BAD with the bound back
+at 1572864, and the settled setting a minute later: the IOPS run's own
+restore finishing after the trap's apply.
+
+**Settled (Mike, 26 November: "yes, run WRITE and IOPS at 1.25 MiB,
+then settle it"):** `settled.sh` holds `svc_rtc_send_max` at 1310720 on
+tardis2; `settled-iops.sh` takes it too.
