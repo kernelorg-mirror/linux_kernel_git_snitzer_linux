@@ -126,3 +126,75 @@ restore finishing after the trap's apply.
 **Settled (Mike, 26 November: "yes, run WRITE and IOPS at 1.25 MiB,
 then settle it"):** `settled.sh` holds `svc_rtc_send_max` at 1310720 on
 tardis2; `settled-iops.sh` takes it too.
+
+## Step 5: a READ profile at the drives (t2-r1741 to r1743)
+
+`readprof-drives.sh`, 26 November, 19:24 to 19:41, at the settled
+1.25 MiB bound, 128 KiB below TCP and the client's rings at 256; all
+PASS, no new kernel warning, settled after.
+
+| run | measured | GB/s | each drive | rings a / b | nfsd's CPUs |
+|---|---|---|---|---|---|
+| t2-r1741 | server profiled | 80.92 | 9.9 to 10.4 | 22 / 22% | 29% |
+| t2-r1742 | framed, iostat, mesh | 82.19 | 10.2 to 10.4 | 23 / 23% | 29% |
+| t2-r1743 | d2c.bt | 81.25 | 10.1 to 10.3 | 22 / 21% | 29% |
+
+**The server (t2-r1741 against round 200's t2-r1724, samples a
+READ):** nfsd 82.8 against 81.8, the rings 35.7 against 39.0, the
+whole 118.5 against 120.8.  TCP send moved from the rings (8.1 against
+9.7) to nfsd (18.3 against 16.3), xeu's transmit on nfsd's CPUs 3.0
+against 1.0: with little below TCP, nfsd's own `sendmsg` finds room
+under TSQ and transmits, where the rings' transmit completion did.
+Each 256 KiB reply leaves as four TSO skbs or more (the port's
+`tso_max_size` 64 KiB, xeu's), each paying `__tcp_transmit_skb`, the
+qdisc and `xeu_start_xmit`; a larger one is the E1's to offer.
+
+**t2-r1742, framed:** 82.19 GB/s, DMA 164.4, memory 96.7 GB/s, 1.18
+bytes a byte sent (the least yet), cache fills 94.6, below TCP 0.09
+MB, Send-Q 0.35 MB (0.17 not sent) a socket, the drives 13.2 deep.  The
+mesh over 8 s: the drives write 82.4 GB/s into it (`rnid_s0_wdata`),
+the NIC reads 85.1 (`rnid_s0_rdata`), the system cache evicts 64.9 of
+the memory's 97.6 GB/s of requests, misses 114.3, fills 94.4.  Each
+drive (iostat, 10 s): 38,900 to 39,400 reads a second of 256 KiB,
+12.3 to 15.3 deep, 0.31 to 0.39 ms each, 99.4 to 99.9% busy; the
+deeper, the longer each read (nvme1 and nvme5 15.3 deep at 0.39 ms,
+nvme3 and nvme7 12.3 to 12.6 at 0.31 to 0.32).
+
+**t2-r1743, each command's time on the drive** (issue to completion,
+the trace's cost in it: 424 us on average against iostat's 0.36 ms):
+most 128 to 256 us, 19% over 512 us, 2.4% 1 to 2 ms; by drive 372 to
+460 us.  Its count of commands in flight at issue drifts (a completion
+whose issue it did not match never subtracts) and is not read.
+
+## Step 6: what a drive reads alone at NFS's depth
+
+[depth-fio.sh](depth-fio.sh): local fio on all eight drives at once,
+256 KiB reads, one reader a drive, the READ pass's own files, no NFS
+(`/var/tmp/zc-run-logs/depth-fio-201/`):
+
+| | GB/s, all 8 | each drive | aqu-sz | r_await | memory |
+|---|---|---|---|---|---|
+| iodepth 8 | 80.99 | 10.0 to 10.2 | 7.7 | 0.200 ms | 0.6 GB/s |
+| iodepth 14 | 100.39 | 12.5 to 12.6 | 13.5 | 0.280 ms | 11.7 GB/s |
+| iodepth 32 | 104.96 | 13.1 | 31.3 | 0.627 ms | 74.9 GB/s |
+| iodepth 64 | 105.11 | 13.1 | 63.0 | 1.260 ms | 105.0 GB/s |
+| NFS, t2-r1742 | 82.19 | 10.2 | 12.3 to 15.3 | 0.31 to 0.39 ms | 96.7 GB/s |
+
+**At the depth NFS gives them, the drives read 12.5 GB/s alone and
+10.2 under NFS**: each 256 KiB read takes 0.28 ms alone and about 0.36
+under NFS.  The drives are not the limit; what slows each of their
+commands is the memory under both devices (Mike: the drives' writes,
+their write-backs and the NIC's reads, X10).  The memory follows what
+is in flight against the 32 MiB system cache: local fio 14 deep holds
+8 x 14 x 256 KiB = 28 MiB and the memory carries 11.7 GB/s; 32 deep
+holds 64 MiB and it carries 74.9.  NFS holds about 26 MiB on the
+drives and about 11 MB in its 32 sockets (0.35 MB each), about 37 MB:
+over the cache, and the memory carries 96.7 GB/s.
+
+**What follows:** the bytes in flight, the drives' and the sockets'
+together, are the lever this side of the E1: under about 32 MiB, the
+drives' writes and the NIC's reads could meet in the cache.  The
+candidates: the send bound at 1 MiB on this stack (round 106's 1 MiB
+was before the rtc pass, 128 KiB below TCP and the client's rings at
+256), and the client's ACKs (round 202), the part of each socket's
+Send-Q sent and awaiting the client.
