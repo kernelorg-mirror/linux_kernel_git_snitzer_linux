@@ -356,3 +356,38 @@ settled setting after it.  `lifo-age.bt` followed 930,824 tags in its
   the next drive write (about 650 us against the system cache's ~360
   us turnover) says the write-backs would likely stay; that is for its
   own pass to show.  For Mike.
+
+## The move at the fill (`c0fe0d77d18f6`, `cddcb1d3f0335`)
+
+Mike, 27 November: "yes, write (1) as a commit and build it", after
+t2-r1785.  Two code commits at the tip, to be folded once they are shown
+to work (Mike: "we can wait to do that until after the changes are
+proven effective"):
+
+| commit | what |
+|---|---|
+| `c0fe0d77d18f6` SUNRPC: Move a connection's sent pages to the LIFO when it fills a reply | the rtc work item, which knows its connection at the fill (`__svc_alloc_arg(rqstp, conn)`; threads fill as before), moves the ring's pages `tcp_tx_done_seq()` has passed to this CPU's LIFO just before it takes from it, the ring's lock then the LIFO's as at release |
+| `cddcb1d3f0335` SUNRPC: Share the sent ring's move to the LIFO between release and fill | the two loops one helper, `svc_reply_tx_drain()` |
+
+No TCP change beyond stage 1's: a callback from `tcp_wfree()` would run
+on the ring CPUs, where no fill takes from a LIFO.  Built with
+`build-sunrpc.sh` against build 552 into
+`/var/tmp/zc-run-logs/sunrpc-205-drain`: sunrpc
+`AEE21D4BDA36367A876E903`, no warning, all 470 exports at their
+versions (nfsd loads against it as it is), checkpatch clean.  In it
+`svc_reply_recycle_push()` is inlined into its callers, as in build
+552's own, which is why `lifo-age.bt`'s push probe saw nothing;
+[take-age.bt](take-age.bt) follows a page from its release through the
+device's completion past its tag to a fill's take, without it.
+
+**What it is for**: a READ reply page reused while its lines are still
+in the system cache, so that the next drive write lands on them there
+and the dirty data is never written back; memory a byte sent (1.16 to
+1.26 in the A/B, iperf3's 0.99) is the measure, GB/s the payoff.  What
+to read, in order: the age at the take (t2-r1786 against t2-r1788),
+memory a byte sent and cache fills at Y against N, then the rate.
+
+[fill-205.sh](fill-205.sh): t2-r1786, the age at the take on 85CE; the
+swap to AEE2 (`swap-sunrpc.sh`); t2-r1787, integrity again; t2-r1788,
+the age at the take on AEE2; then `ab-volatile.sh R0=1789` (t2-r1789 to
+r1795).  AEE2 stays in build 552's `updates/` at the end.
