@@ -489,3 +489,40 @@ memory is not what limits READs on tardis2.  The drives are, and they
 take a few percent longer at Y: READs 1.0 to 2.6 GB/s slower.  For Mike:
 keep (folding `c0fe0d77d18f6` and `cddcb1d3f0335`) and leave it at
 N, or drop stage 1 with its TCP change.
+
+## Kept, folded, at N (Mike, 27 November)
+
+Mike: "I opt for 1. But leave the parameter at N.  The memory savings
+are too compelling and we just need to understand why drive's DMA is
+apparently slower."  The two code commits are folded into
+**`cb7329636bedb`** "SUNRPC: Move a connection's sent pages to the LIFO
+when it fills a reply", whose source is `cddcb1d3f0335`'s, the one AEE2
+was built from and measured; one Signed-off-by, checkpatch clean.  The
+tips before are kept as `kernel-7.3/canary.pre-fold-fill`.  The
+SHAs `c0fe0d77d18f6` and `cddcb1d3f0335` above name the commits before
+the fold.  `svc_reply_tx_volatile` stays N, its default; `settled.sh`
+does not set it.  tardis2 is on build 552's own sunrpc (85CE, which has
+stage 1 but not the move at the fill), `updates/` empty.
+
+### Next: why the drives' commands are slower at Y
+
+At Y on AEE2 a drive READ command takes 3.5% longer (d2c, t2-r1797
+against t2-r1796), while the system cache holds the reused pages' lines.
+The mesh's own counters can say where a drive's DMA write waits, as one
+A/B on AEE2 (N, Y, N, Y; a framed READ pass each), `perf stat` on
+`arm_cmn` for 8 s from the load's 30th second, beside the frame:
+
+| what | counters |
+|---|---|
+| memory and the cache, as round 201 | `hnf_mc_reqs`, `hnf_cache_miss`, `hnf_cache_fill`, `hnf_slc_eviction` |
+| a write held behind another request to its line | `hnf_pocq_addrhaz`, `hnf_pocq_class_retry_class*` |
+| snoops and dirty data handed between holders | `hnf_snp_sent`, `hnf_intv_dirty`, `hnf_snp_fwded` |
+| the cache's queues and data path | `hnf_qos_pocq_occupancy_write`, `hnf_qos_pocq_occupancy_read`, `hnf_txdat_stall` |
+| the PCIe nodes (drives and NICs) | `rnid_s0..2_rdata_beats`, `rnid_s0..2_wdata_beats` |
+
+With d2c's distribution (`@d2c_us`), not only its mean, to see whether
+every command is slower or a tail.  Hypotheses it separates: a drive's
+write waits on the same line's earlier request (address hazards up at
+Y); a write to a dirty cached line costs a snoop or an intervention a
+write to an evicted one does not (snoops and interventions up); the
+cache's write queue fills (occupancy up).  Not run yet: for Mike.
