@@ -111,3 +111,16 @@ So RFS off is not an IOPS-only setting by READ: it reads 4.34 to 4.42 M
 IOPS against 3.81 to 3.96 and keeps READ.  Settling it in `settled.sh`
 (RFS 0 on tardis2) is Mike's, and takes the WRITE pass first: RFS was
 settled with READ and WRITE alike in round 105.
+
+## Step 3: the WRITE pass with RFS off
+
+[write-rfs.sh](write-rfs.sh) (Mike: "yes, run the WRITE pass with RFS
+off"): `write-check.sh` with `EXP_RFS=0`, t2-r1771, 27 November 19:37.
+**78.73 GB/s, PASS**, no drive stepped down, no new kernel warning;
+the flow table 0 during the load; the server's CPUs rings a 26%, rings
+b 26%, nfsd 33%; 1 retransmit.  The WRITE passes at the settled RFS
+read 78.76 to 78.92 (round 196).  The settled setting after, RFS 32768.
+
+So RFS off passes all three: IOPS 4.34 and 4.42 M against 3.81 and
+3.96, READ 81.54 and 82.90 GB/s against 79.77 and 81.66, WRITE 78.73.
+Settling it (`settled.sh`'s `RFS_SETTLED` 0 on tardis2) is Mike's.
