@@ -62,3 +62,52 @@ in `settled.sh` or only in `settled-iops.sh` (Mike: "RFS off could be
 an IOPS only settled-iops.sh setting if READ bandwidth suffers") waits
 on READ passes with it off; `settled-iops.sh` would then need
 `-u EXP_RFS` in its closing apply.
+
+## Step 2: READ passes with RFS off
+
+[ab-rfs-read.sh](ab-rfs-read.sh) (Mike: "yes, run the READ pairs with
+RFS off"): round 186's framed READ pass (`frame.sh`), A (RFS 32768)
+and B (`EXP_RFS=0`) in turns, `settled.sh apply` without `EXP_RFS`
+after each B pass and on exit, with the flow table during each load,
+the client's memory (round 201), and the server's CPUs and
+retransmits.
+
+## Step 2's result: READ holds with RFS off, and RFS's retransmits go
+
+27 November 19:12 to 19:35, every pass PASS with no new kernel
+warning, the settled setting after (RFS 32768).
+
+| run | GB/s | DMA | server memory | a byte sent | cache fills | below TCP a socket | Send-Q a socket (not sent) | drives' reads in flight |
+|---|---|---|---|---|---|---|---|---|
+| local fio alone (contrast-c1) | 104.58 | 104.6 | 103.9 | | 106.3 | | | up to 64 |
+| iperf3 `-Z` alone (contrast-c2) | (wire 98.31) | 98.3 | 97.6 | 0.99 | 7.0 | | | |
+| t2-r1742 (settled, round 201) | 82.19 | 164.4 | 96.7 | 1.18 | 94.6 | 0.09 MB | 0.35 MB (0.17) | 13.2 |
+| t2-r1767 A | 79.77 | 159.5 | 86.6 | 1.09 | 91.3 | 0.07 MB | 0.32 MB (0.17) | 14.3 |
+| t2-r1769 A | 81.66 | 163.3 | 96.1 | 1.18 | 94.3 | 0.08 MB | 0.36 MB (0.18) | 13.8 |
+| **t2-r1768 B** | **81.54** | 163.1 | 96.3 | 1.18 | 94.5 | 0.08 MB | 0.35 MB (0.18) | 13.7 |
+| **t2-r1770 B** | **82.90** | 165.8 | 105.9 | 1.28 | 96.1 | 0.10 MB | 0.44 MB (0.21) | 12.8 |
+
+| beside the frame | t2-r1767 A | t2-r1769 A | t2-r1768 B | t2-r1770 B |
+|---|---|---|---|---|
+| server CPUs, rings a / rings b / nfsd | 21 / 22 / 28% | 24 / 24 / 28% | 31 / 31 / 20% | 31 / 33 / 20% |
+| server retransmits | 348 | 1,307 | 1 | 1 |
+| client memory, reads / writes | 113.1 / 109.9 GB/s | 116.3 / 111.3 | 115.5 / 111.1 | 120.9 / 114.7 |
+| flow table during the load | 32768 | 32768 | 0 | 0 |
+
+- **READ does not suffer with RFS off**: 81.54 and 82.90 GB/s (mean
+  82.22) against 79.77 and 81.66 (80.72) at the settled RFS; the
+  settled stack's passes read 81.3 to 82.3 at the client's 256 rings.
+  The memory a byte sent is the same within the pair's spread (1.18
+  and 1.28 against 1.09 and 1.18).
+- **The receive moves to the ring CPUs here too**: 31 to 33% busy
+  against 21 to 24%, nfsd's CPUs 20% against 28%.
+- **The retransmits follow RFS**: 348 and 1,307 with it, 1 and 1
+  without (round 201's passes at the settled RFS: 0 to 150).  Not yet
+  understood (the steering's reordering, or the IPI hand-off's delay
+  of the client's ACKs); without RFS they are near nil, which round
+  205's volatile sends need, each retransmit there being a reset.
+
+So RFS off is not an IOPS-only setting by READ: it reads 4.34 to 4.42 M
+IOPS against 3.81 to 3.96 and keeps READ.  Settling it in `settled.sh`
+(RFS 0 on tardis2) is Mike's, and takes the WRITE pass first: RFS was
+settled with READ and WRITE alike in round 105.
