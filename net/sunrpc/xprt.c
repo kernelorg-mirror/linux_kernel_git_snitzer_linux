@@ -1336,8 +1336,40 @@ EXPORT_SYMBOL_GPL(xprt_update_rtt);
  */
 void xprt_complete_rqst(struct rpc_task *task, int copied)
 {
+	xprt_complete_rqst_deferred(task, copied, NULL);
+}
+EXPORT_SYMBOL_GPL(xprt_complete_rqst);
+
+/**
+ * xprt_complete_rqst_deferred - complete a request, maybe leaving its next leg to the caller
+ * @task: RPC request that recently completed
+ * @copied: actual number of bytes received from the transport
+ * @deferred: if not NULL, set to @task when it must be run by the caller
+ *	with rpc_execute_deferred() after it drops its locks and unpins the
+ *	request; left alone otherwise
+ *
+ * As xprt_complete_rqst().  The next leg is offered to the caller only for
+ * an async task whose submitter passed rpc_inline_ok() (RPC_TASK_INLINE_OK,
+ * which refuses swap, gss and TLS at submit time) and, re-checked here
+ * because it is cheap, only if it is not a swapper and its transport is not
+ * TLS.  The swapper test is a local guard in case task flags change after
+ * submit; the primary refusal is rpc_inline_ok().  Anything else wakes
+ * through rpciod as before.
+ *
+ * The final release of the task runs on tk_workqueue only if the submitter set
+ * one (both opt-in sites do); otherwise it runs in the caller's leg.
+ *
+ * Caller holds xprt->recv_lock.
+ */
+void xprt_complete_rqst_deferred(struct rpc_task *task, int copied,
+				 struct rpc_task **deferred)
+{
 	struct rpc_rqst *req = task->tk_rqstp;
 	struct rpc_xprt *xprt = req->rq_xprt;
+
+	if (!RPC_IS_ASYNC(task) || !(task->tk_flags & RPC_TASK_INLINE_OK) ||
+	    RPC_IS_SWAPPER(task) || xprt->xprtsec.policy != RPC_XPRTSEC_NONE)
+		deferred = NULL;
 
 	xprt->stat.recvs++;
 
@@ -1349,9 +1381,9 @@ void xprt_complete_rqst(struct rpc_task *task, int copied)
 	smp_wmb();
 	WRITE_ONCE(req->rq_reply_bytes_recvd, copied);
 	xprt_request_dequeue_receive_locked(task);
-	rpc_wake_up_queued_task(&xprt->pending, task);
+	rpc_wake_up_queued_task_deferred(&xprt->pending, task, deferred);
 }
-EXPORT_SYMBOL_GPL(xprt_complete_rqst);
+EXPORT_SYMBOL_GPL(xprt_complete_rqst_deferred);
 
 static void xprt_timer(struct rpc_task *task)
 {

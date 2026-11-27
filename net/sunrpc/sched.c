@@ -592,6 +592,30 @@ void rpc_wake_up_queued_task(struct rpc_wait_queue *queue, struct rpc_task *task
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_queued_task);
 
+/**
+ * rpc_wake_up_queued_task_deferred - wake a task, leaving an async start to the caller
+ * @queue: wait queue the task sleeps on
+ * @task: task to wake
+ * @deferred: set to @task if it became runnable and the caller must run it
+ *	with rpc_execute_deferred(); left alone otherwise
+ *
+ * As rpc_wake_up_queued_task(), except that an async task is not queued to
+ * rpciod: rpc_make_runnable() has set RPC_TASK_RUNNING and cleared
+ * RPC_TASK_QUEUED, and only the holder of @deferred may run the task, as with
+ * rpc_wake_up_first_deferred().  A sync task is woken as usual.
+ */
+void rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *queue,
+		struct rpc_task *task, struct rpc_task **deferred)
+{
+	if (!RPC_IS_QUEUED(task))
+		return;
+	spin_lock(&queue->lock);
+	rpc_wake_up_task_on_wq_queue_action_locked(rpciod_workqueue, queue,
+						   task, NULL, NULL, deferred);
+	spin_unlock(&queue->lock);
+}
+EXPORT_SYMBOL_GPL(rpc_wake_up_queued_task_deferred);
+
 static bool rpc_task_action_set_status(struct rpc_task *task, void *status)
 {
 	task->tk_status = *(int *)status;
@@ -1267,12 +1291,27 @@ void rpc_execute(struct rpc_task *task)
 	}
 }
 
-static void rpc_async_schedule(struct work_struct *work)
+/**
+ * rpc_execute_deferred - run the next leg of a task from a deferred wake
+ * @task: an async task returned through the @deferred of a wake
+ *
+ * The one body of rpc_async_schedule(): the caller holds the right to run
+ * @task that rpc_make_runnable() gave it, with RPC_TASK_RUNNING set and
+ * RPC_TASK_QUEUED clear, and holds no lock the leg can take.  The task may
+ * be freed when this returns.
+ */
+void rpc_execute_deferred(struct rpc_task *task)
 {
 	unsigned int pflags = memalloc_nofs_save();
 
-	__rpc_execute(container_of(work, struct rpc_task, u.tk_work));
+	__rpc_execute(task);
 	memalloc_nofs_restore(pflags);
+}
+EXPORT_SYMBOL_GPL(rpc_execute_deferred);
+
+static void rpc_async_schedule(struct work_struct *work)
+{
+	rpc_execute_deferred(container_of(work, struct rpc_task, u.tk_work));
 }
 
 /**

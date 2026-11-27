@@ -243,6 +243,18 @@ config NFS_LOCALIO_KUNIT_TEST
 
 	  If unsure, say N.
 
+config NFS_DS_INLINE_KUNIT_TEST
+	tristate "KUnit tests for pNFS RPC_TASK_INLINE_OK" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that I/O on a server with a pNFS layout driver, on a
+	  data server's client or the mount's own, is never run with
+	  RPC_TASK_INLINE_OK, while a server without one is.  These tests
+	  need no server.
+
+	  If unsure, say N.
+
 config NFS_V4_TRUNK_KUNIT_TEST
 	tristate "KUnit tests for NFSv4.1 asynchronous trunk discovery" if !KUNIT_ALL_TESTS
 	depends on NFS_V4 && KUNIT

@@ -1744,8 +1744,12 @@ int nfs_initiate_commit(struct rpc_clnt *clnt, struct nfs_commit_data *data,
 	if (localio)
 		return nfs_local_commit(localio, data, call_ops);
 
-	/* As in nfs_initiate_pgio() */
-	if (rpc_inline_ok(&task_setup_data,
+	/* As in nfs_initiate_pgio(): never on a pNFS server */
+	if (
+#if IS_ENABLED(CONFIG_NFS_V4)
+	    !pnfs_enabled_sb(NFS_SERVER(data->inode)) &&
+#endif
+	    rpc_inline_ok(&task_setup_data,
 			  data->dreq ? RPC_INLINE_DIRECT : RPC_INLINE_PAGECACHE,
 			  &data->inode->i_mapping->invalidate_lock))
 		task_setup_data.flags |= RPC_TASK_INLINE_OK;

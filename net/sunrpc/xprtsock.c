@@ -739,8 +739,23 @@ xs_read_stream_call(struct sock_xprt *transport, struct msghdr *msg, int flags)
 }
 #endif /* CONFIG_SUNRPC_BACKCHANNEL */
 
+/*
+ * Replies of INLINE_OK tasks completed in one receive pass.  The pass runs
+ * their next legs itself after it drops recv_mutex, instead of paying a
+ * queue_work and a kworker wakeup on rpciod for each.  Eight bounds the
+ * delay before the next receive pass (a leg may sleep, e.g. in a completion
+ * callback) and costs one cacheline of stack; replies past it take rpciod.
+ */
+#define XS_RECV_RUN_MAX	8
+
+struct xs_recv_run {
+	unsigned int n;
+	struct rpc_task *task[XS_RECV_RUN_MAX];
+};
+
 static ssize_t
-xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags)
+xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags,
+		     struct xs_recv_run *run)
 {
 	struct rpc_xprt *xprt = &transport->xprt;
 	struct rpc_rqst *req;
@@ -760,10 +775,18 @@ xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags)
 	ret = xs_read_stream_request(transport, msg, flags, req);
 
 	spin_lock(&xprt->recv_lock);
-	if (msg->msg_flags & (MSG_EOR|MSG_TRUNC))
-		xprt_complete_rqst(req->rq_task, transport->recv.copied);
-	else
+	if (!(msg->msg_flags & (MSG_EOR|MSG_TRUNC)))
 		req->rq_private_buf.len = transport->recv.copied;
+	else if (run->n < XS_RECV_RUN_MAX) {
+		struct rpc_task *def = NULL;
+
+		xprt_complete_rqst_deferred(req->rq_task, transport->recv.copied,
+					    &def);
+		/* We now hold the right to run def; it stays RUNNING until then */
+		if (def)
+			run->task[run->n++] = def;
+	} else
+		xprt_complete_rqst(req->rq_task, transport->recv.copied);
 	xprt_unpin_rqst(req);
 out:
 	spin_unlock(&xprt->recv_lock);
@@ -771,7 +794,7 @@ out:
 }
 
 static ssize_t
-xs_read_stream(struct sock_xprt *transport, int flags)
+xs_read_stream(struct sock_xprt *transport, int flags, struct xs_recv_run *run)
 {
 	struct msghdr msg = { 0 };
 	size_t want, read = 0;
@@ -807,7 +830,7 @@ xs_read_stream(struct sock_xprt *transport, int flags)
 		ret = xs_read_stream_call(transport, &msg, flags);
 		break;
 	case RPC_REPLY:
-		ret = xs_read_stream_reply(transport, &msg, flags);
+		ret = xs_read_stream_reply(transport, &msg, flags, run);
 	}
 	if (msg.msg_flags & MSG_TRUNC) {
 		transport->recv.calldir = cpu_to_be32(-1);
@@ -866,8 +889,36 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
 				&transport->recv_worker);
 }
 
+/*
+ * Receive worker pass.  A reply that completes an INLINE_OK task leaves the
+ * task RUNNING in @run (rpc_make_runnable(): only we may run it), and its
+ * next leg runs here once recv_mutex is dropped; xprt_unpin_rqst() and
+ * recv_lock were released earlier, in xs_read_stream_reply().
+ *
+ * Lost wakeups: xs_poll_check_readable() clears XPRT_SOCK_DATA_READY and
+ * re-polls under recv_mutex, and xs_data_ready() sets it and queues this
+ * work again (it is not pending while it runs), so data arriving during a
+ * leg starts another pass when this one returns.  The legs only delay it.
+ *
+ * What a leg may do (call_status, call_decode, rpc_exit_task and the
+ * rpc_call_done of a pgio or commit, a restart and its transmit): sleep in
+ * a completion callback, allocate under memalloc_nofs, send on the socket
+ * with MSG_DONTWAIT and sleep on rpc wait queues only by returning.  It
+ * takes no recv_mutex and waits for no reply, but only because fs/nfs
+ * never sets INLINE_OK on a pNFS server (a done callback there can reach
+ * nfs_commit_inode()).  New calls of INLINE_OK tasks never run inline on a
+ * workqueue worker (rpc_inline_ok() refuses current_work()), and the
+ * task's final release runs on tk_workqueue if it is set.
+ * rpc_task_in_inline_leg() is false on a PF_WQ_WORKER, so the leg has
+ * ordinary rpciod semantics, not NOWAIT.  A collected task is not on any
+ * queue, so socket teardown and xs_stream_reset_connect() cannot reach it;
+ * it pins its xprt, and xs_destroy() cancels this work only after the last
+ * task has dropped it.
+ */
 static void xs_stream_data_receive(struct sock_xprt *transport)
 {
+	struct xs_recv_run run = { };
+	unsigned int i;
 	size_t read = 0;
 	ssize_t ret = 0;
 
@@ -875,7 +926,7 @@ static void xs_stream_data_receive(struct sock_xprt *transport)
 	if (transport->sock == NULL)
 		goto out;
 	for (;;) {
-		ret = xs_read_stream(transport, MSG_DONTWAIT);
+		ret = xs_read_stream(transport, MSG_DONTWAIT, &run);
 		if (ret < 0)
 			break;
 		read += ret;
@@ -890,6 +941,8 @@ static void xs_stream_data_receive(struct sock_xprt *transport)
 out:
 	mutex_unlock(&transport->recv_mutex);
 	trace_xs_stream_read_data(&transport->xprt, ret, read);
+	for (i = 0; i < run.n; i++)
+		rpc_execute_deferred(run.task[i]);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)

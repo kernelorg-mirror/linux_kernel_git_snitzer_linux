@@ -911,6 +911,165 @@ static void xk_tcp_reply_early(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, 2U);
 }
 
+/* Where a task's post-reply leg (rpc_call_done) ran */
+struct xk_where {
+	const struct work_struct *recv_worker;
+	bool ran;
+	bool in_recv;		/* the transport's receive worker ran it */
+	bool in_own;		/* rpc_async_schedule() on rpciod ran it */
+};
+
+static void xk_where_done(struct rpc_task *task, void *calldata)
+{
+	struct xk_where *w = calldata;
+	const struct work_struct *cw = current_work();
+
+	w->in_recv = cw == w->recv_worker;
+	w->in_own = cw == &task->u.tk_work;
+	WRITE_ONCE(w->ran, true);
+}
+
+static const struct rpc_call_ops xk_where_ops = {
+	.rpc_call_done	= xk_where_done,
+};
+
+static int xk_start_where(struct xk_ctx *ctx, bool inline_ok, struct xk_where *w)
+{
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_where_ops,
+		.callback_data	= w,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task;
+
+	if (inline_ok) {
+		if (!rpc_inline_ok(&setup, RPC_INLINE_DIRECT, NULL))
+			return -EPERM;
+		setup.flags |= RPC_TASK_INLINE_OK;
+	}
+	task = rpc_run_task(&setup);
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	ctx->task[ctx->ntask++] = task;
+	return 0;
+}
+
+/*
+ * The leg after a reply of an INLINE_OK task runs in the transport's
+ * receive worker, with no rpc_async_schedule() work queued for it; a task
+ * that did not opt in still runs it on rpciod.
+ */
+static void xk_tcp_reply_leg_worker(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	struct xk_where w[2] = {
+		{ .recv_worker = &transport->recv_worker },
+		{ .recv_worker = &transport->recv_worker },
+	};
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	KUNIT_ASSERT_EQ(test, xk_start_where(ctx, true, &w[0]), 0);
+	KUNIT_ASSERT_EQ(test, xk_start_where(ctx, false, &w[1]), 0);
+	/* both sent and waiting for a reply before any reply is served */
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(ctx->xprt->pending.qlen) == 2));
+	xk_serve(test, ctx, 2);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	KUNIT_ASSERT_TRUE(test, w[0].ran);
+	KUNIT_ASSERT_TRUE(test, w[1].ran);
+	KUNIT_EXPECT_TRUE(test, w[0].in_recv);
+	KUNIT_EXPECT_FALSE(test, w[0].in_own);
+	KUNIT_EXPECT_FALSE(test, w[1].in_recv);
+	KUNIT_EXPECT_TRUE(test, w[1].in_own);
+}
+
+/*
+ * A deferred wake of a sleeping async task leaves it RUNNING and not QUEUED,
+ * with no work pending, and returns it; only the holder runs it.  A task on
+ * another queue or no queue is not returned.
+ */
+struct xk_sleeper {
+	struct rpc_wait_queue q;
+	bool slept;
+	bool done;
+};
+
+static void xk_sleeper_prepare(struct rpc_task *task, void *calldata)
+{
+	struct xk_sleeper *sl = calldata;
+
+	if (!sl->slept) {
+		sl->slept = true;
+		rpc_sleep_on(&sl->q, task, NULL);
+		return;
+	}
+	rpc_exit(task, 0);
+}
+
+static void xk_sleeper_done(struct rpc_task *task, void *calldata)
+{
+	WRITE_ONCE(((struct xk_sleeper *)calldata)->done, true);
+}
+
+static const struct rpc_call_ops xk_sleeper_ops = {
+	.rpc_call_prepare	= xk_sleeper_prepare,
+	.rpc_call_done		= xk_sleeper_done,
+};
+
+static void xk_tcp_deferred_wake(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct xk_sleeper sl = {};
+	struct rpc_wait_queue other;
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_sleeper_ops,
+		.callback_data	= &sl,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task, *def = NULL;
+
+	rpc_init_wait_queue(&sl.q, "xk_sleeper");
+	rpc_init_wait_queue(&other, "xk_other");
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	/* QUEUED and not RUNNING: the first leg has returned to its worker */
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(RPC_IS_QUEUED(task) &&
+					    !test_bit(RPC_TASK_RUNNING, &task->tk_runstate)));
+
+	rpc_wake_up_queued_task_deferred(&other, task, &def);
+	KUNIT_EXPECT_NULL(test, def);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(task));
+
+	rpc_wake_up_queued_task_deferred(&sl.q, task, &def);
+	KUNIT_ASSERT_PTR_EQ(test, def, task);
+	KUNIT_EXPECT_TRUE(test, test_bit(RPC_TASK_RUNNING, &task->tk_runstate));
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(task));
+	KUNIT_EXPECT_FALSE(test, work_pending(&task->u.tk_work));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sl.done));
+
+	rpc_execute_deferred(def);
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sl.done));
+
+	def = NULL;
+	rpc_wake_up_queued_task_deferred(&sl.q, task, &def);
+	KUNIT_EXPECT_NULL(test, def);
+	rpc_put_task(task);
+	rpc_destroy_wait_queue(&other);
+	rpc_destroy_wait_queue(&sl.q);
+}
+
 /*
  * NOWAIT legs (design C (ii), rows K1-K3).  The test thread is the
  * submitter: a send it makes is in the leg, one rpciod makes is not.
@@ -1788,6 +1947,8 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_tls),
 	KUNIT_CASE(xk_tcp_successor_signalled),
 	KUNIT_CASE(xk_tcp_reply_early),
+	KUNIT_CASE(xk_tcp_reply_leg_worker),
+	KUNIT_CASE(xk_tcp_deferred_wake),
 	KUNIT_CASE(xk_tcp_nowait_free),
 	KUNIT_CASE(xk_tcp_nowait_owned),
 	KUNIT_CASE(xk_tcp_nowait_nomem),

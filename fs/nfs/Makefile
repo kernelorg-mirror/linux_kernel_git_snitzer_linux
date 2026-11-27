@@ -15,6 +15,7 @@ nfs-$(CONFIG_SYSCTL)	+= sysctl.o
 nfs-$(CONFIG_NFS_FSCACHE) += fscache.o
 nfs-$(CONFIG_NFS_LOCALIO) += localio.o
 obj-$(CONFIG_NFS_LOCALIO_KUNIT_TEST) += localio_cpu_kunit.o
+obj-$(CONFIG_NFS_DS_INLINE_KUNIT_TEST) += nfs_ds_inline_kunit.o
 obj-$(CONFIG_NFS_V4_TRUNK_KUNIT_TEST) += nfs4_trunk_kunit.o
 
 obj-$(CONFIG_NFS_V2) += nfsv2.o

@@ -290,6 +290,10 @@ void		rpc_sleep_on_priority(struct rpc_wait_queue *,
 					int priority);
 void		rpc_wake_up_queued_task(struct rpc_wait_queue *,
 					struct rpc_task *);
+void		rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *,
+						 struct rpc_task *,
+						 struct rpc_task **);
+void		rpc_execute_deferred(struct rpc_task *);
 void		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);

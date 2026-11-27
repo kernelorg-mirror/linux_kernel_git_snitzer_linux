@@ -940,7 +940,15 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 	 * an mmap lock (a fault or a page-cache read does) and is not inside
 	 * memalloc_nofs (readahead is).  A NOWAIT submitter must not block.
 	 */
-	if (rpc_inline_ok(&task_setup_data,
+	/*
+	 * Not on a pNFS server: a DS rpc_call_done, or an MDS one that fails
+	 * with ESTALE, can reach nfs_commit_inode() (commit_mutex, DS connect).
+	 */
+	if (
+#if IS_ENABLED(CONFIG_NFS_V4)
+	    !pnfs_enabled_sb(NFS_SERVER(hdr->inode)) &&
+#endif
+	    rpc_inline_ok(&task_setup_data,
 			  nowait ? RPC_INLINE_NOWAIT :
 			  hdr->dreq ? RPC_INLINE_DIRECT : RPC_INLINE_PAGECACHE,
 			  &hdr->inode->i_mapping->invalidate_lock))
