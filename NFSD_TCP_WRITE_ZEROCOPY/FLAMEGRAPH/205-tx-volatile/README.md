@@ -309,3 +309,17 @@ after it.
   us on the drive: 650 to 730 us, against the cache's ~360 us
   turnover.  Taking the 80 us out leaves it near twice the turnover.
   Whether stage 1 does take them out is the trace's.
+
+### The trace: where a sent page's time goes (`trace-lifo.sh 1785`)
+
+Mike, 27 November: "yes, run the trace after the A/B".  One framed
+READ pass at Y (t2-r1785) with [lifo-age.bt](lifo-age.bt) from the
+load's 28th second for 5 s.  A sent page moves to the LIFO only at a
+later release on its connection, once `tcp_tx_done_seq()` has passed
+its tag (the socket's `write_seq` at its own release), so the trace
+follows one tag a socket at a time: the release to the device's
+completion past it (`tcp_wfree()`), that completion to the release
+that moves it (the delay the design adds), and one push in 16 from the
+LIFO to its take.  Its push probe first failed to load (-13): the
+verifier refuses a shift of a BTF pointer, so it samples by `rand`,
+not by address.
