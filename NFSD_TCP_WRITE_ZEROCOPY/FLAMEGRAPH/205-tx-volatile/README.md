@@ -206,3 +206,18 @@ without its stack, since the suite is build 552's own in `internal/`),
 every step through `step.sh`, its record in
 `/var/tmp/zc-run-logs/kunit-recycle-205/`.
 
+
+**The suite: `sunrpc_reply_recycle` 14 of 14 pass** (21:34), the
+five LIFO cases among them, no kernel warning from the first step to
+the last; sunrpc 85CE and nfsd 547A loaded again after it and the
+settled setting audits clean (`/var/tmp/zc-run-logs/kunit-recycle-205.log`).
+
+Step 3, integrity: `stage1-verify.sh 1777` (t2-r1777).  Y set before
+the client mounts; both ports, all eight drives, NFSv3 at nconnect 16
+and rsize 256 KiB; fio writes 2 GiB a job, four jobs a mount, with
+crc32c verify headers, then reads them back with `verify_only` (ten
+loops) once clean and once with netem dropping 0.05% of the server's
+transmits on both ports for 5 s (from 3 s in).  It passes with no
+verify error, `TCPTxVolatileLost` above 0 in the lossy read, the
+client's connect counts up, and no new kernel warning; then N again
+and the settled qdisc back.
