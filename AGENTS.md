@@ -575,6 +575,14 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's boot into the kernel Mike builds from
+`kernel-7.3/canary-WIP7` (`776d31d1dc937`, 27 November), start at
+"Stage 1: after the boot into Mike's kernel from the tip" in
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/205-tx-volatile/README.md`:** the
+TX idea's stage 1 (a reply's pages reused once the NIC has sent them,
+`sunrpc.svc_reply_tx_volatile`, default N), integrity with forced loss
+before any A/B.
+
 **Where READ stands (26 November, 21:00), start at
 `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-read-1126.md`:** the marks, today's
 four settled settings (256 KiB WRITEs at window 20, the client's RX
