@@ -447,3 +447,45 @@ a trace's path for it.
   lands on cached lines: d2c-205.sh is to show the drives' own time.
 - **WRITE and IOPS hold**: 78.83 GB/s; 4.43 M at Y against 4.41 at N.
 - Integrity holds (t2-r1787, above).
+
+### The drives' own time, and the age at the take before the move at the fill
+
+`/var/tmp/zc-run-logs/d2c-205.log`; every pass a PASS with no new
+kernel warning.  d2c is round 201's `d2c.bt` for 5 s from the load's
+28th second, which runs on every block issue and completion and so adds
+to what it measures (round 201's t2-r1743 read 424 us under it).
+
+| run | sunrpc | mode | GB/s | memory, a byte | drives' reads in flight | d2c mean (by drive) | commands in 5 s |
+|---|---|---|---|---|---|---|---|
+| t2-r1796 | AEE2 | N | 82.15 | 91.8, 1.12 | 13.7 | 453 us (390 to 501) | 1.552 M |
+| t2-r1797 | AEE2 | Y | 81.13 | 83.1, **1.02** | 13.6 | **469 us** (376 to 519) | 1.534 M |
+
+| the age from the device's completion to the take | 85CE, release only (t2-r1798, 81.58 GB/s, 1.21 a byte) | AEE2, the move at the fill (t2-r1788) |
+|---|---|---|
+| median | **128 to 256 us** | **32 to 64 us** |
+| within 64 us | 11% | 54% |
+| within 32 us | 3% | 35% |
+| over 512 us | 14% | 7% |
+| mean | 522 us | 318 us |
+
+- **At Y each drive command takes 3.5% longer** (+16 us), its commands
+  1.2% fewer, the pass 1.0 GB/s slower; six of the eight drives slower,
+  two the same.  The cost of Y on AEE2 is the drives' own time, not the
+  server's software.
+- **Stage 1 alone reused a page at a median 128 to 256 us after the
+  device let go of it**, later than the ACK; the move at the fill brings
+  it to 32 to 64 us, a quarter, and at that age the page's lines are
+  still cached at the next drive write: memory a byte sent 1.01.  The
+  age arithmetic of "Why the memory does not move" above was wrong in
+  the time to the next drive write.
+- After t2-r1797 build 552's own sunrpc was put back (`updates/`
+  empty, the settled setting, both ports answer); t2-r1798 ran on it.
+
+**Where the TX idea stands**: stage 1 with the move at the fill works
+as designed, reusing a sent page within tens of microseconds and taking
+about 20 GB/s of memory out of a READ pass (1.2 to 1.01 a byte), with
+integrity under loss, WRITE (78.83) and IOPS (4.43 M) unchanged; but
+memory is not what limits READs on tardis2.  The drives are, and they
+take a few percent longer at Y: READs 1.0 to 2.6 GB/s slower.  For Mike:
+keep (folding `c0fe0d77d18f6` and `cddcb1d3f0335`) and leave it at
+N, or drop stage 1 with its TCP change.
