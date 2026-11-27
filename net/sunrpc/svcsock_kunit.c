@@ -10335,7 +10335,7 @@ static void svcsock_rx_pool_destroy(void *pool)
 
 /*
  * The region is carved when rx_region_dev is set or at kNFSd's first
- * READ, unless svc_tcp_rx_region_reads=N; autosize sizes a region once
+ * READ while svc_tcp_rx_region_reads=Y; autosize sizes a region once
  * opted in, it does not enable one.  With neither (the suite runs with
  * confinement off), a one-thread server's demand
  * sizes a region (small enough to carve, so that a default that enabled
@@ -11964,16 +11964,16 @@ static void svcsock_rx_region_share_oversize_waiter_test(struct kunit *test)
 
 /*
  * What the module loaded with, no svc_tcp_rx_region_reads given: a server
- * booted that way confines NFSD READs to the rx region, N being the
- * override.  The suite's other cases were written for READs unconfined
- * unless they switch confinement on, so the suite runs with it off and
- * puts the boot value back when it ends.
+ * booted that way serves NFSD READs unconfined, Y being the override that
+ * confines them to the rx region.  The suite's other cases were written
+ * for READs unconfined unless they switch confinement on, so the suite
+ * runs with it off and puts the boot value back when it ends.
  */
 static bool svcsock_rx_boot_reads;
 
 static void svcsock_rx_region_reads_boot_default_test(struct kunit *test)
 {
-	KUNIT_EXPECT_TRUE(test, svcsock_rx_boot_reads);
+	KUNIT_EXPECT_FALSE(test, svcsock_rx_boot_reads);
 }
 
 /*

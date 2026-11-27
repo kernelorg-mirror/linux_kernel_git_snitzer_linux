@@ -428,7 +428,7 @@ static unsigned int svc_tcp_rx_rcvbuf_effective(void)
  * zero-copy and returned when TCP frees the reply; a READ without pages
  * parks off-thread, never retried by the client.
  */
-static bool svc_tcp_rx_region_reads __read_mostly = true;
+static bool svc_tcp_rx_region_reads __read_mostly;
 
 /* Y also re-arms a carve that failed: the next READ tries again. */
 static void svc_tcp_rx_region_reads_store(bool on)

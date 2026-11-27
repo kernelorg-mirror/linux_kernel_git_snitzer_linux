@@ -91,7 +91,7 @@ DEFINE_STATIC_KEY_FALSE(page_pool_mem_providers);
 #define RX_REGION_DEV_LEN	256
 /*
  * The region is carved when rx_region_dev is set or at kNFSd's first READ,
- * unless sunrpc.svc_tcp_rx_region_reads=N; autosize sizes a region once
+ * while sunrpc.svc_tcp_rx_region_reads=Y; autosize sizes a region once
  * opted in, it does not enable one.  With neither, no pool binds a
  * region, no carve makes one, and nothing is loaned from one.  nvmet-tcp
  * has no switch of its own: it sends READs from the region only once a
@@ -4506,7 +4506,7 @@ static const struct kernel_param_ops rx_region_dev_ops = {
 };
 module_param_cb(rx_region_dev, &rx_region_dev_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_dev,
-		 "Network devices, comma-separated (parent bus device, else interface name), whose page pools share the fixed receive region; read when a pool is created (default: empty; the region is carved when rx_region_dev is set or at kNFSd's first READ, unless sunrpc.svc_tcp_rx_region_reads=N; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one)");
+		 "Network devices, comma-separated (parent bus device, else interface name), whose page pools share the fixed receive region; read when a pool is created (default: empty; the region is carved when rx_region_dev is set or at kNFSd's first READ while sunrpc.svc_tcp_rx_region_reads=Y; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one)");
 
 /* 0 is auto: the size a carve computes (rx_region_size_now()). */
 static int rx_region_pages_param_set(const char *val,
@@ -4543,7 +4543,7 @@ static const struct kernel_param_ops rx_region_pages_ops = {
 };
 module_param_cb(rx_region_pages, &rx_region_pages_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_pages,
-		 "Pages in the fixed receive region (0: auto, computed when carved; the region is carved when rx_region_dev is set or at kNFSd's first READ, unless sunrpc.svc_tcp_rx_region_reads=N; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one); reads \"<pages> (auto|manual)\": the size the next carve uses, while debugfs page_pool_rx_region shows the carved region; a change takes effect once no pool is bound to the region");
+		 "Pages in the fixed receive region (0: auto, computed when carved; the region is carved when rx_region_dev is set or at kNFSd's first READ while sunrpc.svc_tcp_rx_region_reads=Y; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one); reads \"<pages> (auto|manual)\": the size the next carve uses, while debugfs page_pool_rx_region shows the carved region; a change takes effect once no pool is bound to the region");
 
 static int rx_region_stack_param_set(const char *val,
 				     const struct kernel_param *kp)
@@ -4645,7 +4645,7 @@ module_param_cb(rx_region_held_mark, &rx_region_held_mark_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_held_mark,
 		 "Count the fixed receive region's pages held and their peak, shown as held and max_held in debugfs page_pool_rx_region (a write there restarts the peak); a shared count on every take and return, so off by default; switch it on with the region at rest");
 MODULE_PARM_DESC(rx_region_stack,
-		 "Pages a pool bound to the fixed receive region keeps for reuse (0: auto, each pool's size, read back as \"0 (auto)\"); read when a pool is created; the region is carved when rx_region_dev is set or at kNFSd's first READ, unless sunrpc.svc_tcp_rx_region_reads=N; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
+		 "Pages a pool bound to the fixed receive region keeps for reuse (0: auto, each pool's size, read back as \"0 (auto)\"); read when a pool is created; the region is carved when rx_region_dev is set or at kNFSd's first READ while sunrpc.svc_tcp_rx_region_reads=Y; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
 
 /*
  * Only while no region exists: budgets are checked against the split.
@@ -4703,7 +4703,7 @@ static const struct kernel_param_ops rx_region_read_pages_ops = {
 };
 module_param_cb(rx_region_read_pages, &rx_region_read_pages_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_read_pages,
-		 "Pages of the fixed receive region split off for reads (0: auto, computed from the READ consumers' floors when carved, reads and writes share it while none asks; else at least one maximum READ, a test override); -EBUSY while the region exists; the region is carved when rx_region_dev is set or at kNFSd's first READ, unless sunrpc.svc_tcp_rx_region_reads=N; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
+		 "Pages of the fixed receive region split off for reads (0: auto, computed from the READ consumers' floors when carved, reads and writes share it while none asks; else at least one maximum READ, a test override); -EBUSY while the region exists; the region is carved when rx_region_dev is set or at kNFSd's first READ while sunrpc.svc_tcp_rx_region_reads=Y; nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
 
 static ssize_t rx_region_cfg_read(struct file *file, char __user *ubuf,
 				  size_t count, loff_t *ppos)
