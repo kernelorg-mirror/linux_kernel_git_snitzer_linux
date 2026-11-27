@@ -14,6 +14,7 @@
 #include <linux/hash.h>
 #include <linux/slab.h>
 #include <net/sock.h>
+#include <net/tcp.h>
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/stats.h>
 #include <linux/sunrpc/svc_xprt.h>
@@ -45,6 +46,8 @@ static void svc_age_temp_xprts(struct timer_list *t);
 static void svc_delete_xprt(struct svc_xprt *xprt);
 static void svc_xprt_enqueue_thread(struct svc_xprt *xprt);
 static bool svc_rtc_divert(struct svc_xprt *xprt);
+static void svc_reply_tx_attach(struct svc_rtc_conn *conn, gfp_t gfp);
+static void svc_reply_tx_detach(struct svc_rtc_conn *conn);
 #if !IS_ENABLED(CONFIG_KUNIT)
 static int svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp);
 static void svc_rtc_xprt_stop(struct svc_xprt *xprt);
@@ -2384,6 +2387,7 @@ VISIBLE_IF_KUNIT int svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp)
 	conn->cpu = -1;
 	init_llist_head(&conn->sendq);
 	init_llist_head(&conn->done);
+	svc_reply_tx_attach(conn, gfp);
 	spin_lock_bh(&svc_rtc_conns_lock);
 	list_add_tail(&cc->node, &svc_rtc_conns);
 	spin_unlock_bh(&svc_rtc_conns_lock);
@@ -2436,6 +2440,7 @@ VISIBLE_IF_KUNIT void svc_rtc_xprt_detach(struct svc_xprt *xprt)
 		     !llist_empty(&conn->done));
 	svc_rtc_set_cpu(conn, -1);
 	xprt->xpt_rtc = NULL;
+	svc_reply_tx_detach(conn);
 	cc = container_of(conn, struct svc_rtc_conn_counted, conn);
 	spin_lock_bh(&svc_rtc_conns_lock);
 	list_del(&cc->node);
@@ -2688,6 +2693,25 @@ EXPORT_SYMBOL_GPL(svc_reserve);
  */
 static unsigned int svc_reply_recycle __read_mostly;
 static struct svc_reply_recycle __percpu *svc_reply_recycle_pcp;
+
+/*
+ * svc_reply_tx_volatile: a connection accepted while it is set reuses its
+ * sent replies' pages once the device has sent them, without waiting for
+ * the client's ACK (tcp_sock_set_tx_volatile()).  svc_xprt_release()
+ * puts a reply's pages on the connection's sent ring with the socket's
+ * write_seq; each release then moves the ring's pages that
+ * tcp_tx_done_seq() has passed to this CPU's LIFO, and svc_fill_pages()
+ * takes the newest of them first.  TCP may still hold those pages, but
+ * will not read them again: it resets the connection rather than
+ * retransmit them, and the client resends its calls on a new one.  The
+ * LIFO is kept within svc_reply_recycle, and needs it set.
+ */
+static bool svc_reply_tx_volatile __read_mostly;
+module_param(svc_reply_tx_volatile, bool, 0644);
+MODULE_PARM_DESC(svc_reply_tx_volatile,
+		 "Reuse a reply's pages once the device has sent them, on connections accepted from now on (needs svc_reply_recycle)");
+static struct svc_reply_recycle __percpu *svc_reply_lifo_pcp;
+static atomic_long_t svc_reply_sent_evicted;
 static struct shrinker *svc_reply_recycle_shrinker;
 static DEFINE_MUTEX(svc_reply_recycle_mutex);
 
@@ -2698,6 +2722,13 @@ static struct page *svc_reply_recycle_pop(struct svc_reply_recycle *rr)
 	rr->head = (rr->head + 1) & (SVC_REPLY_RECYCLE_MAX - 1);
 	rr->count--;
 	return page;
+}
+
+/* The newest page of @rr, @rr->lock held. */
+static struct page *svc_reply_recycle_pop_tail(struct svc_reply_recycle *rr)
+{
+	rr->count--;
+	return rr->pages[(rr->head + rr->count) & (SVC_REPLY_RECYCLE_MAX - 1)];
 }
 
 /*
@@ -2762,7 +2793,33 @@ VISIBLE_IF_KUNIT bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_take);
 
-/* Every FIFO down to svc_reply_recycle, svc_reply_recycle_mutex held. */
+/*
+ * Fill the empty slots of @pages, in order, from the tail of the LIFO @rr,
+ * newest first, @rr->lock held: pages the device has sent, which TCP may
+ * still hold but will not read again.  Returns true if every slot of
+ * @pages is filled.
+ */
+static bool svc_reply_recycle_take_lifo(struct svc_reply_recycle *rr,
+					struct page **pages,
+					unsigned long npages)
+{
+	unsigned long i;
+
+	for (i = 0; i < npages; i++) {
+		if (pages[i])
+			continue;
+		if (!rr->count)
+			break;
+		pages[i] = svc_reply_recycle_pop_tail(rr);
+		rr->reused++;
+	}
+	return i == npages;
+}
+
+/*
+ * Every FIFO and LIFO down to svc_reply_recycle, svc_reply_recycle_mutex
+ * held.
+ */
 static void svc_reply_recycle_trim_all(void)
 {
 	unsigned int limit = READ_ONCE(svc_reply_recycle);
@@ -2775,6 +2832,10 @@ static void svc_reply_recycle_trim_all(void)
 		spin_lock(&rr->lock);
 		svc_reply_recycle_shrink(rr, limit);
 		spin_unlock(&rr->lock);
+		rr = per_cpu_ptr(svc_reply_lifo_pcp, cpu);
+		spin_lock(&rr->lock);
+		svc_reply_recycle_shrink(rr, limit);
+		spin_unlock(&rr->lock);
 	}
 }
 
@@ -2784,15 +2845,18 @@ static unsigned long svc_reply_recycle_count(struct shrinker *shrink,
 	unsigned long held = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		held += READ_ONCE(per_cpu_ptr(svc_reply_recycle_pcp,
 					      cpu)->count);
+		held += READ_ONCE(per_cpu_ptr(svc_reply_lifo_pcp,
+					      cpu)->count);
+	}
 	return held ? held : SHRINK_EMPTY;
 }
 
-/* Let the oldest pages go, FIFO by FIFO, as many as reclaim asks for. */
-static unsigned long svc_reply_recycle_scan(struct shrinker *shrink,
-					    struct shrink_control *sc)
+/* Let the oldest pages go from @pcp's rings, up to @nr_to_scan. */
+static unsigned long svc_reply_recycle_scan_pcp(struct svc_reply_recycle __percpu *pcp,
+						unsigned long nr_to_scan)
 {
 	unsigned long freed = 0;
 	int cpu;
@@ -2801,14 +2865,31 @@ static unsigned long svc_reply_recycle_scan(struct shrinker *shrink,
 		struct svc_reply_recycle *rr;
 		unsigned long n;
 
-		if (freed >= sc->nr_to_scan)
+		if (freed >= nr_to_scan)
 			break;
-		rr = per_cpu_ptr(svc_reply_recycle_pcp, cpu);
+		rr = per_cpu_ptr(pcp, cpu);
 		spin_lock(&rr->lock);
-		n = min_t(unsigned long, rr->count, sc->nr_to_scan - freed);
+		n = min_t(unsigned long, rr->count, nr_to_scan - freed);
 		freed += svc_reply_recycle_shrink(rr, rr->count - n);
 		spin_unlock(&rr->lock);
 	}
+	return freed;
+}
+
+/*
+ * Let the oldest pages go, FIFO by FIFO, then LIFO by LIFO, as many as
+ * reclaim asks for.
+ */
+static unsigned long svc_reply_recycle_scan(struct shrinker *shrink,
+					    struct shrink_control *sc)
+{
+	unsigned long freed;
+
+	freed = svc_reply_recycle_scan_pcp(svc_reply_recycle_pcp,
+					   sc->nr_to_scan);
+	if (freed < sc->nr_to_scan)
+		freed += svc_reply_recycle_scan_pcp(svc_reply_lifo_pcp,
+						    sc->nr_to_scan - freed);
 	/*
 	 * nr_scanned is left as reclaim set it: do_shrink_slab() counts
 	 * down what it has left to scan by it, so a FIFO emptied while it
@@ -2833,15 +2914,14 @@ static void svc_reply_recycle_free(struct svc_reply_recycle __percpu *pcp)
 	free_percpu(pcp);
 }
 
-static int svc_reply_recycle_alloc(void)
+static struct svc_reply_recycle __percpu *svc_reply_recycle_alloc_pcp(void)
 {
 	struct svc_reply_recycle __percpu *pcp;
-	struct shrinker *shrinker;
 	int cpu;
 
 	pcp = alloc_percpu(struct svc_reply_recycle);
 	if (!pcp)
-		return -ENOMEM;
+		return NULL;
 	for_each_possible_cpu(cpu) {
 		struct svc_reply_recycle *rr = per_cpu_ptr(pcp, cpu);
 
@@ -2849,20 +2929,43 @@ static int svc_reply_recycle_alloc(void)
 		rr->pages = kcalloc_node(SVC_REPLY_RECYCLE_MAX,
 					 sizeof(*rr->pages), GFP_KERNEL,
 					 cpu_to_node(cpu));
-		if (!rr->pages)
-			goto out_free;
+		if (!rr->pages) {
+			svc_reply_recycle_free(pcp);
+			return NULL;
+		}
 	}
+	return pcp;
+}
+
+/* The FIFOs, the LIFOs and their shrinker, once. */
+static int svc_reply_recycle_alloc(void)
+{
+	struct svc_reply_recycle __percpu *pcp, *lifo;
+	struct shrinker *shrinker;
+
+	pcp = svc_reply_recycle_alloc_pcp();
+	if (!pcp)
+		return -ENOMEM;
+	lifo = svc_reply_recycle_alloc_pcp();
+	if (!lifo)
+		goto out_free;
 	shrinker = shrinker_alloc(0, "sunrpc-reply-recycle");
 	if (!shrinker)
-		goto out_free;
+		goto out_free_lifo;
 	shrinker->count_objects = svc_reply_recycle_count;
 	shrinker->scan_objects = svc_reply_recycle_scan;
-	/* Pairs with the smp_load_acquire()s of the release and fill. */
+	svc_reply_lifo_pcp = lifo;
+	/*
+	 * Pairs with the smp_load_acquire()s of the release and fill, which
+	 * then see the LIFOs too.
+	 */
 	smp_store_release(&svc_reply_recycle_pcp, pcp);
 	svc_reply_recycle_shrinker = shrinker;
 	shrinker_register(shrinker);
 	return 0;
 
+out_free_lifo:
+	svc_reply_recycle_free(lifo);
 out_free:
 	svc_reply_recycle_free(pcp);
 	return -ENOMEM;
@@ -2944,11 +3047,140 @@ VISIBLE_IF_KUNIT bool svc_reply_page_keepable(struct page *page)
 EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
 
 /*
+ * svc_reply_tx_volatile: move @conn's sent pages that the device has sent
+ * to this CPU's LIFO (or let them go, with svc_reply_recycle 0), then
+ * put @rqstp's reply pages on @conn's sent ring with the rqst's
+ * references, each with the socket's write_seq, which its reply has been
+ * sent within: a reply is released after its send.
+ */
+static void svc_reply_tx_keep(struct svc_rtc_conn *conn,
+			      struct svc_rqst *rqstp, unsigned int limit)
+{
+	struct sock *sk = conn->tx_sk;
+	u32 done = tcp_tx_done_seq(sk);
+	u32 seq = READ_ONCE(tcp_sk(sk)->write_seq);
+	struct svc_reply_recycle *rr = raw_cpu_ptr(svc_reply_lifo_pcp);
+	struct page **pp;
+
+	spin_lock(&conn->sent_lock);
+	if (conn->sent_count) {
+		spin_lock(&rr->lock);
+		while (conn->sent_count) {
+			struct svc_reply_sent *e = &conn->sent[conn->sent_head];
+
+			if (after(e->seq, done))
+				break;
+			if (limit)
+				svc_reply_recycle_push(rr, e->page, limit);
+			else
+				put_page(e->page);
+			conn->sent_head = (conn->sent_head + 1) &
+					  (SVC_REPLY_SENT_MAX - 1);
+			conn->sent_count--;
+		}
+		spin_unlock(&rr->lock);
+	}
+	for (pp = rqstp->rq_respages; limit && pp < rqstp->rq_next_page; pp++) {
+		struct svc_reply_sent *e;
+
+		if (!*pp || !svc_reply_page_keepable(*pp))
+			continue;
+		if (conn->sent_count == SVC_REPLY_SENT_MAX) {
+			/* The oldest goes as it would have: TCP's ACK frees it. */
+			put_page(conn->sent[conn->sent_head].page);
+			conn->sent_head = (conn->sent_head + 1) &
+					  (SVC_REPLY_SENT_MAX - 1);
+			conn->sent_count--;
+			atomic_long_inc(&svc_reply_sent_evicted);
+		}
+		e = &conn->sent[(conn->sent_head + conn->sent_count) &
+				(SVC_REPLY_SENT_MAX - 1)];
+		e->seq = seq;
+		e->page = *pp;
+		conn->sent_count++;
+		*pp = NULL;
+	}
+	spin_unlock(&conn->sent_lock);
+}
+
+/*
+ * A new connection's work item: with svc_reply_tx_volatile and the
+ * recycle set, its socket reuses sent pages (xpo_tx_volatile).  TCP is
+ * told only once the sent ring is in place.
+ */
+static void svc_reply_tx_attach(struct svc_rtc_conn *conn, gfp_t gfp)
+{
+	struct svc_xprt *xprt = conn->xprt;
+
+	spin_lock_init(&conn->sent_lock);
+	if (!READ_ONCE(svc_reply_tx_volatile) ||
+	    !xprt->xpt_ops->xpo_tx_volatile || !READ_ONCE(svc_reply_recycle))
+		return;
+	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
+	if (!smp_load_acquire(&svc_reply_recycle_pcp))
+		return;
+	conn->sent = kcalloc(SVC_REPLY_SENT_MAX, sizeof(*conn->sent), gfp);
+	if (!conn->sent)
+		return;
+	conn->tx_sk = xprt->xpt_ops->xpo_tx_volatile(xprt);
+	if (!conn->tx_sk) {
+		kfree(conn->sent);
+		conn->sent = NULL;
+	}
+}
+
+/* The work item goes: its sent pages go as they would have, to TCP's ACK. */
+static void svc_reply_tx_detach(struct svc_rtc_conn *conn)
+{
+	while (conn->sent_count) {
+		put_page(conn->sent[conn->sent_head].page);
+		conn->sent_head = (conn->sent_head + 1) &
+				  (SVC_REPLY_SENT_MAX - 1);
+		conn->sent_count--;
+	}
+	kfree(conn->sent);
+	conn->sent = NULL;
+	conn->tx_sk = NULL;
+}
+
+static int svc_reply_tx_volatile_stats_get(char *buf,
+					   const struct kernel_param *kp)
+{
+	unsigned long kept = 0, reused = 0, evicted = 0, held = 0;
+	int cpu;
+
+	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
+	if (smp_load_acquire(&svc_reply_recycle_pcp)) {
+		for_each_possible_cpu(cpu) {
+			struct svc_reply_recycle *rr;
+
+			rr = per_cpu_ptr(svc_reply_lifo_pcp, cpu);
+			kept += READ_ONCE(rr->kept);
+			reused += READ_ONCE(rr->reused);
+			evicted += READ_ONCE(rr->evicted);
+			held += READ_ONCE(rr->count);
+		}
+	}
+	return sysfs_emit(buf, "sent %lu reused %lu evicted %lu held %lu sent_evicted %lu\n",
+			  kept, reused, evicted, held,
+			  atomic_long_read(&svc_reply_sent_evicted));
+}
+
+static const struct kernel_param_ops svc_reply_tx_volatile_stats_ops = {
+	.get = svc_reply_tx_volatile_stats_get,
+};
+module_param_cb(svc_reply_tx_volatile_stats, &svc_reply_tx_volatile_stats_ops,
+		NULL, 0444);
+MODULE_PARM_DESC(svc_reply_tx_volatile_stats,
+		 "Pages the device had sent moved to the LIFOs, reused from them, let go (at the limit or to the shrinker), held now, and let go from a full sent ring");
+
+/*
  * Keep @rqstp's reply pages, [rq_respages, rq_next_page), on this CPU's
  * FIFO with the rqst's references, and empty their slots.
  */
 static void svc_reply_recycle_keep(struct svc_rqst *rqstp)
 {
+	struct svc_rtc_conn *conn = READ_ONCE(rqstp->rq_xprt->xpt_rtc);
 	struct svc_reply_recycle __percpu *pcp;
 	unsigned int limit = READ_ONCE(svc_reply_recycle);
 	struct svc_reply_recycle *rr;
@@ -2956,6 +3188,10 @@ static void svc_reply_recycle_keep(struct svc_rqst *rqstp)
 
 	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
 	pcp = smp_load_acquire(&svc_reply_recycle_pcp);
+	if (conn && conn->tx_sk) {
+		svc_reply_tx_keep(conn, rqstp, limit);
+		return;
+	}
 	if (!pcp || !limit)
 		return;
 	/* Any CPU's FIFO is correct, under its lock; this one's is near. */
@@ -2971,10 +3207,13 @@ static void svc_reply_recycle_keep(struct svc_rqst *rqstp)
 }
 
 /*
- * Fill the empty slots of @pages from this CPU's FIFO.  Returns true if
- * every slot of @pages is filled.
+ * Fill the empty slots of @pages from this CPU's FIFO, and for a reply's
+ * pages (@reply) first from its LIFO.  The LIFO's pages may still be held
+ * by TCP: they are kept from the call's pages, which the receive path
+ * trades with its own.  Returns true if every slot of @pages is filled.
  */
-static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages)
+static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages,
+				   bool reply)
 {
 	struct svc_reply_recycle __percpu *pcp;
 	struct svc_reply_recycle *rr;
@@ -2984,6 +3223,15 @@ static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages)
 	pcp = smp_load_acquire(&svc_reply_recycle_pcp);
 	if (!pcp)
 		return false;
+	/* The pages the device has sent, newest first. */
+	rr = raw_cpu_ptr(svc_reply_lifo_pcp);
+	if (reply && READ_ONCE(rr->count)) {
+		spin_lock(&rr->lock);
+		all = svc_reply_recycle_take_lifo(rr, pages, npages);
+		spin_unlock(&rr->lock);
+		if (all)
+			return true;
+	}
 	rr = raw_cpu_ptr(pcp);
 	if (!READ_ONCE(rr->count))
 		return false;
@@ -2999,6 +3247,7 @@ void svc_reply_recycle_exit(void)
 	if (!svc_reply_recycle_pcp)
 		return;
 	shrinker_free(svc_reply_recycle_shrinker);
+	svc_reply_recycle_free(svc_reply_lifo_pcp);
 	svc_reply_recycle_free(svc_reply_recycle_pcp);
 }
 
@@ -3129,7 +3378,7 @@ static void svc_check_conn_limits(struct svc_serv *serv)
 }
 
 static bool svc_fill_pages(struct svc_rqst *rqstp, struct page **pages,
-			   unsigned long npages)
+			   unsigned long npages, bool reply)
 {
 	unsigned long filled, ret;
 
@@ -3137,7 +3386,7 @@ static bool svc_fill_pages(struct svc_rqst *rqstp, struct page **pages,
 	gfp_t gfp = test_bit(RQ_RTC, &rqstp->rq_flags) ? GFP_NOWAIT : GFP_KERNEL;
 
 	/* First the pages this CPU's sent replies gave back. */
-	if (svc_reply_recycle_fill(pages, npages))
+	if (svc_reply_recycle_fill(pages, npages, reply))
 		return true;
 	for (filled = 0; filled < npages; filled = ret) {
 		ret = alloc_pages_bulk(gfp, npages, pages);
@@ -3170,7 +3419,7 @@ static bool svc_alloc_arg(struct svc_rqst *rqstp)
 
 	nfree = rqstp->rq_pages_nfree;
 	if (nfree) {
-		if (!svc_fill_pages(rqstp, rqstp->rq_pages, nfree))
+		if (!svc_fill_pages(rqstp, rqstp->rq_pages, nfree, false))
 			return false;
 		rqstp->rq_pages_nfree = 0;
 	}
@@ -3179,7 +3428,7 @@ static bool svc_alloc_arg(struct svc_rqst *rqstp)
 		return false;
 	nfree = rqstp->rq_next_page - rqstp->rq_respages;
 	if (nfree) {
-		if (!svc_fill_pages(rqstp, rqstp->rq_respages, nfree))
+		if (!svc_fill_pages(rqstp, rqstp->rq_respages, nfree, true))
 			return false;
 	}
 

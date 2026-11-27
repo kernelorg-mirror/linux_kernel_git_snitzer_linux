@@ -7290,8 +7290,26 @@ static int svc_tcp_peek_call(struct svc_xprt *xprt, u32 *prog, u32 *vers,
 	return 0;
 }
 
+/*
+ * svc_reply_tx_volatile: a connection's sent reply pages are reused once
+ * the device has sent them.  Called as the connection is accepted, before
+ * any TLS handshake; with kTLS later, a lost record resets the connection
+ * as a lost reply does.
+ */
+static struct sock *svc_tcp_tx_volatile(struct svc_xprt *xprt)
+{
+	struct svc_sock *svsk = container_of(xprt, struct svc_sock, sk_xprt);
+	struct sock *sk = svsk->sk_sk;
+
+	if (sk->sk_protocol != IPPROTO_TCP || sk->sk_state != TCP_ESTABLISHED)
+		return NULL;
+	tcp_sock_set_tx_volatile(sk);
+	return sk;
+}
+
 static const struct svc_xprt_ops svc_tcp_ops = {
 	.xpo_peek_call = svc_tcp_peek_call,
+	.xpo_tx_volatile = svc_tcp_tx_volatile,
 	.xpo_create = svc_tcp_create,
 	.xpo_recvfrom = svc_tcp_recvfrom,
 	.xpo_sendto = svc_tcp_sendto,
