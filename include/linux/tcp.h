@@ -532,6 +532,11 @@ struct tcp_sock {
 	 */
 	struct request_sock __rcu *fastopen_rsk;
 	struct saved_syn *saved_syn;
+
+/* Sent data whose pages its owner may reuse: tcp_sock_set_tx_volatile() */
+	bool	tx_volatile;
+	u32	tx_done_seq;	/* the device has let go of every byte before */
+	u32	tx_done_max;	/* the highest end of data it has let go of */
 };
 
 enum tsq_enum {
@@ -661,6 +666,7 @@ int tcp_sock_set_maxseg(struct sock *sk, int val);
 void tcp_sock_set_scaling_ratio_max(struct sock *sk, u8 ratio);
 int tcp_sock_set_window_clamp(struct sock *sk, int val);
 void tcp_sock_raise_rcv_window(struct sock *sk, u8 old_ratio, u32 old_clamp);
+void tcp_sock_set_tx_volatile(struct sock *sk);
 
 static inline bool dst_tcp_usec_ts(const struct dst_entry *dst)
 {
