@@ -565,16 +565,20 @@ RTC_SEND_MAX=0
 [ $HOST = tardis2 ] && RTC_SEND_MAX=1310720
 RTC_SEND_MAX_SETTLED=$RTC_SEND_MAX
 [ -n "${EXP_RTC_SEND_MAX:-}" ] && RTC_SEND_MAX=$EXP_RTC_SEND_MAX
-# Receive Flow Steering: a flow table of 32768 on tardis2 since 17
-# November (Mike; round 105's base), off elsewhere (no RPS on any
-# queue, no flow table).
+# Receive Flow Steering: off everywhere (no RPS on any queue, no flow
+# table), on tardis2 too since 27 November (Mike: "yes, settle RFS off
+# in settled.sh"; FLAMEGRAPH round 206: IOPS 4.34 and 4.42 M against
+# 3.81 and 3.96 at 32768, READ 81.54 and 82.90 GB/s against 79.77 and
+# 81.66, WRITE 78.73, and 0 to 1 retransmits a pass against up to
+# 1,307: TCP's receive stays on the ring CPUs, off nfsd's full ones, and
+# the IPI a hand-off is gone).  From 17 November it was a flow table of
+# 32768 on tardis2 (round 105's base).
 # EXP_RFS=<flow table entries> holds a run (and apply) to RFS with every
 # receive queue's rps_cpus at nfsd's CPUs and an eighth of the entries
 # as its rps_flow_cnt, so a connection's frames are processed on the CPU
 # that last sent on it (FLAMEGRAPH round 104: the READ pages' frees on
 # the CPU that allocated them).
 RFS_SETTLED=0
-[ $HOST = tardis2 ] && RFS_SETTLED=32768
 RFS=${EXP_RFS:-$RFS_SETTLED}
 # EXP_RPS=<cpulist> holds a run (and apply) to plain RPS, no flow table:
 # every receive queue's rps_cpus at those CPUs, so the ring CPUs keep the

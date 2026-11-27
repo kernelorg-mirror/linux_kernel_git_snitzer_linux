@@ -124,3 +124,9 @@ read 78.76 to 78.92 (round 196).  The settled setting after, RFS 32768.
 So RFS off passes all three: IOPS 4.34 and 4.42 M against 3.81 and
 3.96, READ 81.54 and 82.90 GB/s against 79.77 and 81.66, WRITE 78.73.
 Settling it (`settled.sh`'s `RFS_SETTLED` 0 on tardis2) is Mike's.
+
+**Settled (Mike, 27 November: "yes, settle RFS off in settled.sh")**:
+`settled.sh`'s `RFS_SETTLED` is 0 on tardis2 too (no flow table, no
+RPS); `EXP_RFS=32768` holds a run to the old setting.  Applied at
+19:45: the settled setting, `rps_sock_flow_entries` 0, every receive
+queue's `rps_cpus` empty.
