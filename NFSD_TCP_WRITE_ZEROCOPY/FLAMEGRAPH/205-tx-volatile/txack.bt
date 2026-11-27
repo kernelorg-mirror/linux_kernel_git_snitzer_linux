@@ -24,7 +24,7 @@ fentry:vmlinux:tcp_wfree
 		$e = (uint64)(uint32)((uint64)bswap($th->seq) + $len);
 		if ($len > 0) {
 			if (!has_key(@done, $sk) || (int32)($e - @done[$sk]) > 0) { @done[$sk] = $e; }
-			if (!has_key(@pend, $sk)) { @pend[$sk] = $e; @pt[$sk] = nsecs; }
+			if (!has_key(@pt, $sk)) { @pt[$sk] = nsecs; @pend[$sk] = $e; }
 			@wfree_bytes = sum($len);
 			@wfrees = count();
 		}
@@ -41,7 +41,7 @@ fexit:vmlinux:tcp_ack
 		@freeable_kb = hist(($f > 0 ? (uint64)$f : 0) / 1024);
 		@inflight = avg((int32)((uint64)$tp->snd_nxt - $una));
 		@notsent = avg((int32)((uint64)$tp->write_seq - (uint64)$tp->snd_nxt));
-		if (has_key(@pend, $sk) && (int32)($una - @pend[$sk]) >= 0) {
+		if (has_key(@pend, $sk) && has_key(@pt, $sk) && (int32)($una - @pend[$sk]) >= 0) {
 			@done_to_ack_us = hist((nsecs - @pt[$sk]) / 1000);
 			@done_to_ack = avg(nsecs - @pt[$sk]);
 			delete(@pend, $sk); delete(@pt, $sk);
