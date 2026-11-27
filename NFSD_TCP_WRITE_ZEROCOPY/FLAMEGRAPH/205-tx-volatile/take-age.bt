@@ -54,7 +54,9 @@ fexit:vmlinux:tcp_wfree
 
 fexit:sunrpc:svc_reply_recycle_take_lifo
 {
-	for ($i : 0..64) {
+	/* A for loop may not read args: while, as lifo-age.bt's take. */
+	$i = 0;
+	while ($i < 64) {
 		if ($i >= (int64)args.npages) { break; }
 		$pg = (uint64)*(args.pages + $i);
 		if ($pg != 0 && has_key(@done, $pg)) {
@@ -64,6 +66,7 @@ fexit:sunrpc:svc_reply_recycle_take_lifo
 			@done_to_take_n += 1;
 			delete(@done, $pg);
 		}
+		$i++;
 	}
 }
 

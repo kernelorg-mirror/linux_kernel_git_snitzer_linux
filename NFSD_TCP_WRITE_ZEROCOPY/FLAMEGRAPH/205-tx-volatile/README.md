@@ -391,3 +391,13 @@ memory a byte sent and cache fills at Y against N, then the rate.
 swap to AEE2 (`swap-sunrpc.sh`); t2-r1787, integrity again; t2-r1788,
 the age at the take on AEE2; then `ab-volatile.sh R0=1789` (t2-r1789 to
 r1795).  AEE2 stays in build 552's `updates/` at the end.
+
+t2-r1786 (85CE, READ at Y): **PASS, 83.15 GB/s**, memory 103.0 GB/s,
+1.24 a byte, cache fills 96.5; its trace did not run: bpftrace refuses
+`args` in a `for` loop, and the dry run before was read wrongly (its
+errors begin with the file's name, not `ERROR`).  `take-age.bt` takes
+the pages with `while` since, built before t2-r1788 read it
+(`--emit-elf`, no error); the age at the take on 85CE is to be run again
+after the A/B.  t2-r1787, integrity on AEE2: no verify error clean or
+with 0.05% loss (3,410 resets, 3,456 connections accepted), no kernel
+warning.
