@@ -64,3 +64,60 @@ One run says where a READ's time goes, not what changes from run to
 run: for that, the same stages in several runs, with the stage before
 `svc_process()` (the call's arrival to its processing) and the client's
 queue added, set against each run's rate.
+
+## Step 2: the call's arrival and the client's queue, in four runs
+
+[iops-stages.sh](iops-stages.sh) `1755 1756 1757 1758` (Mike, 27
+November: "yes, run several with the arrival and client queue
+stages"): step 1's run four times, with two more stages taken untraced
+in the load's seconds 5 to 16.  On the server, each socket's Recv-Q
+(calls received, not yet read by a receive pass) and Send-Q (replies
+queued or unacknowledged), `ss` each second.  On the client, each
+mount's READ queue (task start to transmit), rtt (transmit to reply)
+and execute (the task's whole life) from `/proc/self/mountstats` at the
+window's ends, and its sockets' Recv-Q and Send-Q each second.  A
+socket's bytes become READs waiting by the mount's bytes a call and a
+reply, and a wait by the mount's READ rate (Little's law).  The
+client's queue is taken from mountstats instead of a bpftrace on the
+client: it costs the client nothing.
+
+## Step 2's result: the level follows the wait in the server's sockets
+
+27 November 01:10 to 01:24, the settled setting before and after each
+run, no new kernel warning.  fio's figure is low for the trace's 5 s;
+READs a second is mountstats' over the untraced window.  Each stage is
+the mean of the eight server addresses, in us.
+
+| run | fio M IOPS | READs a second (untraced) | client queue | rtt | execute | server socket in | server stages (traced) | server socket out | client socket in |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1755 | 3.70 | 3.92 M | 175 | 776 | 1086 | 416 | 123 | 143 | 119 |
+| t2-r1756 | 3.75 | 3.97 M | 171 | 806 | 1091 | 453 | 123 | 136 | 80 |
+| t2-r1757 | 3.86 | 4.12 M | 198 | 682 | 1000 | 356 | 120 | 141 | 104 |
+| t2-r1758 | 3.87 | 4.12 M | 191 | 720 | 1017 | 389 | 119 | 132 | 92 |
+
+Server CPUs busy 76 to 77% in every run (the busiest one CPU at 99 to
+100%), the client's 84 to 86%.
+
+- **The four waits add up to the round trip**: socket in, the server's
+  stages, socket out and the client's socket in come to within 40 us
+  of the rtt the client measures, so nothing large is left untraced
+  between the client's transmit and its reply.
+- **The largest wait is the call in the server's socket, 360 to 450
+  us**, about half the round trip: 170 to 250 READs wait in each
+  server socket before a receive pass reads them.
+- **The fast runs are fast by that wait.**  The two fast runs' rtt is
+  90 us shorter than the two slow runs'; 62 us of it is the server
+  socket's wait.  The server's own stages (decode, I/O, reply), its
+  Send-Q and the client's Recv-Q do not move with the rate (within 2
+  to 3 us, and the client's Recv-Q in no order).
+- **The client's queue moves the other way**, 20 us longer in the fast
+  runs: with a fixed 2,300 READs in flight a port, when the server's
+  receive passes take calls sooner, more of them wait on the client
+  instead.  The client's queue does not set the level.
+- Above the RPC client (fio's completion less execute) a READ spends
+  about 0.35 ms in every run.
+
+So what changes from run to run is how soon the server's receive pass
+reaches a call already in its socket, with the server's CPUs no busier
+in total.  The next question is which CPU that pass runs on and what
+else shares it: the busiest CPU is at 99 to 100% in every run.
