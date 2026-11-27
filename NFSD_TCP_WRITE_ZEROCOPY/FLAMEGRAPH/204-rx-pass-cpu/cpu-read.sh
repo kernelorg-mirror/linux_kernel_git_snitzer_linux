@@ -52,20 +52,21 @@ f, lo, hi = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 v = collections.defaultdict(dict); conns = collections.Counter(); same = {}; hist = []
 inh = False
 for l in open(f):
-    m = re.match(r'@(\w+)\[(\d+)(?:, (\d+))?\]: (\d+)', l)
+    m = re.match(r'@(\w+)\[(\d+|true|false)(?:, (\d+))?\]: (\d+)', l)
     if m:
-        name, c, x, val = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+        name, x, val = m.group(1), m.group(3), int(m.group(4))
+        if name == 'qcpu_same': same[m.group(2) == 'true'] = val; inh = False; continue
+        c = int(m.group(2))
         if name == 'conns': conns[c] += 1
-        elif name == 'qcpu_same': same[c] = val
         else: v[name][c] = val
         inh = False; continue
     if l.startswith('@wait_us'): inh = True; continue
-    if inh and l.startswith('['): hist.append(l.rstrip())
+    if inh and l.startswith('[') and not re.search(r'\s0 \|', l): hist.append(l.rstrip())
 cpus = [c for c in range(lo, hi + 1) if c in v.get('passes', {})]
 T = 5e9
 def rng(xs): return f"{sum(xs) / len(xs):.1f} ({min(xs):.1f} to {max(xs):.1f})" if xs else "-"
 print(f"traced: {len(cpus)} work CPUs ran passes, {rng([conns[c] for c in cpus])} connections a CPU, other CPUs ran {sum(1 for c in v.get('passes', {}) if not lo <= c <= hi)}")
-print(f"traced: passes a CPU {rng([v['passes'][c] / 5 / 1000 for c in cpus])} k/s, wait from queueing {rng([v['wait'].get(c, 0) / 1000 for c in cpus])} us, queued from the work CPU itself {100 * same.get(1, 0) / max(1, sum(same.values())):.0f}%")
+print(f"traced: passes a CPU {rng([v['passes'][c] / 5 / 1000 for c in cpus])} k/s, wait from queueing {rng([v['wait'].get(c, 0) / 1000 for c in cpus])} us, queued from the work CPU itself {100 * same.get(True, 0) / max(1, sum(same.values())):.0f}%")
 parts = [('pass', 'pass'), ('in it: completions', 'resume'), ('receive step', 'recv'), ('calls processed', 'fast'), ('sends', 'send'), ('NET_RX softirq', 'netrx'), ('BLOCK softirq', 'block'), ('hard IRQs', 'hardirq')]
 print("traced, % of each work CPU: " + " | ".join(f"{t} {rng([100 * v[k].get(c, 0) / T for c in cpus])}" for t, k in parts))
 print(f"traced: a pass {rng([v['pass'][c] / v['passes'][c] / 1000 for c in cpus])} us, calls taken a pass {rng([v['fasts'].get(c, 0) / v['passes'][c] for c in cpus])}, replies a pass {rng([v['resumes'].get(c, 0) / v['passes'][c] for c in cpus])}")
