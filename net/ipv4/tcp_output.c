@@ -1390,6 +1390,38 @@ void __init tcp_tsq_work_init(void)
 }
 
 /*
+ * A volatile socket's data skb is let go: move tx_done_seq past it.  The
+ * skb is TCP's transmitted clone, whose control block the layers below
+ * have used since, so its sequence comes from its own TCP header.  One
+ * socket's skbs complete in order: they share one transmit queue, which
+ * TCP changes only when none is below it (skb->ooo_okay).  A completion
+ * past a gap is kept in tx_done_max, which tx_done_seq takes once nothing
+ * of the socket's is left below TCP.
+ */
+static void tcp_tx_volatile_done(struct sock *sk, const struct sk_buff *skb)
+{
+	const struct tcphdr *th = tcp_hdr(skb);
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 seq, end, done;
+	int len;
+
+	len = skb->len - skb_transport_offset(skb) - __tcp_hdrlen(th);
+	if (len <= 0)
+		return;
+	seq = ntohl(th->seq);
+	end = seq + len;
+	if (after(end, READ_ONCE(tp->tx_done_max)))
+		WRITE_ONCE(tp->tx_done_max, end);
+	done = READ_ONCE(tp->tx_done_seq);
+	if (!after(seq, done)) {
+		if (after(end, done))
+			WRITE_ONCE(tp->tx_done_seq, end);
+	} else if (sk_wmem_alloc_get(sk) < SKB_TRUESIZE(1)) {
+		WRITE_ONCE(tp->tx_done_seq, READ_ONCE(tp->tx_done_max));
+	}
+}
+
+/*
  * Write buffer destructor automatically called from kfree_skb.
  * We can't xmit new skbs from this context, as we might already
  * hold qdisc lock.
@@ -1406,6 +1438,9 @@ void tcp_wfree(struct sk_buff *skb)
 	 * Will be released by sk_free() from here or tcp_tsq_workfn()
 	 */
 	WARN_ON(refcount_sub_and_test(skb->truesize - 1, &sk->sk_wmem_alloc));
+
+	if (unlikely(READ_ONCE(tp->tx_volatile)))
+		tcp_tx_volatile_done(sk, skb);
 
 	/* If this softirq is serviced by ksoftirqd, we are likely under stress.
 	 * Wait until our queues (qdisc + devices) are drained.
@@ -3553,6 +3588,26 @@ static void tcp_retrans_try_collapse(struct sock *sk, struct sk_buff *to,
 	}
 }
 
+/*
+ * A volatile socket has to retransmit data the device has let go of,
+ * whose pages its owner may have reused: reset the connection instead,
+ * once.  The write queue is left for the close: a caller may be walking
+ * it.  The peer resends its requests on a new connection.
+ */
+static void tcp_tx_volatile_lost(struct sock *sk)
+{
+	if (sk->sk_state == TCP_CLOSE)
+		return;
+	NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPTXVOLATILELOST);
+	tcp_send_active_reset(sk, SK_RST_REASON_TCP_ABORT_ON_DATA);
+	WRITE_ONCE(sk->sk_err, ECONNRESET);
+	/* This barrier is coupled with smp_rmb() in tcp_poll() */
+	smp_wmb();
+	tcp_done(sk);
+	if (!sock_flag(sk, SOCK_DEAD))
+		sk_error_report(sk);
+}
+
 /* This retransmits one SKB.  Policy decisions and retransmit queue
  * state updates are done by the caller.  Returns non-zero if an
  * error occurred which prevented the send.
@@ -3571,6 +3626,14 @@ int __tcp_retransmit_skb(struct sock *sk, struct sk_buff *skb, int segs)
 
 	if (skb_still_in_host_queue(sk, skb)) {
 		err = -EBUSY;
+		goto out;
+	}
+
+	/* Its pages may hold other data by now: reset, never resend them. */
+	if (unlikely(READ_ONCE(tp->tx_volatile)) &&
+	    before(TCP_SKB_CB(skb)->seq, tcp_tx_done_seq(sk))) {
+		tcp_tx_volatile_lost(sk);
+		err = -EPIPE;
 		goto out;
 	}
 
