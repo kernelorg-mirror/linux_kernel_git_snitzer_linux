@@ -188,3 +188,21 @@ and the client's of 192.168.1.213 both 0 of 3, port a's counters 51
 received, 111 dropped, 22 sent, carrier 1, neighbour FAILED, as in
 `PORT-DEAD-AFTER-BOOT.md`.  The client (build 545) had nothing
 mounted.  Nothing was run; Mike power-reset the host at 21:25.
+
+### Third boot (27 November, 21:31): both ports up
+
+After the power reset of 21:25, before `bringup.sh`, **both ports
+answer 3 of 3** from the server and from the client (build 545,
+nothing mounted), both neighbours REACHABLE.  `bringup.sh 32768 256`
+armed kdump (`kexec_crash_loaded` 1) and mapped both NICs; `settled.sh
+apply` ends in "the settled setting", and both ports answer 3 of 3
+again after it.  `updates/` is empty: sunrpc is the kernel's own,
+`85CEBC69F9D9B2FC91634A0`, with `svc_reply_tx_volatile` N and
+`svc_reply_recycle` 128; nfsd `547ADA7380725CDB5229F06`.  Root has 12 GB
+free.
+
+Step 2, the suite: `kunit-205.sh` (round 178's `kunit-recycle.sh`
+without its stack, since the suite is build 552's own in `internal/`),
+every step through `step.sh`, its record in
+`/var/tmp/zc-run-logs/kunit-recycle-205/`.
+
