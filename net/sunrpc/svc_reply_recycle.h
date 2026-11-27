@@ -45,6 +45,8 @@ void svc_reply_recycle_push(struct svc_reply_recycle *rr, struct page *page,
 			    unsigned int limit);
 bool svc_reply_recycle_take(struct svc_reply_recycle *rr, struct page **pages,
 			    unsigned long npages);
+bool svc_reply_recycle_take_lifo(struct svc_reply_recycle *rr,
+				 struct page **pages, unsigned long npages);
 bool svc_reply_page_keepable(struct page *page);
 #endif
 
