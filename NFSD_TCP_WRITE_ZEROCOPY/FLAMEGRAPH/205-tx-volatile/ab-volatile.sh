@@ -9,17 +9,20 @@
 # mount, and N again after each Y run and on any exit.  Beside each run:
 # TCPTxVolatileLost, svc_reply_tx_volatile_stats, the server's
 # retransmits and accepted connections, the client's memory (as round
-# 206) on the READ passes.
+# 206) on the READ passes.  R0 (1778) moves the seven run numbers, SRCV
+# (85CE) names the sunrpc they are to run on.
 set -u
 X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X" || exit 1
 . ./common.sh > /dev/null 2>&1
 P=/sys/module/sunrpc/parameters
-LD=$L/ab-volatile-205; mkdir -p $LD
+R0=${R0:-1778}; SRCV=${SRCV:-85CEBC69F9D9B2FC91634A0}
+R=(); for i in 0 1 2 3 4 5 6; do R[$i]=$((R0 + i)); done
+LD=$L/ab-volatile-205-$R0; mkdir -p $LD
 say() { echo "$(date +%T) $*"; }
-for n in 1778 1779 1780 1781 1782 1783 1784; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
+for n in ${R[@]}; do [ -e $L/t2-r$n ] && { say "t2-r$n exists"; exit 1; }; done
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "a client is connected"; exit 1; }
-[ "$(cat /sys/module/sunrpc/srcversion)" = 85CEBC69F9D9B2FC91634A0 ] || { say "sunrpc is not 85CE"; exit 1; }
+[ "$(cat /sys/module/sunrpc/srcversion)" = $SRCV ] || { say "sunrpc is not $SRCV"; exit 1; }
 [ "$(cat $P/svc_reply_tx_volatile)" = N ] || { say "svc_reply_tx_volatile is not N"; exit 1; }
 ./settled.sh audit rest 2>&1 | tail -1 | grep -q 'the settled setting' || { say "not settled"; exit 1; }
 trap 'echo N > $P/svc_reply_tx_volatile; ./settled.sh apply > /dev/null 2>&1; say "on exit: svc_reply_tx_volatile $(cat $P/svc_reply_tx_volatile), $(./settled.sh audit rest 2>&1 | tail -1)"' EXIT
@@ -36,7 +39,7 @@ after() {	# n mode
 }
 mode() { [ $1 = B ] && echo Y || echo N; }
 
-for r in 1778:A 1779:B 1780:A 1781:B; do
+for r in ${R[0]}:A ${R[1]}:B ${R[2]}:A ${R[3]}:B; do
 	IFS=: read -r n s <<< "$r"
 	O=$L/t2-r$n
 	[ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "a client is connected"; exit 1; }
@@ -56,7 +59,7 @@ for r in 1778:A 1779:B 1780:A 1781:B; do
 	setv $n N
 done
 
-n=1782; O=$L/t2-r$n
+n=${R[4]}; O=$L/t2-r$n
 setv $n Y
 say "t2-r$n B (Y): WRITE pass"
 before
@@ -65,7 +68,7 @@ say "t2-r$n B: $(grep -E 'PASS|FAIL|RERUN' $L/ab-volatile-$n.out | tail -1)"
 after $n B
 setv $n N
 
-for r in 1783:B 1784:A; do
+for r in ${R[5]}:B ${R[6]}:A; do
 	IFS=: read -r n s <<< "$r"
 	O=$L/t2-r$n
 	[ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "a client is connected"; exit 1; }
@@ -77,6 +80,6 @@ for r in 1783:B 1784:A; do
 	mkdir -p $O; after $n $s
 	setv $n N
 done
-n=$(dmesg | sed -n '/zc-step vol-1778-N: start/,$p' | grep -cE 'WARNING:|BUG:|Oops')
+n=$(dmesg | sed -n "/zc-step vol-${R[0]}-N: start/,\$p" | grep -cE 'WARNING:|BUG:|Oops')
 say "kernel warnings since the first run: $n"
 say "ab-volatile all done"
