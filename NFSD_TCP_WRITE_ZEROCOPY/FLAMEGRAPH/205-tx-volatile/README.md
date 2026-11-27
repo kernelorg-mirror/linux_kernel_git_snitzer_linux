@@ -256,3 +256,15 @@ connections at the mount:
   crc32c on the client at four jobs a mount, not passes.
 - After it: N again, the settled qdisc back, `settled.sh apply` ends in
   "the settled setting".
+
+### Step 4: the A/B (`ab-volatile.sh`)
+
+Round 186's framed READ pass in turns, A at N (t2-r1778, r1780) and B
+at Y (t2-r1779, r1781); then at Y the WRITE pass (t2-r1782) and an IOPS
+run (`settled-iops.sh run nfs4k.sh <n>:96`, t2-r1783), and an IOPS run
+at N beside it (t2-r1784), since build 552 has no IOPS figure of its
+own.  The parameter is set through `step.sh` before each run's mount
+and N again after each Y run and on exit.  Beside each run:
+`TCPTxVolatileLost`, `svc_reply_tx_volatile_stats`, the server's
+retransmits and accepted connections, and on the READ passes the
+client's memory.  Log: `/var/tmp/zc-run-logs/ab-volatile-205.log`.
