@@ -179,3 +179,12 @@ had failed at boot; `bringup.sh` arms it).  `updates/` is empty and
 sunrpc is `85CEBC69F9D9B2FC91634A0`, with `svc_reply_tx_volatile`.
 Nothing was run; Mike power-reset the host at 21:10.  Build 552 is the
 default entry, so no one-shot was needed.
+
+### Second boot (27 November, 21:14): port a dead
+
+After the power reset, before `bringup.sh`, **port b answers 3 of 3**
+and **port a receives nothing**: the server's ping of 192.168.1.106
+and the client's of 192.168.1.213 both 0 of 3, port a's counters 51
+received, 111 dropped, 22 sent, carrier 1, neighbour FAILED, as in
+`PORT-DEAD-AFTER-BOOT.md`.  The client (build 545) had nothing
+mounted.  Nothing was run; Mike power-reset the host at 21:25.
