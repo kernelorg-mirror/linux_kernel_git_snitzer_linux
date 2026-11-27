@@ -130,3 +130,23 @@ Settling it (`settled.sh`'s `RFS_SETTLED` 0 on tardis2) is Mike's.
 RPS); `EXP_RFS=32768` holds a run to the old setting.  Applied at
 19:45: the settled setting, `rps_sock_flow_entries` 0, every receive
 queue's `rps_cpus` empty.
+
+## Step 4: the level at the new setting
+
+[confirm.sh](confirm.sh) `1772 1773 1774 1775` (Mike: "run a few more
+IOPS runs to confirm the new level"): IOPS at the settled setting, RFS
+off, with the A/B's captures; 27 November 19:45 to 20:00, the flow
+table 0 during every load, no new kernel warning.
+
+| run | fio M IOPS (ports) | READs a second | rtt | wait in the server's socket | work / ring CPUs busy | retransmits |
+|---|---|---|---|---|---|---|
+| t2-r1772 | 4.44 (2.19 / 2.25) | 4.49 M | 526 us | 174 us | 87.9 / 47.9% | 1 |
+| t2-r1773 | 4.43 (2.18 / 2.25) | 4.49 M | 566 us | 214 us | 92.5 / 44.9% | 0 |
+| t2-r1774 | 4.42 (2.24 / 2.18) | 4.48 M | 547 us | 209 us | 92.2 / 43.2% | 0 |
+| t2-r1775 | 4.46 (2.22 / 2.24) | 4.52 M | 531 us | 213 us | 93.2 / 41.5% | 1 |
+
+**With the A/B's two, six runs with RFS off read 4.34 to 4.46 M IOPS,
+mean 4.42, sd 0.04** (on the settled stack before: 3.81 to 4.08, mean
+3.95).  The client is 90 to 91% busy in all, its busiest CPU 96 to
+99%, against 83 to 85% at RFS 32768: the client is likely the next
+limit.
