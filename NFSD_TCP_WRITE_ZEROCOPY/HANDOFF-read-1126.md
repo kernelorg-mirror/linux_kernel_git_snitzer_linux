@@ -120,7 +120,13 @@ about 16 s).
 
 ## What is open
 
-0. **The TX idea, stage 1 (round 205)**: a reply's pages reused once the
+0. **Order of work (Mike, 27 November): round 205's stage 1 on the
+   gitlab kernel first, then round 208 on the client:
+   `nfs_fattr_init` and `nfs_pgheader_init` (0.41 us of the client's
+   10.06 a READ), then `sch_direct_xmit` (0.11)**, from round 207's
+   profile (the client is CPU-bound at 4.33 M IOPS with RFS off).  The
+   plan is "What comes next" in `FLAMEGRAPH/207-client-profile/README.md`.
+   **The TX idea, stage 1 (round 205)**: a reply's pages reused once the
    NIC has sent them (`sunrpc.svc_reply_tx_volatile`, default N; TCP
    resets rather than retransmit such data).  Four commits, built, not
    run; Mike is building the kernel from `kernel-7.3/canary-WIP7`.  The
@@ -166,6 +172,8 @@ about 16 s).
   work CPUs.
 - Round 205 (`FLAMEGRAPH/205-tx-volatile/`): the TX idea, stages 0 and 1.
 - Round 206 (`FLAMEGRAPH/206-rfs-off-iops/`): RFS off, settled.
+- Round 207 (`FLAMEGRAPH/207-client-profile/`): the client's profile at
+  4.33 M, and what comes next.
 
 ## Working notes for the next session
 
