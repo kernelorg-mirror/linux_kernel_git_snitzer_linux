@@ -98,3 +98,58 @@ READ's drive writes them (its age then is its 357 us at completion and
 the next READ's ~300 us at the drive).  Whether the smaller footprint
 moves the write-backs is for stage 1's passes and the memory columns
 to show.
+
+## Stage 1: the commits (Mike, 27 November: "write stage 1's commits and verify they build.  Then I will build a new kernel using tip of the tree on gitlab")
+
+Four commits at the tip of `kernel-7.3/canary`, code then KUnit
+interface then KUnit tests:
+
+| commit | group | what |
+|---|---|---|
+| `754c5078c5026` tcp: let a socket's owner reuse the pages of data the device has sent | code | `tcp_sock_set_tx_volatile()`; `tcp_wfree()` moves `tx_done_seq` past each sent clone (its sequence from its TCP header); `tcp_tx_done_seq()`; `__tcp_retransmit_skb()` resets the connection instead of retransmitting data before it (`TCPTxVolatileLost` in `/proc/net/netstat`) |
+| `5b1132cd369d7` SUNRPC: Reuse a sent reply's pages once the device has sent them | code | `sunrpc.svc_reply_tx_volatile` (default N, read as a connection is accepted); each rtc connection's ring of sent pages tagged with `write_seq`; at each release the ring's pages `tcp_tx_done_seq()` has passed go to the CPU's LIFO; a reply's pages are filled from it newest first, before the FIFO; `svc_reply_tx_volatile_stats` |
+| `034e475884de4` SUNRPC: expose the reply LIFO's take for the KUnit suites | KUnit interface | `svc_reply_recycle_take_lifo()` |
+| `2cdc27dfa5e02` SUNRPC: test the reply recycle's LIFO | KUnit tests | five cases in `sunrpc_reply_recycle` |
+
+How it fits together:
+- **Only new connections**: the parameter is read when a connection is
+  accepted, so set it before the client mounts.  It needs
+  `svc_reply_recycle` above 0 (settled 128): the LIFO is held to the
+  same limit.  At N nothing changes; the TCP side costs one
+  `READ_ONCE()` in `tcp_wfree()` and in a retransmit.
+- **The tag**: a reply is released after its send, so the socket's
+  `write_seq` at its release is past all of it.  A page is reused once
+  `tcp_tx_done_seq()` (the device's completions, or `snd_una`) passes
+  its tag.
+- **Where TCP reads sent data again**: every retransmit goes through
+  `__tcp_retransmit_skb()` (the RTO, fast retransmit, RACK, the tail
+  loss probe, `tcp_collapse_retrans()` inside it), and the check there
+  comes before any of it; SACK's shifts and `tcp_fragment()` move frag
+  references without reading them; the MTU probe and the zero-window
+  probe use unsent data.  A packet tap (tcpdump) on the port may show a
+  reused page's new bytes for a segment it captured.
+- **A drop before the device** (qdisc or driver) also runs
+  `tcp_wfree()`: its pages may be reused and its retransmit resets.
+- **Not in it**: stage 2's re-read; a reset is the loss path.
+
+Verified (27 November): objects built from each commit in turn at 16
+KiB with tardis2's config and `CONFIG_WERROR=y`, `net/ipv4/`,
+`net/sunrpc/` (its KUnit suites as modules), `fs/nfsd/`, `fs/lockd/`,
+`fs/nfs/`, `fs/nfs_common/`, `net/core/`, `net/ipv6/`: no error and no
+warning; the tip also with `CONFIG_KUNIT=n`.  checkpatch: clean.
+Objects only, no debug info, no link.  Nothing has run.
+
+## Stage 1: after the boot into Mike's kernel from the tip
+
+1. The boot's checks (kdump armed, both ports pinged, `settled.sh
+   apply`), and which sunrpc loads: the kernel's own carries the
+   change; a stack in `updates/` built before it does not.
+2. The suite: `sunrpc_reply_recycle`, 14 cases.
+3. **Integrity first**, at Y: a READ of files written with fio's
+   verify headers (`verify=crc32c`), once clean and once with loss
+   forced on the server's ports (netem, a fraction of a percent, a few
+   seconds): `TCPTxVolatileLost` above 0, the client reconnecting, and
+   no verify error.
+4. **The A/B**, N and Y in turns, framed READ passes (`frame.sh`) with
+   `TCPTxVolatileLost` and `svc_reply_tx_volatile_stats` beside the
+   memory and cache columns; the WRITE pass and an IOPS run at Y.
