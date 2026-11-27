@@ -1,0 +1,93 @@
+/*
+ * lifo-age.bt: FLAMEGRAPH round 205, stage 1 at svc_reply_tx_volatile Y.
+ * Where a sent reply page's time goes between its transmit completion
+ * and its reuse (Mike, 27 November: "80 us earlier is a lot").
+ *
+ * A reply's pages are tagged at its release (svc_reply_tx_keep) with the
+ * socket's write_seq, and move to the CPU's LIFO only at a later release
+ * on the same connection, once tcp_tx_done_seq() has passed the tag.  One
+ * tag a socket at a time is followed:
+ *   tag_to_done_us   the release to tx_done_seq passing the tag (in
+ *                    tcp_wfree(), the device's completion)
+ *   done_to_move_us  that completion to the release that moves the page:
+ *                    the delay stage stage 1's design adds
+ *   tag_to_move_us   the release to the move, all of it
+ *   una_first        tags that snd_una (the ACK) passed before any
+ *                    completion did, so had no done_to_move
+ * And one page in 16 (by address) from its push onto a LIFO, inside
+ * svc_reply_tx_keep(), to its take by svc_reply_recycle_take_lifo():
+ *   lifo_age_us
+ */
+config = { max_map_keys = 1048576 }
+
+fentry:sunrpc:svc_reply_tx_keep
+{
+	$tp = (struct tcp_sock *)args.conn->tx_sk;
+	$done = $tp->tx_done_seq;
+	$una = $tp->snd_una;
+	if ((int32)($una - $done) > 0) { $done = $una; }
+	if (has_key(@pseq, $tp)) {
+		if ((int32)($done - @pseq[$tp]) >= 0) {
+			if (has_key(@pdone, $tp)) {
+				@done_to_move_us = hist((nsecs - @pdone[$tp]) / 1000);
+				@done_to_move_sum += (nsecs - @pdone[$tp]) / 1000;
+				@done_to_move_n += 1;
+			} else {
+				@una_first = count();
+			}
+			@tag_to_move_us = hist((nsecs - @ptag[$tp]) / 1000);
+			delete(@pseq, $tp); delete(@pdone, $tp); delete(@ptag, $tp);
+		}
+	}
+	if (!has_key(@pseq, $tp)) {
+		@pseq[$tp] = $tp->write_seq;
+		@ptag[$tp] = nsecs;
+	}
+	@keep_in[tid] = 1;
+}
+
+fexit:sunrpc:svc_reply_tx_keep
+{
+	delete(@keep_in, tid);
+}
+
+fexit:vmlinux:tcp_wfree
+{
+	$tp = (struct tcp_sock *)args.skb->sk;
+	if (has_key(@pseq, $tp) && !has_key(@pdone, $tp)) {
+		if ((int32)($tp->tx_done_seq - @pseq[$tp]) >= 0) {
+			@pdone[$tp] = nsecs;
+			@tag_to_done_us = hist((nsecs - @ptag[$tp]) / 1000);
+		}
+	}
+}
+
+fentry:sunrpc:svc_reply_recycle_push
+/has_key(@keep_in, tid)/
+{
+	$pg = (uint64)args.page;
+	if ((($pg >> 6) & 15) == 0) {
+		@lt[$pg] = nsecs;
+	}
+}
+
+fexit:sunrpc:svc_reply_recycle_take_lifo
+{
+	$i = 0;
+	while ($i < 64) {
+		if ($i >= args.npages) { break; }
+		$pg = (uint64)*(args.pages + $i);
+		if ($pg != 0 && has_key(@lt, $pg)) {
+			@lifo_age_us = hist((nsecs - @lt[$pg]) / 1000);
+			@lifo_age_sum += (nsecs - @lt[$pg]) / 1000;
+			@lifo_age_n += 1;
+			delete(@lt, $pg);
+		}
+		$i++;
+	}
+}
+
+END
+{
+	clear(@pseq); clear(@pdone); clear(@ptag); clear(@keep_in); clear(@lt);
+}
