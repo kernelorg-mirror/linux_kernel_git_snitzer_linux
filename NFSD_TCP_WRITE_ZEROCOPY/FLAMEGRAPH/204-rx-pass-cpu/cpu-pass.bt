@@ -1,0 +1,35 @@
+// cpu-pass.bt: FLAMEGRAPH round 204, a connection's rtc pass on its work
+// CPU.  Each pass is one svc_rtc_work()/svc_rtc_work_alt() run of
+// svc_rtc_pass(): the connection's completions (svc_rtc_process_resume(),
+// each reply encoded), its receives (svc_rtc_recv_step(), up to four
+// calls, each processed by svc_rtc_fast()) and its sends
+// (svc_rtc_drain_sends()).  For each work CPU: the wait from the work's
+// queueing (workqueue_queue_work) to its pass, the pass's length and its
+// parts, and the CPU's NET_RX and BLOCK softirq time and hard IRQ time,
+// so what shares the CPU with the passes.  Keys are the CPU; the reader
+// groups them.  $1 and $2 are svc_rtc_work() and svc_rtc_work_alt()'s
+// addresses' low 32 bits (bpftrace's kaddr() does not resolve a module's
+// symbols).
+tracepoint:workqueue:workqueue_queue_work
+/((uint64)args.function & 0xffffffff) == (uint64)$1 || ((uint64)args.function & 0xffffffff) == (uint64)$2/
+{ @q[(uint64)args.work] = nsecs; @qcpu_same[args.cpu == cpu] = count(); }
+fentry:sunrpc:svc_rtc_pass
+{
+	$w = (uint64)args.work;
+	if (has_key(@q, $w)) { @wait[cpu] = avg(nsecs - @q[$w]); @wait_us = hist((uint64)(nsecs - @q[$w]) / (uint64)1000); delete(@q, $w); }
+	@ps[cpu] = nsecs; @conns[cpu, (uint64)args.conn] = count();
+}
+fexit:sunrpc:svc_rtc_pass { if (has_key(@ps, cpu)) { @pass[cpu] = sum(nsecs - @ps[cpu]); @passes[cpu] = count(); delete(@ps, cpu); } }
+fentry:sunrpc:svc_rtc_process_resume { @cs[cpu] = nsecs; }
+fexit:sunrpc:svc_rtc_process_resume { if (has_key(@cs, cpu)) { @resume[cpu] = sum(nsecs - @cs[cpu]); @resumes[cpu] = count(); delete(@cs, cpu); } }
+fentry:sunrpc:svc_rtc_recv_step { @rs[cpu] = nsecs; }
+fexit:sunrpc:svc_rtc_recv_step { if (has_key(@rs, cpu)) { @recv[cpu] = sum(nsecs - @rs[cpu]); @recvs[cpu] = count(); delete(@rs, cpu); } }
+fentry:sunrpc:svc_rtc_fast { @fs[cpu] = nsecs; }
+fexit:sunrpc:svc_rtc_fast { if (has_key(@fs, cpu)) { @fast[cpu] = sum(nsecs - @fs[cpu]); @fasts[cpu] = count(); delete(@fs, cpu); } }
+fentry:sunrpc:svc_rtc_drain_sends { @ds[cpu] = nsecs; }
+fexit:sunrpc:svc_rtc_drain_sends { if (has_key(@ds, cpu)) { @send[cpu] = sum(nsecs - @ds[cpu]); delete(@ds, cpu); } }
+tracepoint:irq:softirq_entry /args.vec == 3 || args.vec == 4/ { @ss[cpu] = nsecs; }
+tracepoint:irq:softirq_exit /has_key(@ss, cpu)/ { if (args.vec == 3) { @netrx[cpu] = sum(nsecs - @ss[cpu]); } else { @block[cpu] = sum(nsecs - @ss[cpu]); } delete(@ss, cpu); }
+tracepoint:irq:irq_handler_entry { @hs[cpu] = nsecs; }
+tracepoint:irq:irq_handler_exit /has_key(@hs, cpu)/ { @hardirq[cpu] = sum(nsecs - @hs[cpu]); delete(@hs, cpu); }
+END { clear(@q); clear(@ps); clear(@cs); clear(@rs); clear(@fs); clear(@ds); clear(@ss); clear(@hs); }
