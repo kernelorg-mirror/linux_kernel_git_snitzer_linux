@@ -221,3 +221,38 @@ transmits on both ports for 5 s (from 3 s in).  It passes with no
 verify error, `TCPTxVolatileLost` above 0 in the lossy read, the
 client's connect counts up, and no new kernel warning; then N again
 and the settled qdisc back.
+
+### Step 3: integrity holds (t2-r1777)
+
+`/var/tmp/zc-run-logs/t2-r1777/verify.txt`, at Y on both ports, 14
+connections at the mount:
+
+| phase | fio | verify errors | `TCPTxVolatileLost` | LIFO (`svc_reply_tx_volatile_stats`) |
+|---|---|---|---|---|
+| write, 64 GiB | rc 0 | 0 | 0 | sent 65,710, reused 63,891 |
+| clean read, 640 GiB (10 loops) | rc 0 | 0 | **5** | sent 44.6 M, reused 44.5 M, evicted 121 k |
+| read with 0.05% netem loss on both ports for 5 s | rc 0 | 0 | **+3,309** | sent 89.4 M, reused 89.0 M, evicted 337 k, `sent_evicted` 0 |
+
+- **No verify error** in 1.28 TB read back, 89 M sent pages reused
+  under it, 3,314 connections reset; every READ came back right.
+- **The client reconnected each time**: 3,427 connections accepted
+  since boot against 3,314 resets (`TcpEstabResets` 3,318), and fio
+  ended rc 0 with no I/O error.  The script's own count of the
+  client's connects read 0: its pattern missed the tab after `xprt:`
+  in `mountstats`.  Fixed after the run (field 5 of `xprt:` `tcp`
+  lines), with the server's accepted connections beside it.
+- **The clean read reset 5 connections** with no forced loss.  Since
+  boot: `TCPLossProbes` 44, `TCPTimeouts` 4, `TcpRetransSegs` 1,907
+  (most of them netem's).  A tail loss probe retransmits data that was
+  not lost, so at Y each probe on a connection whose data the device
+  has sent is a reset.  The A/B counts them beside the rate.
+- **One kernel warning**, not the NFS path: `xemi_tx_poll ... exceeded
+  budget in poll` (`netpoll.c:151`, `xsl_emi`, the management port) as
+  netconsole carried the 346 lines of "rpc-srv/tcp: nfsd: got error
+  -104 when sending 262276 bytes - shutting down socket" the resets
+  printed, as in round 106.  Each reset prints one: at Y on a lossy
+  network that line is the flood.
+- The rates (43.3 GB/s writing, 68.2 and 65.2 reading) are fio with
+  crc32c on the client at four jobs a mount, not passes.
+- After it: N again, the settled qdisc back, `settled.sh apply` ends in
+  "the settled setting".

@@ -25,7 +25,10 @@ st() { ./step.sh $O "$@"; }
 say() { echo "$(date +%T) $*" | tee -a $O/verify.txt; }
 lost() { nstat -az TcpExtTCPTxVolatileLost | awk '/TCPTxVolatileLost/ {print $2}'; }
 vstats() { cat $P/svc_reply_tx_volatile_stats; }
-connects() { $SSHC "awk '/^\txprt: tcp/ {c += \$5} END {print c + 0}' /proc/self/mountstats"; }
+connects() {	# the client's connect counts: field 5 of "xprt:<tab>tcp ..."
+	$SSHC "awk '\$1 == \"xprt:\" && \$2 == \"tcp\" {c += \$5} END {print c + 0}' /proc/self/mountstats"
+}
+passive() { nstat -az TcpPassiveOpens | awk '/TcpPassiveOpens/ {print $2}'; }
 warns() { dmesg | sed -n "/zc-step $N-volatile-on: start/,\$p" | grep -cE 'WARNING:|BUG:|Oops'; }
 
 client_free || exit 1
@@ -75,7 +78,7 @@ fiorun() {	# name, extra options: fio on the client, waited on by its PID
 	say "$name: fio rc=$rc, verify errors $e, $(grep -m1 -E '^ *(READ|WRITE):' $O/$name.out | sed 's/^ *//' | cut -c1-80)"
 	return $rc
 }
-c0=$(connects); l0=$(lost)
+c0=$(connects); l0=$(lost); p0=$(passive)
 say "before: TCPTxVolatileLost $l0, client connects $c0, $(vstats)"
 fiorun write --do_verify=0
 say "after write: TCPTxVolatileLost $(lost), $(vstats)"
@@ -95,8 +98,8 @@ say "netem off; $(tc qdisc show dev ${PDEVS[a]} | head -1)"
 wait $fpid; rc=$?
 e=$(grep -cE 'verify: bad|bad magic|crc32c: verify failed|err= *[1-9]' $O/read-loss.out)
 say "read-loss: fio rc=$rc, verify errors $e, $(grep -m1 -E '^ *READ:' $O/read-loss.out | sed 's/^ *//' | cut -c1-80)"
-c2=$(connects); l2=$(lost)
-say "after lossy read: TCPTxVolatileLost $l2 (+$((l2 - l1))), client connects $c2 (+$((c2 - c1))), $(vstats)"
+c2=$(connects); l2=$(lost); p2=$(passive)
+say "after lossy read: TCPTxVolatileLost $l2 (+$((l2 - l1))), client connects $c2 (+$((c2 - c1))), connections accepted +$((p2 - p0)), $(vstats)"
 nstat -az > $O/nstat-end.txt
 teardown
 ./settled.sh apply > $O/apply-end.txt 2>&1
