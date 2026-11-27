@@ -13,14 +13,21 @@
 //   ones a volatile send would have to reset or re-read).
 fentry:vmlinux:tcp_wfree
 {
-	$sk = args.skb->sk;
+	$skb = args.skb;
+	$sk = $skb->sk;
 	if ($sk->__sk_common.skc_num == 2049) {
-		$cb = (struct tcp_skb_cb *)((uint64)args.skb + offsetof(struct sk_buff, cb));
-		$e = (uint64)$cb->end_seq;
-		if (!has_key(@done, $sk) || (int32)($e - @done[$sk]) > 0) { @done[$sk] = $e; }
-		if (!has_key(@pend, $sk)) { @pend[$sk] = $e; @pt[$sk] = nsecs; }
-		@wfree_bytes = sum((uint64)($cb->end_seq - $cb->seq));
-		@wfrees = count();
+		// The clone's cb is IP's by now: take the sequence from its own
+		// TCP header, and its payload from its length less the headers.
+		$th = (struct tcphdr *)($skb->head + $skb->transport_header);
+		$hl = ((uint64)$skb->transport_header - ((uint64)$skb->data - (uint64)$skb->head)) + (uint64)$th->doff * 4;
+		$len = (uint64)$skb->len - $hl;
+		$e = (uint64)(uint32)((uint64)bswap($th->seq) + $len);
+		if ($len > 0) {
+			if (!has_key(@done, $sk) || (int32)($e - @done[$sk]) > 0) { @done[$sk] = $e; }
+			if (!has_key(@pend, $sk)) { @pend[$sk] = $e; @pt[$sk] = nsecs; }
+			@wfree_bytes = sum($len);
+			@wfrees = count();
+		}
 	}
 }
 fexit:vmlinux:tcp_ack
