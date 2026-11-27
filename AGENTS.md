@@ -581,7 +581,10 @@ what it is, and rename it once read.
 `NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/205-tx-volatile/README.md`:** the
 TX idea's stage 1 (a reply's pages reused once the NIC has sent them,
 `sunrpc.svc_reply_tx_volatile`, default N), integrity with forced loss
-before any A/B.
+before any A/B.  **Then round 208 on the client (Mike, 27 November):
+`nfs_fattr_init` and `nfs_pgheader_init`, then `sch_direct_xmit`**,
+from round 207's profile: "What comes next" in
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/207-client-profile/README.md`.
 
 **Where READ stands (26 November, 21:00), start at
 `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-read-1126.md`:** the marks, today's
