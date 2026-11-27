@@ -268,3 +268,44 @@ and N again after each Y run and on exit.  Beside each run:
 `TCPTxVolatileLost`, `svc_reply_tx_volatile_stats`, the server's
 retransmits and accepted connections, and on the READ passes the
 client's memory.  Log: `/var/tmp/zc-run-logs/ab-volatile-205.log`.
+
+### Step 4's result: Y reads, writes and serves IOPS as N does
+
+`/var/tmp/zc-run-logs/ab-volatile-205.log`; every run exit 0, no new
+kernel warning from the first to the last, N and the settled setting
+after it.
+
+| run | mode | what | result | DMA | server memory, a byte | cache fills | Send-Q / not sent a socket | drives' reads in flight | rings a / b, nfsd | resets | LIFO sent, reused |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| t2-r1778 | N | READ | 80.63 PASS | 161.3 | 93.9, 1.16 | 92.8 | 0.36 / 0.16 MB | 14.7 | 31 / 28, 19% | 0 | |
+| t2-r1779 | Y | READ | 80.71 PASS | 161.4 | 97.0, 1.20 | 93.6 | 0.39 / 0.21 MB | 13.9 | 30 / 28, 20% | 0 | 267.6 M, 267.5 M |
+| t2-r1780 | N | READ | 82.74 PASS | 165.5 | 104.1, 1.26 | 96.3 | 0.45 / 0.25 MB | 13.1 | 30 / 30, 20% | 0 | |
+| t2-r1781 | Y | READ | **83.50** PASS | 167.0 | 105.4, 1.26 | 96.8 | 0.50 / 0.24 MB | 12.3 | 34 / 33, 20% | 7 | 276.7 M, 276.5 M |
+| t2-r1782 | Y | WRITE | 78.87 PASS, no drive stepped down | | | | | | | 0 | 10.5 M, 10.4 M |
+| t2-r1783 | Y | IOPS | 4.40 M (2.17 / 2.23), 1.22 / 2.83 ms | | | | | | server 79%, client 91% | 0 | 223.5 M, 223.4 M |
+| t2-r1784 | N | IOPS | 4.39 M (2.20 / 2.19), 1.21 / 2.80 ms | | | | | | server 79%, client 90% | 0 | |
+
+- **READ**: the pairs average 81.69 at N and 82.11 at Y; each Y pass is
+  above the N pass before it (+0.08, +0.76), within the passes' 2 GB/s
+  spread.  t2-r1781 is the fastest READ pass yet (83.21, t2-r1714,
+  before it).  In the frame (round 104: the drives read 104.58 with
+  local fio, the ports send 98.31 with iperf3 `-Z`) nothing moves:
+  memory a byte sent is the same pass for pass (1.26 and 1.26 in the
+  second pair), the cache fills too.  So t2-r1778's 80.63 was the
+  spread, not build 552: its next N pass read 82.74.
+- **WRITE and IOPS at Y hold**: 78.87 GB/s (mark 77.6); 4.40 M IOPS
+  against 4.39 at N on the same kernel, and round 206's 4.34 to 4.42
+  on build 550.
+- **Resets**: 7 in t2-r1781 (135 connections accepted against 128), 0
+  elsewhere; the run's rate shows no cost.  Nearly every page sent is
+  reused: the LIFO carried every Y run.
+- **Why the memory does not move** (Mike: "Is the cache line still
+  dirty and doesn't avoid write back?"): the drive's write leaves a
+  reply page's lines dirty in the system cache, and the NIC's read does
+  not clean them; a write-back is saved only if the next drive write
+  to that page finds the line still there.  The line's age then is its
+  357 us at the NIC's completion (round 194), plus the time to its
+  reuse (~80 us at N, near 0 at best at Y), plus the next READ's ~300
+  us on the drive: 650 to 730 us, against the cache's ~360 us
+  turnover.  Taking the 80 us out leaves it near twice the turnover.
+  Whether stage 1 does take them out is the trace's.
