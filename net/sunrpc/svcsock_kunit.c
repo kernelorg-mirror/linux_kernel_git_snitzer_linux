@@ -10358,7 +10358,7 @@ static void svcsock_rx_region_default_off_test(struct kunit *test)
 	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
 	/* No device listed, an auto size, and READs unconfined
-	 * (the suite's setting, not the default). */
+	 * (the suite's setting, and the default). */
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("dev", NULL, buf), 0);
 	KUNIT_EXPECT_STREQ(test, buf, "\n");
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("pages", NULL, buf), 0);
