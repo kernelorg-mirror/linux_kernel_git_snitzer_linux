@@ -68,3 +68,25 @@ The hot spots, by round 174's table of the client's candidates:
 No one site is above 4% of the READ: what would raise IOPS is a
 number of these together, on the client (its NFS and sunrpc modules,
 built into the client's `updates/` as before).
+
+## What comes next (Mike, 27 November)
+
+"save all of this as the focus of the round after testing the gitlab
+kernel ...: so after testing tcp change in gitlab kernel, start the new
+round on nfs_fattr_init and nfs_pgheader_init and then sch_direct_xmit".
+
+1. **First, round 205's stage 1 on the gitlab kernel** built from
+   `kernel-7.3/canary-WIP7` (`776d31d1dc937`): the plan in round 205's
+   README, "Stage 1: after the boot into Mike's kernel from the tip".
+2. **Then round 208, on the client**:
+   - `nfs_fattr_init` (0.233 us a READ) and `nfs_pgheader_init`
+     (0.181) on fio's CPU, a READ's attributes and its header cleared
+     whole for each READ: 0.41 us, about 4% of the client's 10.06.
+     What each READ needs cleared, and what can be left or cleared
+     later, read before any code;
+   - then `sch_direct_xmit` (0.11 us a READ), the client's qdisc lock
+     on each transmit: never tried on the client (the qdisc rounds 07,
+     31, 32 and 135 were the server's).
+   The client's modules are built into its `updates/` as before
+   (AGENTS.md's WRITE pass section has the stack in place), and each
+   change takes the IOPS runs, then the WRITE and READ passes.
