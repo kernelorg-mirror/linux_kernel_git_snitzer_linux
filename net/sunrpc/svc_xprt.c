@@ -2799,9 +2799,9 @@ EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_take);
  * still hold but will not read again.  Returns true if every slot of
  * @pages is filled.
  */
-static bool svc_reply_recycle_take_lifo(struct svc_reply_recycle *rr,
-					struct page **pages,
-					unsigned long npages)
+VISIBLE_IF_KUNIT bool
+svc_reply_recycle_take_lifo(struct svc_reply_recycle *rr, struct page **pages,
+			    unsigned long npages)
 {
 	unsigned long i;
 
@@ -2815,6 +2815,7 @@ static bool svc_reply_recycle_take_lifo(struct svc_reply_recycle *rr,
 	}
 	return i == npages;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_reply_recycle_take_lifo);
 
 /*
  * Every FIFO and LIFO down to svc_reply_recycle, svc_reply_recycle_mutex
