@@ -141,6 +141,10 @@ Objects only, no debug info, no link.  Nothing has run.
 
 ## Stage 1: after the boot into Mike's kernel from the tip
 
+Mike pushed the tip to gitlab as `kernel-7.3/canary-WIP7` (27
+November, `776d31d1dc937`, the four commits above and this README) to
+build the kernel from it.
+
 1. The boot's checks (kdump armed, both ports pinged, `settled.sh
    apply`), and which sunrpc loads: the kernel's own carries the
    change; a stack in `updates/` built before it does not.
