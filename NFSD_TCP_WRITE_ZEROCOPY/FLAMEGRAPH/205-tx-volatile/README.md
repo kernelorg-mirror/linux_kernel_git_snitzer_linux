@@ -401,3 +401,11 @@ the pages with `while` since, built before t2-r1788 read it
 after the A/B.  t2-r1787, integrity on AEE2: no verify error clean or
 with 0.05% loss (3,410 resets, 3,456 connections accepted), no kernel
 warning.
+
+[d2c-205.sh](d2c-205.sh), queued behind `fill-205.sh` (Mike: "yes,
+run d2c.bt at N and Y after the IOPS runs"): round 201's `d2c.bt`, each
+READ command's time on the drive, on AEE2 at N (t2-r1796) and at Y
+(t2-r1797), since at Y the drives hold more reads in flight for less
+rate; then build 552's own sunrpc back and `take-age.bt` at Y on it
+(t2-r1798), the trace t2-r1786 lost.  `trace-lifo.sh` takes `VOL=` and
+a trace's path for it.
