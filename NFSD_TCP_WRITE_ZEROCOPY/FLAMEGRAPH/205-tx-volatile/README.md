@@ -168,3 +168,14 @@ build the kernel from it.
 4. **The A/B**, N and Y in turns, framed READ passes (`frame.sh`) with
    `TCPTxVolatileLost` and `svc_reply_tx_volatile_stats` beside the
    memory and cache columns; the WRITE pass and an IOPS run at Y.
+
+### First boot (27 November, 21:04): port b dead
+
+Before `bringup.sh`, port a answers 3 of 3 both ways and **port b
+receives nothing** (43 frames, 82 dropped, 21 sent, neighbour
+INCOMPLETE; tcpdump on it saw nothing while the client pinged it), as
+in `PORT-DEAD-AFTER-BOOT.md`.  kdump was not yet armed (the service
+had failed at boot; `bringup.sh` arms it).  `updates/` is empty and
+sunrpc is `85CEBC69F9D9B2FC91634A0`, with `svc_reply_tx_volatile`.
+Nothing was run; Mike power-reset the host at 21:10.  Build 552 is the
+default entry, so no one-shot was needed.
