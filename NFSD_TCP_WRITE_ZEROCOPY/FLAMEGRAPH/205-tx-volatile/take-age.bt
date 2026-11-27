@@ -1,0 +1,73 @@
+/*
+ * take-age.bt: FLAMEGRAPH round 205, stage 1 at svc_reply_tx_volatile Y.
+ * How old a sent reply page is, counted from the device's completion
+ * past it, when a fill takes it from the LIFO: what the TX idea is to
+ * shorten (Mike, 27 November: "80 us earlier is a lot").
+ *
+ * lifo-age.bt's push probe saw nothing: svc_reply_recycle_push() is
+ * inlined into its callers, so this follows pages without it.  One page a
+ * socket at a time, at random (one release in four that finds the socket
+ * free), is followed:
+ *   at its release (svc_reply_tx_keep()): the reply's first page and the
+ *     socket's write_seq, its tag;
+ *   at the device's completion past the tag (tx_done_seq in tcp_wfree()):
+ *     the time, kept with the page, and the socket freed for the next;
+ *   at a fill's take from the LIFO (svc_reply_recycle_take_lifo()): the
+ *     page's age since that completion.
+ *   tag_to_done_us   its release to its completion
+ *   done_to_take_us  its completion to its take: the age the TX idea is
+ *                    about
+ * A followed page that is never taken from a LIFO (let go at the limit,
+ * from a full ring, or on a connection without the LIFO) is not counted.
+ * It runs on build 552's own sunrpc (the move at release only) and on
+ * one with the move at the fill as well (c0fe0d77d18f6), alike.
+ */
+config = { max_map_keys = 1048576 }
+
+fentry:sunrpc:svc_reply_tx_keep
+{
+	$tp = (struct tcp_sock *)args.conn->tx_sk;
+	if (!has_key(@pseq, $tp) && rand % 4 == 0) {
+		$pg = (uint64)*args.rqstp->rq_respages;
+		if ($pg != 0) {
+			@pseq[$tp] = $tp->write_seq;
+			@ppage[$tp] = $pg;
+			@ptag[$tp] = nsecs;
+		}
+	}
+}
+
+fexit:vmlinux:tcp_wfree
+{
+	$tp = (struct tcp_sock *)args.skb->sk;
+	if (has_key(@pseq, $tp)) {
+		if ((int32)($tp->tx_done_seq - @pseq[$tp]) >= 0) {
+			@tag_to_done_us = hist((int64)(nsecs - @ptag[$tp]) / 1000);
+			@done[@ppage[$tp]] = nsecs;
+			@followed = count();
+			delete(@pseq, $tp);
+			delete(@ppage, $tp);
+			delete(@ptag, $tp);
+		}
+	}
+}
+
+fexit:sunrpc:svc_reply_recycle_take_lifo
+{
+	for ($i : 0..64) {
+		if ($i >= (int64)args.npages) { break; }
+		$pg = (uint64)*(args.pages + $i);
+		if ($pg != 0 && has_key(@done, $pg)) {
+			$age = (int64)(nsecs - @done[$pg]) / 1000;
+			@done_to_take_us = hist($age);
+			@done_to_take_sum += $age;
+			@done_to_take_n += 1;
+			delete(@done, $pg);
+		}
+	}
+}
+
+END
+{
+	clear(@pseq); clear(@ppage); clear(@ptag); clear(@done);
+}
