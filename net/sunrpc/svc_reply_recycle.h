@@ -12,6 +12,17 @@
 #define SVC_REPLY_RECYCLE_MAX	4096
 
 /*
+ * A connection's sent reply pages awaiting tcp_tx_done_seq()
+ * (svc_reply_tx_volatile), oldest first.
+ */
+#define SVC_REPLY_SENT_MAX	1024
+
+struct svc_reply_sent {
+	u32		seq;	/* the socket's write_seq at the page's release */
+	struct page	*page;
+};
+
+/*
  * One CPU's FIFO.  Its own CPU takes @lock to keep pages and to fill
  * from them; the shrinker and a write of svc_reply_recycle take it from
  * any CPU.

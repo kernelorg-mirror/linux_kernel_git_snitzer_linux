@@ -67,6 +67,12 @@ struct svc_xprt_ops {
 	void		(*xpo_kill_temp_xprt)(struct svc_xprt *);
 	void		(*xpo_handshake)(struct svc_xprt *xprt);
 	/*
+	 * Let the transport's socket reuse the pages of sent replies once
+	 * the device has sent them (tcp_sock_set_tx_volatile()).  Returns
+	 * the socket, or NULL if it cannot.  May sleep.
+	 */
+	struct sock	*(*xpo_tx_volatile)(struct svc_xprt *xprt);
+	/*
 	 * Read the next call's program, version and procedure without
 	 * consuming it.  Called with XPT_BUSY held; must not sleep.
 	 * Returns 0; -ENODATA when a fresh record has not all of its
@@ -232,6 +238,8 @@ struct svc_rtc_send {
 #define SVC_RTC_SEND_BUDGET	8
 #define SVC_RTC_IO_WORK_BUDGET	64
 
+struct svc_reply_sent;
+
 struct svc_rtc_conn {
 	struct work_struct	work;
 	/*
@@ -252,6 +260,16 @@ struct svc_rtc_conn {
 	atomic_t		parked;
 	/* their replies' bytes (rq_reserved at park), for svc_rtc_send_max */
 	atomic_long_t		parked_bytes;
+	/*
+	 * svc_reply_tx_volatile: the socket, and its sent replies' pages in
+	 * the order they were released, each with the socket's write_seq at
+	 * its release, until tcp_tx_done_seq() passes it.
+	 */
+	struct sock		*tx_sk;
+	spinlock_t		sent_lock;
+	unsigned int		sent_head;
+	unsigned int		sent_count;
+	struct svc_reply_sent	*sent;
 };
 
 /*
