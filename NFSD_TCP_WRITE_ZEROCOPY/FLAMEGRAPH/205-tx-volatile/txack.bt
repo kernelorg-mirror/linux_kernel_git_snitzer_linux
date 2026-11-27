@@ -1,0 +1,50 @@
+// txack.bt: FLAMEGRAPH round 205, stage 0, what freeing a reply's pages
+// at transmit completion would take out of the bytes in flight.  On the
+// server's NFS sockets (local port 2049):
+// - tcp_wfree() runs when the driver frees TCP's sent clone, which xeu
+//   does only from its TX completion ring (xeu_tx_poll(),
+//   napi_consume_skb()): the NIC has read those bytes.  @done[sk] is the
+//   highest end_seq the NIC has finished with.
+// - at each tcp_ack() return, done - snd_una is what the NIC has read
+//   but TCP still holds for a retransmit (the freeable bytes), and for
+//   one segment a socket at a time, the time from its transmit
+//   completion to the ACK that covers it.
+// - every retransmit, and whether the NIC had finished with it (the
+//   ones a volatile send would have to reset or re-read).
+fentry:vmlinux:tcp_wfree
+{
+	$sk = args.skb->sk;
+	if ($sk->__sk_common.skc_num == 2049) {
+		$cb = (struct tcp_skb_cb *)((uint64)args.skb + offsetof(struct sk_buff, cb));
+		$e = (uint64)$cb->end_seq;
+		if (!has_key(@done, $sk) || (int32)($e - @done[$sk]) > 0) { @done[$sk] = $e; }
+		if (!has_key(@pend, $sk)) { @pend[$sk] = $e; @pt[$sk] = nsecs; }
+		@wfree_bytes = sum((uint64)($cb->end_seq - $cb->seq));
+		@wfrees = count();
+	}
+}
+fexit:vmlinux:tcp_ack
+{
+	$sk = args.sk;
+	if ($sk->__sk_common.skc_num == 2049 && has_key(@done, $sk)) {
+		$tp = (struct tcp_sock *)$sk;
+		$una = (uint64)$tp->snd_una;
+		$f = (int32)(@done[$sk] - $una);
+		@freeable = avg($f > 0 ? $f : 0);
+		@freeable_kb = hist(($f > 0 ? (uint64)$f : 0) / 1024);
+		@inflight = avg((int32)((uint64)$tp->snd_nxt - $una));
+		@notsent = avg((int32)((uint64)$tp->write_seq - (uint64)$tp->snd_nxt));
+		if (has_key(@pend, $sk) && (int32)($una - @pend[$sk]) >= 0) {
+			@done_to_ack_us = hist((nsecs - @pt[$sk]) / 1000);
+			@done_to_ack = avg(nsecs - @pt[$sk]);
+			delete(@pend, $sk); delete(@pt, $sk);
+		}
+	}
+}
+tracepoint:tcp:tcp_retransmit_skb /args->sport == 2049/
+{
+	$sk = (struct sock *)args->skaddr;
+	$cb = (struct tcp_skb_cb *)((uint64)args->skbaddr + offsetof(struct sk_buff, cb));
+	@retrans[has_key(@done, $sk) && (int32)(@done[$sk] - (uint64)$cb->seq) > 0 ? "NIC had finished with it" : "not yet sent by the NIC"] = count();
+}
+END { clear(@pend); clear(@pt); print(@done); clear(@done); }
