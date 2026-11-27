@@ -141,6 +141,17 @@ Objects only, no debug info, no link.  Nothing has run.
 
 ## Stage 1: after the boot into Mike's kernel from the tip
 
+**The kernel is build 552** (`7.3.3-16.hs.552.canary.el10.aarch64+16k`,
+entry `ofp-rocky-7.3.3-16.hs.552.canary.el10.aarch64+16k.conf`),
+installed 27 November about 20:45 and booted by Mike right after.  At
+the reboot: the settled setting has RFS off (round 206); build 552's
+`updates/` is empty, so its own sunrpc, with the change, loads; build
+550 stays installed with the EF5C stack in its `updates/`.  Before it,
+root was cleared to 14 GB free (build objects in `/var/tmp/zc-run-logs`
+and the old repos' dnf caches); `/root/nvme0-backup-2026-10-17` (13 GB)
+is left for Mike.  The next free run is t2-r1777.  After stage 1:
+round 208 on the client (round 207's README, "What comes next").
+
 Mike pushed the tip to gitlab as `kernel-7.3/canary-WIP7` (27
 November, `776d31d1dc937`, the four commits above and this README) to
 build the kernel from it.
