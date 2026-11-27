@@ -409,3 +409,41 @@ READ command's time on the drive, on AEE2 at N (t2-r1796) and at Y
 rate; then build 552's own sunrpc back and `take-age.bt` at Y on it
 (t2-r1798), the trace t2-r1786 lost.  `trace-lifo.sh` takes `VOL=` and
 a trace's path for it.
+
+### The move at the fill: memory a byte sent falls to 1.01, the rate 2.6 GB/s
+
+`/var/tmp/zc-run-logs/fill-205.log`, sunrpc AEE2 in build 552's
+`updates/`; every run exit 0, no new kernel warning.
+
+| run | mode | what | result | DMA | server memory, a byte | cache fills | Send-Q / not sent | drives' reads in flight | resets |
+|---|---|---|---|---|---|---|---|---|---|
+| t2-r1788 | Y | READ, take-age.bt from 28 s | 79.76 PASS | 159.5 | 79.6, **1.00** | 91.9 | 0.34 / 0.16 | 14.4 | |
+| t2-r1789 | N | READ | 82.32 PASS | 164.6 | 100.1, 1.22 | 94.9 | 0.39 / 0.18 | 13.5 | 0 |
+| t2-r1790 | Y | READ | 78.98 PASS | 158.0 | 79.8, **1.01** | 92.0 | 0.31 / 0.14 | 14.9 | 12 |
+| t2-r1791 | N | READ | 80.86 PASS | 161.7 | 96.0, 1.19 | 93.5 | 0.37 / 0.17 | 14.2 | 0 |
+| t2-r1792 | Y | READ | 79.05 PASS | 158.1 | 79.9, **1.01** | 91.6 | 0.36 / 0.16 | 14.6 | 7 |
+| t2-r1793 | Y | WRITE | 78.83 PASS, no drive stepped down | | | | | | 0 |
+| t2-r1794 | Y | IOPS | 4.43 M (2.23 / 2.20), 1.19 / 2.80 ms | | | | | | 1 |
+| t2-r1795 | N | IOPS | 4.41 M (2.20 / 2.21), 1.21 / 2.87 ms | | | | | | 0 |
+
+- **The age at the take (t2-r1788): median 32 to 64 us** from the
+  device's completion (54% within 64 us, 35% within 32), mean 318 us
+  over 330,810 pages for a tail that stays in the LIFO (15% over 256
+  us, a few for milliseconds).  Stage 1 alone took 84 us on average
+  from the completion only to the move (t2-r1785).
+- **Memory a byte sent falls from about 1.2 to 1.01** at Y, iperf3's
+  0.99 (round 104's frame: the drives read 104.58 with local fio, the
+  ports send 98.31 with iperf3 `-Z`): about 20 GB/s less memory, in
+  every Y pass, traced or not.  No pass on 85CE read below 1.16 at N or
+  Y.  The reused page's lines are still cached when the next drive
+  write lands on them, against the age arithmetic above: a part of it
+  (the next READ's ~300 us on the drive) is not what it was taken to be.
+- **But READs are 2.6 GB/s slower at Y** (79.02 against 81.59 on
+  average), with more of the drives' reads in flight (14.6 to 14.9
+  against 13.5 and 14.2): by Little's law each 256 KiB command takes
+  about 385 us at Y against 345 to 355 at N.  The server's CPUs are no
+  busier (rings 28 to 33%, nfsd 19 to 20%).  So memory was not the READ
+  limit, and something in the drives' path costs more when their DMA
+  lands on cached lines: d2c-205.sh is to show the drives' own time.
+- **WRITE and IOPS hold**: 78.83 GB/s; 4.43 M at Y against 4.41 at N.
+- Integrity holds (t2-r1787, above).
