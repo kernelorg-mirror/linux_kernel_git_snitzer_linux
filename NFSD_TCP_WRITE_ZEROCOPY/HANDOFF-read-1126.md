@@ -1,4 +1,4 @@
-# Handoff (26 November, 21:00): where READ stands
+# Handoff (26 November, 21:00; marks updated 27 November, 19:50): where READ stands
 
 The goal (Mike): reliably READ 83 GB/s or more, WRITE 78 or more, 4 KiB
 READ IOPS 4.0 M or more.  Every READ figure is framed against local fio
@@ -9,11 +9,22 @@ AGENTS.md.
 
 | mark | goal | now, on the settled setting | runs |
 |---|---|---|---|
-| READ pass | 83 GB/s | **81.6 to 82.3** (80.9 to 82.3 with probes on) | t2-r1741 to r1744, r1750, r1752 |
-| WRITE pass | 78 GB/s | **78.8 to 78.9** (met) | t2-r1718, r1731, r1738 |
-| IOPS | 4.0 M | **3.89 to 4.04 M, mean 3.95** (the settled EF5C stack, 24 and 26 November) | t2-r1719 to r1723, r1732, r1733, r1739, r1740 |
+| READ pass | 83 GB/s | **81.54 and 82.90** with RFS off (settled since 27 November); 79.77 to 82.3 before | t2-r1768, r1770 (round 206); t2-r1741 to r1744, r1750, r1752, r1767, r1769 |
+| WRITE pass | 78 GB/s | **78.73** with RFS off (met); 78.8 to 78.9 before | t2-r1771 (round 206); t2-r1718, r1731, r1738 |
+| IOPS | 4.0 M | **4.34 and 4.42 M** with RFS off (met); 3.81 to 4.04 M, mean 3.95, before | t2-r1764, r1766 (round 206); t2-r1719 to r1723, r1732, r1733, r1739, r1740, r1763, r1765 |
 
-IOPS has not dropped since round 184.  On the settled EF5C stack with
+**Since 27 November RFS is off (round 206, Mike: "yes, settle RFS off
+in settled.sh").**  Round 204 found nfsd's 48 work CPUs full, 13 to 14%
+of each in the NET_RX that RFS steered there with an IPI a hand-off,
+the ring CPUs 12 to 14% busy.  Off, TCP's receive stays on the ring
+CPUs (43 to 44% busy), the work CPUs are 91 to 93%, and a call's wait
+in the server's socket falls from 377 to 493 us to 190 to 223: IOPS
+4.34 and 4.42 M against 3.81 and 3.96 in turns, READ 81.54 and 82.90
+GB/s against 79.77 and 81.66, WRITE 78.73, and the READ passes'
+retransmits 1 and 1 against 348 and 1,307.  The account is
+`FLAMEGRAPH/206-rfs-off-iops/README.md`.
+
+Before RFS off, IOPS had not dropped since round 184.  On the settled EF5C stack with
 nothing else on the hosts it reads 3.89 to 4.04 M, mean 3.95, sd 0.04
 (12 runs, 24 and 26 November); the lower figures of 24 November were
 older stacks, round 185's A/B of other budgets and traced runs.  4.04
@@ -27,7 +38,11 @@ The account is "The spread from run to run" at the end of `IOPS.md`.
   nfsd 3B32.  Nothing changed in code today; every change is a setting.
 - `settled.sh audit rest`: the settled setting.  No NFS client
   connected, nothing running.  Root volume 6.2 GB free.
-- The branch is `kernel-7.3/canary`, at `2bad67166f694`.
+- The branch is `kernel-7.3/canary`; Mike pushed it at `776d31d1dc937`
+  as `kernel-7.3/canary-WIP7` for the stage 1 kernel (round 205), and
+  the docs commits since are local.
+- **RFS is off** (`settled.sh`'s `RFS_SETTLED` 0 since 27 November):
+  no flow table, no RPS on any receive queue.
 - **On the client:** its two NFS ports' RX rings are at 256 entries,
   set at boot by `/etc/udev/rules.d/99-zc-rx-ring.rules` (new today).
   **bpftrace 0.21.1 is installed** (new today, from the distribution's
@@ -43,6 +58,7 @@ The account is "The spread from run to run" at the end of `IOPS.md`.
 | `common.sh` `TWO_WSIZE`, `TWO_WINDOW` | 512 KiB, 10 | **256 KiB, 20** | 196 | WRITE 78.76 to 78.92 against 77.7 to 77.9; 1.56 bytes of memory a byte written against 1.60 |
 | client RX rings (`settled.sh` `CLI_RX_RING`, audited) | 1024 | **256** | 199 | client CPU -17% a READ, client memory 2.75 bytes a byte read against 4.0; READ about 1 GB/s lower than at 1024 (Mike: "the correct way forward") |
 | `net.ipv4.tcp_limit_output_bytes` | 256 KiB | **128 KiB** | 201 | the rings' CPUs 26 to 28% busy against 30 to 35%, rate unchanged (`settled-iops.sh` keeps its own 1 MiB) |
+| RFS (`settled.sh` `RFS_SETTLED`), 27 November | 32768 | **0 (off)** | 206 | IOPS 4.34 and 4.42 M against 3.81 and 3.96; READ 81.54 and 82.90 against 79.77 and 81.66; WRITE 78.73; retransmits near nil |
 | `sunrpc.svc_rtc_send_max` | 1.5 MiB | **1.25 MiB** | 201 | each socket's Send-Q halved (0.38 to 0.47 MB against 0.83 to 0.87), server memory 1.21 to 1.30 bytes a byte sent against 1.50, drives deeper (12.6 to 14.3 against 10.7), rate unchanged |
 
 ## The frame, now against round 198's (before today's settings)
@@ -91,6 +107,9 @@ written back (rounds 192 to 194).  The host cannot drop them
 | send bound 1.25 MiB | 201 | halves the sockets' wait, drives deeper, rate unchanged; settled |
 | send bound 1 MiB | 201 | 71.32 GB/s FAIL: starves the connections; stopped after one pair |
 | the client's ACKs | 202 | 1.86 a READ at 256 and 1.64 at 512, nearly all the read's delayed ACK (more than one segment unacked), none a window update or empty: TCP's own, nothing to cut |
+| where nfsd's time goes in IOPS (stages, socket waits, the work CPUs) | 203, 204 | the level follows a call's wait in the server's socket for its connection's pass on a full work CPU |
+| RFS off | 206 | settled: IOPS +13%, READ and WRITE held |
+| the TX idea, stage 0 (bytes the NIC has sent that TCP holds) | 205 | 0.09 to 0.16 MB a socket, 3 to 5 MB of the ~37 in flight, ACK 64 to 128 us after the completion |
 | the server's qdisc, transmit queues, XPS | 07, 31, 32, 135 | not candidates again |
 | the DRC for WRITEs | 100 | not to be weakened (Mike) |
 
@@ -100,6 +119,13 @@ trace took as pure ACKs), and t2-r1750's client counts (its window ran
 about 16 s).
 
 ## What is open
+
+0. **The TX idea, stage 1 (round 205)**: a reply's pages reused once the
+   NIC has sent them (`sunrpc.svc_reply_tx_volatile`, default N; TCP
+   resets rather than retransmit such data).  Four commits, built, not
+   run; Mike is building the kernel from `kernel-7.3/canary-WIP7`.  The
+   plan after the boot is in round 205's README: integrity with forced
+   loss first, then the A/B.
 
 1. **X10, the email to Xsight early next week (Mike, 26 November:
    "a succinct email ... that really focuses primarily on X10").**
@@ -135,10 +161,15 @@ about 16 s).
 - Round 201 (`FLAMEGRAPH/201-tsq-128k/`): TSQ, the send bound, the
   drives' profile and the fio depth sweep.
 - Round 202 (`FLAMEGRAPH/202-client-acks/`): the client's ACKs.
+- Rounds 203 and 204 (`FLAMEGRAPH/203-iops-spread/`,
+  `204-rx-pass-cpu/`): IOPS's spread, a READ's stages and waits, the
+  work CPUs.
+- Round 205 (`FLAMEGRAPH/205-tx-volatile/`): the TX idea, stages 0 and 1.
+- Round 206 (`FLAMEGRAPH/206-rfs-off-iops/`): RFS off, settled.
 
 ## Working notes for the next session
 
-- **Run numbers:** the next free is t2-r1754.
+- **Run numbers:** the next free is t2-r1772.
 - **perf samples overstate time on this host** two to three times
   against mpstat; read a profile's shares, or scale by mpstat busy.
 - **`nfs:nfs_initiate_read` on the client can fire twice a READ RPC**
