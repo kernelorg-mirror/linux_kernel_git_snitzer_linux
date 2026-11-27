@@ -323,3 +323,36 @@ that moves it (the delay the design adds), and one push in 16 from the
 LIFO to its take.  Its push probe first failed to load (-13): the
 verifier refuses a shift of a BTF pointer, so it samples by `rand`,
 not by address.
+
+### The trace's result: the page waits as long as it did for the ACK
+
+t2-r1785, READ at Y: **PASS, 83.14 GB/s**, DMA 166.3, memory 104.4
+GB/s, 1.26 a byte, cache fills 96.5, no new kernel warning; N and the
+settled setting after it.  `lifo-age.bt` followed 930,824 tags in its
+5 s (`/var/tmp/zc-run-logs/t2-r1785/lifo-age.txt`):
+
+| interval | mean | most often |
+|---|---|---|
+| a release to the device's completion past its tag | | 64 to 128 us (37%), 32 to 64 (30%) |
+| **that completion to the release that moves the page to the LIFO** | **84.2 us** | 64 to 128 us (30%), 128 to 256 (23%), 32 to 64 (22%) |
+| a release to the move, all of it | | 128 to 256 us (45%) |
+
+- **Stage 1 does not give back the 80 us.** A page is free once the
+  device has sent past it, but it moves to the LIFO only at its
+  connection's next release, and that comes 84 us later on average:
+  stage 0's completion to the ACK (median 64 to 128 us) at N.  So at Y
+  a page is reused about when it is at N, and the A/B above did not
+  test the TX idea.
+- **7% of the tags (69,238) the ACK passed before any completion**: for
+  those, Y takes nothing out at all.
+- **The LIFO's age was not measured**: the take probe matched no page,
+  most likely because `svc_reply_recycle_push()` is inlined into
+  `svc_reply_tx_keep()` and the probe sees only the copy the KUnit
+  suites call.
+- What would deliver it: the pages moved at the device's completion,
+  not at the next release: the rings of the CPU's connections drained
+  when a reply's pages are filled (`svc_fill_pages()`), or a callback
+  from `tcp_wfree()` on a volatile socket.  Even then the line's age at
+  the next drive write (about 650 us against the system cache's ~360
+  us turnover) says the write-backs would likely stay; that is for its
+  own pass to show.  For Mike.
