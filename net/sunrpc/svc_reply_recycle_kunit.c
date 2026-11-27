@@ -2,8 +2,9 @@
 /*
  * KUnit tests for the SUNRPC reply page recycle: one CPU's FIFO kept,
  * filled from in order once TCP's references are gone, held to its limit
- * and trimmed, and which pages it keeps.  Each test drives a FIFO of its
- * own, never the server's.
+ * and trimmed, and which pages it keeps; and a LIFO of pages the device
+ * has sent (svc_reply_tx_volatile), filled from newest first whatever TCP
+ * still holds.  Each test drives a ring of its own, never the server's.
  */
 #include <kunit/test.h>
 #include <linux/gfp.h>
@@ -70,6 +71,17 @@ static bool take(struct recycle_ctx *ctx, struct page **slots,
 
 	spin_lock(&ctx->rr.lock);
 	all = svc_reply_recycle_take(&ctx->rr, slots, n);
+	spin_unlock(&ctx->rr.lock);
+	return all;
+}
+
+static bool take_lifo(struct recycle_ctx *ctx, struct page **slots,
+		      unsigned long n)
+{
+	bool all;
+
+	spin_lock(&ctx->rr.lock);
+	all = svc_reply_recycle_take_lifo(&ctx->rr, slots, n);
 	spin_unlock(&ctx->rr.lock);
 	return all;
 }
@@ -254,6 +266,96 @@ static void recycle_keepable(struct kunit *test)
 	put_page(page);
 }
 
+/* The LIFO fills newest first, and stops when it runs out. */
+static void lifo_take_newest_first(struct kunit *test)
+{
+	struct recycle_ctx *ctx = test->priv;
+	struct page *a = ctx->pages[0], *b = ctx->pages[1], *c = ctx->pages[2];
+	struct page *slots[2] = {}, *more[2] = {};
+
+	keep(ctx, a, 8);
+	keep(ctx, b, 8);
+	keep(ctx, c, 8);
+	KUNIT_EXPECT_TRUE(test, take_lifo(ctx, slots, 2));
+	KUNIT_EXPECT_PTR_EQ(test, slots[0], c);
+	KUNIT_EXPECT_PTR_EQ(test, slots[1], b);
+	KUNIT_EXPECT_EQ(test, ctx->rr.count, 1U);
+	KUNIT_EXPECT_FALSE(test, take_lifo(ctx, more, 2));
+	KUNIT_EXPECT_PTR_EQ(test, more[0], a);
+	KUNIT_EXPECT_NULL(test, more[1]);
+	KUNIT_EXPECT_EQ(test, ctx->rr.reused, 3UL);
+	put_page(c);
+	put_page(b);
+	put_page(a);
+}
+
+/* TCP still holds the LIFO's pages: they are taken all the same. */
+static void lifo_take_ignores_tcp(struct kunit *test)
+{
+	struct recycle_ctx *ctx = test->priv;
+	struct page *a = ctx->pages[0];
+	struct page *slots[1] = {};
+
+	keep(ctx, a, 8);
+	KUNIT_EXPECT_EQ(test, page_ref_count(a), 2);
+	KUNIT_EXPECT_TRUE(test, take_lifo(ctx, slots, 1));
+	KUNIT_EXPECT_PTR_EQ(test, slots[0], a);
+	KUNIT_EXPECT_EQ(test, ctx->rr.busy, 0UL);
+	KUNIT_EXPECT_EQ(test, page_ref_count(a), 2);
+	put_page(a);
+}
+
+/* Only empty slots are filled from the LIFO. */
+static void lifo_take_fills_only_empty_slots(struct kunit *test)
+{
+	struct recycle_ctx *ctx = test->priv;
+	struct page *a = ctx->pages[0], *mine = ctx->pages[1];
+	struct page *slots[2] = { mine, NULL };
+
+	keep(ctx, a, 8);
+	KUNIT_EXPECT_TRUE(test, take_lifo(ctx, slots, 2));
+	KUNIT_EXPECT_PTR_EQ(test, slots[0], mine);
+	KUNIT_EXPECT_PTR_EQ(test, slots[1], a);
+	KUNIT_EXPECT_EQ(test, ctx->rr.reused, 1UL);
+	put_page(a);
+}
+
+/* At its limit the LIFO lets its oldest go; the newest are taken. */
+static void lifo_push_evicts_oldest(struct kunit *test)
+{
+	struct recycle_ctx *ctx = test->priv;
+	struct page *a = ctx->pages[0], *b = ctx->pages[1], *c = ctx->pages[2];
+	struct page *slots[2] = {};
+
+	keep(ctx, a, 2);
+	keep(ctx, b, 2);
+	keep(ctx, c, 2);
+	KUNIT_EXPECT_EQ(test, ctx->rr.evicted, 1UL);
+	KUNIT_EXPECT_EQ(test, page_ref_count(a), 1);
+	KUNIT_EXPECT_TRUE(test, take_lifo(ctx, slots, 2));
+	KUNIT_EXPECT_PTR_EQ(test, slots[0], c);
+	KUNIT_EXPECT_PTR_EQ(test, slots[1], b);
+	put_page(c);
+	put_page(b);
+}
+
+/* The LIFO's tail wraps with its head. */
+static void lifo_wraps(struct kunit *test)
+{
+	struct recycle_ctx *ctx = test->priv;
+	struct page *a = ctx->pages[0], *b = ctx->pages[1];
+	struct page *slots[1] = {};
+
+	ctx->rr.head = SVC_REPLY_RECYCLE_MAX - 1;
+	keep(ctx, a, 8);
+	keep(ctx, b, 8);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->rr.pages[0], b);
+	KUNIT_EXPECT_TRUE(test, take_lifo(ctx, slots, 1));
+	KUNIT_EXPECT_PTR_EQ(test, slots[0], b);
+	KUNIT_EXPECT_EQ(test, ctx->rr.head, SVC_REPLY_RECYCLE_MAX - 1);
+	put_page(b);
+}
+
 static struct kunit_case recycle_cases[] = {
 	KUNIT_CASE(recycle_take_empty),
 	KUNIT_CASE(recycle_take_waits_for_tcp),
@@ -264,6 +366,11 @@ static struct kunit_case recycle_cases[] = {
 	KUNIT_CASE(recycle_shrink),
 	KUNIT_CASE(recycle_wraps),
 	KUNIT_CASE(recycle_keepable),
+	KUNIT_CASE(lifo_take_newest_first),
+	KUNIT_CASE(lifo_take_ignores_tcp),
+	KUNIT_CASE(lifo_take_fills_only_empty_slots),
+	KUNIT_CASE(lifo_push_evicts_oldest),
+	KUNIT_CASE(lifo_wraps),
 	{}
 };
 
