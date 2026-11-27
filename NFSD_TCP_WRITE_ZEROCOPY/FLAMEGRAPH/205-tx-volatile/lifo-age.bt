@@ -10,11 +10,11 @@
  *   tag_to_done_us   the release to tx_done_seq passing the tag (in
  *                    tcp_wfree(), the device's completion)
  *   done_to_move_us  that completion to the release that moves the page:
- *                    the delay stage stage 1's design adds
+ *                    the delay stage 1's design adds
  *   tag_to_move_us   the release to the move, all of it
  *   una_first        tags that snd_una (the ACK) passed before any
  *                    completion did, so had no done_to_move
- * And one page in 16 (by address) from its push onto a LIFO, inside
+ * And one page in 16 (at random) from its push onto a LIFO, inside
  * svc_reply_tx_keep(), to its take by svc_reply_recycle_take_lifo():
  *   lifo_age_us
  */
@@ -65,9 +65,9 @@ fexit:vmlinux:tcp_wfree
 fentry:sunrpc:svc_reply_recycle_push
 /has_key(@keep_in, tid)/
 {
-	$pg = (uint64)args.page;
-	if ((($pg >> 6) & 15) == 0) {
-		@lt[$pg] = nsecs;
+	/* One push in 16; a BTF pointer may not be shifted, so not by address. */
+	if (rand % 16 == 0) {
+		@lt[(uint64)args.page] = nsecs;
 	}
 }
 
