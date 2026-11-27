@@ -719,7 +719,8 @@ it reads 3.77 to
 bound at 1.5 MiB in settled.sh, effectively replacing settled.sh with
 pending-settled.sh"): FLAMEGRAPH round 105's base and round 106's
 bound.**  `settled.sh` holds on tardis2 `svc_rtc_balance` Y, RFS
-32768, `tcp_limit_output_bytes` 256 KiB (128 KiB since 26 November,
+32768 (off since 27 November, FLAMEGRAPH round 206: IOPS 4.34 to 4.42 M
+against 3.81 to 3.96, READ and WRITE held), `tcp_limit_output_bytes` 256 KiB (128 KiB since 26 November,
 FLAMEGRAPH round 201) and `svc_rtc_send_max` 1.5 MiB (1.25 MiB since 26
 November, round 201), and `common.sh`'s
 `TWO_NCONN` is 16; `pending-settled.sh` now sets
