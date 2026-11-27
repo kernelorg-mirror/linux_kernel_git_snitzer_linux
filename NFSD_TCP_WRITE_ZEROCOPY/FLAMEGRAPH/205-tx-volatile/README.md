@@ -526,3 +526,18 @@ write waits on the same line's earlier request (address hazards up at
 Y); a write to a dirty cached line costs a snoop or an intervention a
 write to an evicted one does not (snoops and interventions up); the
 cache's write queue fills (occupancy up).  Not run yet: for Mike.
+
+### The profile at N and Y (`prof-205.sh`, t2-r1799 to r1802)
+
+Mike, 27 November: "Running with Y and doing profile to see what may
+have slowed, or exposed new bottleneck due to memory no longer
+commanding time?"  On AEE2 (the folded commit's source), READ passes N,
+Y, N, Y at RUNTIME=55 as round 201's t2-r1741: from the load's 25th
+second for 8 s the server's cycles (`perf record -a -g`, charged to
+stages a READ by round 160's `stages.awk`, flame graphs) and, beside
+it, each CPU group's IPC, backend and memory stalls and cache refills;
+from its 36th second for 8 s the mesh: the four counters above, the
+system cache's address hazards, retries, snoops, dirty interventions,
+queue occupancy and data stalls, and the PCIe nodes' beats.  Then 85CE
+back.  If memory had been commanding the CPUs' time, their memory
+stalls fall at Y; if a new limit shows, its stage's share grows.
