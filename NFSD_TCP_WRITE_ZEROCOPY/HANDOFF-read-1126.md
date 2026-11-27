@@ -11,7 +11,7 @@ AGENTS.md.
 |---|---|---|---|
 | READ pass | 83 GB/s | **81.54 and 82.90** with RFS off (settled since 27 November); 79.77 to 82.3 before | t2-r1768, r1770 (round 206); t2-r1741 to r1744, r1750, r1752, r1767, r1769 |
 | WRITE pass | 78 GB/s | **78.73** with RFS off (met); 78.8 to 78.9 before | t2-r1771 (round 206); t2-r1718, r1731, r1738 |
-| IOPS | 4.0 M | **4.34 and 4.42 M** with RFS off (met); 3.81 to 4.04 M, mean 3.95, before | t2-r1764, r1766 (round 206); t2-r1719 to r1723, r1732, r1733, r1739, r1740, r1763, r1765 |
+| IOPS | 4.0 M | **4.34 to 4.46 M, mean 4.42** with RFS off (met, six runs); 3.81 to 4.04 M, mean 3.95, before | t2-r1764, r1766, r1772 to r1775 (round 206); t2-r1719 to r1723, r1732, r1733, r1739, r1740, r1763, r1765 |
 
 **Since 27 November RFS is off (round 206, Mike: "yes, settle RFS off
 in settled.sh").**  Round 204 found nfsd's 48 work CPUs full, 13 to 14%
@@ -169,7 +169,7 @@ about 16 s).
 
 ## Working notes for the next session
 
-- **Run numbers:** the next free is t2-r1772.
+- **Run numbers:** the next free is t2-r1776.
 - **perf samples overstate time on this host** two to three times
   against mpstat; read a profile's shares, or scale by mpstat busy.
 - **`nfs:nfs_initiate_read` on the client can fire twice a READ RPC**
