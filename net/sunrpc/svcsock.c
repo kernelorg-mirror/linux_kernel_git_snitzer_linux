@@ -7307,6 +7307,8 @@ static struct sock *svc_tcp_tx_volatile(struct svc_xprt *xprt)
 	if (sk->sk_protocol != IPPROTO_TCP || sk->sk_state != TCP_ESTABLISHED)
 		return NULL;
 	tcp_sock_set_tx_volatile(sk);
+	if (svc_reply_tx_discard_enabled())
+		tcp_sock_set_tx_read_once(sk);
 	return sk;
 }
 
