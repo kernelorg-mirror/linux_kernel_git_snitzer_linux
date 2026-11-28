@@ -725,3 +725,110 @@ read again from `perhnf.txt`:
   what its crosspoints carry next to the I/O row, and whether system
   cache data for the devices can be homed away from it or sent from
   memory straight to them.
+
+### Where the devices are, and which links are full (t2-r1813)
+
+Mike, 28 November: review the rounds behind X10 and infer ways to
+steer the devices' DMA that avoid the home nodes' contention, and
+what the xeu driver's source says.
+
+**The devices on the mesh**, found at rest by counting each I/O
+node's beats (`rnid_s0_*data_beats`, `bynodeid=1`; a node's ID is
+x << 7 | y << 3 | port << 1 | device) while one device works: a direct
+read of each drive, a flood ping on each port.
+
+| device | I/O node | crosspoint |
+|---|---|---|
+| `/hs/nvme0`, `/hs/nvme3` | 0x28 | (0, 5) |
+| `/hs/nvme1`, `/hs/nvme2` | 0x12c | (2, 5) |
+| `/hs/nvme5`, `/hs/nvme6` | 0x3ac | (7, 5) |
+| `/hs/nvme4`, `/hs/nvme7` | 0x4ac | (9, 5) |
+| `enp161s0f0` (port a) | 0x382 | (7, 0) |
+| `enp164s0f0` (port b) | 0x102 | (2, 0) |
+
+So the drives are on row 5 and the ports on **row 0**: the paragraph
+above that put the devices' traffic "mostly at row 5" is right for the
+drives and wrong for the ports.
+
+**The links** ([perlink-205.sh](perlink-205.sh), t2-r1813: READ PASS
+81.77 GB/s on 85CE at N, no new kernel warning; the frame's own memory
+line reads 0 in this pass, its mesh counters displaced by these):
+every crosspoint's data flits sent and stalled by direction for 20 s
+(`mxp_*_dat_txflit_valid`, `_stall`, share of the mesh's cycles), and
+every home node's work for 10 s.
+
+- **The home nodes do the same work**: memory requests, misses and
+  evictions are within 1% by row (evictions 252.5 to 254.7 M/s a row)
+  and within 3% by column.  Row 4's stall is its place, not its load.
+- **Each port's reads go down one column.**  The mesh routes along the
+  row first, then the column: data for port b turns south at x = 2,
+  for port a at x = 7.  The south links of those columns carry 36, 51,
+  64 and 78% (x = 2; 34, 48, 64, 71% at x = 7) from row 4 down to row
+  1, and the last crosspoints hand the ports 75% each: a data flit is
+  32 bytes, so a link is 57.6 GB/s and 75% of it is the port's 41 GB/s
+  and no more.  Every other column's south links carry 6 to 18% (the
+  drives' data going down), and stall 0.
+- **The stall backs up those two columns**: their south links stall
+  36% of cycles at row 4, 27% at row 3, 13% at row 2 and 0 at row 1,
+  and with them the row links that feed them: row 4's east and west
+  links stall 27 to 40% at 10 to 25% carried, row 3's 6 to 27%, row
+  2's under 10%, row 1's under 3%.  That is the home nodes' stall by
+  row (31, 4.4, 0.3, 0%).
+- **And into row 5, where the drives write.**  A drive's data goes
+  along row 5 and turns south at its home node's column; at (2, 5) and
+  (7, 5) the south links stall 32 and 35% behind the ports' columns,
+  and the row behind them stalls with it: row 5's links carry 14 to
+  56% and stall 17 to 44%, most (39 to 44%) next to the drives at
+  x = 0 and 9.  A drive's write for any column waits behind one for
+  column 2 or 7.  This is the wait question 6 asks for: the drives'
+  DMA slowed by the NIC's reads, on the mesh, not in the memory.
+- The memory's links are not full: the SN-Fs' ports carry 13.4 to 14%
+  each, stalled at most 1.4%.
+
+**The xeu driver's source** (kmod-xsight 2.0.1: `xeu`, `xsl_core`,
+`xsl_emi`; not read for this before):
+
+- **A read that invalidates exists, per buffer**: `xsl_dma_hsi.h`'s
+  TX buffer descriptor has `TX_BD_CTRL_RI` ("the XDMA buffer read
+  request includes a memory hint which directs to invalidate the
+  buffer cache-lines ... sets the ROMI bit of the AXI ARUSER") and
+  `TX_BD_CTRL_RCI` (written back first, then invalidated: coherent).
+  Both say "The Home Nodes must be configured to enable this feature".
+  xeu sets neither (it clears the descriptor).  `xsl_core` uses the
+  same for the submit ring's own descriptors when asked
+  (`submit_romi_en`, `arsnoop` 5); xeu passes false.  X10's question 1
+  is answered in the header: what is left is whether tardis2's home
+  nodes are configured for it.  RI loses a line a retransmit needs,
+  so it wants `svc_reply_tx_volatile`'s reset in place of a
+  retransmit; RCI does not.
+- **The DMA engine's AXI attributes are set per ring and per profile**
+  (`dma_drv.c`): AxCACHE, AxQOS (xeu's rings get 0xe, "improves cache
+  performance by enabling more transaction trackers"), the read's
+  snoop and domain, routing (a profile "can be used to redirect
+  DMA/HIU operations to a non-default location"; the buffer
+  descriptor names its profile), and a stash of RX headers and
+  completions at a node.  xeu uses none but the QoS.
+- **The PCIe controllers' inbound reads and writes have a steering
+  table** (`pcie_core_app_steering`, set by `xsl_core` at load with
+  every override off): stash, AxCACHE, snoop and domain overrides for
+  what a PCIe device reads and writes.  Whether it applies to the root
+  ports the drives are on is for Xsight.
+- `xeu_cache_mgmt.c`'s cache operations (flush, clean, evict) are for
+  the packet processor's own table caches, not the system cache.
+
+**What could be steered**, from that:
+
+1. **Route the ports' data along the column first** (or by both
+   orders): then each column carries an eighth of it down to row 0,
+   whose east and west links are idle (under 0.5%), and a port gets it
+   over three links, not one.  The mesh's routing is the firmware's.
+2. **Give a port's DMA more than one entry to the mesh**: the profile's
+   routing and the spare I/O nodes on row 0 (x = 0, 1, 8, 9), if the
+   Ethernet unit's DMA can use them.
+3. **RI or RCI on the NIC's reads**: no gain on the columns (the data
+   still comes down them), but RI ends the 65 GB/s of write-backs,
+   which travel row 4 to 1's links to the SN-Fs, and RCI evicts a
+   sent line at once.  A two-line change in xeu to try, if the home
+   nodes allow it.
+4. **Not the bypass**: drive writes and NIC reads that go round the
+   system cache would put 164 GB/s on a memory that carries 125 mixed.
