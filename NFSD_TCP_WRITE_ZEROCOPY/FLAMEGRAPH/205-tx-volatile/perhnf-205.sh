@@ -72,8 +72,10 @@ for r in 1811:N 1812:Y; do
 		END {printf "skb_splice_from_iter %d of %d samples (%.2f%%), at +0x150 (the ldrb of page_type, the line of _refcount) %d (%.1f%% of it)\n", s, t, 100 * s / t, c["0x150"], s ? 100 * c["0x150"] / s : 0}' $O/samples.txt > $O/splice.txt
 	gzip -f $O/samples.txt
 	say "t2-r$n $v: $(cat $O/splice.txt)"
-	awk -F, '$3 ~ /dtc_cycles/ {c = $1} $3 ~ /nodeid=/ {id = $3; sub(/.*nodeid=/, "", id); sub(/\/.*/, "", id); s[id] = $1; p[id] = $5}
-		END {for (id in s) printf "%s %.1f %.0f\n", id, 100 * s[id] / c, p[id]}' $O/perhnf.txt | sort -k2 -g -r > $O/perhnf-pct.txt
+	# The event's own name has commas (",bynodeid=1,nodeid=0x88"): the
+	# node is taken from the line, the percentage counted from the end.
+	awk -F, '/dtc_cycles/ {c = $1} /nodeid=/ {match($0, /nodeid=0x[0-9a-f]+/); id = substr($0, RSTART + 7, RLENGTH - 7); n = split($0, f, ","); s[id] = $1; p[id] = f[n - 2]}
+		END {for (id in s) printf "%s %.2f %s\n", id, 100 * s[id] / c, p[id]}' $O/perhnf.txt | sort -k2 -g -r > $O/perhnf-pct.txt
 	say "t2-r$n $v: per HN-F, % of cycles stalled (node, %, % of the time counted), most first: $(tr '\n' ';' < $O/perhnf-pct.txt)"
 	awk '{s += $2; q += $2 * $2; n++; if (!mn || $2 < mn) mn = $2; if ($2 > mx) mx = $2}
 		END {m = s / n; printf "mean %.1f%%, sd %.1f, min %.1f, max %.1f over %d HN-Fs\n", m, sqrt(q / n - m * m), mn, mx, n}' $O/perhnf-pct.txt |

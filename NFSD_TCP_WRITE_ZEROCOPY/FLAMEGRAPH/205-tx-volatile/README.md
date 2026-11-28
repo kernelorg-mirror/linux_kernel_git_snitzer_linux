@@ -687,3 +687,41 @@ after `ldrb w0, [x20, #51]`, the load of `page_type`'s top byte for
 page, where a LIFO page still in TCP's write queue has its count dropped
 by the ACK on a ring CPU.  Not c2c's proof of who held the line; N's
 profile is taken again with the stalls by home node.
+
+### The stalls by home node: the row next to the PCIe nodes
+
+`/var/tmp/zc-run-logs/perhnf-205.log`, sunrpc 7FD5; both passes PASS,
+no new kernel warning; 85CE back after.  The probe found 64 HN-Fs, two
+at each of 32 mesh positions, IDs 0x88 to 0x421.  The script's own
+summary printed nothing (the event's name has commas; fixed since);
+read again from `perhnf.txt`:
+
+| | N (t2-r1811, 81.19 GB/s, 1.17 a byte) | Y 0 (t2-r1812, 80.50 GB/s, 1.02 a byte) |
+|---|---|---|
+| mean of the 64 HN-Fs, % of cycles their data channel is stalled | 8.90% | 10.09% |
+| **row y=4**, next to y=5, the row of PCIe nodes (RN-I/RN-D) | **30.9%** | **34.3%** |
+| row y=3 | 4.4% | 5.8% |
+| rows y=2 / y=1 | 0.26 / 0.03% | 0.27 / 0.02% |
+| row 4 by column x=1 to 8 | 21 20 34 43 43 37 23 26 | 26 25 39 46 48 39 25 27 |
+| `skb_splice_from_iter()`, all samples / on the `page_type` load (+0x150) | 1.47% / 76.6% | 2.40% / 85.8% |
+
+- **The stall is the mesh next to the I/O row, not the home nodes'
+  work**: a home node's data stalls by how near its row is to the PCIe
+  nodes, 31% of its cycles next to them and none three rows away; the
+  middle of row 4 most (43%).  Data for the drives and the NICs from
+  the rows behind crosses row 4's crosspoints, and the home nodes there
+  cannot put theirs on the mesh.  At Y it is more in the same rows (row
+  4 to 34.3%, its middle to 48%): more of the NICs' reads come from the
+  system cache, and so from the home nodes over those crosspoints.  The
+  drives' DMA crosses them too, which would be why their commands are
+  slower; not measured (a crosspoint's counters on row 4's links would).
+- **The aggregate counts what the nodes do**: in t2-r1812 from its 45th
+  second, for 3 s with no time-sharing, the aggregate 34.69 G, node
+  0x88 0.51 M (0.01% of its cycles), node 0x220 2,481 M (45.9%).
+- **The splice's miss at N too**, 1.84 times as many samples on the
+  load at Y: the page's `_refcount` line comes from elsewhere more often
+  at Y, a CPU cost (the CPUs are not the READ limit).
+- For X10: where the E1's home nodes and PCIe nodes sit on the mesh,
+  what its crosspoints carry next to the I/O row, and whether system
+  cache data for the devices can be homed away from it or sent from
+  memory straight to them.
