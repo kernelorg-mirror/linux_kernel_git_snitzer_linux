@@ -1076,6 +1076,33 @@ tcp_sock_set_tx_read_once", the boot is not the kernel from the tip:
 say so and stop.  No READ pass with RI is to be run after it: RI is
 set aside until Xsight answers X10's question 8.
 
+### RI's integrity with TCP's change: it holds (t2-r1843, r1844)
+
+The boot (28 November, 15:28) is build 553, gitlab's kernel from the
+tip with `938e97d2f1c1d`: both ports answer before and after
+`bringup.sh 32768 256`, kdump armed by it, `settled.sh apply` ends in
+"the settled setting", `updates/` empty (sunrpc
+`4DC92C60011BA8F7805BA28`, nfsd `547ADA7380725CDB5229F06`, xeu
+`4FE2E7FF217385CDB5D4BB2`).  `ri-boot-205.sh` built xeu
+`406BDFC8AD5F540EBDBA1D1` with the three patches, and both ports
+answered after its reload.  At `svc_reply_tx_discard` and `tx_ri` Y:
+
+| run | loss | write | clean read | lossy read | TCPTxVolatileLost | client connects |
+|---|---|---|---|---|---|---|
+| t2-r1843 | 0.05%, 5 s | 0 errors, 43.8 GB/s | 0, 67.4 | 0, 62.2 | +3155 | +25,272 |
+| t2-r1844 | 0.1%, 20 s | 0 errors, 42.9 | 0, 68.0 | 0, 53.9 | +9590 | +76,764 |
+
+No verify error in any phase, against t2-r1825's 5 in its lossy read
+without the change: a lost segment of a marked reply resets the
+connection, and the client reconnects and asks again.  The rates are
+this job's and not a pass's: t2-r1777 without RI read the same (43.3,
+68.2 and 65.2), and they are not to be set beside a READ pass.  No
+kernel warning in either run; the one since the swap is
+`xemi_tx_poll ... exceeded budget in poll` (`xsl_emi`, netconsole) at
+the reload, as in round 106.  The kernel's own xeu is back, `updates/`
+empty, the settled setting audits clean.  RI is set aside until
+Xsight answers X10's question 8.
+
 ### The home nodes' queues with RI: emptier, not fuller (t2-r1845 to r1847)
 
 Mike, 28 November: "sure, do: run a pass with the home nodes' queue
