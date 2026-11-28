@@ -220,6 +220,7 @@ enum svc_rtc_reason {
 	SVC_RTC_FB_V4_STATEID,		/* READ/WRITE with a special stateid */
 	SVC_RTC_FB_V4_SEQ,		/* SEQUENCE claimed no slot (error, replay) */
 	SVC_RTC_FB_EMPTY,		/* socket empty: wait for the next call */
+	SVC_RTC_FB_ALLOCATING,		/* WRITE: file has holes, NOWAIT would -EAGAIN */
 	SVC_RTC_NR_REASONS
 };
 

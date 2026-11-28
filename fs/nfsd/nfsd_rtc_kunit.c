@@ -1115,6 +1115,218 @@ static void nfsd_rtc_write_eagain_complete(struct kunit *test)
 	rtcn_expect_ref_back(t);
 }
 
+/*
+ * The allocation hint (nf_rtc_alloc): after an -EAGAIN a WRITE to a file
+ * that still has holes goes to a thread without the NOWAIT try.  The
+ * fixture inode's i_blocks is what generic_fillattr() reports as blocks.
+ */
+static void rtcn_set_blocks(struct rtcn *t, blkcnt_t sectors)
+{
+	file_inode(t->file)->i_blocks = sectors;
+}
+
+/* Hint set and holes: a counted allocating miss, no NOWAIT submit. */
+static void nfsd_rtc_write_alloc_skip(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
+	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
+	struct rtcn_res *resp;
+
+	/* One sector short of the whole file pins both the `<` and the unit. */
+	rtcn_set_blocks(t, DIV_ROUND_UP(round_up(RTCN_SIZE,
+			i_blocksize(file_inode(t->file))), 512) - 1);
+	t->nf.nf_rtc_alloc = true;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	rtcn_counts(&h0, &a0);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	rtcn_counts(&h1, &a1);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_ALLOCATING);
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+	KUNIT_EXPECT_NULL(test, c->nf);
+	KUNIT_EXPECT_EQ(test, h1 - h0, 0);
+	KUNIT_EXPECT_EQ(test, a1 - a0, 0);
+	KUNIT_EXPECT_TRUE(test, t->nf.nf_rtc_alloc);
+	KUNIT_EXPECT_EQ(test, r->rq_res.len, 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(resp->verf, 0, NFS3_WRITEVERFSIZE));
+	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
+	rtcn_expect_ref_back(t);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
+}
+
+/* Hint set, blocks cover i_size, but the write extends it: still skipped. */
+static void nfsd_rtc_write_alloc_extends(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	unsigned long h0, a0, h1, a1, cnt = 2 * PAGE_SIZE;
+	struct rtcn_res *resp;
+
+	rtcn_set_blocks(t, DIV_ROUND_UP(round_up(RTCN_SIZE,
+			i_blocksize(file_inode(t->file))), 512));
+	t->nf.nf_rtc_alloc = true;
+	resp = rtcn_wprep(t, 1, true, 2 * PAGE_SIZE, UNSTABLE);
+	rtcn_counts(&h0, &a0);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 2 * PAGE_SIZE,
+			    &t->payload, &cnt, 0, resp->verf);
+	rtcn_counts(&h1, &a1);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_ALLOCATING);
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+	KUNIT_EXPECT_EQ(test, h1 - h0, 0);
+	KUNIT_EXPECT_EQ(test, a1 - a0, 0);
+	KUNIT_EXPECT_TRUE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+}
+
+/* Hint set, blocks cover i_size, the write ends exactly at it: submitted. */
+static void nfsd_rtc_write_alloc_ends_at_size(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct inode *inode = file_inode(t->file);
+	u32 count = 2 * PAGE_SIZE;
+	unsigned long h0, a0, h1, a1, cnt = count;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+
+	/* A block-aligned i_size, so the write can end exactly at it. */
+	i_size_write(inode, 3 * PAGE_SIZE);
+	rtcn_set_blocks(t, DIV_ROUND_UP(3 * PAGE_SIZE, 512));
+	t->nf.nf_rtc_alloc = true;
+	rtcn_wthread_ref(t, PAGE_SIZE, count, UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, count, UNSTABLE);
+	rtcn_counts(&h0, &a0);
+	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t),
+					   PAGE_SIZE, &t->payload, &cnt, 0,
+					   resp->verf);
+	resp->count = cnt;
+	rtcn_counts(&h1, &a1);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+}
+
+/* Hint set, no holes: the hint clears and the NOWAIT write is submitted. */
+static void nfsd_rtc_write_alloc_clears(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	u32 count = 2 * PAGE_SIZE;
+	unsigned long h0, a0, h1, a1, cnt = count;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+
+	/* Sectors for the whole file, rounded up to the inode's block size. */
+	rtcn_set_blocks(t, DIV_ROUND_UP(round_up(RTCN_SIZE,
+			i_blocksize(file_inode(t->file))), 512));
+	t->nf.nf_rtc_alloc = true;
+	rtcn_wthread_ref(t, 0, count, UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, count, UNSTABLE);
+	rtcn_counts(&h0, &a0);
+	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
+					   &t->payload, &cnt, 0, resp->verf);
+	resp->count = cnt;
+	rtcn_counts(&h1, &a1);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT | IOCB_NOWAIT),
+			IOCB_DIRECT | IOCB_NOWAIT);
+	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+}
+
+/* Hint clear on a sparse file: no getattr test, the NOWAIT write goes. */
+static void nfsd_rtc_write_alloc_unhinted(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	u32 count = 2 * PAGE_SIZE;
+	unsigned long h0, a0, h1, a1, cnt = count;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+
+	rtcn_set_blocks(t, 0);
+	t->nf.nf_rtc_alloc = false;
+	rtcn_wthread_ref(t, 0, count, UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, count, UNSTABLE);
+	rtcn_counts(&h0, &a0);
+	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
+					   &t->payload, &cnt, 0, resp->verf);
+	rtcn_counts(&h1, &a1);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT | IOCB_NOWAIT),
+			IOCB_DIRECT | IOCB_NOWAIT);
+	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+}
+
+/* -EAGAIN at submit or at completion sets the hint; a success leaves it. */
+static void nfsd_rtc_write_alloc_learns(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	unsigned long cnt = PAGE_SIZE;
+	struct rtcn_res *resp;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
+
+	rtcn_set_blocks(t, 0);
+	/* Submit says -EAGAIN. */
+	t->mode = RTCN_EAGAIN;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_EAGAIN_SUBMIT);
+	KUNIT_EXPECT_TRUE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+
+	/* The async write completes -EAGAIN. */
+	t->nf.nf_rtc_alloc = false;
+	t->mode = RTCN_ASYNC;
+	cnt = PAGE_SIZE;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	c->res = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+
+	/* A non-EAGAIN error completion leaves a clear hint clear. */
+	t->nf.nf_rtc_alloc = false;
+	cnt = PAGE_SIZE;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	c->res = -EIO;
+	KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+
+	/* A successful completion leaves a clear hint clear. */
+	t->nf.nf_rtc_alloc = false;
+	cnt = PAGE_SIZE;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	c->res = PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), 1);
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
+	rtcn_expect_ref_back(t);
+}
+
 /* A DRC call header: what nfsd_cache_lookup() checksums and keys on. */
 static void rtcn_drc_call(struct rtcn *t, struct svc_rqst *r, u32 xid,
 			  bool try)
@@ -1734,6 +1946,8 @@ static void nfsd_rtc_write_frozen(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h1 - h0, 0);
 	KUNIT_EXPECT_EQ(test, a1 - a0, 0);
 	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
+	/* A frozen -EAGAIN is not an allocation miss: no hint. */
+	KUNIT_EXPECT_FALSE(test, t->nf.nf_rtc_alloc);
 	rtcn_expect_ref_back(t);
 	/* Thawed, the thread rerun is the first write. */
 	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
@@ -2253,6 +2467,12 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_write_stable),
 	KUNIT_CASE(nfsd_rtc_write_eagain_submit),
 	KUNIT_CASE(nfsd_rtc_write_eagain_complete),
+	KUNIT_CASE(nfsd_rtc_write_alloc_skip),
+	KUNIT_CASE(nfsd_rtc_write_alloc_extends),
+	KUNIT_CASE(nfsd_rtc_write_alloc_ends_at_size),
+	KUNIT_CASE(nfsd_rtc_write_alloc_clears),
+	KUNIT_CASE(nfsd_rtc_write_alloc_unhinted),
+	KUNIT_CASE(nfsd_rtc_write_alloc_learns),
 	KUNIT_CASE(nfsd_rtc_write_drc),
 	KUNIT_CASE(nfsd_rtc_drc_count),
 	KUNIT_CASE(nfsd_rtc_write_unaligned),

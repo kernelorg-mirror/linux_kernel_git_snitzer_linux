@@ -4076,6 +4076,37 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		svc_rtc_miss(rqstp, SVC_RTC_FB_NO_DIO_WQ);
 		return nfs_ok;
 	}
+	/*
+	 * A write to this file already needed block allocation (-EAGAIN
+	 * under IOCB_NOWAIT). While the file still has holes, the next
+	 * one likely does too: skip the NOWAIT try and the rerun, and go
+	 * straight to the thread. A write that extends i_size usually needs
+	 * allocation, so it skips without asking the fs. Otherwise the fs's
+	 * own block count, in 512-byte sectors (XFS leaves inode->i_blocks at
+	 * 0), decides. On XFS it can only overcount, which clears the hint
+	 * early and costs one -EAGAIN; another fs may undercount and stay on
+	 * the thread path. A non-allocation -EAGAIN on a permanently sparse
+	 * file likewise keeps it there until file-cache eviction (residual),
+	 * and so does an appender to a file with blocks preallocated past EOF
+	 * (extent-size hint, fallocate(KEEP_SIZE)), whose appends XFS serves
+	 * NOWAIT between allocation boundaries (residual).
+	 */
+	if (unlikely(READ_ONCE(nf->nf_rtc_alloc))) {
+		struct kstat st;
+
+		if (offset + *cnt > i_size_read(file_inode(file)) ||
+		    (!vfs_getattr_nosec(&file->f_path, &st,
+					STATX_BLOCKS | STATX_SIZE,
+					AT_STATX_DONT_SYNC) &&
+		     st.blocks < DIV_ROUND_UP(round_up(st.size,
+						       i_blocksize(file_inode(file))),
+					      512))) {
+			nfsd_file_put(nf);
+			svc_rtc_miss(rqstp, SVC_RTC_FB_ALLOCATING);
+			return nfs_ok;
+		}
+		WRITE_ONCE(nf->nf_rtc_alloc, false);
+	}
 
 	c->nf = nf;
 	c->offset = offset;
@@ -4109,6 +4140,9 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		 * rewrites the same bytes at the same offset and gives the
 		 * definitive status.
 		 */
+		if (host_err == -EAGAIN && !frozen &&
+		    !READ_ONCE(nf->nf_rtc_alloc))
+			WRITE_ONCE(nf->nf_rtc_alloc, true);
 		nfsd_file_put(nf);
 		svc_rtc_miss(rqstp, frozen ? SVC_RTC_FB_SB_FROZEN :
 				    host_err == -EAGAIN ?
@@ -4147,6 +4181,8 @@ int nfsd_rtc_write_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	kiocb_end_write(&c->kiocb);
 	if (c->res != (long)c->cnt) {
 		/* As at submit: any error or a short write reruns. */
+		if (c->res == -EAGAIN && !READ_ONCE(nf->nf_rtc_alloc))
+			WRITE_ONCE(nf->nf_rtc_alloc, true);
 		nfsd_file_put(nf);
 		/* svc_rtc_run_completions() counts -EAGAIN itself. */
 		if (c->res != -EAGAIN)

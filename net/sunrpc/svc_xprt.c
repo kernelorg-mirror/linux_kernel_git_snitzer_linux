@@ -1341,6 +1341,7 @@ void svc_rtc_stats_show(struct seq_file *m)
 		[SVC_RTC_FB_V4_STATEID]	= "v4_stateid",
 		[SVC_RTC_FB_V4_SEQ]	= "v4_seq",
 		[SVC_RTC_FB_EMPTY]	= "empty",
+		[SVC_RTC_FB_ALLOCATING]	= "allocating",
 	};
 	struct svc_rtc_stats s;
 	int i;
