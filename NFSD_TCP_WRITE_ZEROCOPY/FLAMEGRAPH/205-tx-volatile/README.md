@@ -955,3 +955,86 @@ read and invalidated, no retransmit at all of data once handed to the
 device (reset for any `__tcp_retransmit_skb()`, loss probes included),
 which is a change to TCP and so a kernel build, not a module; or a
 card that says which buffers it has read.
+
+### RI's effect, and where its cost lies (t2-r1832 to r1842)
+
+Mike, 28 November: "do 2 then 1" (measure RI before changing TCP for
+it), then "yes, queue all three" (the links, the cut alone, each drive
+command's time).  No loss forced; READ passes only read the rig's
+files.  sunrpc 9812 with xeu 1ABD ([ri2-205.sh](ri2-205.sh)), then
+with xeu 406B ([ri3-205.sh](ri3-205.sh): 1ABD with
+[`tx_ri_dry`](xeu-cut-for-RI-without-setting-it-with-tx_ri_dry.patch),
+the buffer descriptors cut as for RI, the bit not set).  Build 552's
+own sunrpc and xeu back after each, `updates/` empty, the settled
+setting, both ports answering, no new kernel warning.
+
+| arm | pass | NFS READ GB/s | memory GB/s, a byte sent | memory requests M/s | evictions M/s | HN-F data stalled | drives' reads in flight |
+|---|---|---|---|---|---|---|---|
+| A, `tx_volatile` N | t2-r1832 | 80.89 | 93.1, 1.15 | 1,491 | 1,011 | 8.8% | 14.2 |
+| B, `tx_volatile` Y | t2-r1833 | 80.07 | 81.2, 1.01 | 1,271 | 864 | 9.9% | 14.8 |
+| B | t2-r1840 | 79.33 | 80.5, 1.01 | 1,259 | 851 | 10.0% | 14.6 |
+| S, B with the cut, RI not set | t2-r1839 | 79.48 | 83.7, 1.05 | 1,285 | 871 | 10.2% | 14.3 |
+| **C, B with RI** | t2-r1834 | **75.44** (FAIL) | **19.9, 0.26** | **304** | 132 | 10.8% | 15.6 |
+| C | t2-r1836 | 74.95 (FAIL) | 18.8, 0.25 | 294 | 131 | 10.9% | 16.0 |
+| D, C at a least age of 150 us | t2-r1835 | 74.88 (FAIL) | 19.0, 0.25 | 303 | 131 | 10.9% | 15.6 |
+| D | t2-r1837 | 75.17 (FAIL) | 19.5, 0.26 | 302 | 135 | 10.9% | 15.8 |
+
+(The frame: the drives read 104.58 GB/s with local fio, the ports send
+98.31 with iperf3; NFS at the settled setting read 73 at 1.60 a byte
+in round 104.)
+
+- **RI works**: the memory carries a quarter of a byte for each byte
+  sent, 19 GB/s against 93: READ data goes from the drives into the
+  system cache and out to the NIC without reaching DRAM.
+- **And the READ is 5 to 6 GB/s slower**, under the 77.6 mark, every
+  time.  The memory was not what held the READ.
+- **The page's age no longer matters** (C and D alike): the line has
+  left the cache at the NIC's read, whenever the page is reused.
+- **Not the driver's cut**: S reads as B (79.48 against 79.33 and
+  80.07).  The cost is the bit.
+- **A retransmit is not rare**: arm A's pass retransmitted 541
+  segments with no loss forced (the others 0 or 1, with one volatile
+  reset), so RI needs TCP's change (below) before any use.
+
+**The links with RI** (t2-r1838, C, 75.30 GB/s, beside t2-r1813
+without, 81.77; share of the mesh's cycles, carried / stalled):
+
+| links | without RI | with RI |
+|---|---|---|
+| port b's column, x = 2, south, rows 4 to 1 | 36 51 64 78 / 36 27 13 0 | 32 44 57 67 / 36 25 13 0 |
+| port a's column, x = 7 | 34 47 64 71 / 36 27 14 0 | 31 45 58 70 / 37 28 14 0 |
+| row 4, east and west (mean) | 13, 15 / 27, 29 | 9, 10 / 27, 27 |
+| row 5, the drives' | 29, 30 / 21, 21 | 26, 26 / 22, 22 |
+| the SN-Fs' ports | 13.8 / 1.4 at most | **1.8** / 0 |
+| the last hop to each port | 75, 75 | 68, 70 |
+
+RI takes the memory's traffic off the mesh and a third of what the
+rows carry, and the stalls stay as they were: they belong to the way
+to the ports, not to how much the mesh carries.
+
+**Each drive command** (round 201's `d2c.bt`, 5 s from the 28th
+second, 256 KiB reads from issue to completion):
+
+| | NFS READ GB/s | commands | mean | by drive |
+|---|---|---|---|---|
+| A (t2-r1841) | 81.36 | 1,526,162 | **468 us** | 430 to 509 |
+| C, with RI (t2-r1842) | 74.34 | 1,411,362 | **560 us** | in `ri3-205-1842.out` |
+
+**With RI each drive command takes 20% longer**: the READ's loss is
+the drives' DMA into the system cache, and the NIC has less to send.
+Why is not shown: the cache misses are the same with and without
+(1,529 to 1,574 M/s in B, S, C and D).  For Xsight (X10): what a
+device's write waits on at a home node while the NIC's reads use
+ReadOnceMakeInvalid; the home nodes' request queue counters
+(`hnf_pocq_*`, `hnf_qos_pocq_occupancy_*`) in an RI pass would say
+whether it is the queue.
+
+**TCP's change for RI, written and compiled, not run** (it needs a
+kernel build): `938e97d2f1c1d` "tcp: Let a volatile socket's data be
+read from its pages only once" adds `tcp_sock_set_tx_read_once()`,
+with which any retransmit of data resets the connection; and
+`1ef0862fefaa7` (DROP) sets it on a connection accepted with
+`svc_reply_tx_discard` and marks only such a connection's pages.
+`net/ipv4/tcp.o`, `tcp_output.o`, `net/sunrpc/svcsock.o` and
+`svc_xprt.o` compile with build 552's config (16 KiB; it has no
+`CONFIG_WERROR`), and the compiler printed no warning.
