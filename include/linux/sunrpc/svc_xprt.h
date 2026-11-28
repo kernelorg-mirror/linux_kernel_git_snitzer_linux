@@ -238,6 +238,7 @@ struct svc_rtc_send {
 #define SVC_RTC_SEND_BUDGET	8
 #define SVC_RTC_IO_WORK_BUDGET	64
 
+void svc_reply_tx_discard_mark(struct svc_rqst *rqstp);
 struct svc_reply_sent;
 
 struct svc_rtc_conn {
