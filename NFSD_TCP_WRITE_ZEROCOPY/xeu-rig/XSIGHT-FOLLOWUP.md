@@ -806,9 +806,9 @@ or bridge setting, or a counter, for it?**
    orders?  Can a port's DMA enter the mesh at more than one I/O node
    (a DMA profile's routing, the spare nodes on row 0)?  Is a link
    32 bytes a cycle at 1.8 GHz, 57.6 GB/s, so that 43 GB/s a port is
-   already 75% of it?  Does the steering table of `xsl_core` apply to
-   the root ports the drives are on, and what would its stash, cache
-   and snoop overrides do for their writes?
+   already 75% of it?  (The steering table is no longer asked about:
+   FLAMEGRAPH round 209 read it, and the drives' entry, the SCP's,
+   leaves no cost to remove.)
 
 **Decides.**  Not yet (Mike, 26 November: "I don't have context at
 this moment to pass judgement on what goes into X7, etc.  Please just
