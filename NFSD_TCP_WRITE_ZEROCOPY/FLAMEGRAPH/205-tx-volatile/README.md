@@ -821,7 +821,9 @@ every home node's work for 10 s.
 1. **Route the ports' data along the column first** (or by both
    orders): then each column carries an eighth of it down to row 0,
    whose east and west links are idle (under 0.5%), and a port gets it
-   over three links, not one.  The mesh's routing is the firmware's.
+   over three links, not one.  Whether the routing can be changed at
+   all is for Xsight to say: as we understand Arm's CMN, row first,
+   then column is built into the mesh, not a firmware setting.
 2. **Give a port's DMA more than one entry to the mesh**: the profile's
    routing and the spare I/O nodes on row 0 (x = 0, 1, 8, 9), if the
    Ethernet unit's DMA can use them.
@@ -830,8 +832,6 @@ every home node's work for 10 s.
    which travel row 4 to 1's links to the SN-Fs, and RCI evicts a
    sent line at once.  A two-line change in xeu to try, if the home
    nodes allow it.
-4. **Not the bypass**: drive writes and NIC reads that go round the
-   system cache would put 164 GB/s on a memory that carries 125 mixed.
 
 ### xeu's RCI on the NIC's reads: the home nodes honour it (t2-r1814 to r1818)
 
