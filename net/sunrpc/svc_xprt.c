@@ -3054,15 +3054,39 @@ EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
  * (svc_reply_recycle_fill()).  @conn's sent_lock and @rr's lock are
  * held, in that order.
  */
+/*
+ * DROP: FLAMEGRAPH round 205's age sweep.  A sent page moves to the LIFO
+ * only this long after its release, so that its age at the take can be
+ * set: 0 moves it as soon as the device has sent past it.
+ */
+static unsigned int svc_reply_tx_min_age_us;
+module_param(svc_reply_tx_min_age_us, uint, 0644);
+MODULE_PARM_DESC(svc_reply_tx_min_age_us,
+		 "DROP: least time from a sent page's release to its move to the LIFO, in us");
+
+/*
+ * Each entry's release time, in an array allocated after the ring's
+ * entries, so that struct svc_reply_sent and the exports' versions stay
+ * as they are.
+ */
+static u64 *svc_reply_sent_t(struct svc_rtc_conn *conn, unsigned int i)
+{
+	return (u64 *)(conn->sent + SVC_REPLY_SENT_MAX) + i;
+}
+
 static void svc_reply_tx_drain(struct svc_rtc_conn *conn,
 			       struct svc_reply_recycle *rr, unsigned int limit)
 {
 	u32 done = tcp_tx_done_seq(conn->tx_sk);
+	u64 min_age = (u64)READ_ONCE(svc_reply_tx_min_age_us) * NSEC_PER_USEC;
+	u64 now = min_age ? ktime_get_ns() : 0;
 
 	while (conn->sent_count) {
 		struct svc_reply_sent *e = &conn->sent[conn->sent_head];
 
 		if (after(e->seq, done))
+			break;
+		if (min_age && now - *svc_reply_sent_t(conn, conn->sent_head) < min_age)
 			break;
 		if (limit)
 			svc_reply_recycle_push(rr, e->page, limit);
@@ -3087,7 +3111,9 @@ static void svc_reply_tx_keep(struct svc_rtc_conn *conn,
 	struct sock *sk = conn->tx_sk;
 	u32 seq = READ_ONCE(tcp_sk(sk)->write_seq);
 	struct svc_reply_recycle *rr = raw_cpu_ptr(svc_reply_lifo_pcp);
+	u64 t = READ_ONCE(svc_reply_tx_min_age_us) ? ktime_get_ns() : 0;
 	struct page **pp;
+	unsigned int i;
 
 	spin_lock(&conn->sent_lock);
 	if (conn->sent_count) {
@@ -3108,10 +3134,12 @@ static void svc_reply_tx_keep(struct svc_rtc_conn *conn,
 			conn->sent_count--;
 			atomic_long_inc(&svc_reply_sent_evicted);
 		}
-		e = &conn->sent[(conn->sent_head + conn->sent_count) &
-				(SVC_REPLY_SENT_MAX - 1)];
+		i = (conn->sent_head + conn->sent_count) &
+		    (SVC_REPLY_SENT_MAX - 1);
+		e = &conn->sent[i];
 		e->seq = seq;
 		e->page = *pp;
+		*svc_reply_sent_t(conn, i) = t;
 		conn->sent_count++;
 		*pp = NULL;
 	}
@@ -3134,7 +3162,8 @@ static void svc_reply_tx_attach(struct svc_rtc_conn *conn, gfp_t gfp)
 	/* Pairs with svc_reply_recycle_alloc()'s smp_store_release(). */
 	if (!smp_load_acquire(&svc_reply_recycle_pcp))
 		return;
-	conn->sent = kcalloc(SVC_REPLY_SENT_MAX, sizeof(*conn->sent), gfp);
+	conn->sent = kcalloc(SVC_REPLY_SENT_MAX,
+			     sizeof(*conn->sent) + sizeof(u64), gfp);
 	if (!conn->sent)
 		return;
 	conn->tx_sk = xprt->xpt_ops->xpo_tx_volatile(xprt);
