@@ -6663,6 +6663,8 @@ static int svc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
 	memcpy(buf, &marker, sizeof(marker));
 	bvec_set_virt(svsk->sk_bvec, buf, sizeof(marker));
 
+	if (rqstp)
+		svc_reply_tx_discard_mark(rqstp);
 	count = xdr_buf_to_bvec(svsk->sk_bvec + 1,
 				rqstp ? rqstp->rq_maxpages : svsk->sk_maxpages,
 				xdr);
@@ -7175,6 +7177,7 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 		svc_tcp_release_ctxt(xprt, rqstp->rq_xprt_ctxt);
 		rqstp->rq_xprt_ctxt = NULL;
 		/* A reply that no longer fits ends the batch: no error. */
+		svc_reply_tx_discard_mark(rqstp);
 		count = xdr_buf_to_bvec_nowarn(bv + nvec + 1, cap - nvec - 1,
 					       &rqstp->rq_res);
 		if (count < 0)
