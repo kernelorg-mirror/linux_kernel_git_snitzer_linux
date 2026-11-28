@@ -541,3 +541,48 @@ system cache's address hazards, retries, snoops, dirty interventions,
 queue occupancy and data stalls, and the PCIe nodes' beats.  Then 85CE
 back.  If memory had been commanding the CPUs' time, their memory
 stalls fall at Y; if a new limit shows, its stage's share grows.
+
+### The profile's result: the CPUs are not freed, the system cache's data path stalls more
+
+`/var/tmp/zc-run-logs/prof-205.log`, sunrpc AEE2; every pass a PASS
+with no new kernel warning; 85CE back after (`updates/` empty, the
+settled setting, both ports answer).
+
+| | N: t2-r1799, r1801 | Y: t2-r1800, r1802 | Y against N |
+|---|---|---|---|
+| GB/s | 81.15, 83.18 | 80.02, 80.08 | -2.1 |
+| nfsd CPUs: IPC, stall on memory (of cycles) | 0.84, 0.81; 33.9, 35.9% | 0.84, 0.83; 34.0, 34.6% | the same |
+| ring CPUs: IPC, stall on memory | 1.00, 1.01; 31.7, 33.5% | 0.98, 0.98; 32.5, 32.7% | the same |
+| mesh, M/s: memory requests | 1,466, 1,628 | 1,270, 1,270 | **-18%** |
+| system cache misses / evictions | 1,737, 1,887 / 986, 1,081 | 1,541, 1,545 / 868, 862 | -15% / -16% |
+| **system cache data stalls** (`hnf_txdat_stall`) | 10,347, 10,036 | **11,617, 11,689** | **+14%** |
+| address hazards (`hnf_pocq_addrhaz`) | 14.1, 14.3 | 14.8, 15.1 | +5% |
+| snoops sent, dirty interventions, retries | 325, 331; 0; 0 | 321, 324; 0; 0 | the same |
+| write queue occupancy | 148, 176 | 147, 151 | the same |
+| PCIe s0 read / write beats | 1,318, 1,344 / 1,277, 1,303 | 1,299, 1,302 / 1,258, 1,261 | the rate |
+| CPU a READ, all (`stages.awk`) | 110.1, 108.2 us | 111.6, 112.5 us | +2.9 us |
+| of it TCP/IP send | 31.0, 30.6 | 33.3, 33.3 | **+2.5** |
+| of it sunrpc (rtc, dispatch) | 11.2, 11.6 | 9.2, 9.4 | **-2.1** |
+
+- **Memory was not commanding the CPUs' time**: with 18% fewer memory
+  requests their stalls on memory are what they were (34% of nfsd's
+  cycles), their IPC too.  Those stalls are the CPUs' own data, not the
+  reply pages', which only the devices touch; and the CPUs are 19 to 33%
+  busy, not the READ limit.
+- **The one count that follows the setting is the system cache's data
+  stalls, 14% more at Y in both pairs**, the address hazards 5% more;
+  nothing else on the mesh moves but with the rate.  A line served from
+  the system cache leaves its home node on that node's data channel,
+  where a line from memory can go from the memory controller straight
+  to the device; at Y more of the NIC's reads are served from the cache,
+  so more data crosses the home nodes' channels, which stall more, and
+  the drives' writes into the same nodes wait (d2c: each command 3.5%
+  longer).  A reading, not yet shown; it fits every count here.
+- **The CPU per READ**: `svc_reply_recycle_take` (3.17 us a READ at N)
+  is gone at Y for `svc_reply_recycle_take_lifo`, `svc_reply_tx_drain`
+  and `svc_reply_tx_keep` (0.73 us together), but
+  `skb_splice_from_iter` takes 3.70 us against 2.22 (+1.48, leaf
+  samples), `tcp_wfree` +0.24, `_raw_spin_lock` +0.29.  A page from the
+  LIFO may still be in TCP's write queue, its count dropped by the ACK
+  on a ring CPU while the splice raises it on nfsd's: the page's line
+  goes between them.  Also not yet shown (`perf c2c` would).
