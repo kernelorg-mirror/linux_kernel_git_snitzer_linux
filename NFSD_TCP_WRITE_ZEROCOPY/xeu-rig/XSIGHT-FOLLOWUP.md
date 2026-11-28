@@ -687,7 +687,7 @@ the sockets for the NIC.  The rate is best between, where it was
 before.  The memory saved (about 17 GB/s) does not become rate,
 because the cache's data path is the other limit.
 
-**Where the stall is: the home nodes next to the I/O row (t2-r1811 and
+**Where the stall is: the home nodes farthest from the ports (t2-r1811 and
 r1812, 28 November).**  tardis2's mesh is 10 x 6, with 64 HN-Fs (two
 at each crosspoint, x = 1 to 8 on rows 1 to 4), the memory's SN-Fs at
 x = 0 and 9, and the I/O nodes (RN-I, RN-D) on rows 5 (13 of them) and
@@ -696,33 +696,51 @@ its cycles its data channel is stalled, by row:
 
 | HN-F row | reuse as before (81.19 GB/s) | reused young (80.50 GB/s) |
 |---|---|---|
-| 4, next to row 5 | **30.9%** (by x = 1 to 8: 21 20 34 43 43 37 23 26) | **34.3%** (26 25 39 46 48 39 25 27) |
+| 4, next to the drives' row | **30.9%** (by x = 1 to 8: 21 20 34 43 43 37 23 26) | **34.3%** (26 25 39 46 48 39 25 27) |
 | 3 | 4.4% | 5.8% |
 | 2 | 0.26% | 0.27% |
-| 1, next to row 0 | 0.03% | 0.02% |
+| 1, next to the ports' row | 0.03% | 0.02% |
 
-The home nodes stall by how near they are to row 5, the middle of row
-4 most, and not at all next to row 0: which suggests the devices'
-traffic is mostly at row 5, and that data going to and from them over
-row 4's crosspoints blocks row 4's own home nodes.  Reused young, more
-of the NIC's reads come from the cache, so from the home nodes over
-the same crosspoints, and row 4 stalls more.  We believe the drives'
-DMA crosses them too, which would be why their commands slow; we have
-not counted the crosspoints' own links.
+**Which links are full (t2-r1813, 28 November).**  Counting each I/O
+node's beats with one device working at a time places the eight drives
+on row 5 (RN-Is at x = 0, 2, 7 and 9, two drives each) and the ports
+on row 0 (port a at (7, 0), port b at (2, 0)).  Every home node does
+the same work (evictions within 1% by row), so row 4's stall is its
+place.  Each crosspoint's data flits by direction
+(`mxp_*_dat_txflit_valid` and `_stall`) show it: the mesh routes along
+the row, then the column, so all of a port's read data turns south at
+its column and goes down one set of links, which carry 36, 51, 64 and
+78% from row 4 to row 1 (every other column 6 to 18%) and hand the
+port 75% of a link: 43 of the 57.6 GB/s a link of 32-byte flits
+carries.  Those two columns' south links stall 36% at row 4 down to 0
+at row 1, the row links feeding them stall with them (row 4's 27 to
+40%, row 1's under 3%), and so do the links of row 5: the drives'
+writes turn south at their home node's column, the ones for columns 2
+and 7 wait (32 and 35% stalled), and the rest of the row waits behind
+them (17 to 44% stalled, most next to the drives).  The memory's own
+links are not full (14% carried).  So the drives' commands are slowed
+by the NIC's reads on the mesh, one column a port.
 
-7. **The mesh's data path to the I/O row.**  Which of the E1's root
-   ports (and so which of our NICs and NVMe drives) sit at which
-   crosspoints of rows 0 and 5?  Is the stall on row 4's home nodes
-   the crosspoints' links to row 5 being full, and which counters
-   (`mxp_*` on row 4's and 5's crosspoints, or others) show it?  Can
-   the system cache's addresses be hashed so that device data is
-   homed more evenly across the rows, or can devices on row 0 take
-   part of it?  And for question 1 and 6: with data for the devices
-   served from the cache (reused young), the cache's data path to them
-   limits before the memory does; a read that invalidates would keep
-   the memory saving, but does the E1 have the cache bandwidth to the
-   I/O row to serve 80 GB/s of NIC reads and 80 of drive writes at
-   once?
+**From the driver's source** (`xsl_dma_hsi.h`, `dma_drv.c`,
+`xsl_rm_punit.c` of kmod-xsight 2.0.1): the TX buffer descriptor has
+`TX_BD_CTRL_RI` (read-invalidate, the ROMI bit of ARUSER) and
+`TX_BD_CTRL_RCI` (clean, then invalidate), "The Home Nodes must be
+configured to enable this feature", which xeu does not set; the DMA
+engine's rings and profiles take AxCACHE, AxQOS, snoop, routing and
+stash settings; and the PCIe controllers have a steering table for
+inbound reads and writes with stash, cache and snoop overrides, all
+off.  Question 1 becomes: are tardis2's home nodes configured for RI
+and RCI, and may we set them on the NIC's reads?
+
+7. **The mesh's data path to the ports.**  Can the routing be changed
+   so that a port's read data does not all go down one column: the
+   column first for those targets (row 0's links are idle), or by both
+   orders?  Can a port's DMA enter the mesh at more than one I/O node
+   (a DMA profile's routing, the spare nodes on row 0)?  Is a link
+   32 bytes a cycle at 1.8 GHz, 57.6 GB/s, so that 43 GB/s a port is
+   already 75% of it?  Does the steering table of `xsl_core` apply to
+   the root ports the drives are on, and what would its stash, cache
+   and snoop overrides do for their writes?
 
 **Decides.**  Not yet (Mike, 26 November: "I don't have context at
 this moment to pass judgement on what goes into X7, etc.  Please just
