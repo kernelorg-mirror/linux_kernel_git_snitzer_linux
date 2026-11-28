@@ -586,3 +586,42 @@ settled setting, both ports answer).
   LIFO may still be in TCP's write queue, its count dropped by the ACK
   on a ring CPU while the splice raises it on nfsd's: the page's line
   goes between them.  Also not yet shown (`perf c2c` would).
+
+### The age sweep and the splice's cost (`sweep-205.sh`, t2-r1803 to r1810)
+
+Mike, 28 November: "run both, the age sweep and perf c2c".  How
+`hnf_txdat_stall` is counted: event 0x14 of the CMN mesh's home nodes
+(HN-F, the system cache's slices, each the home of a share of the
+addresses), the cycles in which a home node has a data flit for its
+outgoing data channel and cannot send it; with no node named perf sums
+it over tardis2's 32 HN-Fs (`/sys/kernel/debug/arm-cmn/map`), whose
+clock (`dtc_cycles`) is 1.80 GHz: 10.0 to 10.3 G a second at N is
+about 18% of their 57.6 G cycles, 11.6 to 11.7 at Y about 20%.  The
+profile's reads were multiplexed over 18 events (about 66% each,
+scaled).
+
+**The switch**: `cb596d909ac7d` "DROP: SUNRPC: an age switch for
+FLAMEGRAPH round 205's sweep", at the tip, to be dropped after it:
+`sunrpc.svc_reply_tx_min_age_us` holds a sent page on its ring that
+long after its release before the drain may move it; its times in an
+array after the ring's entries, since a field in `struct
+svc_reply_sent` re-versioned 48 of sunrpc's exports (first build).
+sunrpc `7FD563CA72514969E583F6C`, `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-205-age`, all 470 exports at their
+versions, checkpatch clean.
+
+**perf c2c cannot run on tardis2**: it needs the CPUs' statistical
+profiling extension, and `arm_spe_pmu` loads and registers no device
+(the firmware does not describe it); it was unloaded again.  In its
+place, the cycles of `skb_splice_from_iter()` by instruction at N and Y
+beside its code from `/proc/kcore`: its per-page work is
+`sendpage_ok()`'s reads of the page's flags and `_refcount`
+(`skb_append_pagefrags()`, which takes the references, is a call of its
+own), so samples on those loads at Y are the page's line coming from
+the ring CPU whose ACK dropped its count.
+
+The sweep: framed READ passes, `take-age.bt` from 28 s and the mesh
+(with `dtc_cycles` and `hnf_txrsp_stall`) from 36 s: N (t2-r1803), Y at
+a least age of 0, 150, 300 and 600 us (t2-r1804 to r1807), N again
+(t2-r1808); then the splice at N and Y (t2-r1809, r1810); then 85CE
+back.
