@@ -331,9 +331,13 @@ says why WRITEs cannot reach it.
   `/lib/modules/7.3.3-16.hs.545.canary.el9.x86_64/updates/` holds the
   17 NFS client modules built with `cbuild136.sh` from `0474c66d0e5fc`
   (that day's tip: build 545's source `193e54d5f2918` with rounds 165
-  to 167, whose code nets to nothing; the build is
-  `/root/zc-ckern/T0474c66d0e5fc`, sunrpc `3CECD056E5F3BA0A42D7359`;
-  `COMMIT` and `README` beside them), so `modprobe`, a boot and
+  to 167, whose code nets to nothing) with FLAMEGRAPH round 208's
+  `ac8e88107b21d` since 28 November (Mike: "yes, install in client's
+  updates/"; the build is `/root/zc-ckern/HF`, nfs
+  `3CA0F76EBA5CA58A299C280`, sunrpc `3CECD056E5F3BA0A42D7359`; `COMMIT`
+  and `README` beside them; the stack before, `0474c66d0e5fc`'s alone,
+  nfs `948F5E2841950593C284CCA`, is in
+  `/root/zc-ckern/updates-0474c66d0e5fc/`), so `modprobe`, a boot and
   `cswap131.sh stock` all load it.  `0474c66d0e5fc` is no longer on the
   branch, which has been rebuilt since, but it is still in the object
   store, and the branch's `fs/nfs` is the same as its, so a client
