@@ -3463,6 +3463,7 @@ int tcp_disconnect(struct sock *sk, int flags)
 	dst_release(unrcu_pointer(xchg(&sk->sk_rx_dst, NULL)));
 	tcp_saved_syn_free(tp);
 	WRITE_ONCE(tp->tx_volatile, false);
+	WRITE_ONCE(tp->tx_read_once, false);
 	tp->compressed_ack = 0;
 	tp->segs_in = 0;
 	tp->segs_out = 0;
@@ -3695,6 +3696,25 @@ void tcp_sock_set_tx_volatile(struct sock *sk)
 	release_sock(sk);
 }
 EXPORT_SYMBOL_GPL(tcp_sock_set_tx_volatile);
+
+/**
+ * tcp_sock_set_tx_read_once - Sent data can be read from its pages once
+ * @sk: a socket set with tcp_sock_set_tx_volatile()
+ *
+ * The device may tell the cache to drop a page's lines as it reads them
+ * for transmit, without writing them to memory, so what it has read once
+ * cannot be read again.  A volatile socket alone still retransmits data
+ * the device has not yet let go of, since its owner keeps those pages;
+ * with this, TCP resets the connection in place of any retransmit of
+ * data.  It cannot be turned off.
+ */
+void tcp_sock_set_tx_read_once(struct sock *sk)
+{
+	lock_sock(sk);
+	WRITE_ONCE(tcp_sk(sk)->tx_read_once, true);
+	release_sock(sk);
+}
+EXPORT_SYMBOL_GPL(tcp_sock_set_tx_read_once);
 
 /* TCP_NODELAY is weaker than TCP_CORK, so that this option on corked socket is
  * remembered, but it is not activated until cork is cleared.
