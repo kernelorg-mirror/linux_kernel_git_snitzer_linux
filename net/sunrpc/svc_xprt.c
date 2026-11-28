@@ -3054,12 +3054,20 @@ EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
  * the page is not reused before the device has sent it), so the device's
  * driver may tell the system cache to drop their lines unwritten.  The
  * mark is PG_checked on a page svc_reply_page_keepable() calls ours; a
- * page sent on any other connection has it cleared.
+ * page sent on any other connection has it cleared.  The parameter is
+ * read as a connection is accepted: its socket is then set never to
+ * retransmit (tcp_sock_set_tx_read_once()), and only such a socket's
+ * pages are marked.
  */
 static bool svc_reply_tx_discard;
 module_param(svc_reply_tx_discard, bool, 0644);
 MODULE_PARM_DESC(svc_reply_tx_discard,
 		 "DROP: mark reply data pages sent on a svc_reply_tx_volatile connection for the device to read and invalidate");
+
+bool svc_reply_tx_discard_enabled(void)
+{
+	return READ_ONCE(svc_reply_tx_discard);
+}
 
 void svc_reply_tx_discard_mark(struct svc_rqst *rqstp)
 {
@@ -3071,8 +3079,9 @@ void svc_reply_tx_discard_mark(struct svc_rqst *rqstp)
 	if (!xdr->page_len)
 		return;
 	conn = READ_ONCE(rqstp->rq_xprt->xpt_rtc);
-	mark = READ_ONCE(svc_reply_tx_discard) && conn && conn->tx_sk &&
-	       READ_ONCE(svc_reply_recycle);
+	/* as its socket was set when the connection was accepted */
+	mark = conn && conn->tx_sk && READ_ONCE(svc_reply_recycle) &&
+	       READ_ONCE(tcp_sk(conn->tx_sk)->tx_read_once);
 	pp = xdr->pages + (xdr->page_base >> PAGE_SHIFT);
 	end = xdr->pages + ((xdr->page_base + xdr->page_len + PAGE_SIZE - 1) >>
 			    PAGE_SHIFT);
