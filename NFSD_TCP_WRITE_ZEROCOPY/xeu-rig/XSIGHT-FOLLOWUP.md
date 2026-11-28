@@ -753,6 +753,21 @@ before RI's saving can be measured.  Seven more passes of RCI: 80.3
 GB/s on average against 81.6 without, evictions 153 to 173 M/s against
 1,028 to 1,114.
 
+**RI measured (t2-r1832 to r1842, 28 November; no loss forced).**  With
+`TX_BD_CTRL_RI` on the reply pages' whole lines the memory carries
+0.25 bytes for each byte sent (19 GB/s against 93; memory requests 300
+M/s against 1,490): READ data goes from the drives through the system
+cache to the NIC without reaching DRAM, and the SN-Fs' links on the
+mesh carry 1.8% against 13.8%.  But the READ falls from 80 to 81 GB/s
+to 74.9 to 75.4, in five passes of five.  It is not our driver (the
+same buffer descriptors with the bit unset read 79.48 against 79.33
+without them) and not the mesh's stalls, which are unchanged on the
+ports' columns and the drives' row.  Each drive command takes 20%
+longer, 560 us against 468 for a 256 KiB read.  **Question 8: why does
+a device's write into the system cache take longer while the NIC's
+reads use ReadOnceMakeInvalid, and is there a home-node setting (or a
+counter) for it?**
+
 7. **The mesh's data path to the ports.**  Can the routing be changed
    so that a port's read data does not all go down one column: the
    column first for those targets (row 0's links are idle), or by both
@@ -768,7 +783,7 @@ this moment to pass judgement on what goes into X7, etc.  Please just
 record the raw info so we don't loose context, later we will need to
 take a focused pass at drafting a succinct email to send to Xsight
 early next week that really focuses primarily on X10").  This section
-is the raw record, questions 1 to 7 with their measurements; what goes
+is the raw record, questions 1 to 8 with their measurements; what goes
 into the email, and in what form, is for that pass.
 
 ### X7. The reply
