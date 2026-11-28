@@ -887,3 +887,71 @@ ports send 98.31 with iperf3.)
   the reset in place of a retransmit that stage 1 has.  And it would
   not lift the port's column (above), so the memory it saves may not
   become rate.
+
+### More RCI pairs, then RI: integrity fails with loss (t2-r1819 to r1825)
+
+Mike, 28 November: "yes, run a couple more N/Y RCI pairs", then
+"prototype RI now", then "queue the RI test behind the RCI pairs, but
+don't run the last RCI N/Y pair".
+
+**RCI again** ([rci2-205.sh](rci2-205.sh), ended after its second pair
+by `ri-205.sh`; t2-r1822's mesh counters taken by hand from its 36th
+second, its own collector having been stopped with the script):
+
+| | N (t2-r1819) | Y (t2-r1820) | N (t2-r1821) | Y (t2-r1822) |
+|---|---|---|---|---|
+| NFS READ, GB/s (all PASS) | 83.03 | 81.08 | 80.53 | 79.95 |
+| memory GB/s, a byte sent | 110.0, 1.32 | 96.7, 1.19 | 97.9, 1.22 | 94.9, 1.19 |
+| evictions, M/s | 1,114 | 173 | 1,028 | 169 |
+| HN-F data channel stalled | 7.9% | 14.6% | 8.6% | 14.3% |
+| drives' reads in flight | 12.4 | 13.3 | 13.5 | 13.9 |
+
+Of all seven: N reads 81.52, 81.43, 83.03, 80.53 (mean 81.6) and Y
+81.20, 79.07, 81.08, 79.95 (mean 80.3).  RCI costs about 1.3 GB/s,
+within N's own spread of 2.5; its evictions (153 to 173 M/s) and
+stalls (14.3 to 14.6%) are the same every time; the drives' 15.3 in
+flight of t2-r1818 did not come again.
+
+**The RI prototype**: sunrpc 9812 (`13d0af9c2d64f`, a DROP commit on
+the tip: `svc_reply_tx_discard` marks, with PG_checked, a reply's data
+pages that `svc_reply_page_keepable()` calls ours as they are sent on
+a `svc_reply_tx_volatile` connection, and clears it on any other;
+exports as 85CE's) and xeu 1ABD
+([the patch](xeu-set-RI-on-the-whole-lines-of-marked-pages-with-tx_ri.patch)
+on the RCI one: `tx_ri` sets `TX_BD_CTRL_RI` on the whole cache lines
+of a marked page's TSO piece, in a buffer descriptor of their own; a
+line shared with the piece before or after goes in another, without).
+
+**Integrity** ([ri-205.sh](ri-205.sh), t2-r1825, `stage1-verify.sh`
+with discard and `tx_ri` Y):
+
+| | fio | verify errors |
+|---|---|---|
+| write, 64 GiB | rc=0 | 0 |
+| read, clean, 640 GiB (68.2 GB/s) | rc=0 | **0** |
+| read with 0.05% loss for 5 s, 621 GiB | rc=2 | **5** |
+
+So it stopped there, as written: no READ pass with RI was run, and
+whether RI took effect in the clean read was not measured (no mesh
+counters in the integrity run).  Build 552's own sunrpc and xeu are
+back, `updates/` empty, the settled setting, both ports answering, no
+new kernel warning.
+
+**Why, read from the code** (`net/ipv4/tcp_output.c`,
+`__tcp_retransmit_skb()`): a volatile socket resets in place of a
+retransmit only when the skb lies before `tcp_tx_done_seq()`, what the
+device has let go of.  A retransmit of data past that mark goes out
+(the lossy read counted TCPTxVolatileLost +2,534 beside loss probes
+and retransmits): stage 1 allows it because sunrpc does not reuse a
+page until the mark has passed it, so the page still holds the data.
+With RI the device's first read has already dropped the lines, the
+retransmit reads them stale from memory, and where the first copy was
+the one lost the client takes the stale one.  Not shown by a trace;
+the clean read's 0 errors in 640 GiB say the split at a segment's ends
+holds.
+
+**What RI needs beyond the prototype**: on a socket whose pages are
+read and invalidated, no retransmit at all of data once handed to the
+device (reset for any `__tcp_retransmit_skb()`, loss probes included),
+which is a change to TCP and so a kernel build, not a module; or a
+card that says which buffers it has read.
