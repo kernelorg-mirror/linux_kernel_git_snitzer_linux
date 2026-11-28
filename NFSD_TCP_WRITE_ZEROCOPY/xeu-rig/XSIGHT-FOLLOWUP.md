@@ -742,6 +742,17 @@ not gain (81.52, 81.20, 81.43, 79.07 GB/s).  Question 1 becomes: is RI
 with a line only partly inside the buffer (a segment's last line), and
 is there anything beside a retransmit that reads a sent line again?
 
+**RI tried (t2-r1825, 28 November).**  A prototype (sunrpc marks the
+reply pages that are never read again; xeu sets `TX_BD_CTRL_RI` on
+their whole cache lines only, a segment's shared end lines in buffers
+of their own): 640 GiB read back clean with 0 verify errors, but 5
+errors in 621 GiB with 0.05% loss.  Our TCP still retransmits data the
+card has read but not yet completed, which RI has already dropped from
+the cache; that is ours to fix (no retransmit at all on such a socket)
+before RI's saving can be measured.  Seven more passes of RCI: 80.3
+GB/s on average against 81.6 without, evictions 153 to 173 M/s against
+1,028 to 1,114.
+
 7. **The mesh's data path to the ports.**  Can the routing be changed
    so that a port's read data does not all go down one column: the
    column first for those targets (row 0's links are idle), or by both
