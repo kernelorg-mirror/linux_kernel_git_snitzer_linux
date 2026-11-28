@@ -1950,7 +1950,29 @@ static int nfs_check_inode_attributes(struct inode *inode, struct nfs_fattr *fat
 	return 0;
 }
 
+#if BITS_PER_LONG == 64
 /*
+ * The attribute generation is the monotonic clock: an RPC started after
+ * a barrier reads a later time than the barrier, and a barrier set after
+ * an RPC started reads a later time than the RPC, as a shared counter
+ * would give, but without a cache line every CPU writes for every RPC.
+ * Two readings of the same nanosecond compare as not newer.
+ */
+static unsigned long nfs_read_attr_generation_counter(void)
+{
+	return ktime_get_ns();
+}
+
+unsigned long nfs_inc_attr_generation_counter(void)
+{
+	return ktime_get_ns();
+}
+#else
+/*
+ * In 32 bits the nanoseconds wrap every 4.3 seconds, and a reply that
+ * comes more than half of that after a newer one would compare newer.
+ * Count instead: the counter wraps only after 2^32 generations.
+ *
  * Written by every attribute update on every CPU: on a line of its own,
  * so that the read-mostly data beside it (nfsiod_workqueue, read on
  * every I/O) is not taken from each CPU with it.
@@ -1966,6 +1988,7 @@ unsigned long nfs_inc_attr_generation_counter(void)
 {
 	return atomic_long_inc_return(&nfs_attr_generation_counter);
 }
+#endif
 EXPORT_SYMBOL_GPL(nfs_inc_attr_generation_counter);
 
 void nfs_fattr_init(struct nfs_fattr *fattr)
