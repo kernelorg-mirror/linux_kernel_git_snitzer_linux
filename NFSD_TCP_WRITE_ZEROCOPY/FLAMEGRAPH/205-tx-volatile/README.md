@@ -636,3 +636,54 @@ framed READ pass at N (t2-r1811) and at Y with a least age of 0
 mesh's cycles for 8 s from the load's 36th second; then 85CE back.
 Every home node a little more at Y is the data path as a whole; a few
 much more is hot addresses.
+
+### The age sweep's result: two limits, traded by the page's age
+
+`/var/tmp/zc-run-logs/sweep-205.log`, sunrpc 7FD5; every pass exit 0,
+no new kernel warning; 85CE back after.  **A correction**: tardis2's
+mesh has **64** home nodes, not 32 (each HN-F position on the map has
+two devices; `perhnf-205.sh`'s probe found 64 IDs), so every "% of HN-F
+cycles" above and in `sweep-205.log` is twice the true share: halved
+here.  The ratios between passes stand.
+
+| pass | the age at the take, median (mean) | GB/s | memory, a byte | cache fills | data stalls, % of 64 HN-Fs' cycles | drives' reads in flight | Send-Q / not sent |
+|---|---|---|---|---|---|---|---|
+| t2-r1803, N | | 82.42 | 97.2, 1.18 | 95.3 | 8.9% | 13.6 | 0.36 / 0.20 |
+| t2-r1804, Y 0 us | 32 to 64 us (349) | 78.66 | 80.0, **1.02** | 91.7 | **9.9%** | **15.3** | 0.36 / 0.18 |
+| t2-r1805, Y 150 us | 128 to 256 (469) | 82.29 | 98.3, 1.19 | 95.9 | 9.2% | 13.3 | 0.43 / 0.22 |
+| t2-r1806, Y 300 us | 256 to 512 (656) | 81.26 | 114.5, 1.41 | 94.0 | 7.4% | 12.5 | 0.45 / 0.21 |
+| t2-r1807, Y 600 us | 256 to 512 (1,077) | 77.43 (RERUN band; a test setting) | 125.4, **1.62** | 87.8 | **4.8%** | **9.8** | 0.69 / 0.35 |
+| t2-r1808, N | | 81.34 | 97.9, 1.20 | 94.2 | 8.7% | 14.3 | 0.37 / 0.19 |
+
+- **The memory saving and the rate cost are one effect**: at 150 us
+  memory, rate, stalls and the drives are N's again.  The edge is
+  between 64 and 128 us at the take.
+- **The data stalls follow the age down**, 9.9, 9.2, 7.4, 4.8%, and the
+  drives' reads in flight with them (about 265 us a command at 600 us
+  against about 390 at 0, by Little's law); **memory follows it up**,
+  1.02 to 1.62 a byte, to 125.4 GB/s at 600 us, round 104's ceiling for
+  mixed DMA (120 to 125), where replies wait in the sockets for the
+  NIC's reads (Send-Q 0.69 MB).  The rate is best between the two, at N
+  and 150 us.  The response channel never stalls (0 in every pass).
+- In Xsight's terms (Mike: keeping pages in the cache is critical): it
+  is, until the home nodes' data channels saturate, and on tardis2 that
+  is near where N already is.  The move at the fill saves about 17 GB/s
+  of memory that the rate cannot use, the data path being the other
+  limit.  For X10: what the E1's home-node data path carries, and
+  whether reads can go from memory straight to the device.
+
+### The splice's cost at Y: one miss, on the page's `_refcount` line
+
+`perf c2c` needs SPE, which tardis2 does not have (above).  t2-r1810
+(Y, least age 0, 80.72 GB/s PASS) recorded cycles from 25 s for 8 s;
+`sweep-205.sh`'s read of it printed nothing (`perf script` prints `sym`
+only with `ip`), and t2-r1809's (N, 80.01 PASS) was deleted before that
+was seen; t2-r1810's was kept by a hard link.  In it
+`skb_splice_from_iter()` has 27,128 of 1,111,920 samples (2.44%), and
+**86% of them (23,383) on one instruction, +0x150**: `cmp w0, #0xf5`
+after `ldrb w0, [x20, #51]`, the load of `page_type`'s top byte for
+`PageSlab()` in `sendpage_ok()`.  Byte 51 shares its line with
+`_refcount` (offset 52): at Y the splice waits on a page's line once a
+page, where a LIFO page still in TCP's write queue has its count dropped
+by the ACK on a ring CPU.  Not c2c's proof of who held the line; N's
+profile is taken again with the stalls by home node.
