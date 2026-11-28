@@ -1,0 +1,477 @@
+<title>NFS READs on the E1 Mesh</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: one long technical report column (~72ch) with full-width figures; the mesh figure is the centrepiece. */
+:root{
+  --bg:#f6f7f9; --surface:#ffffff; --surface-2:#eef0f4; --ink:#1a1d24; --ink-2:#5a6170; --rule:#d9dde5;
+  --accent:#2457c5;
+  --idle:#c9ced8;
+  --st0:#c9ced8; --st1:#f6c39a; --st2:#ef8f4e; --st3:#d65a1f; --st4:#9c2f0a;
+  --mem:#6a4ce2; --mem-bg:#ece8fc; --nvme:#008a17; --nvme-bg:#e2f3e5; --nic:#257de0; --nic-bg:#e1edfb;
+  --cpu-bg:#f3f4f7; --io-bg:#f7f7f8;
+  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s-other:#8a909c;
+  --mark:#c0392b;
+  --display:"Space Grotesk","IBM Plex Sans",system-ui,sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#13151a; --surface:#1b1e25; --surface-2:#252933; --ink:#e8eaef; --ink-2:#9aa1b0; --rule:#323744;
+    --accent:#7aa4f5; --idle:#3c4250;
+    --st0:#3c4250; --st1:#7a4a2a; --st2:#b5612a; --st3:#e57a3a; --st4:#ffb07a;
+    --mem:#9887ef; --mem-bg:#2a2545; --nvme:#0aac23; --nvme-bg:#17301c; --nic:#338ced; --nic-bg:#172a42;
+    --cpu-bg:#232731; --io-bg:#1f222a;
+    --s1:#338ced; --s2:#e76624; --s3:#00a888; --s-other:#7d8492; --mark:#ef6b5c;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#13151a; --surface:#1b1e25; --surface-2:#252933; --ink:#e8eaef; --ink-2:#9aa1b0; --rule:#323744;
+  --accent:#7aa4f5; --idle:#3c4250;
+  --st0:#3c4250; --st1:#7a4a2a; --st2:#b5612a; --st3:#e57a3a; --st4:#ffb07a;
+  --mem:#9887ef; --mem-bg:#2a2545; --nvme:#0aac23; --nvme-bg:#17301c; --nic:#338ced; --nic-bg:#172a42;
+  --cpu-bg:#232731; --io-bg:#1f222a;
+  --s1:#338ced; --s2:#e76624; --s3:#00a888; --s-other:#7d8492; --mark:#ef6b5c;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:15px/1.6 var(--body);
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));}
+main{max-width:1000px;margin:0 auto;padding-block:40px 80px;display:flex;flex-direction:column;gap:56px}
+.prose{max-width:72ch}
+h1,h2,h3{font-family:var(--display);font-weight:600;text-wrap:balance;margin:0;line-height:1.2}
+h1{font-size:2.4rem;letter-spacing:-.01em}
+h2{font-size:1.55rem;margin-bottom:12px}
+h3{font-size:1.1rem;margin:18px 0 6px}
+p{margin:0 0 12px}
+code,.mono{font-family:var(--mono);font-size:.88em}
+.eyebrow{font:500 .75rem/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2);margin-bottom:10px}
+.lede{font-size:1.12rem;color:var(--ink);max-width:68ch}
+.muted{color:var(--ink-2)}
+section{display:flex;flex-direction:column;gap:10px}
+ul{margin:0 0 12px;padding-left:1.2em} li{margin-bottom:6px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:20px}
+.stat{background:var(--surface);border:1px solid var(--rule);border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;gap:4px}
+.stat b{font:600 1.6rem/1.1 var(--display);font-variant-numeric:tabular-nums}
+.stat span{font-size:.85rem;color:var(--ink-2)}
+.stat.fail b{color:var(--mark)}
+.figure{background:var(--surface);border:1px solid var(--rule);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.scroll{overflow-x:auto}
+.controls{display:flex;flex-wrap:wrap;gap:14px 22px;align-items:center}
+.seg{display:inline-flex;border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.seg button{font:500 .82rem var(--body);background:var(--surface);color:var(--ink);border:0;padding:6px 11px;cursor:pointer;border-right:1px solid var(--rule)}
+.seg button:last-child{border-right:0}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--surface)}
+.seg button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.ctl-label{font:500 .72rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2);margin-right:8px}
+.readout{font:.85rem/1.45 var(--mono);background:var(--surface-2);border-radius:6px;padding:8px 12px;min-height:3.1em;font-variant-numeric:tabular-nums}
+.legend{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:.82rem;color:var(--ink-2);align-items:center}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:6px;border:1px solid var(--rule)}
+.ln{display:inline-block;width:26px;height:0;border-top:4px solid;vertical-align:3px;margin-right:6px;border-radius:2px}
+svg text{fill:var(--ink)}
+svg .t2{fill:var(--ink-2)}
+:root{--on-st:#ffffff;--on-st-halo:rgba(40,20,5,.45);--on-st4:#ffffff}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--on-st-halo:rgba(0,0,0,.5);--on-st4:#1a1d24}}
+:root[data-theme="dark"]{--on-st-halo:rgba(0,0,0,.5);--on-st4:#1a1d24}
+svg text.on-st{fill:var(--on-st);stroke:var(--on-st-halo);stroke-width:2.4px;paint-order:stroke;stroke-linejoin:round}
+svg text.on-st4{fill:var(--on-st4);stroke:none}
+table{border-collapse:collapse;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font:500 .75rem var(--mono);letter-spacing:.04em;text-transform:uppercase;color:var(--ink-2)}
+td.num,th.num{text-align:right}
+.pill{display:inline-block;font:600 .72rem var(--mono);padding:1px 7px;border-radius:999px;border:1px solid}
+.pass{color:var(--nvme);border-color:var(--nvme)} .failp{color:var(--mark);border-color:var(--mark)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.note{border-left:3px solid var(--rule);padding-left:12px;color:var(--ink-2);font-size:.9rem}
+.flow{stroke-dasharray:7 9;animation:dash 1.1s linear infinite}
+@keyframes dash{to{stroke-dashoffset:-32}}
+@media (prefers-reduced-motion: reduce){.flow{animation:none}}
+.chart-tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--surface);font:.78rem/1.4 var(--mono);padding:6px 9px;border-radius:5px;white-space:nowrap;transform:translate(-50%,calc(-100% - 10px))}
+.rel{position:relative}
+footer{font-size:.82rem;color:var(--ink-2);border-top:1px solid var(--rule);padding-top:16px}
+@media (max-width:520px){h1{font-size:1.8rem}}
+</style>
+<main>
+
+<header class="prose" style="max-width:none">
+  <div class="eyebrow">NFS server on the Xsight E1 · 64 × Neoverse N2, CMN mesh · November 2026</div>
+  <h1>NFS READs on the E1 Mesh</h1>
+  <p class="lede" style="margin-top:14px">We set out to take memory traffic out of an NFS READ. That worked. Reusing a reply's pages while their lines are still in the system cache cut memory traffic from 1.15 bytes for each byte sent to 1.01. Having the NIC fetch each line with a Read-Invalidate (RI), which takes the line out of the cache without writing it back to memory, cut it to 0.26. But every way of saving memory made READs slower. The mesh's counters put the limit next to the I/O rows. Both ports' data narrows into two columns of links there, and the drives' DMA writes wait behind it.</p>
+  <div class="stats">
+    <div class="stat"><b>81.6 GB/s</b><span>baseline, at 1.15 B of memory per B sent (mean of 7 runs)</span></div>
+    <div class="stat"><b>79.4 GB/s</b><span>pages reused early, at 1.01 B/B (6 runs)</span></div>
+    <div class="stat fail"><b>75.2 GB/s</b><span>with RI, at 0.26 B/B (5 runs)</span></div>
+    <div class="stat"><b>104.6 / 98.3</b><span>GB/s: the drives with local fio / the two ports with iperf3 <code>-Z</code></span></div>
+  </div>
+</header>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">The setup</div>
+    <p>One E1 board runs the Linux NFS server (NFSv3 over TCP) with both of its Ethernet ports in use and eight NVMe drives, each with its own XFS file system and export. A separate client reads files with fio, 1 MiB at a time, as 256 KiB NFS READs over several TCP connections per port. Each READ's data goes from a drive into the server's memory by DMA, then out to the client from the same pages through the NIC (TCP with spliced pages, no CPU copy). Every rate below is the client's total over a run's measured window, after a warm-up.</p>
+  </div>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">1 · Layout</div>
+    <h2>Where everything sits</h2>
+    <p>The E1's coherent mesh is a 10 × 6 grid of crosspoints (XPs). The mesh map from the kernel's <code>arm-cmn</code> driver, and runs that loaded one device at a time while counting each I/O node's data beats, place every part a READ touches:</p>
+    <ul>
+      <li><b>CPU cores and the system cache</b> fill the middle: rows 1 to 4, columns 1 to 8. Each of those 32 XPs has two home-node slices (HN-F, 64 in all, 512 KiB of the 32 MiB system cache each) and a core port (RN-F). With 64 cores on 32 ports, that is two cores per XP. Which core sits at which XP was not mapped.</li>
+      <li><b>Memory</b> is at both edges: eight memory controllers (SN-F) in columns 0 and 9, rows 1 to 4.</li>
+      <li><b>NVMe drives</b> are on the top I/O row, row 5, two drives behind each of four I/O bridges.</li>
+      <li><b>NIC ports</b> are on the bottom I/O row, row 0: port b at (2, 0) and port a at (7, 0). Each port enters the mesh at a single XP.</li>
+    </ul>
+  </div>
+
+  <div class="figure" id="meshfig">
+    <div class="controls">
+      <div><span class="ctl-label">Run</span><span class="seg" id="runSeg">
+        <button type="button" id="run-1813" aria-pressed="true" data-run="1813">Baseline · 81.77 GB/s</button>
+        <button type="button" id="run-1838" aria-pressed="false" data-run="1838">With RI · 75.30 GB/s</button>
+      </span></div>
+      <div><span class="ctl-label">Show</span><span class="seg" id="layerSeg">
+        <button type="button" id="layer-dev" aria-pressed="false" data-layer="dev">Devices</button>
+        <button type="button" id="layer-links" aria-pressed="true" data-layer="links">Link traffic</button>
+        <button type="button" id="layer-hnfN" aria-pressed="false" data-layer="hnfN">Home-node stall, baseline</button>
+        <button type="button" id="layer-hnfY" aria-pressed="false" data-layer="hnfY">Home-node stall, pages reused early</button>
+      </span></div>
+      <div><span class="ctl-label">Route</span><span class="seg" id="routeSeg">
+        <button type="button" id="route-none" aria-pressed="true" data-route="none">None</button>
+        <button type="button" id="route-nic" aria-pressed="false" data-route="nic">NIC reads a reply</button>
+        <button type="button" id="route-drv" aria-pressed="false" data-route="drv">Drive writes a READ</button>
+      </span></div>
+    </div>
+    <div class="scroll"><svg id="mesh" viewBox="0 0 960 620" style="min-width:720px;width:100%;height:auto" role="img" aria-label="The E1 CMN mesh, 10 by 6 crosspoints, with each link's measured traffic and stall"></svg></div>
+    <div class="readout" id="readout" aria-live="polite">Hover over a link or a crosspoint. A link's <b>width</b> is the share of mesh cycles in which it carried a data flit. Its <b>colour</b> is the share of cycles in which it had a flit ready and could not send it.</div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <p class="note prose">Link counts: <code>mxp_{n,s,e,w,p0,p1}_dat_txflit_{valid,stall}</code> on every XP for 20 s of a READ run, as a share of the mesh's 1.80 GHz cycles. A <b>flit</b> (flow-control unit) is what a link moves in one cycle on one of the mesh's four channels (requests, responses, snoops, data). A data flit carries 32 bytes, so a 64-byte cache line is two flits, and a fully used link carries 57.6 GB/s. <i>Carried</i> counts the cycles in which a flit went out. <i>Stalled</i> counts the cycles in which one was ready but the next hop had no room. Home-node stalls: <code>hnf_txdat_stall</code> on each of the 64 HN-Fs, averaged over the two at each XP, from two other runs (baseline, and with pages reused early).</p>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">2 · Routing</div>
+    <h2>How a READ's bytes move, and why two columns fill</h2>
+    <p>The mesh routes a flit along its row first, then along its column. Every READ moves its data twice:</p>
+    <ol>
+      <li><b>Drive to cache.</b> A drive writes the file data by DMA from row 5. Its bridge sends the data along row 5 to the column of the line's home node, then down that column to the home node.</li>
+      <li><b>Cache to NIC.</b> The NIC then reads that line for TCP. The home node, or memory if the line has been evicted, sends the data along its own row to column 2 (port b) or column 7 (port a), then down that one column to row 0.</li>
+    </ol>
+    <p>Lines are spread over all 64 home nodes, so step 1 is spread over every column. Step 2 is not. All of a port's 41 GB/s comes down one column of links, and the last hop into the port runs at 75% of the link (75.4 and 75.2%). Pick a route above to see the path.</p>
+    <h3>What the counters show</h3>
+    <ul>
+      <li><b>The port columns fill toward row 0.</b> Their south links carry 36 → 51 → 64 → 78% from row 4 down to row 1. Every other column carries 6 to 18%.</li>
+      <li><b>The stall backs up the other way.</b> The port columns stall 36% of cycles at row 4, 27% at row 3, 13% at row 2 and 0 at row 1. The row links that feed them stall too: 27 to 40% on row 4, under 3% on row 1.</li>
+      <li><b>That backup reaches the drives' row.</b> At (2, 5) and (7, 5) the south links stall 32 and 35%. Row 5's links stall 17 to 44%, most next to the drives at columns 0 and 9. A drive's write for <em>any</em> column passes those two turns and waits behind traffic for the ports.</li>
+      <li><b>Memory's links are not the problem.</b> The memory controllers' ports carry 13.4 to 14% and stall at most 1.4%.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">3 · Home nodes</div>
+    <h2>The stall is a matter of place, not load</h2>
+    <p>Every home node does the same work: memory requests, misses and evictions are within 1% by row and within 3% by column. Yet a home node's outgoing data channel stalls according to how close its row is to the I/O rows. Row 4, next to the drives, stalls 31% of cycles; row 1 almost never. Reusing pages early (more of the NIC's reads served from the cache) adds to the same rows.</p>
+  </div>
+  <div class="figure rel" id="rowfig">
+    <div class="legend"><span><span class="sw" style="background:var(--s1)"></span>Baseline (81.19 GB/s)</span><span><span class="sw" style="background:var(--s2)"></span>Pages reused early (80.50 GB/s)</span></div>
+    <svg id="rowchart" viewBox="0 0 640 230" style="width:100%;height:auto" role="img" aria-label="Home-node data-channel stall by mesh row"></svg>
+  </div>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">4 · The trade</div>
+    <h2>Saving memory and losing rate are one effect</h2>
+    <p>Normally a reply's pages are held until the client's TCP ACK and reused some hundreds of microseconds after the NIC has read them, by which time their lines have usually left the system cache. Each point below is one READ run. The sooner a sent line is reused or invalidated, the less memory a byte costs and the slower the READ.</p>
+    <p>A minimum delay before reuse shows the trade in both directions. At 150 µs, memory, rate and stalls are back at the baseline. At 600 µs memory climbs to 1.62 B/B (125 GB/s, about the most the memory carries with reads and writes mixed), and the READ falls again, this time on memory.</p>
+  </div>
+  <div class="figure rel" id="scatfig">
+    <div class="legend">
+      <span><span class="sw" style="background:var(--s1)"></span>Baseline</span>
+      <span><span class="sw" style="background:var(--s2)"></span>Pages reused once the NIC has read them</span>
+      <span><span class="sw" style="background:var(--s3)"></span>RI on the NIC's reads</span>
+      <span><span class="sw" style="background:var(--s-other)"></span>Other settings: RCI; reuse delayed 150 / 300 / 600 µs</span>
+      <span><span class="ln" style="border-color:var(--mark);border-top-style:dashed;border-top-width:2px"></span>77.6 GB/s, required minimum performance threshold</span>
+    </div>
+    <svg id="scatter" viewBox="0 0 680 380" style="width:100%;height:auto" role="img" aria-label="READ rate against memory bytes per byte sent, one point per run"></svg>
+  </div>
+  <div class="figure" id="agefig">
+    <div class="eyebrow" style="margin:0">Minimum delay before a sent page is reused · the same x axis for all four charts</div>
+    <div class="cols" id="agecharts"></div>
+  </div>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">5 · RI: Read-Invalidate on the NIC's transmit reads</div>
+    <h2>Read-Invalidate: memory use almost gone, READs slower</h2>
+    <p>RI is the Read-Invalidate bit in the E1's transmit buffer descriptor, <code>TX_BD_CTRL_RI</code>. When it is set, the NIC's DMA read carries a hint (the ROMI bit of AXI ARUSER, a CHI ReadOnceMakeInvalid at the home node). The home node then hands over the line and drops it from the system cache, without writing it back to memory. We set it on a reply's whole cache lines, which nothing reads again once they are sent. Memory falls to a quarter of a byte per byte sent, and the mesh's links to memory go quiet (the memory controllers' ports drop from 13.8% to 1.8%). Switch the figure above to "With RI": the two port columns barely change, and their stalls stay where they were.</p>
+    <p>RI discards data that a TCP retransmit would need. Without a change to TCP, a run with 0.05% packet loss read back 5 blocks with wrong data. With the change (any retransmit on such a connection resets it, and the NFS client sends the READ again), runs with 0.05% loss for 5 s and 0.1% for 20 s read every block back correctly, across about 100,000 reconnects.</p>
+  </div>
+  <div class="figure scroll">
+    <table>
+      <thead><tr><th>With RI on</th><th class="num">Result</th><th>Against baseline</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>NFS WRITE</td><td class="num">78.98 GB/s</td><td><span class="pill pass">holds</span></td><td>no drive slowed</td></tr>
+        <tr><td>NFS READ</td><td class="num">75.30 GB/s</td><td><span class="pill failp">−5.6 GB/s</span></td><td>memory 20.8 GB/s, 0.28 B/B; drives' reads in flight 15.9 (14.2 without RI)</td></tr>
+        <tr><td>4 KiB random READ</td><td class="num">4.33 M IOPS</td><td><span class="pill pass">holds</span></td><td>p99 2.77 ms; baseline 4.39 to 4.43 M</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="prose">
+    <h3>Where RI's cost lies</h3>
+    <ul>
+      <li><b>Each drive command takes 20% longer.</b> A 256 KiB read takes 468 µs from issue to completion at the baseline and 560 µs with RI (traced at the block layer). The NIC has less to send because the drives deliver more slowly.</li>
+      <li><b>Not in the home nodes' queues.</b> With RI they hold less: occupancy 172.5 against 221.6, and no retries in any class.</li>
+      <li><b>In the drives' I/O bridges.</b> A drive's write stays about 22% longer in its bridge's write tracker: <code>wrt_occ_ovfl</code> per write is 0.100 against 0.082, and all four bridges rise by 18 to 31%. A NIC read stays 29% less in its own tracker.</li>
+      <li><b>Not the invalidate itself.</b> The home nodes take 2.77 requests per 64-byte line sent at the baseline and 2.85 with RI. Reusing pages early slows the drives too, with no invalidate at all. The drives slow as write-backs disappear, whichever way they disappear.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <div class="prose">
+    <div class="eyebrow">6 · Open</div>
+    <h2>What is not known, and what could be steered</h2>
+    <p><b>The open question:</b> why does a drive's DMA write take longer when fewer write-backs cross the mesh (with RI, and with pages reused early)? What does a write wait on between its I/O bridge and the home node?</p>
+    <p>What the E1 driver sources and the mesh suggest could change the picture:</p>
+    <ol>
+      <li><b>Route the ports' data column-first</b>, or by both orders. An eighth of the data would come down each column, and row 0's idle east and west links (under 0.5%) would carry it into the port. Whether the routing can be changed at all is a question for Xsight: as we understand Arm's CMN, row first, then column is built into the mesh, not a firmware setting.</li>
+      <li><b>Give each port more than one entry into the mesh.</b> A DMA profile's routing could use the spare I/O nodes on row 0 (columns 0, 1, 8 and 9), if the Ethernet unit's DMA can.</li>
+    </ol>
+  </div>
+</section>
+
+<footer>
+  How it was measured: Linux's <code>arm_cmn</code> PMU driver through <code>perf stat</code>, per crosspoint and per node (<code>bynodeid=1</code>), during READ runs on the setup above. The mesh layout comes from the driver's debugfs map, and device locations from each I/O node's data beats while one device worked alone. Memory traffic comes from the home nodes' memory requests, and drive-command times from a block-layer trace.
+</footer>
+</main>
+<script type="application/json" id="meshdata">
+{"1813":{"0,0":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"1,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"2,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.4,0.0],"w":[0.1,0.0],"p0":[0.0,0.0],"p1":[75.4,0.0]},"3,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.3,0.0],"w":[0.1,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"4,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.3,0.0],"w":[0.2,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"5,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.2,0.0],"w":[0.2,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"6,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.1,0.0],"w":[0.3,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"7,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.1,0.0],"w":[0.4,0.0],"p0":[0.0,0.0],"p1":[75.2,0.0]},"8,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"9,0":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"0,1":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[7.0,0.0],"w":[0.0,0.0],"p0":[13.9,0.1],"p1":[0.0,0.0]},"1,1":{"n":[2.0,0.0],"s":[0.0,0.0],"e":[13.8,0.2],"w":[13.7,0.0],"p0":[6.7,0.0],"p1":[2.4,0.0]},"2,1":{"n":[2.7,0.0],"s":[78.2,0.0],"e":[14.4,0.2],"w":[12.8,0.0],"p0":[6.6,0.0],"p1":[2.1,0.0]},"3,1":{"n":[1.7,0.0],"s":[0.0,0.0],"e":[16.5,0.3],"w":[25.7,2.3],"p0":[6.6,0.0],"p1":[2.1,0.0]},"4,1":{"n":[2.4,0.0],"s":[0.0,0.0],"e":[17.9,0.6],"w":[20.7,0.9],"p0":[6.7,0.0],"p1":[2.2,0.0]},"5,1":{"n":[4.0,0.0],"s":[0.0,0.0],"e":[22.0,1.3],"w":[15.4,0.3],"p0":[6.7,0.0],"p1":[2.0,0.0]},"6,1":{"n":[4.1,0.0],"s":[0.0,0.0],"e":[25.9,2.7],"w":[13.7,0.1],"p0":[6.5,0.0],"p1":[2.3,0.0]},"7,1":{"n":[4.0,0.0],"s":[70.9,0.0],"e":[12.5,0.0],"w":[12.0,0.1],"p0":[6.6,0.0],"p1":[2.2,0.0]},"8,1":{"n":[3.3,0.0],"s":[0.0,0.0],"e":[13.6,0.0],"w":[12.3,0.1],"p0":[6.7,0.0],"p1":[2.2,0.0]},"9,1":{"n":[13.8,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[7.1,0.0],"p0":[13.8,0.1],"p1":[0.0,0.0]},"0,2":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[6.9,0.5],"w":[0.0,0.0],"p0":[13.4,0.1],"p1":[0.0,0.0]},"1,2":{"n":[1.5,0.0],"s":[6.3,0.0],"e":[12.0,1.0],"w":[13.7,0.0],"p0":[6.7,0.0],"p1":[2.2,0.0]},"2,2":{"n":[2.7,0.0],"s":[64.0,13.4],"e":[11.7,1.2],"w":[12.0,0.0],"p0":[6.9,0.0],"p1":[2.4,0.0]},"3,2":{"n":[1.0,0.0],"s":[6.4,0.0],"e":[13.6,2.0],"w":[24.2,8.7],"p0":[6.8,0.0],"p1":[2.2,0.0]},"4,2":{"n":[2.1,0.0],"s":[6.3,0.0],"e":[14.5,3.5],"w":[18.2,4.8],"p0":[6.6,0.0],"p1":[2.2,0.0]},"5,2":{"n":[2.3,0.0],"s":[7.7,0.0],"e":[19.8,6.0],"w":[13.1,2.5],"p0":[6.9,0.0],"p1":[2.3,0.0]},"6,2":{"n":[2.7,0.0],"s":[8.2,0.0],"e":[24.2,9.9],"w":[12.0,1.3],"p0":[6.8,0.0],"p1":[2.3,0.0]},"7,2":{"n":[3.2,0.0],"s":[63.9,14.0],"e":[12.0,0.0],"w":[10.1,0.8],"p0":[6.7,0.0],"p1":[1.1,0.0]},"8,2":{"n":[2.7,0.0],"s":[7.6,0.0],"e":[13.6,0.0],"w":[11.0,0.7],"p0":[6.8,0.0],"p1":[0.0,0.0]},"9,2":{"n":[0.0,0.0],"s":[13.9,0.0],"e":[0.0,0.0],"w":[7.3,0.3],"p0":[14.0,0.1],"p1":[0.0,0.0]},"0,3":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[6.9,7.3],"w":[0.0,0.0],"p0":[13.7,0.1],"p1":[0.0,0.0]},"1,3":{"n":[0.5,0.0],"s":[11.3,0.0],"e":[11.5,10.2],"w":[13.8,0.0],"p0":[6.7,0.0],"p1":[1.2,0.0]},"2,3":{"n":[1.4,0.0],"s":[50.9,26.9],"e":[10.9,11.4],"w":[11.4,0.0],"p0":[6.7,0.0],"p1":[2.2,0.0]},"3,3":{"n":[0.5,0.0],"s":[11.6,0.0],"e":[11.9,14.9],"w":[23.7,27.2],"p0":[6.8,0.0],"p1":[0.0,0.0]},"4,3":{"n":[1.4,0.0],"s":[11.3,0.0],"e":[12.9,19.0],"w":[18.2,22.3],"p0":[6.6,0.0],"p1":[1.1,0.0]},"5,3":{"n":[2.0,0.0],"s":[11.4,0.0],"e":[18.1,23.8],"w":[12.7,17.4],"p0":[6.8,0.0],"p1":[1.1,0.0]},"6,3":{"n":[2.0,0.0],"s":[11.6,0.0],"e":[22.8,27.0],"w":[12.1,13.3],"p0":[6.7,0.0],"p1":[1.1,0.0]},"7,3":{"n":[2.3,0.0],"s":[47.5,27.3],"e":[11.5,0.0],"w":[11.1,9.7],"p0":[6.8,0.0],"p1":[2.4,0.0]},"8,3":{"n":[2.2,0.0],"s":[10.5,0.0],"e":[13.7,0.0],"w":[11.2,8.4],"p0":[6.8,0.0],"p1":[1.1,0.0]},"9,3":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[7.1,5.9],"p0":[13.7,0.1],"p1":[0.0,0.0]},"0,4":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[7.1,27.4],"w":[0.0,0.0],"p0":[13.7,1.0],"p1":[0.0,0.0]},"1,4":{"n":[0.0,0.0],"s":[15.6,0.0],"e":[11.0,33.0],"w":[13.9,0.8],"p0":[6.8,0.0],"p1":[0.1,0.0]},"2,4":{"n":[0.1,0.0],"s":[35.7,36.3],"e":[10.0,28.8],"w":[12.0,0.5],"p0":[6.7,0.0],"p1":[1.1,0.0]},"3,4":{"n":[0.0,0.0],"s":[15.3,0.0],"e":[11.3,33.0],"w":[26.0,40.5],"p0":[6.8,0.0],"p1":[0.0,0.0]},"4,4":{"n":[0.0,0.0],"s":[15.4,0.0],"e":[12.4,36.6],"w":[20.9,40.1],"p0":[6.8,0.0],"p1":[1.2,0.0]},"5,4":{"n":[0.0,0.0],"s":[15.8,0.0],"e":[18.4,39.5],"w":[16.4,39.1],"p0":[6.8,0.0],"p1":[2.3,0.0]},"6,4":{"n":[0.0,0.0],"s":[15.8,0.0],"e":[23.4,39.8],"w":[15.2,36.2],"p0":[6.8,0.0],"p1":[2.4,0.0]},"7,4":{"n":[0.1,0.0],"s":[33.8,35.8],"e":[11.6,0.7],"w":[13.1,33.2],"p0":[6.8,0.0],"p1":[2.4,0.0]},"8,4":{"n":[0.0,0.0],"s":[15.1,0.0],"e":[13.9,1.1],"w":[12.8,39.9],"p0":[6.8,0.0],"p1":[2.4,0.0]},"9,4":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[7.3,33.7],"p0":[14.0,1.4],"p1":[0.0,0.0]},"0,5":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[36.1,39.2],"w":[0.0,0.0],"p0":[0.1,0.0],"p1":[0.0,0.0]},"1,5":{"n":[0.0,0.0],"s":[18.4,0.0],"e":[32.2,42.1],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"2,5":{"n":[0.0,0.0],"s":[18.3,31.7],"e":[54.3,18.8],"w":[13.6,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"3,5":{"n":[0.0,0.0],"s":[18.1,0.0],"e":[44.2,17.4],"w":[18.7,25.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"4,5":{"n":[0.0,0.0],"s":[18.1,0.0],"e":[35.4,19.2],"w":[28.0,21.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"5,5":{"n":[0.0,0.0],"s":[18.3,0.0],"e":[27.6,23.4],"w":[36.9,19.1],"p0":[0.0,0.0],"p1":[0.0,0.0]},"6,5":{"n":[0.0,0.0],"s":[18.3,0.0],"e":[18.2,26.8],"w":[46.2,17.7],"p0":[0.0,0.0],"p1":[0.0,0.0]},"7,5":{"n":[0.0,0.0],"s":[18.5,34.5],"e":[13.7,0.0],"w":[55.6,17.8],"p0":[0.0,0.0],"p1":[0.0,0.0]},"8,5":{"n":[0.0,0.0],"s":[18.4,0.0],"e":[0.0,0.0],"w":[32.9,43.5],"p0":[0.0,0.0],"p1":[0.0,0.0]},"9,5":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[37.4,41.5],"p0":[0.0,0.0],"p1":[0.0,0.0]}},"1838":{"0,0":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"1,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"2,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.3,0.0],"w":[0.1,0.0],"p0":[0.0,0.0],"p1":[68.3,0.0]},"3,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.3,0.0],"w":[0.1,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"4,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.2,0.0],"w":[0.2,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"5,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.2,0.0],"w":[0.2,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"6,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.1,0.0],"w":[0.3,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"7,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.1,0.0],"w":[0.3,0.0],"p0":[0.0,0.0],"p1":[69.7,0.0]},"8,0":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"9,0":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"0,1":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[2.3,0.0],"w":[0.0,0.0],"p0":[1.6,0.0],"p1":[0.0,0.0]},"1,1":{"n":[2.7,0.0],"s":[0.0,0.0],"e":[8.8,0.1],"w":[1.5,0.0],"p0":[5.2,0.0],"p1":[2.4,0.0]},"2,1":{"n":[1.7,0.0],"s":[67.2,0.0],"e":[10.4,0.1],"w":[4.1,0.0],"p0":[5.2,0.0],"p1":[2.2,0.0]},"3,1":{"n":[2.1,0.0],"s":[0.0,0.0],"e":[13.4,0.2],"w":[17.4,1.4],"p0":[5.2,0.0],"p1":[2.2,0.0]},"4,1":{"n":[2.0,0.0],"s":[0.0,0.0],"e":[15.8,0.3],"w":[15.8,0.4],"p0":[5.1,0.0],"p1":[2.2,0.0]},"5,1":{"n":[2.5,0.0],"s":[0.0,0.0],"e":[18.3,0.7],"w":[13.7,0.2],"p0":[6.0,0.0],"p1":[2.4,0.0]},"6,1":{"n":[2.7,0.0],"s":[0.0,0.0],"e":[19.8,2.0],"w":[11.9,0.1],"p0":[5.2,0.0],"p1":[2.4,0.0]},"7,1":{"n":[2.3,0.0],"s":[70.0,0.0],"e":[4.7,0.0],"w":[9.5,0.0],"p0":[5.2,0.0],"p1":[2.4,0.0]},"8,1":{"n":[2.4,0.0],"s":[0.0,0.0],"e":[2.4,0.0],"w":[8.3,0.1],"p0":[5.2,0.0],"p1":[2.4,0.0]},"9,1":{"n":[2.5,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[2.5,0.0],"p0":[1.6,0.0],"p1":[0.0,0.0]},"0,2":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[3.1,0.2],"w":[0.0,0.0],"p0":[2.4,0.0],"p1":[0.0,0.0]},"1,2":{"n":[2.5,0.0],"s":[6.1,0.0],"e":[9.1,1.0],"w":[2.4,0.0],"p0":[5.1,0.0],"p1":[2.2,0.0]},"2,2":{"n":[1.4,0.0],"s":[56.8,13.0],"e":[9.7,1.3],"w":[4.2,0.0],"p0":[5.2,0.0],"p1":[2.4,0.0]},"3,2":{"n":[2.0,0.0],"s":[5.9,0.0],"e":[12.4,1.9],"w":[17.7,7.5],"p0":[5.2,0.0],"p1":[2.5,0.0]},"4,2":{"n":[1.9,0.0],"s":[6.0,0.0],"e":[13.5,2.8],"w":[15.3,4.2],"p0":[5.9,0.0],"p1":[2.3,0.0]},"5,2":{"n":[2.4,0.0],"s":[7.3,0.0],"e":[15.4,4.2],"w":[11.8,2.7],"p0":[5.1,0.0],"p1":[1.3,0.0]},"6,2":{"n":[3.4,0.0],"s":[6.8,0.0],"e":[16.7,7.7],"w":[10.7,1.9],"p0":[5.1,0.0],"p1":[0.1,0.0]},"7,2":{"n":[2.7,0.0],"s":[58.3,14.1],"e":[2.8,0.0],"w":[8.9,1.3],"p0":[5.2,0.0],"p1":[1.1,0.0]},"8,2":{"n":[2.1,0.0],"s":[6.6,0.0],"e":[1.6,0.0],"w":[8.2,0.9],"p0":[5.1,0.0],"p1":[1.2,0.0]},"9,2":{"n":[0.0,0.0],"s":[1.5,0.0],"e":[0.0,0.0],"w":[3.1,0.2],"p0":[2.4,0.0],"p1":[0.0,0.0]},"0,3":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[2.3,3.7],"w":[0.0,0.0],"p0":[1.7,0.0],"p1":[0.0,0.0]},"1,3":{"n":[1.3,0.0],"s":[10.4,0.0],"e":[8.1,11.1],"w":[1.5,0.0],"p0":[5.1,0.0],"p1":[2.3,0.0]},"2,3":{"n":[1.3,0.0],"s":[44.2,25.0],"e":[8.2,13.8],"w":[3.0,0.0],"p0":[5.3,0.0],"p1":[0.0,0.0]},"3,3":{"n":[1.4,0.0],"s":[11.2,0.0],"e":[10.5,18.5],"w":[15.8,26.5],"p0":[5.2,0.0],"p1":[1.1,0.0]},"4,3":{"n":[1.3,0.0],"s":[11.1,0.0],"e":[12.5,22.0],"w":[14.3,21.9],"p0":[5.2,0.0],"p1":[1.1,0.0]},"5,3":{"n":[2.0,0.0],"s":[10.5,0.0],"e":[14.5,25.7],"w":[12.5,18.6],"p0":[5.1,0.0],"p1":[1.2,0.0]},"6,3":{"n":[2.1,0.0],"s":[10.1,0.0],"e":[16.8,31.0],"w":[10.6,14.7],"p0":[5.2,0.0],"p1":[2.5,0.0]},"7,3":{"n":[2.1,0.0],"s":[45.4,27.7],"e":[2.8,0.0],"w":[8.0,11.6],"p0":[5.2,0.0],"p1":[1.2,0.0]},"8,3":{"n":[1.8,0.0],"s":[10.4,0.0],"e":[1.6,0.0],"w":[7.4,9.0],"p0":[5.1,0.0],"p1":[1.1,0.0]},"9,3":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[2.2,2.8],"p0":[1.5,0.0],"p1":[0.0,0.0]},"0,4":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[2.3,17.6],"w":[0.0,0.0],"p0":[1.6,0.0],"p1":[0.0,0.0]},"1,4":{"n":[0.0,0.0],"s":[14.5,0.0],"e":[7.6,36.6],"w":[1.6,0.0],"p0":[5.3,0.0],"p1":[1.3,0.0]},"2,4":{"n":[0.1,0.0],"s":[31.9,36.4],"e":[8.0,32.4],"w":[3.5,0.0],"p0":[5.2,0.0],"p1":[1.2,0.0]},"3,4":{"n":[0.0,0.0],"s":[13.9,0.0],"e":[10.3,35.4],"w":[17.9,40.4],"p0":[5.1,0.0],"p1":[1.1,0.0]},"4,4":{"n":[0.0,0.0],"s":[14.3,0.0],"e":[12.6,39.1],"w":[16.9,38.2],"p0":[5.1,0.0],"p1":[1.3,0.0]},"5,4":{"n":[0.0,0.0],"s":[13.9,0.0],"e":[14.7,39.8],"w":[15.3,38.0],"p0":[5.2,0.0],"p1":[2.2,0.0]},"6,4":{"n":[0.0,0.0],"s":[14.2,0.0],"e":[16.8,41.1],"w":[13.1,37.2],"p0":[5.2,0.0],"p1":[2.3,0.0]},"7,4":{"n":[0.1,0.0],"s":[30.8,36.8],"e":[3.2,0.0],"w":[10.2,34.9],"p0":[5.1,0.0],"p1":[2.2,0.0]},"8,4":{"n":[0.0,0.0],"s":[14.1,0.0],"e":[1.5,0.0],"w":[8.7,38.7],"p0":[5.1,0.0],"p1":[2.3,0.0]},"9,4":{"n":[0.1,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[2.3,19.1],"p0":[1.5,0.0],"p1":[0.0,0.0]},"0,5":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[31.8,37.9],"w":[0.0,0.0],"p0":[0.1,0.0],"p1":[0.0,0.0]},"1,5":{"n":[0.0,0.0],"s":[16.4,0.0],"e":[28.8,44.6],"w":[0.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"2,5":{"n":[0.0,0.0],"s":[16.2,32.6],"e":[49.0,20.2],"w":[12.0,0.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"3,5":{"n":[0.0,0.0],"s":[16.3,0.0],"e":[41.7,22.9],"w":[16.2,26.4],"p0":[0.0,0.0],"p1":[0.0,0.0]},"4,5":{"n":[0.0,0.0],"s":[16.5,0.0],"e":[33.3,23.0],"w":[24.3,22.0],"p0":[0.0,0.0],"p1":[0.0,0.0]},"5,5":{"n":[0.0,0.0],"s":[16.4,0.0],"e":[24.7,24.6],"w":[32.9,21.6],"p0":[0.0,0.0],"p1":[0.0,0.0]},"6,5":{"n":[0.0,0.0],"s":[16.5,0.0],"e":[16.6,28.7],"w":[40.9,20.7],"p0":[0.0,0.0],"p1":[0.0,0.0]},"7,5":{"n":[0.0,0.0],"s":[16.5,33.7],"e":[12.3,0.0],"w":[48.4,19.4],"p0":[0.0,0.0],"p1":[0.0,0.0]},"8,5":{"n":[0.0,0.0],"s":[16.4,0.0],"e":[0.0,0.0],"w":[28.5,43.9],"p0":[0.0,0.0],"p1":[0.0,0.0]},"9,5":{"n":[0.0,0.0],"s":[0.0,0.0],"e":[0.0,0.0],"w":[32.5,42.3],"p0":[0.0,0.0],"p1":[0.0,0.0]}},"hnfN":{"5,4":43.4,"4,4":43.0,"6,4":36.5,"3,4":33.9,"8,4":25.6,"7,4":23.4,"1,4":21.4,"2,4":20.2,"5,3":7.0,"4,3":6.8,"3,3":5.1,"6,3":4.6,"1,3":3.4,"2,3":3.0,"8,3":2.6,"7,3":2.5,"5,2":0.5,"4,2":0.4,"6,2":0.3,"3,2":0.3,"1,2":0.2,"7,2":0.2,"2,2":0.2,"8,2":0.1,"6,1":0.0,"5,1":0.0,"4,1":0.0,"3,1":0.0,"7,1":0.0,"2,1":0.0,"1,1":0.0,"8,1":0.0},"hnfY":{"5,4":48.0,"4,4":46.4,"6,4":39.2,"3,4":38.6,"8,4":26.5,"1,4":25.8,"2,4":24.9,"7,4":24.8,"5,3":8.0,"4,3":7.7,"3,3":6.2,"6,3":5.7,"1,3":5.6,"2,3":4.7,"8,3":4.5,"7,3":3.9,"5,2":0.5,"4,2":0.4,"6,2":0.3,"3,2":0.3,"7,2":0.2,"8,2":0.2,"1,2":0.1,"2,2":0.1,"6,1":0.0,"5,1":0.0,"4,1":0.0,"3,1":0.0,"7,1":0.0,"2,1":0.0,"1,1":0.0,"8,1":0.0}}</script><script>
+(function(){
+const NS='http://www.w3.org/2000/svg';
+const M=JSON.parse(document.getElementById('meshdata').textContent);
+function el(t,a,p){const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e;}
+const X0=72,DX=90,YT=76,DY=92,B=54;
+const cx=x=>X0+x*DX, cy=y=>YT+(5-y)*DY;
+const drives={'0,5':'nvme0 · nvme3','2,5':'nvme1 · nvme2','7,5':'nvme5 · nvme6','9,5':'nvme4 · nvme7'};
+const nics={'2,0':['port b','enp164s0f0'],'7,0':['port a','enp161s0f0']};
+const r5=['RN-I','RN-D','RN-D','CCG','RN-D','RN-D','CCG','RN-D','CCG','HN-T'];
+const r0=['RN-I','RN-D','HN-I','CCG','CCG','CCG','CCG','HN-I','RN-D','RN-I'];
+function kind(x,y){const k=x+','+y;
+  if(drives[k])return 'nvme'; if(nics[k])return 'nic';
+  if(y>=1&&y<=4&&(x===0||x===9))return 'mem';
+  if(y>=1&&y<=4)return 'cpu'; return 'io';}
+function devText(x,y){const k=x+','+y,t=kind(x,y);
+  if(t==='nvme')return 'I/O bridge with drives '+drives[k];
+  if(t==='nic')return 'NIC '+nics[k][0]+' ('+nics[k][1]+')';
+  if(t==='mem')return 'memory controller (SN-F)';
+  if(t==='cpu')return '2 cores (RN-F) + 2 home-node slices (HN-F, 512 KiB of system cache each)';
+  const n=y===5?r5[x]:r0[x];
+  const role={'CCG':'CCIX Gateway: the coherent link to another chip; nothing is attached on this system',
+    'RN-I':'I/O request node: where a device’s DMA enters the mesh; unused here',
+    'RN-D':'I/O request node with DVM (TLB and cache maintenance) support; unused here',
+    'HN-I':'I/O home node: serves the CPUs’ accesses to device registers',
+    'HN-P':'I/O home node for PCIe peer-to-peer and MMIO writes',
+    'HN-D':'I/O home node with the mesh’s configuration and DVM node',
+    'HN-T':'I/O home node with a debug and trace port'}[n]||'I/O node';
+  return n+' · '+role+'; idle in a READ';}
+function bin(s){return s<1?0:s<10?1:s<20?2:s<30?3:4;}
+const svg=document.getElementById('mesh'), ro=document.getElementById('readout');
+const defaultRO=ro.innerHTML;
+let run='1813', layer='links', route='none';
+function lv(r,x,y,d){const c=M[r][x+','+y];return c&&c[d]?c[d]:[0,0];}
+function draw(){
+  svg.textContent='';
+  // axes labels
+  for(let x=0;x<10;x++)el('text',{x:cx(x),y:18,'text-anchor':'middle','font-size':12,'class':'t2','font-family':'IBM Plex Mono, monospace'},svg).textContent='x='+x;
+  for(let y=0;y<6;y++){const t=el('text',{x:14,y:cy(y)+4,'font-size':12,'class':'t2','font-family':'IBM Plex Mono, monospace'},svg);t.textContent='y='+y;}
+  el('text',{x:cx(9)+B/2+4,y:cy(5)-B/2-8,'text-anchor':'end','font-size':11,'class':'t2'},svg).textContent='row 5: drives’ I/O';
+  el('text',{x:cx(9)+B/2+4,y:cy(0)+B/2+30,'text-anchor':'end','font-size':11,'class':'t2'},svg).textContent='row 0: NICs’ I/O';
+  const linkMode=layer==='links';
+  // links
+  const lanes=[];
+  for(let y=0;y<6;y++)for(let x=0;x<10;x++){
+    const dirs=[['e',x<9,cx(x)+B/2,cy(y)-6,cx(x+1)-B/2,cy(y)-6,'east'],
+                ['w',x>0,cx(x)-B/2,cy(y)+6,cx(x-1)+B/2,cy(y)+6,'west'],
+                ['n',y<5,cx(x)-6,cy(y)-B/2,cx(x)-6,cy(y+1)+B/2,'north'],
+                ['s',y>0,cx(x)+6,cy(y)+B/2,cx(x)+6,cy(y-1)-B/2,'south']];
+    for(const [d,ok,x1,y1,x2,y2,name] of dirs){ if(!ok)continue;
+      const [v,s]=lv(run,x,y,d);
+      const w=linkMode?1.2+v*0.11:1.5, col=linkMode?'var(--st'+bin(s)+')':'var(--idle)';
+      el('line',{x1,y1,x2,y2,stroke:col,'stroke-width':w,'stroke-linecap':'round'},svg);
+      const hit=el('line',{x1,y1,x2,y2,stroke:'transparent','stroke-width':12},svg);
+      hit.addEventListener('mouseenter',()=>{const [vv,ss]=lv(run,x,y,d);ro.innerHTML=`<b>(${x}, ${y}) → ${name}</b> · carried ${vv.toFixed(1)}% of cycles (${(vv*0.576).toFixed(1)} GB/s) · stalled ${ss.toFixed(1)}% · ${run==='1813'?'baseline':'with RI'}`;});
+      hit.addEventListener('mouseleave',()=>{ro.innerHTML=defaultRO;});
+    }}
+  // device-port stubs (to the NICs, drives' bridges, memory)
+  for(let y=0;y<6;y++)for(let x=0;x<10;x++){
+    const t=kind(x,y); if(!(t==='nic'||t==='mem'||t==='nvme'))continue;
+    const p0=lv(run,x,y,'p0'),p1=lv(run,x,y,'p1'); const v=Math.max(p0[0],p1[0]),s=Math.max(p0[1],p1[1]);
+    let x1=cx(x),y1=cy(y),x2=x1,y2=y1;
+    if(t==='nic'){y1+=B/2;y2=y1+18;} else if(t==='nvme'){y1-=B/2;y2=y1-14;} else if(x===0){x1-=B/2;x2=x1-14;} else {x1+=B/2;x2=x1+14;}
+    el('line',{x1,y1,x2,y2,stroke:linkMode?'var(--st'+bin(s)+')':'var(--idle)','stroke-width':linkMode?1.2+v*0.11:1.5,'stroke-linecap':'round'},svg);
+    if(t==='nic'&&linkMode){const tx=el('text',{x:x1+12,y:y2+2,'font-size':11,'class':'t2','font-family':'IBM Plex Mono, monospace'},svg);tx.textContent='into port '+v.toFixed(1)+'%';}
+  }
+  // crosspoints
+  for(let y=0;y<6;y++)for(let x=0;x<10;x++){
+    const t=kind(x,y), k=x+','+y;
+    let fill={cpu:'var(--cpu-bg)',mem:'var(--mem-bg)',nvme:'var(--nvme-bg)',nic:'var(--nic-bg)',io:'var(--io-bg)'}[t];
+    let stroke={cpu:'var(--rule)',mem:'var(--mem)',nvme:'var(--nvme)',nic:'var(--nic)',io:'var(--rule)'}[t];
+    const hk=layer==='hnfN'?'hnfN':layer==='hnfY'?'hnfY':null;
+    if(hk&&t==='cpu')fill='var(--st'+bin(M[hk][k]||0)+')';
+    const g=el('g',{},svg);
+    el('rect',{x:cx(x)-B/2,y:cy(y)-B/2,width:B,height:B,rx:6,fill,stroke,'stroke-width':t==='io'||t==='cpu'?1:1.8},g);
+    const lines={cpu:['2 cores','2 HN-F'],mem:['DDR','SN-F'],nvme:['NVMe',drives[k]?drives[k].replace(/nvme/g,'').replace(' · ','·'):''],nic:['NIC',nics[k]?nics[k][0]:''],io:[y===5?r5[x]:r0[x],'']}[t];
+    if(hk&&t==='cpu')lines[1]=(M[hk][k]||0).toFixed(1)+'%';
+    const hb=hk&&t==='cpu'?bin(M[hk][k]||0):0;
+    const onc=hb===4?'on-st on-st4':hb>0?'on-st':null;
+    const c1=onc||(t==='io'?'t2':'');
+    el('text',{x:cx(x),y:cy(y)-3,'text-anchor':'middle','font-size':11.5,'font-weight':600,'class':c1},g).textContent=lines[0];
+    if(lines[1])el('text',{x:cx(x),y:cy(y)+13,'text-anchor':'middle','font-size':10.5,'font-weight':onc?600:400,'class':onc||'t2','font-family':'IBM Plex Mono, monospace'},g).textContent=lines[1];
+    g.addEventListener('mouseenter',()=>{
+      let s=`<b>XP (${x}, ${y})</b> · ${devText(x,y)}`;
+      if(t==='cpu')s+=` · home-node data stall ${M.hnfN[k]}% baseline, ${M.hnfY[k]}% with pages reused early`;
+      if(t!=='cpu'){const p0=lv(run,x,y,'p0'),p1=lv(run,x,y,'p1');const v=Math.max(p0[0],p1[0]);s+=` · device port carried ${v.toFixed(1)}%, stalled ${Math.max(p0[1],p1[1]).toFixed(1)}%`;}
+      ro.innerHTML=s;});
+    g.addEventListener('mouseleave',()=>{ro.innerHTML=defaultRO;});
+  }
+  // routes
+  const routes={
+    nic:[ [[4,3,'e'],[7,3,'s'],[7,0,'end']], [[6,2,'w'],[2,2,'s'],[2,0,'end']] ],
+    drv:[ [[0,5,'e'],[5,5,'s'],[5,3,'end']], [[9,5,'w'],[3,5,'s'],[3,2,'end']] ]
+  };
+  if(route!=='none'){
+    for(const r of routes[route]){
+      const pts=[];
+      for(let i=0;i<r.length;i++){const [x,y,d]=r[i];
+        let px=cx(x),py=cy(y);
+        const din=i>0?r[i-1][2]:null;
+        if(d==='e'||din==='e')py=cy(y)-6; if(d==='w'||din==='w')py=cy(y)+6;
+        if(d==='s'||din==='s')px=cx(x)+6;
+        if(i===0){ if(d==='e'||d==='w') py=cy(y)+(d==='e'?-6:6); }
+        pts.push(px+','+py);}
+      // the turn: horizontal lane then vertical lane
+      const [x0,y0,d0]=r[0],[x1,y1]=r[1],[x2,y2]=r[2];
+      const hy=cy(y0)+(d0==='e'?-6:6), vx=cx(x1)+6;
+      const d=`M${cx(x0)},${hy} L${vx},${hy} L${vx},${cy(y2)}`;
+      el('path',{d,fill:'none',stroke:'var(--accent)','stroke-width':4,'stroke-linecap':'round','stroke-linejoin':'round',opacity:.35},svg);
+      el('path',{d,fill:'none',stroke:'var(--accent)','stroke-width':4,'stroke-linecap':'round','class':'flow'},svg);
+      el('circle',{cx:cx(x1),cy:cy(y1),r:B/2+5,fill:'none',stroke:'var(--accent)','stroke-width':2,'stroke-dasharray':'3 3'},svg);
+    }
+    const msg=route==='nic'?'NIC reads a reply line: along the home node’s row to column 7 (port a) or 2 (port b), then down that one column to row 0. Every byte a port sends takes one of these two columns.'
+      :'Drive writes a READ’s data: along row 5 to the home node’s column, then down it. Writes to column 2 or 7 meet the backed-up port columns at (2, 5) and (7, 5), and the writes queued behind them on row 5 wait too.';
+    ro.innerHTML=msg;
+  } else ro.innerHTML=defaultRO;
+}
+function legend(){
+  const L=document.getElementById('legend');
+  let h='';
+  if(layer==='links'){
+    h+='<span>stall, share of cycles:</span>';
+    ['0','1–10%','10–20%','20–30%','≥ 30%'].forEach((t,i)=>h+=`<span><span class="ln" style="border-color:var(--st${i})"></span>${t}</span>`);
+    h+='<span>· width = share carried (thin ≈ 0, widest ≈ 78%)</span><span>· lanes: upper eastbound, lower westbound, right southbound, left northbound</span>';
+  } else if(layer==='hnfN'||layer==='hnfY'){
+    h+='<span>home-node data channel stalled:</span>';
+    ['under 1%','1–10%','10–20%','20–30%','≥ 30%'].forEach((t,i)=>h+=`<span><span class="sw" style="background:var(--st${i})"></span>${t}</span>`);
+  }
+  h+='<span>· devices:</span><span><span class="sw" style="background:var(--cpu-bg)"></span>cores + system cache</span><span><span class="sw" style="background:var(--mem-bg);border-color:var(--mem)"></span>memory</span><span><span class="sw" style="background:var(--nvme-bg);border-color:var(--nvme)"></span>NVMe bridge</span><span><span class="sw" style="background:var(--nic-bg);border-color:var(--nic)"></span>NIC port</span>';
+  L.innerHTML=h;
+}
+function seg(id,key,set){document.getElementById(id).addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  for(const o of e.currentTarget.querySelectorAll('button'))o.setAttribute('aria-pressed',o===b?'true':'false');set(b.dataset[key]);draw();legend();});}
+seg('runSeg','run',v=>run=v); seg('layerSeg','layer',v=>layer=v); seg('routeSeg','route',v=>route=v);
+draw();legend();
+
+// tooltip helper for the charts
+function tipper(fig){const t=document.createElement('div');t.className='chart-tip';t.hidden=true;fig.appendChild(t);
+  return {show(evt,html){const r=fig.getBoundingClientRect();t.innerHTML=html;t.hidden=false;t.style.left=(evt.clientX-r.left)+'px';t.style.top=(evt.clientY-r.top)+'px';},hide(){t.hidden=true;}};}
+
+// row chart
+(function(){
+  const s=document.getElementById('rowchart'),tp=tipper(document.getElementById('rowfig'));
+  const rows=[['row 4',30.9,34.3],['row 3',4.4,5.8],['row 2',0.26,0.27],['row 1',0.03,0.02]];
+  const L=110,R=600,top=14,bh=16,gap=2,grp=50; const sc=v=>L+(R-L)*v/40;
+  for(let v=0;v<=40;v+=10){el('line',{x1:sc(v),x2:sc(v),y1:6,y2:212,stroke:'var(--rule)','stroke-width':1},s);
+    el('text',{x:sc(v),y:226,'text-anchor':'middle','font-size':11,'class':'t2'},s).textContent=v+'%';}
+  rows.forEach((r,i)=>{const y=top+i*grp;
+    el('text',{x:L-10,y:i===0?y+bh-2:y+bh+4,'text-anchor':'end','font-size':12.5},s).textContent=r[0];
+    if(i===0)el('text',{x:L-10,y:y+bh+12,'text-anchor':'end','font-size':11,'class':'t2'},s).textContent='(next to drives)';
+    [[r[1],'var(--s1)','baseline'],[r[2],'var(--s2)','pages reused early']].forEach(([v,c,n],j)=>{
+      const yy=y+j*(bh+gap), w=Math.max(sc(v)-L,2);
+      const rect=el('rect',{x:L,y:yy,width:w,height:bh,rx:3,fill:c},s);
+      el('text',{x:L+w+6,y:yy+12,'font-size':11,'class':'t2','font-family':'IBM Plex Mono, monospace'},s).textContent=v+'%';
+      const hit=el('rect',{x:L,y:yy-1,width:R-L,height:bh+2,fill:'transparent'},s);
+      hit.addEventListener('mousemove',e=>tp.show(e,`${r[0]} · ${n}: ${v}% of cycles stalled`));hit.addEventListener('mouseleave',tp.hide);
+    });});
+  el('line',{x1:L,x2:L,y1:6,y2:212,stroke:'var(--ink-2)','stroke-width':1},s);
+})();
+
+// scatter
+(function(){
+  const s=document.getElementById('scatter'),tp=tipper(document.getElementById('scatfig'));
+  const P=[
+    ['A','pass',80.89,1.15],['A','pass',81.48,1.11],['A','pass',81.47,1.14],['A','pass',82.42,1.18],['A','pass',81.34,1.20],['A','pass',82.32,1.22],['A','pass',80.86,1.19],
+    ['B','pass',80.07,1.01],['B','pass',79.33,1.01],['B','pass',80.02,1.01],['B','pass',78.66,1.02],['B','pass',78.98,1.01],['B','pass',79.05,1.01],
+    ['C','pass',75.44,0.26],['C','pass',74.95,0.25],['C','pass',74.72,0.26],['C','pass',75.43,0.25],['C','pass',75.30,0.28],
+    ['O','RCI',81.20,1.19],['O','RCI',79.07,1.18],['O','RCI',81.08,1.19],['O','RCI',79.95,1.19],
+    ['O','reuse delayed 150 µs',82.29,1.19],['O','reuse delayed 300 µs',81.26,1.41],['O','reuse delayed 600 µs',77.43,1.62]];
+  const col={A:'var(--s1)',B:'var(--s2)',C:'var(--s3)',O:'var(--s-other)'};
+  const name={A:'baseline',B:'pages reused early',C:'RI',O:''};
+  const L=60,R=660,T=14,Bt=330, xs=v=>L+(R-L)*v/1.8, ys=v=>Bt-(Bt-T)*(v-73)/(84-73);
+  for(let v=74;v<=84;v+=2){el('line',{x1:L,x2:R,y1:ys(v),y2:ys(v),stroke:'var(--rule)'},s);el('text',{x:L-8,y:ys(v)+4,'text-anchor':'end','font-size':11,'class':'t2'},s).textContent=v;}
+  for(let v=0;v<=1.8001;v+=0.3){el('text',{x:xs(v),y:Bt+18,'text-anchor':'middle','font-size':11,'class':'t2'},s).textContent=v.toFixed(1);}
+  el('line',{x1:L,x2:R,y1:Bt,y2:Bt,stroke:'var(--ink-2)'},s);
+  el('text',{x:(L+R)/2,y:Bt+40,'text-anchor':'middle','font-size':12,'class':'t2'},s).textContent='bytes of memory traffic for each byte sent';
+  const yl=el('text',{x:16,y:(T+Bt)/2,'text-anchor':'middle','font-size':12,'class':'t2',transform:`rotate(-90 16 ${(T+Bt)/2})`},s);yl.textContent='NFS READ, GB/s';
+  el('line',{x1:L,x2:R,y1:ys(77.6),y2:ys(77.6),stroke:'var(--mark)','stroke-width':1.5,'stroke-dasharray':'6 4'},s);
+  el('text',{x:R-4,y:ys(77.6)-6,'text-anchor':'end','font-size':11,'class':'t2'},s).textContent='minimum 77.6';
+  for(const [g,r,v,m] of P){
+    const c=el('circle',{cx:xs(m),cy:ys(v),r:5.5,fill:col[g],stroke:'var(--surface)','stroke-width':2},s);
+    const hit=el('circle',{cx:xs(m),cy:ys(v),r:11,fill:'transparent'},s);
+    hit.addEventListener('mousemove',e=>tp.show(e,`${name[g]||r} · ${v.toFixed(2)} GB/s · ${m.toFixed(2)} B/B`));hit.addEventListener('mouseleave',tp.hide);
+  }
+  const lab=(x,y,t,a)=>{el('text',{x,y,'text-anchor':a||'start','font-size':11.5},s).textContent=t;};
+  lab(xs(0.32),ys(75.1)+4,'RI: 74.7–75.4 GB/s at 0.25–0.28');
+  lab(xs(1.0)-10,ys(78.4)+14,'pages reused early','end');
+  lab(xs(1.13),ys(83.1),'baseline / RCI / delayed 150 µs','middle');
+  lab(xs(1.41)+9,ys(81.26)+4,'delayed 300 µs');
+  lab(xs(1.62)-9,ys(77.43)+16,'delayed 600 µs','end');
+})();
+
+// age sweep small multiples
+(function(){
+  const host=document.getElementById('agecharts');
+  const cats=['N','0','150','300','600'];
+  const sets=[
+    ['NFS READ, GB/s',[[82.42,81.34],78.66,82.29,81.26,77.43],[76,84],v=>v.toFixed(1),77.6],
+    ['memory bytes for each byte sent',[[1.18,1.20],1.02,1.19,1.41,1.62],[0.9,1.7],v=>v.toFixed(2)],
+    ['home-node data channel stalled, % of cycles',[[8.9,8.7],9.9,9.2,7.4,4.8],[4,11],v=>v.toFixed(1)],
+    ['drives’ reads in flight',[[13.6,14.3],15.3,13.3,12.5,9.8],[9,16],v=>v.toFixed(1)]];
+  for(const [title,vals,[lo,hi],fmt,mark] of sets){
+    const fig=document.createElement('div');fig.className='rel';host.appendChild(fig);
+    const h=document.createElement('div');h.className='muted';h.style.fontSize='.85rem';h.textContent=title;fig.appendChild(h);
+    const s=el('svg',{viewBox:'0 0 300 170',style:'width:100%;height:auto',role:'img','aria-label':title},fig);
+    const tp=tipper(fig);
+    const L=40,R=288,T=10,Bt=140, xs=i=>L+(R-L)*i/4, ys=v=>Bt-(Bt-T)*(v-lo)/(hi-lo);
+    for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4;el('line',{x1:L,x2:R,y1:ys(v),y2:ys(v),stroke:'var(--rule)'},s);el('text',{x:L-6,y:ys(v)+4,'text-anchor':'end','font-size':10,'class':'t2'},s).textContent=fmt(v);}
+    cats.forEach((c,i)=>el('text',{x:xs(i),y:Bt+16,'text-anchor':'middle','font-size':10.5,'class':'t2'},s).textContent=c==='N'?'baseline':c+' µs');
+    if(mark)el('line',{x1:L,x2:R,y1:ys(mark),y2:ys(mark),stroke:'var(--mark)','stroke-dasharray':'5 4','stroke-width':1.3},s);
+    const pv=vals.map(v=>Array.isArray(v)?(v[0]+v[1])/2:v);
+    el('polyline',{points:pv.map((v,i)=>xs(i)+','+ys(v)).join(' '),fill:'none',stroke:'var(--s1)','stroke-width':2,'stroke-linejoin':'round'},s);
+    vals.forEach((v,i)=>{const arr=Array.isArray(v)?v:[v];
+      arr.forEach(u=>el('circle',{cx:xs(i),cy:ys(u),r:4.5,fill:'var(--s1)',stroke:'var(--surface)','stroke-width':2},s));
+      const hit=el('rect',{x:xs(i)-18,y:T,width:36,height:Bt-T,fill:'transparent'},s);
+      const run=i===0?'baseline, two passes':'reuse delayed '+cats[i]+' µs';
+      hit.addEventListener('mousemove',e=>tp.show(e,`${run}: ${arr.map(fmt).join(' / ')}`));hit.addEventListener('mouseleave',tp.hide);});
+  }
+})();
+})();
+</script>
