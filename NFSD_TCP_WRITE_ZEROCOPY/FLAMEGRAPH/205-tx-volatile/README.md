@@ -1075,3 +1075,37 @@ TCPTxVolatileLost up in the lossy reads (t2-r1825 without the change:
 tcp_sock_set_tx_read_once", the boot is not the kernel from the tip:
 say so and stop.  No READ pass with RI is to be run after it: RI is
 set aside until Xsight answers X10's question 8.
+
+### The home nodes' queues with RI: emptier, not fuller (t2-r1845 to r1847)
+
+Mike, 28 November: "sure, do: run a pass with the home nodes' queue
+counters".  [ri4-205.sh](ri4-205.sh), sunrpc 9812 and xeu 406B, no
+loss forced; counted for 14 s from the load's 30th second, summed over
+the 64 home nodes, M/s.  Build 552's own modules back after,
+`updates/` empty, the settled setting, both ports answering, no new
+kernel warning.
+
+| | A, t2-r1845 | B, reused young, t2-r1847 | C, with RI, t2-r1846 |
+|---|---|---|---|
+| NFS READ GB/s | 81.48 | 80.02 | 74.72 (FAIL) |
+| memory, a byte sent | 1.11 | 1.01 | 0.26 |
+| drives' reads in flight | 14.3 | 14.5 | 15.9 |
+| requests received | 3,524 | 3,472 | 3,322 |
+| the queue's occupancy, all | 221.6 | 213.7 | **172.5** |
+| of reads | 67.6 | 62.2 | 39.5 |
+| of writes | 151.3 | 148.3 | 130.4 |
+| retries (all, by class, highest QoS) | 0 | 0 | 0 |
+| address hazards | 14.6 | 14.6 | 13.5 |
+| memory requests / retries | 1,435 / 0.8 | 1,267 / 0.0 | 300 / 0.0 |
+| evictions | 985 | (in `hnf-queue.txt`) | 133 |
+| the other tables full (`cmp_adq`, `ld_st_swp_adq`, `seq`) | 0 | 0 | 0 |
+| data channel stall cycles | 10,998 | (in `hnf-queue.txt`) | 12,093 |
+
+All of it is in one class (class 1): nothing ranks the NIC's requests
+above the drives' at the home nodes.  No request is ever refused, and
+with RI the queues hold less, reads most: **the drives' writes do not
+wait in the home nodes' request queues**.  The 20% a drive command
+gains with RI is before them (the I/O bridges the drives write
+through, not counted here) or in how a write is answered; the one
+count that rises is the home nodes' data channel stall, 10% more for
+6% fewer requests.  X10's question 8 stands as asked.
