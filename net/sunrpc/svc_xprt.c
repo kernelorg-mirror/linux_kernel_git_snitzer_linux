@@ -3048,6 +3048,45 @@ VISIBLE_IF_KUNIT bool svc_reply_page_keepable(struct page *page)
 EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
 
 /*
+ * DROP: FLAMEGRAPH round 205's read-invalidate prototype.  A reply's
+ * data pages sent on a svc_reply_tx_volatile connection are read by the
+ * device once and never again (TCP resets in place of a retransmit, and
+ * the page is not reused before the device has sent it), so the device's
+ * driver may tell the system cache to drop their lines unwritten.  The
+ * mark is PG_checked on a page svc_reply_page_keepable() calls ours; a
+ * page sent on any other connection has it cleared.
+ */
+static bool svc_reply_tx_discard;
+module_param(svc_reply_tx_discard, bool, 0644);
+MODULE_PARM_DESC(svc_reply_tx_discard,
+		 "DROP: mark reply data pages sent on a svc_reply_tx_volatile connection for the device to read and invalidate");
+
+void svc_reply_tx_discard_mark(struct svc_rqst *rqstp)
+{
+	const struct xdr_buf *xdr = &rqstp->rq_res;
+	struct svc_rtc_conn *conn;
+	struct page **pp, **end;
+	bool mark;
+
+	if (!xdr->page_len)
+		return;
+	conn = READ_ONCE(rqstp->rq_xprt->xpt_rtc);
+	mark = READ_ONCE(svc_reply_tx_discard) && conn && conn->tx_sk &&
+	       READ_ONCE(svc_reply_recycle);
+	pp = xdr->pages + (xdr->page_base >> PAGE_SHIFT);
+	end = xdr->pages + ((xdr->page_base + xdr->page_len + PAGE_SIZE - 1) >>
+			    PAGE_SHIFT);
+	for (; pp < end; pp++) {
+		if (!svc_reply_page_keepable(*pp))
+			continue;
+		if (mark)
+			SetPageChecked(*pp);
+		else if (PageChecked(*pp))
+			ClearPageChecked(*pp);
+	}
+}
+
+/*
  * Move the pages on @conn's sent ring that the device has sent past to
  * this CPU's LIFO @rr, or let them go with svc_reply_recycle (@limit) 0:
  * at a release (svc_reply_tx_keep()) and at a fill
