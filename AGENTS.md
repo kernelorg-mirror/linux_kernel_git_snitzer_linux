@@ -324,27 +324,26 @@ says why WRITEs cannot reach it.
   round 136 found the client's regression: build 541's client carries
   `5555163d661a0`, the per-CPU transport choice for nconnect, which
   writes 74.5 to 74.9; the tip reverts it (78.00, t2-r1118).  **So a
-  pass runs with the client on a stack built from the tip, not build
-  541's own: since 18 November, late (Mike: "yes, put the reverted
-  stack in the client's updates/"), the client's
-  `/lib/modules/7.3.3-16.hs.541.canary.el9.x86_64/updates/` holds the
-  17 NFS client modules built from `f5c0543b9f377` with `4352483fa4691`
-  and `0e9aa447e911e` since 20 November (Mike: "yes, install it in
-  client's updates/ after the passes"): the reverts, FLAMEGRAPH round
-  145's two fixes, round 149's round-robin array, round 163's idle timer
-  and round 164's XID table (sunrpc `F55891CC4033B4C039DED19`; `COMMIT`
-  and `README` beside them; the stacks before, from `4352483fa4691`
-  (sunrpc `72B6522F5FD84CCD583F45D`), `f5c0543b9f377` (sunrpc
-  `1EFC577AC45E5EEF6EC1592`), `bdf70175fc522` (sunrpc
-  `036CCE7D414F6EAC3D6FDDD`) and `9d2c9fcede7b6` (sunrpc
-  `2355B960B6A9951899AF6B4`), are in the client's
-  `/root/zc-ckern/updates-4352483fa4691/`,
-  `/root/zc-ckern/updates-f5c0543b9f377/`,
-  `/root/zc-ckern/updates-bdf70175fc522/` and
-  `/root/zc-ckern/updates-9d2c9fcede7b6/`), so
-  `modprobe`, a boot and `cswap131.sh stock` all load it.**  nfsd is
-  not built, so the rpm's nfsd no longer loads on the client.  Until a
-  client kernel carries the reverts.  The mark was 74.6 from 18 November (Mike: "just lower to
+  pass runs with the client on a stack built from the tip, not its
+  kernel's own.  The client runs build 545
+  (`7.3.3-16.hs.545.canary.el9.x86_64`) since 20 November (FLAMEGRAPH
+  round 168), and its
+  `/lib/modules/7.3.3-16.hs.545.canary.el9.x86_64/updates/` holds the
+  17 NFS client modules built with `cbuild136.sh` from `0474c66d0e5fc`
+  (that day's tip: build 545's source `193e54d5f2918` with rounds 165
+  to 167, whose code nets to nothing; the build is
+  `/root/zc-ckern/T0474c66d0e5fc`, sunrpc `3CECD056E5F3BA0A42D7359`;
+  `COMMIT` and `README` beside them), so `modprobe`, a boot and
+  `cswap131.sh stock` all load it.  `0474c66d0e5fc` is no longer on the
+  branch, which has been rebuilt since, but it is still in the object
+  store, and the branch's `fs/nfs` is the same as its, so a client
+  round builds from it with its own change applied.**  nfsd is not
+  built, so the rpm's nfsd does not load on the client.  Before build
+  545, from 18 November, late (Mike: "yes, put the reverted stack in
+  the client's updates/"), build 541's `updates/` held the stack from
+  `f5c0543b9f377` with `4352483fa4691` and `0e9aa447e911e` (sunrpc
+  `F55891CC4033B4C039DED19`), and it is still there; the stacks before
+  it are in the client's `/root/zc-ckern/updates-<commit>/`.  The mark was 74.6 from 18 November (Mike: "just lower to
   74.6, this is a known issue we need to get back to later.. IOPS is
   what matters for now") and 75.0 from 17 November.  **From 16 to 17
   November it passed at 77.6.  Until 16 November
