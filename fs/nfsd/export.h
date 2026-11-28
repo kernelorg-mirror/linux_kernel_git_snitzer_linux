@@ -228,6 +228,7 @@ void export_stats_init(struct nfsd_net *nn);
 void export_stats_shutdown(struct nfsd_net *nn);
 bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl);
 unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl);
+unsigned int nfsd_fh_borrow_kunit_slots(unsigned int nr);
 #endif
 
 #endif /* NFSD_EXPORT_H */

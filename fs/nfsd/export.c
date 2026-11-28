@@ -2315,7 +2315,7 @@ MODULE_PARM_DESC(export_borrow_slots,
  */
 #define NFSD_FH_SLOT_MAX	64
 
-static unsigned int fh_borrow_slots = 16;
+static unsigned int fh_borrow_slots = NFSD_FH_SLOT_MAX;
 
 static int fh_borrow_slots_set(const char *val, const struct kernel_param *kp)
 {
@@ -3068,6 +3068,12 @@ static void nfsd_fh_slots_age(struct work_struct *work)
 unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl)
 {
 	return xchg(&fh_borrow_ttl, ttl);
+}
+
+/* Set fh_borrow_slots, read by the next nfsd_exp_slot_init(). */
+unsigned int nfsd_fh_borrow_kunit_slots(unsigned int nr)
+{
+	return xchg(&fh_borrow_slots, nr);
 }
 #endif
 

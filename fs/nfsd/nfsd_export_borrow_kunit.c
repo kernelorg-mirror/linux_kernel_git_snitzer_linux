@@ -1936,6 +1936,43 @@ static void ebt_fh_cred_override(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_base, (const struct cred *)base);
 }
 
+/* 46: unset, fh_borrow_slots gives a new slot the 64 handles it can hold. */
+static void ebt_fh_slots_default(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_exp_slot *s = EBT_SLOT(t);
+
+	KUNIT_ASSERT_TRUE(test, s->enabled);
+	KUNIT_EXPECT_EQ(test, s->nfh, 64U);
+	KUNIT_EXPECT_NOT_NULL(test, s->fh);
+}
+
+/* 47: a set fh_borrow_slots sizes the next slot; 0 keeps its handles off. */
+static void ebt_fh_slots_set(struct kunit *test)
+{
+	struct nfsd_exp_slot *a, *b;
+	unsigned int old;
+
+	a = kunit_kzalloc(test, sizeof(*a), GFP_KERNEL);
+	b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	old = nfsd_fh_borrow_kunit_slots(8);
+	nfsd_exp_slot_init(a);
+	nfsd_fh_borrow_kunit_slots(0);
+	nfsd_exp_slot_init(b);
+	nfsd_fh_borrow_kunit_slots(old);
+
+	KUNIT_EXPECT_TRUE(test, a->enabled);
+	KUNIT_EXPECT_EQ(test, a->nfh, 8U);
+	KUNIT_EXPECT_NOT_NULL(test, a->fh);
+	KUNIT_EXPECT_TRUE(test, b->enabled);
+	KUNIT_EXPECT_EQ(test, b->nfh, 0U);
+	KUNIT_EXPECT_NULL(test, b->fh);
+	nfsd_exp_slot_exit(a);
+	nfsd_exp_slot_exit(b);
+}
+
 static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_hit_no_refcount),
 	KUNIT_CASE(ebt_export_replaced),
@@ -1983,6 +2020,8 @@ static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_fh_cred_other_real),
 	KUNIT_CASE(ebt_fh_cred_override),
 	KUNIT_CASE(ebt_fh_lent_drain),
+	KUNIT_CASE(ebt_fh_slots_default),
+	KUNIT_CASE(ebt_fh_slots_set),
 	{}
 };
 
