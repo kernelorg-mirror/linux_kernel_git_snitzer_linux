@@ -601,7 +601,7 @@ profile's reads were multiplexed over 18 events (about 66% each,
 scaled).
 
 **The switch**: `cb596d909ac7d` "DROP: SUNRPC: an age switch for
-FLAMEGRAPH round 205's sweep", at the tip, to be dropped after it:
+FLAMEGRAPH round 205's sweep", at the tip, kept for now (Mike, 28 November: "keep the age switch for now"):
 `sunrpc.svc_reply_tx_min_age_us` holds a sent page on its ring that
 long after its release before the drain may move it; its times in an
 array after the ring's entries, since a field in `struct
