@@ -3629,9 +3629,14 @@ int __tcp_retransmit_skb(struct sock *sk, struct sk_buff *skb, int segs)
 		goto out;
 	}
 
-	/* Its pages may hold other data by now: reset, never resend them. */
+	/*
+	 * Its pages may hold other data by now: reset, never resend them.
+	 * Nor data the device may have read once already and so dropped
+	 * from the cache (tcp_sock_set_tx_read_once()).
+	 */
 	if (unlikely(READ_ONCE(tp->tx_volatile)) &&
-	    before(TCP_SKB_CB(skb)->seq, tcp_tx_done_seq(sk))) {
+	    (before(TCP_SKB_CB(skb)->seq, tcp_tx_done_seq(sk)) ||
+	     (READ_ONCE(tp->tx_read_once) && skb->len))) {
 		tcp_tx_volatile_lost(sk);
 		err = -EPIPE;
 		goto out;
