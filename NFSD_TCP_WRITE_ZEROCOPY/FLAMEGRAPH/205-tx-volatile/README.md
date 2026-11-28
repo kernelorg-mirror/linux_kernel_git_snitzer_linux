@@ -1109,3 +1109,52 @@ gains with RI is before them (the I/O bridges the drives write
 through, not counted here) or in how a write is answered; the one
 count that rises is the home nodes' data channel stall, 10% more for
 6% fewer requests.  X10's question 8 stands as asked.
+
+### The I/O bridges with RI: a drive's write is held longer (t2-r1848, r1849)
+
+Mike, 28 November: "can you do that on this boot?".
+[ri5-205.sh](ri5-205.sh), sunrpc 9812 and xeu 406B, no loss forced;
+every `rnid_` counter for 30 s from the load's 14th second on the
+drives' four bridges and the ports' two, M/s.  Build 552's own modules
+back after, `updates/` empty, the settled setting, both ports
+answering, no new kernel warning.
+
+| | A, t2-r1848 | C, with RI, t2-r1849 |
+|---|---|---|
+| NFS READ GB/s | 81.47 | 75.43 (FAIL) |
+| memory, a byte sent | 1.14 | 0.25 |
+| drives' reads in flight | 13.9 | 16.0 |
+| **the drives' four bridges** | | |
+| write requests (`wrt_alloc`) | 1,268 | 1,182 |
+| write tracker's occupancy overflow (`wrt_occ_ovfl`) | 104.4 | **118.7** |
+| the same for each write | 0.082 | **0.100** (+22%) |
+| write tracker throttled (`wrt_throttled`) | 3,835 | 3,511 |
+| the same for each write | 3.02 | 2.97 |
+| requests retried, replayed | 0 | 0 |
+| **the ports' two bridges** | | |
+| read requests (`rrt_alloc`) | 1,311 | 1,221 |
+| read tracker's occupancy overflow (`rrt_occ_ovfl`) | 25.7 | 17.0 |
+| the same for each read | 0.0196 | 0.0139 (-29%) |
+
+By bridge, the overflow for each write, A then C: 0x28 0.071 and
+0.093, 0x12c 0.087 and 0.104, 0x3ac 0.093 and 0.110, 0x4ac 0.077 and
+0.095: all four, 18 to 31% more.  The throttle count is higher at the
+mesh's two ends (0x28 and 0x4ac, 1,090 and 1,100 at A) than at 0x12c
+and 0x3ac (825 and 819), with or without RI.
+
+- **With RI a drive's write stays about 22% longer in its bridge's
+  write tracker**, beside the 20% a drive command gains (t2-r1842):
+  fewer writes, more occupancy.  (That the overflow counts occupancy
+  held is read from the counter's name and its size, not from Arm's
+  manual; Xsight can say.)
+- **A NIC's read stays 29% less in its tracker**: the read that
+  invalidates is the quicker one, as the home nodes' read occupancy
+  said.
+- **The throttle is the same for each write** in both: it is there
+  without RI (about three counts a write) and is not RI's cost, but it
+  is a question of its own for Xsight, what throttles a drive bridge's
+  write tracker in an ordinary READ pass.
+
+So RI's cost is between a drive's bridge and the home node: the write
+holds its tracker entry longer, and does not wait longer in the home
+node's queue (t2-r1846).  RI is set aside here until Xsight answers.
