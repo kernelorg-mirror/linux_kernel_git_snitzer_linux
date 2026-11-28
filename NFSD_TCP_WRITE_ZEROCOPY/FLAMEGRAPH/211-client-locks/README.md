@@ -247,4 +247,6 @@ coarse**:
 - The cost on the hot path is one read of `hrtimer_resolution`, on a
   line no CPU writes after boot.
 
-To be measured with the 64-bit A/B again if it is written.
+**Set aside (Mike, 28 November: "ignore the coarse-clock issue, 32bit
+is increasingly irrelevant"):** the gate is not to be written, and the
+coarse-clock case is not to be raised again as work owed.
