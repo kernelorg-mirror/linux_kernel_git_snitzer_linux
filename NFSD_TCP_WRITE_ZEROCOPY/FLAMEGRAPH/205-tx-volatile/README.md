@@ -1103,6 +1103,45 @@ the reload, as in round 106.  The kernel's own xeu is back, `updates/`
 empty, the settled setting audits clean.  RI is set aside until
 Xsight answers X10's question 8.
 
+### The passes with RI on build 553 (t2-r1850 to r1852)
+
+Mike, 28 November: "use this kernel with RI fully enabled to collect a
+WRITE, READ and IOPS pass and record in 205 README".
+[ri-pass-205.sh](ri-pass-205.sh): build 553 with xeu 406B in
+`updates/`, at arm C (`svc_reply_tx_volatile`, `svc_reply_tx_discard`
+and `tx_ri` Y, no least age), each pass at the settled setting; then
+the kernel's own xeu back, `updates/` empty, the settled setting, both
+ports answering, no kernel warning from the swap to the end.
+
+| pass | run | result | mark | retransmits, volatile resets |
+|---|---|---|---|---|
+| WRITE | t2-r1850 | **78.98 GB/s PASS**, no drive stepped down | 77.6 | 0, 0 |
+| READ | t2-r1851 | **75.30 GB/s FAIL** | 77.6 (77.1 for a rerun) | 0, 5 |
+| IOPS | t2-r1852 | **4.33 M** (2.20 / 2.13), 1.21 / 2.77 ms mean / p99, server 80%, client 89% | | 0, 0 |
+
+The READ in the frame (round 104: drives 104.58 GB/s with local fio,
+ports 98.31 with iperf3; NFS at the settled setting 73 at 1.60 bytes
+of memory a byte sent):
+
+| run | NFS READ GB/s | DMA | memory GB/s, a byte sent | cache fills | below TCP, Send-Q, not sent a socket | drives' reads in flight |
+|---|---|---|---|---|---|---|
+| t2-r1851, C on 553 | 75.30 | 150.6 | 20.8, 0.28 | 87.3 | 0.05, 0.25, 0.11 MB | 15.9 |
+| t2-r1834, C on 552 | 75.44 | | 19.9, 0.26 | | | 15.6 |
+| t2-r1832, A on 552 (RI off) | 80.89 | | 93.1, 1.15 | | | 14.2 |
+
+- **TCP's change costs a READ nothing**: 75.30 against 74.95 and 75.44
+  without it (t2-r1836, r1834).  Five volatile resets in the READ pass
+  with no loss forced, none in WRITE or IOPS.
+- **RI still fails the READ mark** by 5.6 GB/s against arm A, at a
+  quarter of the memory (0.28 a byte), with the drives' reads in
+  flight up as before (15.9 against 14.2): the drives' commands are
+  slower, as round 205's `d2c.bt` showed.
+- **WRITE and IOPS hold with RI**: 78.98 GB/s, above build 552's 78.87
+  at Y alone (t2-r1782), and 4.33 M IOPS against 4.39 to 4.43 M
+  (t2-r1783, r1784, r1794), within their spread.
+
+RI stays set aside until Xsight answers X10's question 8.
+
 ### The home nodes' queues with RI: emptier, not fuller (t2-r1845 to r1847)
 
 Mike, 28 November: "sure, do: run a pass with the home nodes' queue
