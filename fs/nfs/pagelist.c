@@ -106,10 +106,11 @@ void nfs_pgheader_init(struct nfs_pageio_descriptor *desc,
 	hdr->good_bytes = mirror->pg_count;
 	hdr->io_completion = desc->pg_io_completion;
 	hdr->dreq = desc->pg_dreq;
+	/* @hdr is the caller's alone until its RPC is started. */
 	if (desc->pg_nowait)
-		set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
+		__set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
 	if (desc->pg_nowait_rpc)
-		set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
+		__set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
 	nfs_netfs_set_pgio_header(hdr, desc);
 	hdr->release = release;
 	hdr->completion_ops = desc->pg_completion_ops;
