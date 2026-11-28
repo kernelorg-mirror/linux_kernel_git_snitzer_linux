@@ -1158,3 +1158,20 @@ and 0x3ac (825 and 819), with or without RI.
 So RI's cost is between a drive's bridge and the home node: the write
 holds its tracker entry longer, and does not wait longer in the home
 node's queue (t2-r1846).  RI is set aside here until Xsight answers.
+
+### Not the invalidate alone: the write-back that is skipped
+
+David Flynn, 28 November: the invalidate itself might occupy the mesh,
+a touch of each line guaranteed.  The counts do not show a touch added
+(the home nodes take 2.77 requests a 64-byte line sent as shipped and
+2.85 with RI, t2-r1845 and r1846; the read that invalidates is the
+NIC's one read of the line).  And Mike, the same day: reusing pages
+young slowed READs "without any invalidate".  Set together (the table
+is in X10): as shipped 80.9 to 82.4 GB/s at 1.11 to 1.20 bytes of
+memory a byte sent; reused young 78.7 to 80.1 at 1.01 to 1.02; RI 74.3
+to 75.4 at 0.24 to 0.26; and reused at 150 us, which saves no memory,
+82.29.  The drives slow as the write-backs go, by either way, and not
+by whether the line is in the cache when the drive writes it (present
+when reused young, absent with RI and as shipped).  Why is not known;
+X10's question 8 now asks it with both cases.  Snoops were not counted
+in an RI pass.
