@@ -766,7 +766,13 @@ ports' columns and the drives' row.  Each drive command takes 20%
 longer, 560 us against 468 for a 256 KiB read, and not in the home
 nodes' request queues: no request is refused with or without RI, and
 their occupancy is lower with it (172 against 222, t2-r1845 and
-r1846).  **Question 8: why does
+r1846).  It shows at the drives' four I/O bridges (0x28, 0x12c, 0x3ac,
+0x4ac): `rnid_wrt_occ_ovfl` for each write is 0.100 with RI against
+0.082, 22% more, at every one of the four, while the ports' bridges'
+`rnid_rrt_occ_ovfl` for each read falls 29% (t2-r1848 and r1849).
+`rnid_wrt_throttled` on the drives' bridges is about three counts a
+write with or without RI (3,835 M/s over the four at 81.5 GB/s): what
+throttles a write tracker there, and what does it cost?  **Question 8: why does
 a device's write into the system cache take longer while the NIC's
 reads use ReadOnceMakeInvalid, and is there a home-node setting (or a
 counter) for it?**
