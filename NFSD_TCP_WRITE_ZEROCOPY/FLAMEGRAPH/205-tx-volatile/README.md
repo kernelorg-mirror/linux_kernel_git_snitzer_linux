@@ -625,3 +625,14 @@ The sweep: framed READ passes, `take-age.bt` from 28 s and the mesh
 a least age of 0, 150, 300 and 600 us (t2-r1804 to r1807), N again
 (t2-r1808); then the splice at N and Y (t2-r1809, r1810); then 85CE
 back.
+
+[perhnf-205.sh](perhnf-205.sh), queued behind `sweep-205.sh` (Mike:
+"add the per-HN-F stall counts after the splice passes"): with
+`bynodeid=1` the `arm_cmn` driver opens an `hnf_` event only on a home
+node's ID (without it, `nodeid=` is not a filter: every ID tried
+counted), so the 32 IDs are probed on the idle host; then on 7FD5 a
+framed READ pass at N (t2-r1811) and at Y with a least age of 0
+(t2-r1812), each with `hnf_txdat_stall` on every home node and the
+mesh's cycles for 8 s from the load's 36th second; then 85CE back.
+Every home node a little more at Y is the data path as a whole; a few
+much more is hot addresses.
