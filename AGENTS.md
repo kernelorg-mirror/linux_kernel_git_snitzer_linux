@@ -332,11 +332,15 @@ says why WRITEs cannot reach it.
   17 NFS client modules built with `cbuild136.sh` from `0474c66d0e5fc`
   (that day's tip: build 545's source `193e54d5f2918` with rounds 165
   to 167, whose code nets to nothing) with FLAMEGRAPH round 208's
-  `ac8e88107b21d` since 28 November (Mike: "yes, install in client's
-  updates/"; the build is `/root/zc-ckern/HF`, nfs
-  `3CA0F76EBA5CA58A299C280`, sunrpc `3CECD056E5F3BA0A42D7359`; `COMMIT`
-  and `README` beside them; the stack before, `0474c66d0e5fc`'s alone,
-  nfs `948F5E2841950593C284CCA`, is in
+  `ac8e88107b21d` and round 211's `b15d858f0e062` (the attribute
+  generation from the monotonic clock, the counter kept on 32-bit
+  kernels) since 28 November, late (Mike: "yes, install in
+  client's updates/"; the build is `/root/zc-ckern/HC`, nfs
+  `BAEFCB8C7FD2E88CCFB896C`, sunrpc `3CECD056E5F3BA0A42D7359`; `COMMIT`
+  and `README` beside them; the stack before, with `ac8e88107b21d`
+  alone, nfs `3CA0F76EBA5CA58A299C280`, is in
+  `/root/zc-ckern/updates-b44504fc86054/`, and `0474c66d0e5fc`'s alone,
+  nfs `948F5E2841950593C284CCA`, in
   `/root/zc-ckern/updates-0474c66d0e5fc/`), so `modprobe`, a boot and
   `cswap131.sh stock` all load it.  `0474c66d0e5fc` is no longer on the
   branch, which has been rebuilt since, but it is still in the object
