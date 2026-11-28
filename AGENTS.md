@@ -166,6 +166,26 @@ writes it), never from a name written in a document or copied from
 another commit. Never `Co-Authored-By`, whatever a tool's default says,
 and never leave the Signed-off-by off.
 
+**Never type an email address into a Signed-off-by yourself (Mike, 28
+November: "never type your own email address for use in Signed-off-by,
+always use the email configured in the user's git config") (hard
+rule).** Whatever address an agent has been given for the user, by its
+own context or anywhere else, is not the one to sign with: on 28
+November an agent wrote the address from its context into 35 commits'
+messages by hand, while `git config user.email` said
+`snitzer@kernel.org`, and 13 of them had to be rewritten.  So:
+
+- **Let git write it:** `git commit -s` (with `-F <file>` holding the
+  message without a Signed-off-by), and `git commit --amend -s` when
+  rewording.  A message built for `git commit-tree` (plumbing, when the
+  tree must not be touched) takes its line from `git var
+  GIT_COMMITTER_IDENT` or `git config user.name` and `user.email`,
+  read in the same command, never typed.
+- **Check before going on:** `git log -1 --format=%B | grep
+  '^Signed-off-by:'` must print exactly
+  `Signed-off-by: $(git config user.name) <$(git config user.email)>`.
+  A commit that does not is amended at once.
+
 **Wrap every commit message at 72 columns (Mike, 2026-11-07), the
 subject included, which is one line of at most 72.** This is a mistake
 agents keep making: a body written as one long line per paragraph, or a
