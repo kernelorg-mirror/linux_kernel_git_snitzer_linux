@@ -1,0 +1,125 @@
+--- xeu-esdk-v2.0.1/xeu_drv.c
++++ xeu-esdk-v2.0.1/xeu_drv.c
+@@ -234,6 +234,11 @@
+ MODULE_PARM_DESC(tx_rci,
+ 		 "set RCI (read-clean-invalidate) on transmitted page fragments, so the system cache drops a line once the card has read it (default N)");
+ 
++static bool tx_ri;
++module_param(tx_ri, bool, 0644);
++MODULE_PARM_DESC(tx_ri,
++		 "set RI (read-invalidate) on the whole cache lines of transmitted TSO page fragments whose page its owner marked as never read again (PG_checked on a page of no mapping); the system cache drops them unwritten (default N)");
++
+ static unsigned int rss_indir_size;
+ module_param(rss_indir_size, uint, XEU_PARM_RO);
+ MODULE_PARM_DESC(rss_indir_size, "entries of the RSS redirection table ethtool -x/-X show and set (default 0: none; at most 255)");
+@@ -2495,7 +2500,20 @@
+ 	dma_addr_t dma_addr;
+ 	u32 len;
+ 	bool linear_data;
++	bool discard;	/* tx_ri: the page is never read again */
+ };
++
++/* tx_ri: a page its owner marked: not the page cache's, anonymous or slab */
++static inline bool xeu_tx_page_discard(const skb_frag_t *frag)
++{
++	struct page *page;
++
++	if (!READ_ONCE(tx_ri) || skb_frag_is_net_iov(frag))
++		return false;
++	page = skb_frag_page(frag);
++	return PageChecked(page) && !PageCompound(page) && !page->mapping &&
++	       !PageLRU(page) && !PageSlab(page);
++}
+ struct skb_sgl {
+ 	struct skb_sgl_elem sgl[1 + MAX_SKB_FRAGS];
+ 	u8 num_of_elems;
+@@ -2551,6 +2569,7 @@
+ 		if (unlikely(dma_mapping_error(ring->dma_dev, sgl->dma_addr)))
+ 			goto failed_to_map_frag;
+ 		sgl->linear_data = false;
++		sgl->discard = xeu_tx_page_discard(frag);
+ 		sgl++;
+ 		skb_sgl->num_of_elems++;
+ 	}
+@@ -2806,8 +2825,66 @@
+ 			struct skb_sgl_elem *curr_sgl_elem = &skb_sgl->sgl[skb_sgl_idx];
+ 			u32 cur_sgl_elem_rem_len = curr_sgl_elem->len - skb_sgl_off;
+ 			u32 cur_tso_seg_rem_len = mss - cur_seg_bytes;
++			u64 piece_addr = curr_sgl_elem->dma_addr + skb_sgl_off;
++			u32 piece_len, head = 0, mid = 0;
+ 			struct tx_sr_bd *bd;
+ 
++			/* tx_ri: RI only on the piece's whole cache lines, in a
++			 * BD of their own; a line it shares with the piece
++			 * before or after is read as ever, in another.
++			 */
++			piece_len = min(cur_tso_seg_rem_len, cur_sgl_elem_rem_len);
++			if (curr_sgl_elem->discard) {
++				head = min_t(u32, -piece_addr & 63, piece_len);
++				mid = (piece_len - head) & ~63U;
++			}
++			if (mid) {
++				if (head) {
++					bd = &ring->tx_sr[ring->sr_prod_idx & ring->mask].bd;
++					memset(bd, 0, sizeof(*bd));
++					WRITE_ONCE(bd->src, piece_addr);
++					WRITE_ONCE(bd->len_rid_sid, head);
++					WRITE_ONCE(bd->ring_profile, ring->dma_profile);
++					ring->sr_prod_idx++;
++					num_of_tso_subseg++;
++				}
++				bd = &ring->tx_sr[ring->sr_prod_idx & ring->mask].bd;
++				memset(bd, 0, sizeof(*bd));
++				WRITE_ONCE(bd->ctrl, TX_BD_CTRL_RI);
++				WRITE_ONCE(bd->src, piece_addr + head);
++				WRITE_ONCE(bd->len_rid_sid, mid);
++				WRITE_ONCE(bd->ring_profile, ring->dma_profile);
++				if (piece_len == head + mid) {
++					/* no tail: this BD is the piece's last */
++					if (cur_tso_seg_rem_len >= cur_sgl_elem_rem_len &&
++					    skb_sgl_idx != 0) {
++						sw_tx_desc = &ring->tx_sw[ring->sr_prod_idx & ring->mask];
++						sw_tx_desc->linear_data = false;
++						dma_unmap_addr_set(sw_tx_desc, dma_addr,
++								   curr_sgl_elem->dma_addr);
++						dma_unmap_len_set(sw_tx_desc, dma_len,
++								  curr_sgl_elem->len);
++					}
++					ring->sr_prod_idx++;
++					num_of_tso_subseg++;
++					cur_seg_bytes += piece_len;
++					if (cur_tso_seg_rem_len >= cur_sgl_elem_rem_len) {
++						skb_sgl_idx++;
++						skb_sgl_off = 0;
++					} else {
++						skb_sgl_off += piece_len;
++					}
++					continue;
++				}
++				ring->sr_prod_idx++;
++				num_of_tso_subseg++;
++				/* the tail goes as the piece did, from here */
++				skb_sgl_off += head + mid;
++				cur_seg_bytes += head + mid;
++				cur_sgl_elem_rem_len -= head + mid;
++				cur_tso_seg_rem_len -= head + mid;
++			}
++
+ 			bd = &ring->tx_sr[ring->sr_prod_idx & ring->mask].bd;
+ 			memset(bd, 0, sizeof(*bd));
+ 			if (cur_tso_seg_rem_len >= cur_sgl_elem_rem_len) {
+@@ -2878,8 +2955,13 @@
+ static u16 xeu_calc_num_of_tx_descs(struct sk_buff *skb)
+ {
+ 	if (skb_is_gso(skb))
++		/* tx_ri: up to two more BDs a piece, a piece ending at a
++		 * segment's end or a fragment's
++		 */
+ 		return (skb_shinfo(skb)->gso_segs * (XEU_TSO_MIN_TX_SR_DESCS + 1) +
+-				skb_shinfo(skb)->nr_frags);
++				skb_shinfo(skb)->nr_frags) +
++		       (READ_ONCE(tx_ri) ? 2 * (skb_shinfo(skb)->gso_segs +
++						skb_shinfo(skb)->nr_frags) : 0);
+ 	else
+ 		return XEU_MAX_NUMBER_OF_MDS + skb_shinfo(skb)->nr_frags +
+ 				((skb_headlen(skb) > 0) ? 1 : 0);
