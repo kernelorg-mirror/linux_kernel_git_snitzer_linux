@@ -832,3 +832,58 @@ every home node's work for 10 s.
    nodes allow it.
 4. **Not the bypass**: drive writes and NIC reads that go round the
    system cache would put 164 GB/s on a memory that carries 125 mixed.
+
+### xeu's RCI on the NIC's reads: the home nodes honour it (t2-r1814 to r1818)
+
+Mike, 28 November: "yes, build xeu with RCI and run the READ pass".
+[rci-205.sh](rci-205.sh) with
+[the patch](xeu-set-RCI-on-transmitted-page-fragments-with-tx_rci.patch):
+`xeu.tx_rci` (0644, default N) sets `TX_BD_CTRL_RCI` on transmitted
+page fragments, not on linear data; xeu 4ADD, built with
+`build-kmod.sh` from the rpmtree's spec with the patch as Patch16
+(the same build without it gives the loaded 4FE2).  RCI, not RI: RI
+drops the line unwritten, so a retransmit, the line a segment's end
+shares with the next buffer, or a page-cache page sent by another
+socket would be read back stale from DRAM; RCI writes it back first
+and is safe everywhere.  `/var/tmp/zc-run-logs/rci-205.log`: xeu
+reloaded twice (4ADD in, 4FE2 back), both ports answering after each,
+no new kernel warning, the settled setting and `updates/` empty at the
+end.
+
+**Integrity at `tx_rci` Y** (t2-r1814, `stage1-verify.sh`, so with
+`svc_reply_tx_volatile` Y too): write, clean read and read with 0.05%
+loss all fio rc=0 with 0 verify errors; TCPTxVolatileLost +2,971.
+
+| | N (t2-r1815) | Y (t2-r1816) | N (t2-r1817) | Y (t2-r1818) |
+|---|---|---|---|---|
+| NFS READ, GB/s (all PASS) | 81.52 | 81.20 | 81.43 | 79.07 |
+| memory GB/s, a byte sent | 99.1, 1.22 | 96.5, 1.19 | 98.9, 1.21 | 93.5, 1.18 |
+| cache fills GB/s | 95.1 | 93.0 | 93.9 | 91.1 |
+| **the system cache's evictions, M/s** | 1,047 | **172** | 1,056 | **153** |
+| memory requests, M/s | 1,550 | 1,502 | 1,562 | 1,453 |
+| cache misses, M/s | 1,819 | 1,716 | 1,830 | 1,664 |
+| HN-F data channel stalled, of 64 | 8.9% | **14.6%** | 8.6% | **14.3%** |
+| drives' reads in flight | 13.6 | 12.8 | 13.7 | 15.3 |
+| Send-Q / not sent, MB a socket | 0.37 / 0.20 | 0.42 / 0.23 | 0.35 / 0.18 | 0.33 / 0.15 |
+
+(For the frame: the drives read 104.58 GB/s with local fio and the
+ports send 98.31 with iperf3.)
+
+- **tardis2's home nodes are configured for it**: at Y the evictions
+  fall 84 to 85%, both times, and return at N.  X10's question 1 is
+  answered for RCI by the run; RI is the same bit's neighbour.
+- **The memory is about the same**, as RCI means: the line is still
+  written back, at the read and not later (requests 3 to 7% fewer).
+- **The home nodes' data channel stalls more**, 8.7 to 14.5%: the
+  write-back now goes out with each read.
+- **No gain in rate**: 81.20 and 79.07 against 81.52 and 81.43, the
+  second Y with the drives' reads at 15.3 in flight, as reused young
+  (t2-r1804: 78.66, 15.3).  Two passes do not say which is its level.
+- **What RI would need** to drop the write-back (about 1,500 M/s of
+  memory requests) safely: a mark from sunrpc to xeu for pages that
+  are never read again (replies on `svc_reply_tx_volatile`
+  connections; never page-cache pages), RI only on whole lines inside
+  one buffer (a segment's last line is read again by the next), and
+  the reset in place of a retransmit that stage 1 has.  And it would
+  not lift the port's column (above), so the memory it saves may not
+  become rate.
