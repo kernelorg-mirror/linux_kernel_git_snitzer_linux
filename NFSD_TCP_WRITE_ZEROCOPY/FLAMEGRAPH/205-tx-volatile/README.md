@@ -1038,3 +1038,40 @@ with which any retransmit of data resets the connection; and
 `net/ipv4/tcp.o`, `tcp_output.o`, `net/sunrpc/svcsock.o` and
 `svc_xprt.o` compile with build 552's config (16 KiB; it has no
 `CONFIG_WERROR`), and the compiler printed no warning.
+
+### Next boot: RI's integrity with TCP's change
+
+Mike, 28 November: "I would like to follow through with an integrity
+run that is safe with RI before we then set it aside (until Xsight can
+get back to us with answers to questions) so I want the TCP fix in and
+I'll build a new kernel with gitlab".
+
+**The kernel** is built from the tip, which has `938e97d2f1c1d` (tcp:
+`tcp_sock_set_tx_read_once()`) and three DROP commits in sunrpc:
+`cb596d909ac7d` (the age switch, kept for now), `13d0af9c2d64f`
+(`svc_reply_tx_discard`, the mark) and `1ef0862fefaa7` (the socket set
+never to retransmit as its connection is accepted).  Every new
+parameter is N or 0 by default, so the kernel runs as build 552 with
+them off.  Only the four objects were compiled here; the whole build
+is gitlab's.
+
+**On the boot**, the usual first (kdump armed, both ports pinged and
+the boot's row in `PORT-DEAD-AFTER-BOOT.md`, `bringup.sh`,
+`settled.sh apply` ending in "the settled setting", nothing in
+`updates/`), then [ri-boot-205.sh](ri-boot-205.sh):
+
+1. builds an xeu for that kernel with this round's three patches after
+   the rpmtree's (`build-kmod.sh`), puts it in `updates/` and reloads
+   xeu, both ports pinged;
+2. t2-r1843: `stage1-verify.sh` with `svc_reply_tx_discard` and
+   `tx_ri` Y (fio verify of a write, a clean read and a read with
+   0.05% loss for 5 s);
+3. t2-r1844: the same with 0.1% loss for 20 s;
+4. the kernel's own xeu back, `updates/` empty.
+
+It passes with 0 verify errors in every phase of both, and
+TCPTxVolatileLost up in the lossy reads (t2-r1825 without the change:
+5 errors in the lossy read).  If it stops at "this kernel has no
+tcp_sock_set_tx_read_once", the boot is not the kernel from the tip:
+say so and stop.  No READ pass with RI is to be run after it: RI is
+set aside until Xsight answers X10's question 8.

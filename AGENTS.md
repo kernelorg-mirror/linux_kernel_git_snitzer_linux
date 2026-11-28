@@ -575,6 +575,15 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's boot into the kernel Mike builds from the tip with
+TCP's change for RI (`938e97d2f1c1d`, 28 November), start at "Next
+boot: RI's integrity with TCP's change" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/205-tx-volatile/README.md`:** the
+boot's checks, then `ri-boot-205.sh` (an xeu with the read that
+invalidates built for that kernel, integrity with forced loss), and RI
+set aside after it until Xsight answers X10's question 8.  The
+paragraph below is the boot before it.
+
 **After tardis2's boot into the kernel Mike builds from
 `kernel-7.3/canary-WIP7` (`776d31d1dc937`, 27 November), start at
 "Stage 1: after the boot into Mike's kernel from the tip" in
