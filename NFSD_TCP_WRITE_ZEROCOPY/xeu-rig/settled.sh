@@ -713,6 +713,8 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # balanced round-robin, as the reverted stack in build 541's updates/
 # ran (FLAMEGRAPH round 136).  xprt_numa_map needs nconnect_percpu=Y,
 # so it is held at its default N; the reverted stack had neither.
+# EXP_CLI_MOD ("sunrpc/nconnect_percpu=Y ...") holds a run to other
+# client module parameters (FLAMEGRAPH round 211).
 CLI_KERNEL=7.3.3-16.hs.545.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
 declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N)
@@ -1039,7 +1041,9 @@ audit_client() {	# read only: nothing on the client is changed from here
 	done
 	for k in $(printf '%s\n' "${!CLI_MOD[@]}" | sort); do
 		local v; v=$(awk -v k=mod_$k '$1 == k {print $2}' <<< "$out")
-		if [ "$v" = unloaded ]; then printf '  --   %-34s %s\n' "client ${k%%/*}.${k#*/}" "module not loaded"; else want "client ${k%%/*}.${k#*/}" "$v" "${CLI_MOD[$k]}"; fi
+		local m=${CLI_MOD[$k]}
+		for e in ${EXP_CLI_MOD:-}; do [ "${e%%=*}" = "$k" ] && m=${e#*=}; done
+		if [ "$v" = unloaded ]; then printf '  --   %-34s %s\n' "client ${k%%/*}.${k#*/}" "module not loaded"; else want "client ${k%%/*}.${k#*/}" "$v" "$m"; fi
 	done
 	for p in $PORTS; do
 		want "client ${CLI_DEV[$p]} MTU" "$(awk -v k=mtu_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "$CLI_MTU"
