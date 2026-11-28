@@ -772,10 +772,33 @@ r1846).  It shows at the drives' four I/O bridges (0x28, 0x12c, 0x3ac,
 `rnid_rrt_occ_ovfl` for each read falls 29% (t2-r1848 and r1849).
 `rnid_wrt_throttled` on the drives' bridges is about three counts a
 write with or without RI (3,835 M/s over the four at 81.5 GB/s): what
-throttles a write tracker there, and what does it cost?  **Question 8: why does
-a device's write into the system cache take longer while the NIC's
-reads use ReadOnceMakeInvalid, and is there a home-node setting (or a
-counter) for it?**
+throttles a write tracker there, and what does it cost?
+
+**The invalidate is not needed for it (Mike, 28 November).**  Reusing
+reply pages young, with no RI, slows the drives in the same way and
+less:
+
+| | memory, bytes a byte sent | NFS READ GB/s | drives' reads in flight |
+|---|---|---|---|
+| as shipped (t2-r1803, r1808, r1832, r1841, r1845, r1848) | 1.11 to 1.20 | 80.9 to 82.4 | 13.6 to 14.3 |
+| pages reused, at least 150 us old (t2-r1805) | 1.19 | 82.29 | 13.3 |
+| pages reused young, no RI (t2-r1804, r1833, r1840, r1847) | 1.01 to 1.02 | 78.7 to 80.1 | 14.5 to 15.3 |
+| RI (t2-r1834 to r1837, r1842, r1846, r1849) | 0.24 to 0.26 | 74.3 to 75.4 | 15.6 to 16.1 |
+
+What the two slow cases share is that a drive writes a line whose last
+contents were not written back to memory: reused young, the line is
+still in the system cache, dirty, when the drive writes it again; with
+RI it was dropped at the NIC's read.  As shipped the line has been
+evicted to memory by then, and the drive's write is the fastest of the
+three, though the system cache's miss count is the same in all.
+
+**Question 8: why does a device's write into the system cache take
+longer onto a line that has not been written back to memory since it
+was last written (overwritten while still dirty in the cache, or
+dropped by ReadOnceMakeInvalid) than onto one that has been evicted?
+With RI the write holds its I/O bridge's write tracker entry 22%
+longer while the home nodes' queues hold less.  Is there a home-node
+or bridge setting, or a counter, for it?**
 
 7. **The mesh's data path to the ports.**  Can the routing be changed
    so that a port's read data does not all go down one column: the
