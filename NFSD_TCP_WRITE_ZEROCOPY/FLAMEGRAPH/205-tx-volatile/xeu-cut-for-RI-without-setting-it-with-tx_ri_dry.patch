@@ -1,0 +1,24 @@
+--- xeu-esdk-v2.0.1/xeu_drv.c
++++ xeu-esdk-v2.0.1/xeu_drv.c
+@@ -239,6 +239,11 @@
+ MODULE_PARM_DESC(tx_ri,
+ 		 "set RI (read-invalidate) on the whole cache lines of transmitted TSO page fragments whose page its owner marked as never read again (PG_checked on a page of no mapping); the system cache drops them unwritten (default N)");
+ 
++static bool tx_ri_dry;
++module_param(tx_ri_dry, bool, 0644);
++MODULE_PARM_DESC(tx_ri_dry,
++		 "with tx_ri, cut the buffer descriptors as for RI but do not set it: what the cut alone costs (default N)");
++
+ static unsigned int rss_indir_size;
+ module_param(rss_indir_size, uint, XEU_PARM_RO);
+ MODULE_PARM_DESC(rss_indir_size, "entries of the RSS redirection table ethtool -x/-X show and set (default 0: none; at most 255)");
+@@ -2850,7 +2855,8 @@
+ 				}
+ 				bd = &ring->tx_sr[ring->sr_prod_idx & ring->mask].bd;
+ 				memset(bd, 0, sizeof(*bd));
+-				WRITE_ONCE(bd->ctrl, TX_BD_CTRL_RI);
++				if (!READ_ONCE(tx_ri_dry))
++					WRITE_ONCE(bd->ctrl, TX_BD_CTRL_RI);
+ 				WRITE_ONCE(bd->src, piece_addr + head);
+ 				WRITE_ONCE(bd->len_rid_sid, mid);
+ 				WRITE_ONCE(bd->ring_profile, ring->dma_profile);
