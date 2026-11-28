@@ -763,7 +763,10 @@ to 74.9 to 75.4, in five passes of five.  It is not our driver (the
 same buffer descriptors with the bit unset read 79.48 against 79.33
 without them) and not the mesh's stalls, which are unchanged on the
 ports' columns and the drives' row.  Each drive command takes 20%
-longer, 560 us against 468 for a 256 KiB read.  **Question 8: why does
+longer, 560 us against 468 for a 256 KiB read, and not in the home
+nodes' request queues: no request is refused with or without RI, and
+their occupancy is lower with it (172 against 222, t2-r1845 and
+r1846).  **Question 8: why does
 a device's write into the system cache take longer while the NIC's
 reads use ReadOnceMakeInvalid, and is there a home-node setting (or a
 counter) for it?**
