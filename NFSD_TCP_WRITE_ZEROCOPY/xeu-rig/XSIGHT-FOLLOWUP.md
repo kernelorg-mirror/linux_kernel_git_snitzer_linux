@@ -729,8 +729,18 @@ configured to enable this feature", which xeu does not set; the DMA
 engine's rings and profiles take AxCACHE, AxQOS, snoop, routing and
 stash settings; and the PCIe controllers have a steering table for
 inbound reads and writes with stash, cache and snoop overrides, all
-off.  Question 1 becomes: are tardis2's home nodes configured for RI
-and RCI, and may we set them on the NIC's reads?
+off.  **RCI tried (t2-r1814 to r1818, 28 November).**  An xeu patched to
+set `TX_BD_CTRL_RCI` on transmitted page fragments (`xeu.tx_rci`):
+integrity holds (fio verify, clean and with loss, 0 errors), and in
+READ passes N, Y, N, Y the system cache's evictions fall from 1,047
+and 1,056 M/s to 172 and 153, so tardis2's home nodes honour the bit.
+The memory is about the same (1.22 and 1.21 a byte sent against 1.19
+and 1.18: the line is written back at the read), the home nodes' data
+channel stalls 14.6 and 14.3% against 8.9 and 8.6%, and the rate does
+not gain (81.52, 81.20, 81.43, 79.07 GB/s).  Question 1 becomes: is RI
+(`TX_BD_CTRL_RI`) supported the same way on tardis2, what does it do
+with a line only partly inside the buffer (a segment's last line), and
+is there anything beside a retransmit that reads a sent line again?
 
 7. **The mesh's data path to the ports.**  Can the routing be changed
    so that a port's read data does not all go down one column: the
