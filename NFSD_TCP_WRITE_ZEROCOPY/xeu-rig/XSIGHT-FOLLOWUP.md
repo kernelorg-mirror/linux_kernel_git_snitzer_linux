@@ -654,12 +654,82 @@ keeps the NIC's writes resident until a drive reads them.
    that the drives' commands keep the 0.28 ms they take alone?  Are
    there mesh or PCIe counters that show that wait?
 
+**Reused pages: the memory saved, the mesh's data path the next
+limit (FLAMEGRAPH round 205, 27 and 28 November; added at Mike's
+request).**  A reply's pages are now reused for the next reply once
+TCP knows the NIC has read them (`sunrpc.svc_reply_tx_volatile`, a
+connection's sent pages moved to the reuse list when it fills its next
+reply).  Then the drives' DMA lands on lines still in the system cache
+instead of evicting a line to admit itself: memory falls from 1.18 to
+1.02 bytes a byte sent, iperf3's level, but the READ falls 2.6 GB/s
+and each drive command takes about 3.5% longer (round 201's per-command
+trace).  A switch that holds a sent page that long before it may be
+reused sweeps the page's age at reuse (tardis2, framed READ passes,
+the NFS frame of the hard rule; `../FLAMEGRAPH/205-tx-volatile/`,
+t2-r1803 to r1808):
+
+| page's age at reuse, median | NFS READ GB/s | memory GB/s | a byte sent | HN-F data channel stalled, mean of 64 | each drive's reads in flight |
+|---|---|---|---|---|---|
+| as before (oldest first) | 82.42, 81.34 | 97.2, 97.9 | 1.18, 1.20 | 8.9%, 8.7% | 13.6, 14.3 |
+| 32 to 64 us | 78.66 | 80.0 | **1.02** | **9.9%** | **15.3** |
+| 128 to 256 us | 82.29 | 98.3 | 1.19 | 9.2% | 13.3 |
+| 256 to 512 us | 81.26 | 114.5 | 1.41 | 7.4% | 12.5 |
+| 256 to 512 us (mean 1,077) | 77.43 | **125.4** | **1.62** | **4.8%** | **9.8** |
+
+(HN-F stalls: `arm_cmn` `hnf_txdat_stall` over the mesh's cycles.)
+For reference, iperf3 sends 98.31 GB/s on the two ports and the drives
+read 104.58 with local fio.  Reused young, the pages stay in the
+cache and the memory is spared, but the home nodes' outgoing data
+channels stall most and the drives slow; reused old, the stalls clear
+and the drives' commands are fastest, but the memory reaches its
+ceiling for mixed DMA (about 125 GB/s, question 4) and replies wait in
+the sockets for the NIC.  The rate is best between, where it was
+before.  The memory saved (about 17 GB/s) does not become rate,
+because the cache's data path is the other limit.
+
+**Where the stall is: the home nodes next to the I/O row (t2-r1811 and
+r1812, 28 November).**  tardis2's mesh is 10 x 6, with 64 HN-Fs (two
+at each crosspoint, x = 1 to 8 on rows 1 to 4), the memory's SN-Fs at
+x = 0 and 9, and the I/O nodes (RN-I, RN-D) on rows 5 (13 of them) and
+0 (8).  Counted on each HN-F by `nodeid` (`bynodeid=1`), the share of
+its cycles its data channel is stalled, by row:
+
+| HN-F row | reuse as before (81.19 GB/s) | reused young (80.50 GB/s) |
+|---|---|---|
+| 4, next to row 5 | **30.9%** (by x = 1 to 8: 21 20 34 43 43 37 23 26) | **34.3%** (26 25 39 46 48 39 25 27) |
+| 3 | 4.4% | 5.8% |
+| 2 | 0.26% | 0.27% |
+| 1, next to row 0 | 0.03% | 0.02% |
+
+The home nodes stall by how near they are to row 5, the middle of row
+4 most, and not at all next to row 0: which suggests the devices'
+traffic is mostly at row 5, and that data going to and from them over
+row 4's crosspoints blocks row 4's own home nodes.  Reused young, more
+of the NIC's reads come from the cache, so from the home nodes over
+the same crosspoints, and row 4 stalls more.  We believe the drives'
+DMA crosses them too, which would be why their commands slow; we have
+not counted the crosspoints' own links.
+
+7. **The mesh's data path to the I/O row.**  Which of the E1's root
+   ports (and so which of our NICs and NVMe drives) sit at which
+   crosspoints of rows 0 and 5?  Is the stall on row 4's home nodes
+   the crosspoints' links to row 5 being full, and which counters
+   (`mxp_*` on row 4's and 5's crosspoints, or others) show it?  Can
+   the system cache's addresses be hashed so that device data is
+   homed more evenly across the rows, or can devices on row 0 take
+   part of it?  And for question 1 and 6: with data for the devices
+   served from the cache (reused young), the cache's data path to them
+   limits before the memory does; a read that invalidates would keep
+   the memory saving, but does the E1 have the cache bandwidth to the
+   I/O row to serve 80 GB/s of NIC reads and 80 of drive writes at
+   once?
+
 **Decides.**  Not yet (Mike, 26 November: "I don't have context at
 this moment to pass judgement on what goes into X7, etc.  Please just
 record the raw info so we don't loose context, later we will need to
 take a focused pass at drafting a succinct email to send to Xsight
 early next week that really focuses primarily on X10").  This section
-is the raw record, questions 1 to 6 with their measurements; what goes
+is the raw record, questions 1 to 7 with their measurements; what goes
 into the email, and in what form, is for that pass.
 
 ### X7. The reply
