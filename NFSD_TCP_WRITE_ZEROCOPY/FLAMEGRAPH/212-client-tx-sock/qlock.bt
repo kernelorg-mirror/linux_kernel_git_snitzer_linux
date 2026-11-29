@@ -1,0 +1,11 @@
+// qlock.bt: FLAMEGRAPH round 212.  How often the client's receive path
+// does each step that takes xprt->queue_lock, over 4 s: completions
+// count the replies, so each count over them is a rate a reply.
+kprobe:xprt_lookup_rqst { @lookup = count(); }
+kprobe:xprt_pin_rqst { @pin = count(); }
+kprobe:xprt_unpin_rqst { @unpin = count(); }
+kprobe:xprt_complete_rqst { @complete = count(); }
+kprobe:xprt_request_enqueue_receive { @enqueue_receive = count(); }
+kprobe:tcp_recvmsg { @tcp_recvmsg = count(); }
+kprobe:tcp_read_sock { @tcp_read_sock = count(); }
+interval:s:4 { exit(); }
