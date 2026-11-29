@@ -324,3 +324,13 @@ traded for a write it waits on, while the `movnti` loop costs more to
 issue than `rep movsb`.  The stall is the copy's stores, however they
 are made; only a copy that is not made, or not waited on by this CPU,
 removes it.  8fd042f80ad60 and ef517c6196926 are not worth keeping.
+
+**Dropped (Mike, 29 November: "yes, drop 8fd042f80ad60 and
+ef517c6196926 but save them in patches/client/dropped/ and then rebase
+commit history so they are simply dropped").**  The two commits are
+off the branch, and the kernel source is as it was before them (the
+tip before is `kernel-7.3/canary.pre-drop-nt`); the SHAs above name
+the patches in `patches/client/dropped/`,
+`0002-SUNRPC-Copy-a-TCP-reply-s-pages-with-non-temporal-st.patch` and
+`0003-SUNRPC-Clip-a-non-temporal-reply-copy-to-the-bytes-r.patch`.
+Built on the client as `/root/zc-ckern/HN`, never installed.
