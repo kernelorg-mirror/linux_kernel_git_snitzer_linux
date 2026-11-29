@@ -197,3 +197,60 @@ both of the others, about 0.3 us (3%).  The A/Bs cannot see it: B
 alone read 4.32 to 4.57 M, and the two builds read +0.7% and -2.3%
 against it, their client CPU a READ 9.55 against 9.73 and 9.74
 against 9.68.
+
+## What the queue_lock rise is: the copy's stores (29 November, 01:00 to 01:40)
+
+Mike: "Keep b171560bd0e01 for now, but revisit how to address the
+additional locking that 1da5adfe9811c was meant to.  Since your
+analysis was wrong, do better."  `1da5adfe9811c` is dropped from the
+branch (the tip before is `.pre-drop-pin`).  **Both explanations above
+were wrong**: that the senders move the socket lock's line ("What it
+says", and candidate 2's "the senders move it"), and that the request
+lookup's miss moved to the lock.  The second came from the profile
+script's leaf tables, which name a swapped-in sunrpc's frames from
+the installed `sunrpc.ko`, so their sunrpc leaves for R and P are
+wrong; their kernel leaves, and the caller splits made with each
+run's own modules, stand.  Measured instead:
+
+1. **How often** ([c2c-rs.sh](c2c-rs.sh), [qlock.bt](qlock.bt), 4 s
+   of kprobe counts, t2-r1895 B and r1896 R): `xprt_lookup_rqst` 1.111
+   and 1.154 a reply, `xprt_pin_rqst` 1.096 and 1.137,
+   `xprt_unpin_rqst` 2.096 and 2.137 (`xprt_transmit` pins and unpins
+   too), `tcp_recvmsg` 3.06 and 0, `tcp_read_sock` 0 and 0.140 (a hold
+   reads about seven replies).  The same count of acquisitions, so
+   each costs more: about 17 ns on B and 90 on R.
+2. **Not the line.**  `perf c2c` cannot see it: Intel's load-latency
+   sampling almost never samples a locked `cmpxchg` (23 of 35 k HITM
+   samples locked), and the HITMs overall are the same on both (35.2 k,
+   35.6 k).  [qprev.sh](qprev.sh) and [qprev.bt](qprev.bt) (t2-r1897
+   B, r1898 R) record each transport's last probed `queue_lock` user:
+   at a receive-side lookup it ran on the same CPU 88.4% of the time
+   on B and 88.3% on R, at a completion 91.4% and 93.0%, mostly the
+   previous reply's completion and this reply's lookup, 256 ns to 1 us
+   before.  The line is as local on R as on B.
+3. **The call site.**  Of R's `queue_lock` samples in
+   `xs_read_stream()`, the lookup's acquisition (line 715) has 523, as
+   on B (533); the completion's (line 726, right after
+   `xs_read_stream_request()` copies the reply) has 6636, against B's
+   535.  On B, `release_sock()` at the end of `tcp_recvmsg()` has 5164
+   samples after the data (`xs_read_bvec()`), 1594 after the head
+   (`xs_read_kvec()`) and 303 after the record marker.
+
+**So the cost is the copy's stores, paid at the next locked
+instruction.**  The copy writes 4 KiB, 64 lines, into fio's buffers,
+which the CPU does not hold.  The stores retire into the store buffer
+at once, and an x86 locked instruction waits for every store before it
+to complete.  On B that is `release_sock()`'s `spin_lock_bh()` at the
+end of the data's `recvmsg()` (0.149 us a READ, of the 0.204 that
+round 211 and this README called the socket's lock); on R it is the
+completion's `queue_lock`, the first locked instruction after the
+copy.  Nothing was added to `queue_lock`, and no pinning could take it
+away.  What `->read_sock` saves is the lock and release pairs
+themselves, about 0.3 us a READ in the profiles' totals.
+
+What remains is the copy's write cost, about 0.15 us a READ of stall
+and 0.1 in the copy.  The IOPS runs' fio does not read the data, so
+the destination lines are fetched only to be written.  A copy with
+non-temporal stores would not fetch them; whether a locked
+instruction still waits for such stores to drain on this CPU is to be
+measured, not assumed.
