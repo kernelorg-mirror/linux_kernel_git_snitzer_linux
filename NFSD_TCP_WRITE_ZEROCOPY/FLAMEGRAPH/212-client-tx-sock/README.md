@@ -334,3 +334,25 @@ the patches in `patches/client/dropped/`,
 `0002-SUNRPC-Copy-a-TCP-reply-s-pages-with-non-temporal-st.patch` and
 `0003-SUNRPC-Clip-a-non-temporal-reply-copy-to-the-bytes-r.patch`.
 Built on the client as `/root/zc-ckern/HN`, never installed.
+
+## `->read_sock` dropped too (29 November)
+
+Mike asked whether `b171560bd0e01` is worth keeping, given the analysis
+above that was wrong.  Corrected, what it removes is the socket's lock
+and release pairs (`lock_sock_nested` and `_raw_spin_lock_bh`, 0.384 us
+a READ on B against 0.098 on R, t2-r1871 and r1889), while the copy's
+store stall it seemed to remove only moved to the completion's
+`queue_lock` (`_raw_spin_lock` 0.902 to 1.094): about 0.1 us a READ net
+in the profile.  The runs: client CPU a READ 9.89, 9.56, 9.69 and 9.66
+on B (t2-r1885, r1887, r1890, r1892) against 9.56, 9.54, 9.43 and 9.49
+on R (t2-r1886, r1888, r1899, r1901), about 0.2 us, inside the spread
+between sessions (the pin's build, R's cost, read 9.73 and 9.75), and
+IOPS the same (4.48 M on B, 4.47 on R).  For a second TCP receive path
+beside `recvmsg()`, no gain shown.  Mike: "just drop b171560bd0e01 to
+patches/client/dropped/ too and rebase so that it isn't in the commit
+history".  It is off the branch (the tip before is
+`kernel-7.3/canary.pre-drop-rs`), the kernel source is as it was before
+it, and the SHA above names
+`patches/client/dropped/0004-SUNRPC-Receive-a-TCP-stream-s-replies-with-read_sock.patch`.
+0002 and 0003 apply on top of it.  The client's `updates/` never held
+it (HR, HP and HN were built, none installed).
