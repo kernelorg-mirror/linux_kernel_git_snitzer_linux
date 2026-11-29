@@ -287,3 +287,40 @@ releases the read's mapping and fails a short copy; it has been
 neither built nor run.  The A/B (t2-r1899 to r1903) did not run.  The
 client needs a power reset (Mike); its `updates/` stack is unchanged
 (HC), and the swap to HN was not persistent, so it boots on HC.
+
+## The non-temporal copy with its fix: no gain, 0.3 us a READ more (29 November, 01:39 to 01:57)
+
+After the client's power reset (it came back on HC, at the settled
+setting, with no record of the crash), HN was rebuilt with
+`ef517c6196926` (sunrpc `B2231C62110DCC942DC1FA7`; the logs of the run
+that took the client down are kept with the suffix `.crash-0129`).
+verify-rs.sh passed on it: 4 KiB and 256 KiB random writes verified
+(4.00 and 8.00 GiB), both read back verified (4.00 and 8.00 GiB), no
+error and no new kernel warning.  Then [ab-nt.sh](ab-nt.sh), R against N
+at 4 KiB random READs, iodepth 96:
+
+| run | arm | IOPS | client busy | server us a READ | client us a READ |
+|---|---|---|---|---|---|
+| t2-r1899 | R | 4.48 M | 88% | 11.14 | 9.43 |
+| t2-r1900 | N | 4.48 M | 91% | 11.43 | 9.75 |
+| t2-r1901 | R | 4.45 M | 88% | 11.65 | 9.49 |
+| t2-r1902 | N | 4.51 M | 92% | 11.35 | 9.79 |
+| t2-r1903 | N, profiled | 4.36 M | 90% | 11.45 | 9.91 |
+
+The same rate within the noise (4.465 against 4.495 M), and about 0.3 us
+more client CPU a READ on N (9.46 against 9.77), the two runs of each
+arm agreeing.  The profile (t2-r1903, kworker leaves, against R's
+t2-r1889) says why: `_raw_spin_lock` did not fall (1.094 us a READ on
+R, 1.211 on N), and the copy grew, `memcpy` 0.375 and `_copy_to_iter`
+0.071 on R against `__memcpy_flushcache` 0.640 and `memcpy` 0.198 on N.
+With N's own modules, `_raw_spin_lock`'s largest caller is still the
+completion's acquisition right after the copy
+(`xs_read_stream.constprop.0+0x1af`, 10821 of 256677 kworker samples).
+
+So **the locked instruction waits for non-temporal stores too, and
+under load longer than ntstore.c's idle 165 ns**: a write-combining
+store is done only once it reaches memory, so the fetch it avoids is
+traded for a write it waits on, while the `movnti` loop costs more to
+issue than `rep movsb`.  The stall is the copy's stores, however they
+are made; only a copy that is not made, or not waited on by this CPU,
+removes it.  8fd042f80ad60 and ef517c6196926 are not worth keeping.
