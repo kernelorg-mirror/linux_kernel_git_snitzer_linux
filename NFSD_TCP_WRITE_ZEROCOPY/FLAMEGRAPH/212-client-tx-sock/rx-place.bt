@@ -1,0 +1,11 @@
+// rx-place.bt: FLAMEGRAPH round 212, candidate 2.  For each sunrpc
+// socket, the CPUs its packets arrive on (xs_data_ready, in the
+// softirq) and the CPUs its receiving kworker reads it on
+// (tcp_recvmsg on a socket xs_data_ready has seen), over 4 s.
+kprobe:xs_data_ready { @rx[arg0, cpu] = count(); @last[arg0] = cpu + 1; }
+kprobe:tcp_recvmsg /@last[arg0]/ {
+	@rd[arg0, cpu] = count();
+	if (@last[arg0] - 1 == cpu) { @same = count(); } else { @diff = count(); }
+}
+interval:s:4 { exit(); }
+END { clear(@last); }
