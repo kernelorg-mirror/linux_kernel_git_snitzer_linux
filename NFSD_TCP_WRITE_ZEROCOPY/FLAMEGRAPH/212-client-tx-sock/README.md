@@ -166,3 +166,34 @@ and lets it go when the hold ends, so a pin never outlives a hold.
 Built in `/root/zc-ckern/HP` (sunrpc `8E284BB677DDAC0704EB87E`).
 [ab-rs2.sh](ab-rs2.sh): its data checked as above, then B P B P and a
 profile on P.
+
+**P's data** checked clean (4.00, 8.00, 4.00 and 8.00 GiB, no error,
+no new kernel warning), then **its A/B** (00:34 to 00:54):
+
+| run | arm | IOPS | p99 ms a / b | client us a READ | server us a READ |
+|---|---|---|---|---|---|
+| `t2-r1890` | B | 4.51 M | 2.80 / 2.74 | 9.69 | 11.07 |
+| `t2-r1891` | P | 4.34 M | 2.77 / 2.74 | 9.73 | 11.80 |
+| `t2-r1892` | B | 4.52 M | 2.64 / 2.80 | 9.66 | 11.04 |
+| `t2-r1893` | P | 4.48 M | 2.80 / 2.83 | 9.75 | 11.14 |
+| mean | B | 4.52 M | | 9.68 | |
+| mean | P | 4.41 M (-2.3%) | | 9.74 | |
+| `t2-r1894` | P, profiled | 4.43 M | 2.80 / 2.77 | 9.75 | 11.41 |
+
+**The pin changed nothing**: `xs_read_stream()`'s `queue_lock` has
+7148 samples in t2-r1894 against R's 7430.  What moved is where one
+cache miss is paid.  In t2-r1871 (B) `xprt_lookup_rqst` (0.098 us a
+READ), `xprt_complete_rqst` (0.052) and `xprt_pin_rqst` (0.030) are
+among the kworkers' 60 largest leaves; in t2-r1894 none of them is (the
+60th is 0.016).  The lock and the lookups together are about 0.22 us a
+READ in both: the miss on the request lookup's lines is taken at the
+lock instruction instead of inside the lookup, and nothing was added.
+So `1da5adfe9811c` is to be dropped.
+
+What `->read_sock` itself does, then: the socket's lock 0.384 us a
+READ in t2-r1871 against 0.095 to 0.098 in t2-r1889 and r1894, and
+all the client's CPU 10.15 us a READ in the first against 9.85 in
+both of the others, about 0.3 us (3%).  The A/Bs cannot see it: B
+alone read 4.32 to 4.57 M, and the two builds read +0.7% and -2.3%
+against it, their client CPU a READ 9.55 against 9.73 and 9.74
+against 9.68.
