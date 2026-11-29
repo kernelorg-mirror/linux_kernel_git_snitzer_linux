@@ -293,7 +293,8 @@ void		rpc_wake_up_queued_task(struct rpc_wait_queue *,
 void		rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *,
 						 struct rpc_task *,
 						 struct rpc_task **);
-void		rpc_execute_deferred(struct rpc_task *);
+bool		rpc_execute_deferred(struct rpc_task *, bool hold_free);
+void		rpc_free_task(struct rpc_task *);
 void		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);
@@ -339,6 +340,29 @@ static inline bool rpc_task_in_nowait_leg(const struct rpc_task *task)
 {
 	return test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate) &&
 	       !(current->flags & PF_WQ_WORKER);
+}
+
+/*
+ * True while an async task runs its first leg in its submitter: the task
+ * opted in (rpc_inline_ok()) and this is not a workqueue worker.  rpc_inline_ok()
+ * refuses workqueue workers, so every later leg, on rpciod, is one.
+ */
+static inline bool rpc_task_in_inline_leg(const struct rpc_task *task)
+{
+	return RPC_IS_ASYNC(task) && (task->tk_flags & RPC_TASK_INLINE_OK) &&
+	       !(current->flags & PF_WQ_WORKER);
+}
+
+/*
+ * May a tk_action step run the step it just set as tk_action at once?  Only
+ * where __rpc_execute() would run it next anyway: no tk_rpc_status pending
+ * (a tk_action runs only with no tk_callback), and not an inline first leg,
+ * which hands the task to rpciod before it decodes a reply or exits.  The
+ * step must not have queued it.
+ */
+static inline bool rpc_task_may_fold(const struct rpc_task *task)
+{
+	return !READ_ONCE(task->tk_rpc_status) && !rpc_task_in_inline_leg(task);
 }
 
 /* Allocation mask for @task's own allocations: no reclaim in a NOWAIT leg. */

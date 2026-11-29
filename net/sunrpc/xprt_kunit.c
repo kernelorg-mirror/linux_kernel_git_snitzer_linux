@@ -27,6 +27,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/in.h>
+#include <linux/kprobes.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/net.h>
@@ -1058,7 +1059,8 @@ static void xk_tcp_deferred_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, work_pending(&task->u.tk_work));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sl.done));
 
-	rpc_execute_deferred(def);
+	/* the test holds a reference, so the leg cannot hand back a release */
+	KUNIT_EXPECT_FALSE(test, rpc_execute_deferred(def, true));
 	rpc_wait_for_completion_task(task);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sl.done));
 
@@ -1068,6 +1070,319 @@ static void xk_tcp_deferred_wake(struct kunit *test)
 	rpc_put_task(task);
 	rpc_destroy_wait_queue(&other);
 	rpc_destroy_wait_queue(&sl.q);
+}
+
+/*
+ * Where a task's reply leg and its final release ran, in a sequence shared
+ * by the tasks of one case.  @releases is published last (release).
+ */
+struct xk_rel {
+	const struct work_struct *recv_worker;
+	struct rpc_task *task;
+	work_func_t done_fn;	/* the work running rpc_call_done */
+	work_func_t rel_fn;	/* the work running rpc_release */
+	int done_seq;
+	int rel_seq;
+	bool rel_in_recv;	/* the receive pass freed it */
+	bool rel_in_own;	/* the task's own work item freed it */
+	struct rpc_clnt *clnt;	/* the task's clnt, if not the case's */
+	bool shutdown;		/* rpc_release shuts @clnt down */
+	int releases;
+};
+
+static atomic_t xk_seq;
+
+static void xk_rel_done(struct rpc_task *task, void *calldata)
+{
+	struct xk_rel *r = calldata;
+	const struct work_struct *cw = current_work();
+
+	r->done_fn = cw ? cw->func : NULL;
+	r->done_seq = atomic_inc_return(&xk_seq);
+}
+
+static void xk_rel_release(void *calldata)
+{
+	struct xk_rel *r = calldata;
+	const struct work_struct *cw = current_work();
+
+	r->rel_in_recv = cw == r->recv_worker;
+	r->rel_in_own = cw == &r->task->u.tk_work;
+	r->rel_fn = cw ? cw->func : NULL;
+	if (r->shutdown)
+		rpc_shutdown_client(r->clnt);
+	r->rel_seq = atomic_inc_return(&xk_seq);
+	smp_store_release(&r->releases, r->releases + 1);
+}
+
+static const struct rpc_call_ops xk_rel_ops = {
+	.rpc_call_done	= xk_rel_done,
+	.rpc_release	= xk_rel_release,
+};
+
+/* As an NFS write site: a tk_workqueue for the final put */
+static struct rpc_task *xk_start_rel(struct kunit *test, struct xk_ctx *ctx,
+				     bool inline_ok, struct xk_rel *r)
+{
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= r->clnt ?: ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_rel_ops,
+		.callback_data	= r,
+		.workqueue	= rpciod_workqueue,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task;
+
+	r->recv_worker =
+		&container_of(ctx->xprt, struct sock_xprt, xprt)->recv_worker;
+	if (inline_ok) {
+		KUNIT_ASSERT_TRUE(test, rpc_inline_ok(&setup, RPC_INLINE_DIRECT,
+						      NULL));
+		setup.flags |= RPC_TASK_INLINE_OK;
+	}
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	r->task = task;
+	return task;
+}
+
+/*
+ * The receive pass frees an INLINE_OK task whose reply leg dropped its last
+ * reference, after every leg it collected, with the calldata released once;
+ * a task that did not opt in keeps the rpc_async_release hop.
+ */
+static void xk_tcp_inline_release(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	const struct tcp_sock *tp = tcp_sk(ctx->sk);
+	struct xk_rel r[3] = {};
+	struct rpc_task *task[3];
+	unsigned int i;
+	bool queued;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	for (i = 0; i < 3; i++)
+		task[i] = xk_start_rel(test, ctx, i < 2, &r[i]);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(ctx->xprt->pending.qlen) == 3));
+	for (i = 0; i < 3; i++)
+		rpc_put_task(task[i]);
+	/* All three replies wait in the socket, so one pass collects both legs */
+	mutex_lock(&transport->recv_mutex);
+	xk_serve(test, ctx, 3);
+	queued = xk_wait_for(READ_ONCE(tp->rcv_nxt) - READ_ONCE(tp->copied_seq) >=
+			     3 * 7 * sizeof(__be32));
+	mutex_unlock(&transport->recv_mutex);
+	KUNIT_ASSERT_TRUE(test, queued);
+	for (i = 0; i < 3; i++)
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&r[i].releases)));
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, r[i].releases, 1);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_TRUE(test, r[i].rel_in_recv);
+		KUNIT_EXPECT_GT(test, r[i].rel_seq, r[0].done_seq);
+		KUNIT_EXPECT_GT(test, r[i].rel_seq, r[1].done_seq);
+	}
+	KUNIT_EXPECT_FALSE(test, r[2].rel_in_recv);
+	KUNIT_EXPECT_TRUE(test, r[2].rel_in_own);
+	KUNIT_EXPECT_TRUE(test, r[2].rel_fn != r[2].done_fn);
+}
+
+/*
+ * A release in the receive pass may wait for the clnt's tasks to end: task
+ * 0's rpc_release shuts down the clnt both tasks run on (as the last
+ * nfs_open_context put of a lazy umount does), while the pass has collected
+ * task 1 too.  The pass frees only after every leg, so no task is listed
+ * when the shutdown looks, and it returns; task 1 is released once.
+ */
+static void xk_tcp_release_shutdown(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	const struct tcp_sock *tp = tcp_sk(ctx->sk);
+	struct rpc_clnt *clone;
+	struct xk_rel r[2] = {};
+	struct rpc_task *task[2];
+	unsigned int i;
+	bool queued;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	clone = rpc_clone_client(ctx->clnt);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(clone));
+	r[0].clnt = r[1].clnt = clone;
+	r[0].shutdown = true;
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	for (i = 0; i < 2; i++)
+		task[i] = xk_start_rel(test, ctx, true, &r[i]);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(ctx->xprt->pending.qlen) == 2));
+	for (i = 0; i < 2; i++)
+		rpc_put_task(task[i]);
+	mutex_lock(&transport->recv_mutex);
+	xk_serve(test, ctx, 2);
+	queued = xk_wait_for(READ_ONCE(tp->rcv_nxt) - READ_ONCE(tp->copied_seq) >=
+			     2 * 7 * sizeof(__be32));
+	mutex_unlock(&transport->recv_mutex);
+	KUNIT_ASSERT_TRUE(test, queued);
+	for (i = 0; i < 2; i++)
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&r[i].releases)));
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, r[i].releases, 1);
+		KUNIT_EXPECT_TRUE(test, r[i].rel_in_recv);
+	}
+}
+
+/*
+ * Guard, not evidence for the change (it passes without it too): a
+ * reference the submitter still holds keeps the final put on tk_workqueue.
+ */
+static void xk_tcp_held_release(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct xk_rel r = {};
+	struct rpc_task *task;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	ctx->nrec = 0;
+	task = xk_start_rel(test, ctx, true, &r);
+	xk_serve(test, ctx, 1);
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_EQ(test, task->tk_status, 0);
+	KUNIT_EXPECT_EQ(test, smp_load_acquire(&r.releases), 0);
+	rpc_put_task_async(task);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&r.releases)));
+	KUNIT_EXPECT_EQ(test, r.releases, 1);
+	KUNIT_EXPECT_FALSE(test, r.rel_in_recv);
+	KUNIT_EXPECT_TRUE(test, r.rel_in_own);
+	ctx->nrec = 0;
+}
+
+/*
+ * The fold runs a step's next step only where __rpc_execute() would run it
+ * at once: not with tk_rpc_status set, nor in an inline
+ * first leg (the test thread is a submitter, not a workqueue worker).
+ */
+static void xk_fold_gate(struct kunit *test)
+{
+	struct rpc_task *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	KUNIT_EXPECT_TRUE(test, rpc_task_may_fold(t));
+	t->tk_rpc_status = -EIO;
+	KUNIT_EXPECT_FALSE(test, rpc_task_may_fold(t));
+	t->tk_rpc_status = 0;
+	t->tk_flags = RPC_TASK_ASYNC | RPC_TASK_INLINE_OK;
+	KUNIT_EXPECT_FALSE(test, rpc_task_may_fold(t));
+	t->tk_flags = RPC_TASK_ASYNC;
+	KUNIT_EXPECT_TRUE(test, rpc_task_may_fold(t));
+}
+
+/*
+ * A reply's decode and exit run inside its call_status() step, in the
+ * receive pass and on rpciod.  A kretprobe marks the thread inside the
+ * client's call_status() (a sibcall to rpc_exit_task() still returns
+ * through it); a kprobe counts the client's rpc_exit_task() entries and
+ * those inside.  One task at a time: the mark is one thread.
+ */
+static struct task_struct *xk_in_status;
+static atomic_t xk_exits, xk_folded;
+
+static int xk_status_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct rpc_task *task =
+		(struct rpc_task *)regs_get_kernel_argument(regs, 0);
+
+	if (task->tk_client != READ_ONCE(xk_cur)->clnt)
+		return 1;	/* no return probe */
+	WRITE_ONCE(xk_in_status, current);
+	return 0;
+}
+
+static int xk_status_return(struct kretprobe_instance *ri,
+			    struct pt_regs *regs)
+{
+	WRITE_ONCE(xk_in_status, NULL);
+	return 0;
+}
+
+static int xk_exit_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct rpc_task *task =
+		(struct rpc_task *)regs_get_kernel_argument(regs, 0);
+
+	if (task->tk_client != READ_ONCE(xk_cur)->clnt)
+		return 0;
+	atomic_inc(&xk_exits);
+	if (READ_ONCE(xk_in_status) == current)
+		atomic_inc(&xk_folded);
+	return 0;
+}
+
+static struct kretprobe xk_status_probe = {
+	.kp.symbol_name	= "call_status",
+	.entry_handler	= xk_status_entry,
+	.handler	= xk_status_return,
+	.maxactive	= 8,
+};
+
+static struct kprobe xk_exit_probe = {
+	.symbol_name	= "rpc_exit_task",
+	.pre_handler	= xk_exit_pre,
+};
+
+static void xk_unregister_fold_probes(void *unused)
+{
+	unregister_kretprobe(&xk_status_probe);
+	unregister_kprobe(&xk_exit_probe);
+}
+
+static void xk_tcp_reply_fold(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	if (!IS_ENABLED(CONFIG_KRETPROBES))
+		kunit_skip(test, "needs CONFIG_KRETPROBES");
+	ret = register_kprobe(&xk_exit_probe);
+	KUNIT_ASSERT_EQ_MSG(test, ret, 0, "kprobe rpc_exit_task");
+	ret = register_kretprobe(&xk_status_probe);
+	if (ret)
+		unregister_kprobe(&xk_exit_probe);
+	KUNIT_ASSERT_EQ_MSG(test, ret, 0, "kretprobe call_status");
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				xk_unregister_fold_probes, NULL), 0);
+
+	for (i = 0; i < 2; i++) {
+		struct xk_where w = { .recv_worker = &transport->recv_worker };
+
+		atomic_set(&xk_exits, 0);
+		atomic_set(&xk_folded, 0);
+		ctx->ntask = 0;
+		ctx->nsend = 0;
+		ctx->nrec = 0;
+		KUNIT_ASSERT_EQ(test, xk_start_where(ctx, i == 0, &w), 0);
+		xk_serve(test, ctx, 1);
+		xk_finish(test, ctx);
+		xk_expect_status(test, ctx, 0);
+		KUNIT_EXPECT_EQ(test, w.in_recv, i == 0);
+		KUNIT_EXPECT_EQ(test, atomic_read(&xk_exits), 1);
+		KUNIT_EXPECT_EQ_MSG(test, atomic_read(&xk_folded), 1,
+				    "exit outside call_status(), inline_ok %u", i == 0);
+	}
 }
 
 /*
@@ -1949,6 +2264,11 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_reply_early),
 	KUNIT_CASE(xk_tcp_reply_leg_worker),
 	KUNIT_CASE(xk_tcp_deferred_wake),
+	KUNIT_CASE(xk_tcp_inline_release),
+	KUNIT_CASE(xk_tcp_release_shutdown),
+	KUNIT_CASE(xk_tcp_held_release),
+	KUNIT_CASE(xk_fold_gate),
+	KUNIT_CASE(xk_tcp_reply_fold),
 	KUNIT_CASE(xk_tcp_nowait_free),
 	KUNIT_CASE(xk_tcp_nowait_owned),
 	KUNIT_CASE(xk_tcp_nowait_nomem),

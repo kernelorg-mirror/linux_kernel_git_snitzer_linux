@@ -44,7 +44,7 @@ static mempool_t	*rpc_task_mempool __read_mostly;
 static mempool_t	*rpc_buffer_mempool __read_mostly;
 
 static void			rpc_async_schedule(struct work_struct *);
-static void			 rpc_release_task(struct rpc_task *task);
+static bool			 rpc_release_task(struct rpc_task *task, bool hold);
 static void __rpc_queue_timer_fn(struct work_struct *);
 
 /*
@@ -1045,29 +1045,21 @@ static bool xprt_needs_memalloc(struct rpc_xprt *xprt, struct rpc_task *tk)
 }
 
 /*
- * True while an async task runs its first leg in its submitter: the task
- * opted in (rpc_inline_ok()) and this is not a workqueue worker.  rpc_inline_ok()
- * refuses workqueue workers, so every later leg, on rpciod, is one.
- */
-static bool rpc_task_in_inline_leg(const struct rpc_task *task)
-{
-	return RPC_IS_ASYNC(task) && (task->tk_flags & RPC_TASK_INLINE_OK) &&
-	       !(current->flags & PF_WQ_WORKER);
-}
-
-/*
  * This is the RPC `scheduler' (or rather, the finite state machine).
+ * Returns true only with @hold, when the task is released and its last
+ * reference dropped here: the caller frees it (rpc_free_task()).
  */
-static void __rpc_execute(struct rpc_task *task)
+static bool __rpc_execute(struct rpc_task *task, bool hold)
 {
 	struct rpc_wait_queue *queue;
 	int task_is_async = RPC_IS_ASYNC(task);
 	int status = 0;
 	unsigned long pflags = current->flags;
+	bool held = false;
 
 	WARN_ON_ONCE(RPC_IS_QUEUED(task));
 	if (RPC_IS_QUEUED(task))
-		return;
+		return false;
 
 	for (;;) {
 		void (*do_action)(struct rpc_task *);
@@ -1171,9 +1163,10 @@ static void __rpc_execute(struct rpc_task *task)
 	}
 
 	/* Release all resources associated with the task */
-	rpc_release_task(task);
+	held = rpc_release_task(task, hold);
 out:
 	current_restore_flags(pflags, PF_MEMALLOC);
+	return held;
 }
 
 /*
@@ -1274,7 +1267,7 @@ void rpc_execute(struct rpc_task *task)
 		if (!need_run)
 			return;
 		pflags = memalloc_nofs_save();
-		__rpc_execute(task);
+		__rpc_execute(task, false);
 		memalloc_nofs_restore(pflags);
 		/* rpc_run_task's reference still pins the task */
 		if (test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate)) {
@@ -1286,7 +1279,7 @@ void rpc_execute(struct rpc_task *task)
 	rpc_make_runnable(rpciod_workqueue, task, NULL);
 	if (!is_async) {
 		unsigned int pflags = memalloc_nofs_save();
-		__rpc_execute(task);
+		__rpc_execute(task, false);
 		memalloc_nofs_restore(pflags);
 	}
 }
@@ -1298,20 +1291,26 @@ void rpc_execute(struct rpc_task *task)
  * The one body of rpc_async_schedule(): the caller holds the right to run
  * @task that rpc_make_runnable() gave it, with RPC_TASK_RUNNING set and
  * RPC_TASK_QUEUED clear, and holds no lock the leg can take.  The task may
- * be freed when this returns.
+ * be freed when this returns, except: with @hold_free, a true return means
+ * the leg released the task and dropped its last reference, and the caller
+ * must free it with rpc_free_task() instead of tk_workqueue doing so.
+ * A caller that frees no work item it runs may pass it (see rpc_free_task()).
  */
-void rpc_execute_deferred(struct rpc_task *task)
+bool rpc_execute_deferred(struct rpc_task *task, bool hold_free)
 {
 	unsigned int pflags = memalloc_nofs_save();
+	bool held = __rpc_execute(task, hold_free);
 
-	__rpc_execute(task);
 	memalloc_nofs_restore(pflags);
+	return held;
 }
 EXPORT_SYMBOL_GPL(rpc_execute_deferred);
 
 static void rpc_async_schedule(struct work_struct *work)
 {
-	rpc_execute_deferred(container_of(work, struct rpc_task, u.tk_work));
+	/* The work item is the task's own: it must not free itself */
+	rpc_execute_deferred(container_of(work, struct rpc_task, u.tk_work),
+			     false);
 }
 
 /**
@@ -1459,8 +1458,9 @@ struct rpc_task *rpc_new_task(const struct rpc_task_setup *setup_data)
  * There really is no reliable way to detect this short of verifying
  * every memory free."
  *
+ * Outside this file, only for a task rpc_execute_deferred() held.
  */
-static void rpc_free_task(struct rpc_task *task)
+void rpc_free_task(struct rpc_task *task)
 {
 	unsigned short tk_flags = task->tk_flags;
 
@@ -1470,6 +1470,7 @@ static void rpc_free_task(struct rpc_task *task)
 	if (tk_flags & RPC_TASK_DYNAMIC)
 		mempool_free(task, rpc_task_mempool);
 }
+EXPORT_SYMBOL_GPL(rpc_free_task);
 
 static void rpc_async_release(struct work_struct *work)
 {
@@ -1520,7 +1521,8 @@ void rpc_put_task_async(struct rpc_task *task)
 }
 EXPORT_SYMBOL_GPL(rpc_put_task_async);
 
-static void rpc_release_task(struct rpc_task *task)
+/* With @hold, return true instead of freeing the task on its last put */
+static bool rpc_release_task(struct rpc_task *task, bool hold)
 {
 	WARN_ON_ONCE(RPC_IS_QUEUED(task));
 
@@ -1534,12 +1536,15 @@ static void rpc_release_task(struct rpc_task *task)
 	if (atomic_read(&task->tk_count) != 1 + !RPC_IS_ASYNC(task)) {
 		/* Wake up anyone who may be waiting for task completion */
 		if (!rpc_complete_task(task))
-			return;
+			return false;
 	} else {
 		if (!atomic_dec_and_test(&task->tk_count))
-			return;
+			return false;
 	}
+	if (hold)
+		return true;
 	rpc_final_put_task(task, task->tk_workqueue);
+	return false;
 }
 
 int rpciod_up(void)

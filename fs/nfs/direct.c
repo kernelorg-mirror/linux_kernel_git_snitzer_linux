@@ -348,9 +348,9 @@ static void nfs_direct_req_free(struct kref *kref)
 
 	pnfs_release_ds_info(&dreq->ds_cinfo, dreq->inode);
 	if (dreq->l_ctx != NULL)
-		nfs_put_lock_context(dreq->l_ctx);
+		nfs_put_lock_context_async(dreq->l_ctx);
 	if (dreq->ctx != NULL)
-		put_nfs_open_context(dreq->ctx);
+		put_nfs_open_context_async(dreq->ctx);
 	kmem_cache_free(nfs_direct_cachep, dreq);
 }
 

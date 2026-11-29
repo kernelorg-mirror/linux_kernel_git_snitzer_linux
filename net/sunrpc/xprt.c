@@ -1356,8 +1356,8 @@ EXPORT_SYMBOL_GPL(xprt_complete_rqst);
  * submit; the primary refusal is rpc_inline_ok().  Anything else wakes
  * through rpciod as before.
  *
- * The final release of the task runs on tk_workqueue only if the submitter set
- * one (both opt-in sites do); otherwise it runs in the caller's leg.
+ * If that leg drops the last reference, the caller frees the task itself
+ * (rpc_execute_deferred() with hold_free), not tk_workqueue.
  *
  * Caller holds xprt->recv_lock.
  */

@@ -1703,7 +1703,7 @@ bool nfs_commit_end(struct nfs_mds_commit_info *cinfo)
 
 void nfs_commitdata_release(struct nfs_commit_data *data)
 {
-	put_nfs_open_context(data->context);
+	put_nfs_open_context_async(data->context);
 	nfs_commit_free(data);
 }
 EXPORT_SYMBOL_GPL(nfs_commitdata_release);

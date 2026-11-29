@@ -597,7 +597,7 @@ static void nfs_clear_request(struct nfs_page *req)
 			if (test_bit(NFS_CONTEXT_UNLOCK, &ctx->flags))
 				rpc_wake_up(&NFS_SERVER(d_inode(ctx->dentry))->uoc_rpcwaitq);
 		}
-		nfs_put_lock_context(l_ctx);
+		nfs_put_lock_context_async(l_ctx);
 		req->wb_lock_context = NULL;
 	}
 }
@@ -711,7 +711,7 @@ EXPORT_SYMBOL_GPL(nfs_pgio_header_alloc);
 static void nfs_pgio_data_destroy(struct nfs_pgio_header *hdr)
 {
 	if (hdr->args.context)
-		put_nfs_open_context(hdr->args.context);
+		put_nfs_open_context_async(hdr->args.context);
 	if (hdr->page_array.pagevec != hdr->page_array.page_array)
 		kvfree(hdr->page_array.pagevec);
 }

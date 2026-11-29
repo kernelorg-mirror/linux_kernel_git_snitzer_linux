@@ -1008,6 +1008,7 @@ extern void __exit unregister_nfs_fs(void);
 extern bool nfs_sb_active(struct super_block *sb);
 extern void nfs_sb_deactive(struct super_block *sb);
 void put_nfs_open_context_async(struct nfs_open_context *ctx);
+void nfs_put_lock_context_async(struct nfs_lock_context *l_ctx);
 extern void nfs_sb_deactive_workfn(struct work_struct *work);
 extern int nfs_client_for_each_server(struct nfs_client *clp,
 				      int (*fn)(struct nfs_server *, void *),

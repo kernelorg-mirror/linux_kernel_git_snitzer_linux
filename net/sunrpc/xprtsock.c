@@ -907,8 +907,18 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
  * takes no recv_mutex and waits for no reply, but only because fs/nfs
  * never sets INLINE_OK on a pNFS server (a done callback there can reach
  * nfs_commit_inode()).  New calls of INLINE_OK tasks never run inline on a
- * workqueue worker (rpc_inline_ok() refuses current_work()), and the
- * task's final release runs on tk_workqueue if it is set.
+ * workqueue worker (rpc_inline_ok() refuses current_work()).
+ *
+ * A leg that drops a task's last reference leaves it to this pass, which
+ * frees it (rpc_free_task(): calldata release, possibly sleeping) instead
+ * of queueing that on tk_workqueue.  A calldata release must wait for no
+ * reply, as a leg must not: fs/nfs drops every open and lock context of a
+ * pgio or commit release with the _async puts, which hand a last reference
+ * (close, DELEGRETURN, dput, nfs_sb_deactive) to nfsiod.  The frees run
+ * after every collected leg, so the pass owns no task while one runs, and a
+ * release that reaches rpc_shutdown_client() (which waits for the clnt's
+ * tasks to end) still returns.  The pass
+ * frees no work item it runs, which rpc_free_task() warns about.
  * rpc_task_in_inline_leg() is false on a PF_WQ_WORKER, so the leg has
  * ordinary rpciod semantics, not NOWAIT.  A collected task is not on any
  * queue, so socket teardown and xs_stream_reset_connect() cannot reach it;
@@ -942,7 +952,11 @@ out:
 	mutex_unlock(&transport->recv_mutex);
 	trace_xs_stream_read_data(&transport->xprt, ret, read);
 	for (i = 0; i < run.n; i++)
-		rpc_execute_deferred(run.task[i]);
+		if (!rpc_execute_deferred(run.task[i], true))
+			run.task[i] = NULL;
+	for (i = 0; i < run.n; i++)
+		if (run.task[i])
+			rpc_free_task(run.task[i]);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)

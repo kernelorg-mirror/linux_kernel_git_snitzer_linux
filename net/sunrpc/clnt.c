@@ -2901,6 +2901,17 @@ call_status(struct rpc_task *task)
 	status = task->tk_status;
 	if (status >= 0) {
 		task->tk_action = call_decode;
+		/*
+		 * Run the reply's decode and exit as this one step.  call_decode()
+		 * does not sleep on the way to rpc_exit_task, and a tk_rpc_status
+		 * set meanwhile leaves rpc_exit_task to run next with this
+		 * tk_status anyway, so one check covers both.
+		 */
+		if (rpc_task_may_fold(task)) {
+			call_decode(task);
+			if (task->tk_action == rpc_exit_task)
+				rpc_exit_task(task);
+		}
 		return;
 	}
 
