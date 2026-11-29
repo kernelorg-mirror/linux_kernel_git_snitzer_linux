@@ -31,6 +31,7 @@
 #define NBLK	(REGION / BLK)
 
 static double tsc_ns;
+static double work_mean;
 static volatile long lockword;
 
 static inline uint64_t tsc(void)
@@ -81,9 +82,10 @@ static void report(const char *name, uint64_t *c, uint64_t *l, long n)
 	}
 	qsort(c, n, sizeof(*c), cmp);
 	qsort(l, n, sizeof(*l), cmp);
-	printf("%-34s copy median %6.1f mean %6.1f ns | locked op median %6.1f mean %6.1f ns | sum of means %6.1f ns\n",
-	       name, c[n / 2] * tsc_ns, sc / n * tsc_ns, l[n / 2] * tsc_ns,
-	       sl / n * tsc_ns, (sc + sl) / n * tsc_ns);
+	printf("%-34s copy median %6.1f mean %6.1f ns | work mean %6.1f ns | locked op median %6.1f mean %6.1f ns | sum of means %6.1f ns\n",
+	       name, c[n / 2] * tsc_ns, sc / n * tsc_ns, work_mean,
+	       l[n / 2] * tsc_ns, sl / n * tsc_ns,
+	       (sc + sl) / n * tsc_ns + work_mean);
 }
 
 int main(int argc, char **argv)
@@ -137,6 +139,7 @@ int main(int argc, char **argv)
 
 #define RUN(name, dst, COPY, BETWEEN)					\
 	do {								\
+		double w_ = 0;						\
 		for (long i = 0; i < n; i++) {				\
 			char *d = (dst);				\
 			uint64_t x0 = tsc();				\
@@ -148,8 +151,9 @@ int main(int argc, char **argv)
 			uint64_t x3 = tsc();				\
 			c[i] = x1 - x0;					\
 			l[i] = x3 - x2;					\
-			(void)x2;					\
+			w_ += x2 - x1;					\
 		}							\
+		work_mean = w_ / n * tsc_ns;				\
 		report(name, c, l, n);					\
 	} while (0)
 
