@@ -54,6 +54,22 @@ static inline void copy_nt(void *d, const void *s, size_t n)
 				    _mm512_load_si512((const char *)s + i));
 }
 
+/* The 4x8 movnti loop of the kernel's __memcpy_flushcache() on x86-64 */
+static inline void copy_movnti(void *d, const void *s, size_t n)
+{
+	for (size_t i = 0; i < n; i += 32)
+		asm volatile("movq    (%0), %%r8\n"
+			     "movq   8(%0), %%r9\n"
+			     "movq  16(%0), %%r10\n"
+			     "movq  24(%0), %%r11\n"
+			     "movnti  %%r8,   (%1)\n"
+			     "movnti  %%r9,  8(%1)\n"
+			     "movnti %%r10, 16(%1)\n"
+			     "movnti %%r11, 24(%1)\n"
+			     :: "r" ((const char *)s + i), "r" ((char *)d + i)
+			     : "memory", "r8", "r9", "r10", "r11");
+}
+
 static inline void locked(void)
 {
 	__atomic_fetch_add(&lockword, 1, __ATOMIC_SEQ_CST);
@@ -167,6 +183,10 @@ int main(int argc, char **argv)
 	RUN("5 nt avx512, cold, sfence, lock", region + order[i % NBLK] * BLK,
 	    copy_nt(d, src, BLK), _mm_sfence());
 	RUN("6 lock alone", region, (void)d, );
+	RUN("9 movnti 4x8 (kernel's), cold, lock", region + order[i % NBLK] * BLK,
+	    copy_movnti(d, src, BLK), );
+	RUN("10 movnti 4x8, cold, sfence, lock", region + order[i % NBLK] * BLK,
+	    copy_movnti(d, src, BLK), _mm_sfence());
 	{
 		static const int w[] = { 0, 20, 40, 80, 160, 400 };
 
