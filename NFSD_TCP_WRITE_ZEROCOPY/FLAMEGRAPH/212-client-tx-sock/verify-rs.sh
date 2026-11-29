@@ -8,19 +8,21 @@
 # 4 KiB random writes read back and checked, then 256 KiB, then both
 # sets read again and checked at iodepth 64 by 8 jobs each.  Then the
 # mount, the export and the files are removed and the client is put
-# back on its updates/ stack.
+# back on its updates/ stack.  verify-rs.sh [<build> <sunrpc srcversion>]
+# checks another build the same way (P: /root/zc-ckern/HP, 8E28...).
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 say() { echo "$(date +%T) $*"; }
 NFSM='sunrpc nfsv3 nfsv4 nfs_layout_flexfiles rpcsec_gss_krb5 rpcrdma'
+H=${1:-/root/zc-ckern/HR}; V=${2:-F238951205CC4D86160F24B}
 E=/hs/nvme0/zcverify; M=/mnt/zc-verify; srv=${SRVP[a]}; cli=${CLIP[a]}
 mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
-say "arm R: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh /root/zc-ckern/HR/root/ 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
-[ "$($SSHC cat /sys/module/sunrpc/srcversion)" = F238951205CC4D86160F24B ] || { say "the client is not on R"; exit 1; }
+say "arm $H: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh $H/root/ 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
+[ "$($SSHC cat /sys/module/sunrpc/srcversion)" = $V ] || { say "the client is not on $H"; exit 1; }
 mkdir -p $E && chmod 777 $E
 exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9212 "$cli:$E" || exit 1
 $SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12 $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
-G=/var/tmp/zc-run-logs/verify-rs-212; mkdir -p $G; k=0
+G=/var/tmp/zc-run-logs/verify-rs-212-$(basename $H); mkdir -p $G; k=0
 F="--directory=$M --ioengine=libaio --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=json"
 run() { local name=$1; shift; k=$((k + 1)); local j=$G/$k-$name.json
 	$SSHC "fio --name=$name $F $*" > $j 2> $j.err; local rc=$?
