@@ -10,7 +10,10 @@
  * Each iteration copies 4 KiB from a block the CPU holds to a block of
  * a 1 GiB region taken in random order (cold), times the copy's issue
  * (rdtsc after an lfence) and then the lock xadd that follows it, and
- * reports the median and mean of each in ns.
+ * reports the median and mean of each in ns.  Then the same copy with
+ * spin(n) of work that takes no lock between the copy and the lock, to
+ * see how much of the stall each amount of work hides (7: the work's
+ * own time; 8: the copy, the work, then the lock).
  */
 #define _GNU_SOURCE
 #include <immintrin.h>
@@ -159,6 +162,19 @@ int main(int argc, char **argv)
 	    copy_nt(d, src, BLK), );
 	RUN("5 nt avx512, cold, sfence, lock", region + order[i % NBLK] * BLK,
 	    copy_nt(d, src, BLK), _mm_sfence());
-	RUN("6 lock alone", region, , );
+	RUN("6 lock alone", region, (void)d, );
+	{
+		static const int w[] = { 0, 20, 40, 80, 160, 400 };
+
+		for (unsigned int k = 0; k < sizeof(w) / sizeof(w[0]); k++) {
+			char name[40];
+
+			snprintf(name, sizeof(name), "7 work spin(%d) alone", w[k]);
+			RUN(name, region, (void)d, spin(w[k]));
+			snprintf(name, sizeof(name), "8 movsb, cold, spin(%d), lock", w[k]);
+			RUN(name, region + order[i % NBLK] * BLK,
+			    copy_movsb(d, src, BLK), spin(w[k]));
+		}
+	}
 	return 0;
 }
