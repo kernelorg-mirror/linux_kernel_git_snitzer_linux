@@ -101,3 +101,68 @@ record marker, the header, the data, and the `-EAGAIN` that ends a
 wakeup) against 0.38 for one hold a wakeup, an eighth as many lines
 for a sender to have taken, and as many fewer of `tcp_recvmsg()`'s
 fixed costs.
+
+## Candidate 1: the client reads its stream with ->read_sock (29 November)
+
+`b171560bd0e01` "SUNRPC: Receive a TCP stream's replies with
+->read_sock": a TCP transport without TLS reads under one
+`lock_sock()` hold for every 64 KiB, `->read_sock`'s actor running the
+record parser over each skb's part of the stream, its receive
+primitives copying from that skb with `skb_copy_datagram_iter()` in
+place of `recvmsg()`.  TLS and AF_LOCAL transports keep `recvmsg()`.
+The server side's model is Chuck Lever's `9ff18ea6ff217` "SUNRPC:
+Receive RPC records with ->read_sock": urgent data closes the
+connection, and the end of the stream shuts the socket down as
+`recvmsg()` returning 0 did.  checkpatch clean but for the file's own
+alignment; built on the client with `cbuild136.sh` in
+`/root/zc-ckern/HR` (sunrpc `F238951205CC4D86160F24B`, 8 notes as
+always).
+
+**Its data first** ([verify-rs.sh](verify-rs.sh)): fio with crc32c
+checksums over an export of its own, mounted as the rig mounts.  4 KiB
+random writes, 4.00 GiB, read back and checked; 256 KiB, 8.00 GiB; then
+both read again at iodepth 64, 4.00 and 8.00 GiB: no error, no new
+kernel warning.  (The first run of it read fio's terse output wrong
+and counted the module swaps' KUnit symbol lines as warnings; it now
+keeps fio's JSON and reports the bytes.)
+
+**The A/B** ([ab-rs.sh](ab-rs.sh), 00:12 to 00:30):
+
+| run | arm | IOPS | p99 ms a / b | client us a READ | server us a READ |
+|---|---|---|---|---|---|
+| `t2-r1885` | B | 4.32 M | 3.56 / 2.80 | 9.89 | 11.56 |
+| `t2-r1886` | R | 4.42 M | 2.74 / 2.74 | 9.56 | 11.73 |
+| `t2-r1887` | B | 4.57 M | 2.61 / 2.80 | 9.56 | 11.06 |
+| `t2-r1888` | R | 4.53 M | 2.70 / 2.74 | 9.54 | 11.02 |
+| mean | B | 4.45 M | | 9.73 | |
+| mean | R | 4.48 M (+0.7%) | | 9.55 | |
+| `t2-r1889` | R, profiled | 4.37 M | 2.80 / 2.74 | 9.78 | 11.72 |
+
+Within B's own spread (4.32 to 4.57 M).  The profile against round
+210's (t2-r1871), each made while its own modules were loaded:
+
+| kworker leaf, us a READ | t2-r1871 B | t2-r1889 R |
+|---|---|---|
+| `_raw_spin_lock_bh` (the socket's lock) | 0.246 | 0.040 |
+| `lock_sock_nested` | 0.138 | 0.058 |
+| the copy | 0.104 | 0.145 |
+| `_raw_spin_lock` | 0.902 | **1.094** |
+| all the client's CPU a READ | 10.15 | 9.85 |
+
+The socket's lock fell by 0.29 us a READ, as meant, and
+`_raw_spin_lock` rose by 0.19.  By caller (perf given a kallsyms
+without the modules' lines, so that it names the modules' frames from
+the `.ko` files that ran: given today's kallsyms it had named R's
+sunrpc with the installed one's symbols), the rise is
+`xs_read_stream()`'s `queue_lock`: 1284 samples to 7430.  The actor is
+given one skb at a time and a reply often spans two, and each piece
+looked its request up again under `queue_lock`, pinned it, and took
+`queue_lock` again to record its length and unpin it.  `recvmsg()` read
+across skbs, so a reply was most often one piece.
+
+`1da5adfe9811c` "SUNRPC: Keep a reply's request pinned for the rest of
+a read_sock hold" keeps the pinned request from one piece to the next
+and lets it go when the hold ends, so a pin never outlives a hold.
+Built in `/root/zc-ckern/HP` (sunrpc `8E284BB677DDAC0704EB87E`).
+[ab-rs2.sh](ab-rs2.sh): its data checked as above, then B P B P and a
+profile on P.
