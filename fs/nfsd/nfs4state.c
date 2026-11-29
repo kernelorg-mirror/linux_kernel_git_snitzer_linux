@@ -11504,6 +11504,7 @@ void nfsd4_kunit_put_session(struct nfsd4_session *ses)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_put_session);
 
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
 /*
  * nfsd's NFSv4 client and session state in @net, for a built-in suite to
  * make sessions in without nfsd up: @serv stands for nfsd's service (its
@@ -11538,4 +11539,5 @@ void nfsd4_kunit_state_down(struct net *net)
 	mutex_unlock(&nn->nfsd_mutex);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_state_down);
+#endif /* CONFIG_NFSD_RTC_KUNIT_TEST */
 #endif
