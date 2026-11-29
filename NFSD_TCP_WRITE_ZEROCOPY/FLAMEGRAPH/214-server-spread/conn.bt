@@ -1,0 +1,12 @@
+// conn.bt: FLAMEGRAPH round 214.  For 1 s, on the server, each NFS
+// connection's (local port 2049; keyed by the client's port, network
+// order) receive and send by CPU: tcp_rcv_established's CPU is where its
+// segments are received (the ring's), tcp_sendmsg_locked's where its
+// replies are sent from.
+kprobe:tcp_rcv_established /((struct sock *)arg0)->__sk_common.skc_num == 2049/ {
+	@rx[((struct sock *)arg0)->__sk_common.skc_dport, cpu] = count();
+}
+kprobe:tcp_sendmsg_locked /((struct sock *)arg0)->__sk_common.skc_num == 2049/ {
+	@tx[((struct sock *)arg0)->__sk_common.skc_dport, cpu] = count();
+}
+interval:s:1 { exit(); }
