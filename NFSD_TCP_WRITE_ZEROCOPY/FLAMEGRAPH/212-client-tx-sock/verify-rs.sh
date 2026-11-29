@@ -1,0 +1,37 @@
+#!/bin/bash
+# verify-rs.sh: FLAMEGRAPH round 212, candidate 1's data check before
+# any A/B.  The client on R (/root/zc-ckern/HR: the updates/ stack with
+# b171560bd0e01, "SUNRPC: Receive a TCP stream's replies with
+# ->read_sock", sunrpc F238951205CC4D86160F24B), one export of its own
+# (/hs/nvme0/zcverify, fsid 9212) mounted from port a's address as the
+# rig mounts (NFSv3, TCP, nconnect 12), and fio with crc32c checksums:
+# 4 KiB random writes read back and checked, then 256 KiB, then both
+# sets read again and checked at iodepth 64 by 8 jobs each.  Then the
+# mount, the export and the files are removed and the client is put
+# back on its updates/ stack.
+cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
+. ./common.sh > /dev/null 2>&1
+say() { echo "$(date +%T) $*"; }
+NFSM='sunrpc nfsv3 nfsv4 nfs_layout_flexfiles rpcsec_gss_krb5 rpcrdma'
+E=/hs/nvme0/zcverify; M=/mnt/zc-verify; srv=${SRVP[a]}; cli=${CLIP[a]}
+mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
+say "arm R: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh /root/zc-ckern/HR/root/ 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
+[ "$($SSHC cat /sys/module/sunrpc/srcversion)" = F238951205CC4D86160F24B ] || { say "the client is not on R"; exit 1; }
+mkdir -p $E && chmod 777 $E
+exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9212 "$cli:$E" || exit 1
+$SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12 $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
+F="--directory=$M --ioengine=libaio --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=terse --terse-version=3"
+run() { local name=$1; shift; out=$($SSHC "fio --name=$name $F $*" 2>&1); rc=$?
+	say "$name: exit $rc, errors $(echo "$out" | awk -F';' '/^3;/ {print $5}'), $(echo "$out" | grep -c -i 'verify.*fail\|bad magic\|crc32c.*wanted') verify failure lines"
+	echo "$out" | grep -i 'fail\|bad\|wanted\|error' | head -5; return $rc; }
+ok=1
+run w4k --rw=randwrite --bs=4k --size=512m --numjobs=8 --iodepth=32 --do_verify=1 || ok=0
+run w256k --rw=randwrite --bs=256k --size=2g --numjobs=4 --iodepth=16 --do_verify=1 || ok=0
+run w4k --rw=randread --bs=4k --size=512m --numjobs=8 --iodepth=64 --verify_only=1 || ok=0
+run w256k --rw=randread --bs=256k --size=2g --numjobs=4 --iodepth=64 --verify_only=1 || ok=0
+$SSHC "umount $M" ; exportfs -u "$cli:$E"; rm -rf $E
+say "arm B: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh stock 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
+say "new kernel warnings on the client: $($SSHC "dmesg --since '-15 min' 2>/dev/null | grep -c -i -E 'warn|bug|rpc.*error|oops'")"
+./settled.sh audit rest 2>&1 | tail -1
+[ $ok = 1 ] && say "verify-rs PASS" || say "verify-rs FAIL"
+say "verify-rs all done"
