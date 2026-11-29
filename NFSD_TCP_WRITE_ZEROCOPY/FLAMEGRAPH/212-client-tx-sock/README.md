@@ -72,3 +72,32 @@ through a `--symfs` (`/dev/shm/symfs212`), with `--no-inline`.
    which is what the per-CPU choice did and lost (round 211, part 1:
    41% of IOPS to imbalance).  The ceiling is 0.098 us, about 1%.  Not
    recommended on its own.
+
+## Candidate 2: where the receiving kworker runs (29 November, 00:01 to 00:05)
+
+Mike: "yes, do 2 first then 1".  [rx-place.sh](rx-place.sh) ran
+[rx-place.bt](rx-place.bt) for 4 s of one IOPS run (t2-r1884, 4.15 M
+IOPS with the probes on, not a result): for each of the 96 sunrpc
+sockets, the CPUs `xs_data_ready()` ran on (its packets' arrival, or
+a backlog processed in `release_sock()`) and the CPUs `tcp_recvmsg()`
+read it on.
+
+| measure | t2-r1884 |
+|---|---|
+| reads on the CPU of the socket's last arrival | 46.42 M of 50.91 M, **91.2%** |
+| a socket's arrivals on its top CPU | 93.3% (6.35 M arrivals) |
+| `tcp_recvmsg()` calls a READ | about 3.1 |
+| `xs_data_ready()` calls a READ | about 0.38: one wakeup reads about 2.6 replies |
+
+**The receiving kworker already runs on its socket's interrupt CPU**
+(xprtiod at scope `cpu`, strict, is queued from the softirq), so the
+softirq is not what moves the socket lock's line, and there is nothing
+to place.  What moves it are the senders: an RPC's send takes
+`lock_sock()` and `release_sock()` on the CPU of the job that sends,
+about six of them a socket.  Candidate 2 is closed.
+
+It sharpens candidate 1: 3.1 lock and release pairs a READ (the
+record marker, the header, the data, and the `-EAGAIN` that ends a
+wakeup) against 0.38 for one hold a wakeup, an eighth as many lines
+for a sender to have taken, and as many fewer of `tcp_recvmsg()`'s
+fixed costs.
