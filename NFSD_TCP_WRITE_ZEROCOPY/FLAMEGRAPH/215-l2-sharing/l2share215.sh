@@ -61,7 +61,7 @@ while [ $n -lt $((N0 + 6)) ]; do
 	O=$L/t2-r$n
 	run $n l2 "perf record -q -e l2d_cache_refill -c 20000 -C 8-55 -o $O/l2.data -- sleep 8 > /dev/null 2>&1"
 	R=$(awk '{print $2}' $O/prof-window.txt); S=$(awk '{print $4}' $O/prof-window.txt)
-	perf report -q -i $O/l2.data --no-children --sort sym -F overhead,sample,sym 2>/dev/null | head -40 |
+	perf report -q -i $O/l2.data --no-children --sort sym -F overhead,sample,sym 2>/dev/null | sort -k2,2nr | head -40 |
 		awk -v R=$R -v S=$S '{ r = R / S * 8; printf "  %6.1f refills a READ  %s\n", $2 * 20000 / r, $NF }' > $O/l2-top.txt
 	say "t2-r$n top L2 refills by code:"; head -12 $O/l2-top.txt
 	awk -v u=$SU 'BEGIN { exit !(u <= 11.25) }' && fast=$n
