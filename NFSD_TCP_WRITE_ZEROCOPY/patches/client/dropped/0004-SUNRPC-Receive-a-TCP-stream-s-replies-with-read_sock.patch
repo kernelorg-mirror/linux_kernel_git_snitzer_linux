@@ -1,0 +1,329 @@
+From b171560bd0e01e68e0ee6f95af3a135792da50d0 Mon Sep 17 00:00:00 2001
+From: Mike Snitzer <snitzer@kernel.org>
+Date: Sun, 29 Nov 2026 00:09:29 +0000
+Subject: [PATCH] SUNRPC: Receive a TCP stream's replies with ->read_sock
+
+xs_read_stream() reads a record with one recvmsg() for the record
+marker, XID and direction, one for the head of the reply, one for its
+pages and one for its tail, and the loop around it makes one more that
+returns -EAGAIN.  A small READ's reply costs three or four of them,
+each taking and releasing the socket lock.  The RPCs being sent on the
+same transport take that lock from other CPUs, so the receiving
+worker pays a cache line move for nearly every one.
+
+Read a TCP transport's stream with ->read_sock instead, under one
+socket lock hold for every 64 KiB.  Its actor runs the record parser
+over the part of each skb it is given: the parser's receive primitives
+copy from that skb with skb_copy_datagram_iter() in place of
+recvmsg().  The parser already takes a record in pieces of any size,
+so it is unchanged.
+
+->read_sock stops at urgent data and only recvmsg() clears it, so a
+connection whose stream reaches urgent data is shut down, as an RPC
+stream carries none.  The end of the stream is shut down as
+recvmsg() returning 0 was before.  A transport using TLS, and an
+AF_LOCAL one, still read with recvmsg().
+
+Signed-off-by: Mike Snitzer <snitzer@kernel.org>
+---
+ include/linux/sunrpc/xprtsock.h |   5 +
+ net/sunrpc/xprtsock.c           | 171 ++++++++++++++++++++++++++++----
+ 2 files changed, 156 insertions(+), 20 deletions(-)
+
+diff --git a/include/linux/sunrpc/xprtsock.h b/include/linux/sunrpc/xprtsock.h
+index 700a1e6c047c0..9de5b12b988eb 100644
+--- a/include/linux/sunrpc/xprtsock.h
++++ b/include/linux/sunrpc/xprtsock.h
+@@ -16,6 +16,8 @@ void		cleanup_socket_xprt(void);
+ #define RPC_DEF_MIN_RESVPORT	(665U)
+ #define RPC_DEF_MAX_RESVPORT	(1023U)
+ 
++struct xs_skb_cursor;
++
+ struct sock_xprt {
+ 	struct rpc_xprt		xprt;
+ 
+@@ -40,6 +42,9 @@ struct sock_xprt {
+ 				len;
+ 
+ 		unsigned long	copied;
++
++		/* The skb being read, while a ->read_sock actor runs */
++		struct xs_skb_cursor	*cursor;
+ 	} recv;
+ 
+ 	/*
+diff --git a/net/sunrpc/xprtsock.c b/net/sunrpc/xprtsock.c
+index c524b3516b7ca..30d266d4b7c61 100644
+--- a/net/sunrpc/xprtsock.c
++++ b/net/sunrpc/xprtsock.c
+@@ -413,10 +413,46 @@ xs_sock_recv_cmsg(struct socket *sock, unsigned int *msg_flags, int flags)
+ 	return ret;
+ }
+ 
++/*
++ * While xs_tcp_recv_actor() runs, the receive primitives below copy from
++ * the part of one skb that ->read_sock handed it instead of calling
++ * recvmsg().  The record parser above them takes a record in pieces of
++ * any size, so it reads the same either way.
++ */
++struct xs_skb_cursor {
++	const struct sk_buff	*skb;
++	unsigned int		offset;
++	size_t			len;
++	size_t			used;
++};
++
++static ssize_t
++xs_skb_cursor_copy(struct xs_skb_cursor *c, struct msghdr *msg, size_t seek)
++{
++	size_t n;
++
++	if (!c->len)
++		return -EAGAIN;
++	if (seek != 0)
++		iov_iter_advance(&msg->msg_iter, seek);
++	n = min(iov_iter_count(&msg->msg_iter), c->len);
++	if (skb_copy_datagram_iter(c->skb, c->offset, &msg->msg_iter, n))
++		return -EFAULT;
++	c->offset += n;
++	c->len -= n;
++	c->used += n;
++	return n + seek;
++}
++
+ static ssize_t
+-xs_sock_recvmsg(struct socket *sock, struct msghdr *msg, int flags, size_t seek)
++xs_sock_recvmsg(struct sock_xprt *transport, struct msghdr *msg, int flags,
++		size_t seek)
+ {
++	struct socket *sock = transport->sock;
+ 	ssize_t ret;
++
++	if (transport->recv.cursor)
++		return xs_skb_cursor_copy(transport->recv.cursor, msg, seek);
+ 	if (seek != 0)
+ 		iov_iter_advance(&msg->msg_iter, seek);
+ 	ret = sock_recvmsg(sock, msg, flags);
+@@ -434,28 +470,28 @@ xs_sock_recvmsg(struct socket *sock, struct msghdr *msg, int flags, size_t seek)
+ }
+ 
+ static ssize_t
+-xs_read_kvec(struct socket *sock, struct msghdr *msg, int flags,
++xs_read_kvec(struct sock_xprt *transport, struct msghdr *msg, int flags,
+ 		struct kvec *kvec, size_t count, size_t seek)
+ {
+ 	iov_iter_kvec(&msg->msg_iter, ITER_DEST, kvec, 1, count);
+-	return xs_sock_recvmsg(sock, msg, flags, seek);
++	return xs_sock_recvmsg(transport, msg, flags, seek);
+ }
+ 
+ static ssize_t
+-xs_read_bvec(struct socket *sock, struct msghdr *msg, int flags,
++xs_read_bvec(struct sock_xprt *transport, struct msghdr *msg, int flags,
+ 		struct bio_vec *bvec, unsigned long nr, size_t count,
+ 		size_t seek)
+ {
+ 	iov_iter_bvec(&msg->msg_iter, ITER_DEST, bvec, nr, count);
+-	return xs_sock_recvmsg(sock, msg, flags, seek);
++	return xs_sock_recvmsg(transport, msg, flags, seek);
+ }
+ 
+ static ssize_t
+-xs_read_discard(struct socket *sock, struct msghdr *msg, int flags,
++xs_read_discard(struct sock_xprt *transport, struct msghdr *msg, int flags,
+ 		size_t count)
+ {
+ 	iov_iter_discard(&msg->msg_iter, ITER_DEST, count);
+-	return xs_sock_recvmsg(sock, msg, flags, 0);
++	return xs_sock_recvmsg(transport, msg, flags, 0);
+ }
+ 
+ #if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE
+@@ -474,7 +510,7 @@ xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
+ #endif
+ 
+ static ssize_t
+-xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
++xs_read_xdr_buf(struct sock_xprt *transport, struct msghdr *msg, int flags,
+ 		struct xdr_buf *buf, size_t count, size_t seek, size_t *read)
+ {
+ 	size_t want, seek_init = seek, offset = 0;
+@@ -482,7 +518,8 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
+ 
+ 	want = min_t(size_t, count, buf->head[0].iov_len);
+ 	if (seek < want) {
+-		ret = xs_read_kvec(sock, msg, flags, &buf->head[0], want, seek);
++		ret = xs_read_kvec(transport, msg, flags, &buf->head[0], want,
++				   seek);
+ 		if (ret <= 0)
+ 			goto sock_err;
+ 		offset += ret;
+@@ -500,7 +537,7 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
+ 		buf, min_t(size_t, count - offset, buf->page_len),
+ 		GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+ 	if (seek < want) {
+-		ret = xs_read_bvec(sock, msg, flags, buf->bvec,
++		ret = xs_read_bvec(transport, msg, flags, buf->bvec,
+ 				xdr_buf_pagecount(buf),
+ 				want + buf->page_base,
+ 				seek + buf->page_base);
+@@ -524,7 +561,8 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
+ 
+ 	want = min_t(size_t, count - offset, buf->tail[0].iov_len);
+ 	if (seek < want) {
+-		ret = xs_read_kvec(sock, msg, flags, &buf->tail[0], want, seek);
++		ret = xs_read_kvec(transport, msg, flags, &buf->tail[0], want,
++				   seek);
+ 		if (ret <= 0)
+ 			goto sock_err;
+ 		offset += ret;
+@@ -581,7 +619,7 @@ xs_read_stream_request(struct sock_xprt *transport, struct msghdr *msg,
+ 
+ 	want = transport->recv.len - transport->recv.offset;
+ 	if (want != 0) {
+-		ret = xs_read_xdr_buf(transport->sock, msg, flags, buf,
++		ret = xs_read_xdr_buf(transport, msg, flags, buf,
+ 				transport->recv.copied + want,
+ 				transport->recv.copied,
+ 				&read);
+@@ -624,7 +662,7 @@ xs_read_stream_header(struct sock_xprt *transport, struct msghdr *msg,
+ 		.iov_base = &transport->recv.fraghdr,
+ 		.iov_len = want,
+ 	};
+-	return xs_read_kvec(transport->sock, msg, flags, &kvec, want, seek);
++	return xs_read_kvec(transport, msg, flags, &kvec, want, seek);
+ }
+ 
+ #if defined(CONFIG_SUNRPC_BACKCHANNEL)
+@@ -737,7 +775,7 @@ xs_read_stream(struct sock_xprt *transport, int flags)
+ 		if (!(msg.msg_flags & MSG_TRUNC))
+ 			return read;
+ 		msg.msg_flags = 0;
+-		ret = xs_read_discard(transport->sock, &msg, flags,
++		ret = xs_read_discard(transport, &msg, flags,
+ 				transport->recv.len - transport->recv.offset);
+ 		if (ret <= 0)
+ 			goto out_err;
+@@ -783,6 +821,95 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
+ 				&transport->recv_worker);
+ }
+ 
++/* The most of the stream one socket lock hold reads */
++#define XS_READ_SOCK_MAX	(64 * 1024)
++
++static int xs_tcp_recv_actor(read_descriptor_t *desc, struct sk_buff *skb,
++			     unsigned int offset, size_t len)
++{
++	struct sock_xprt *transport = desc->arg.data;
++	struct xs_skb_cursor c = {
++		.skb	= skb,
++		.offset	= offset,
++		.len	= min(len, desc->count),
++	};
++	ssize_t ret;
++
++	transport->recv.cursor = &c;
++	do {
++		size_t used = c.used;
++
++		ret = xs_read_stream(transport, MSG_DONTWAIT);
++		if (ret >= 0 && c.used == used)
++			break;
++	} while (ret >= 0 && c.len);
++	transport->recv.cursor = NULL;
++
++	if (ret < 0 && ret != -EAGAIN)
++		desc->error = ret;
++	desc->count -= c.used;
++	return c.used ? c.used : desc->error;
++}
++
++/*
++ * Read what the socket holds under one socket lock hold for every
++ * XS_READ_SOCK_MAX octets, rather than one for each recvmsg() the record
++ * parser would make: three or more for each reply.  Returns -EAGAIN once
++ * the receive queue is empty, as the recvmsg() loop does.
++ */
++static ssize_t xs_tcp_read_sock(struct sock_xprt *transport, size_t *read)
++{
++	struct socket *sock = transport->sock;
++	struct sock *sk = sock->sk;
++	read_descriptor_t desc;
++	bool eof;
++	int len;
++
++	for (;;) {
++		desc = (read_descriptor_t) {
++			.arg.data	= transport,
++			.count		= XS_READ_SOCK_MAX,
++		};
++		lock_sock(sk);
++		len = sock->ops->read_sock(sk, &desc, xs_tcp_recv_actor);
++		/* ->read_sock stops at urgent data and consumes none of
++		 * it, and only recvmsg() clears the condition, so every
++		 * later read would stop at the same octet.  An RPC stream
++		 * carries no urgent data, so close the connection.
++		 */
++		if (len <= 0 && !desc.error && tcp_sk(sk)->urg_data &&
++		    tcp_sk(sk)->urg_seq == tcp_sk(sk)->copied_seq)
++			desc.error = -ESHUTDOWN;
++		eof = skb_queue_empty(&sk->sk_receive_queue) &&
++		      ((READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN) ||
++		       sock_flag(sk, SOCK_DONE));
++		release_sock(sk);
++
++		if (len > 0)
++			*read += len;
++		if (desc.error < 0)
++			return desc.error;
++		if (len < 0)
++			return len;
++		/* recvmsg() returns 0 at the end of the stream, which
++		 * the record parser takes as -ESHUTDOWN.
++		 */
++		if (eof)
++			return -ESHUTDOWN;
++		if (len == 0 || desc.count)
++			return -EAGAIN;
++		cond_resched();
++	}
++}
++
++static bool xs_stream_use_read_sock(const struct sock_xprt *transport)
++{
++	const struct socket *sock = transport->sock;
++
++	return sock->sk->sk_protocol == IPPROTO_TCP && sock->ops->read_sock &&
++	       transport->xprt.xprtsec.policy == RPC_XPRTSEC_NONE;
++}
++
+ static void xs_stream_data_receive(struct sock_xprt *transport)
+ {
+ 	size_t read = 0;
+@@ -791,12 +918,16 @@ static void xs_stream_data_receive(struct sock_xprt *transport)
+ 	mutex_lock(&transport->recv_mutex);
+ 	if (transport->sock == NULL)
+ 		goto out;
+-	for (;;) {
+-		ret = xs_read_stream(transport, MSG_DONTWAIT);
+-		if (ret < 0)
+-			break;
+-		read += ret;
+-		cond_resched();
++	if (xs_stream_use_read_sock(transport)) {
++		ret = xs_tcp_read_sock(transport, &read);
++	} else {
++		for (;;) {
++			ret = xs_read_stream(transport, MSG_DONTWAIT);
++			if (ret < 0)
++				break;
++			read += ret;
++			cond_resched();
++		}
+ 	}
+ 	if (ret == -ESHUTDOWN)
+ 		kernel_sock_shutdown(transport->sock, SHUT_RDWR);
+-- 
+2.52.0
+
