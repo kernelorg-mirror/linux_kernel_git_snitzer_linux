@@ -20,10 +20,17 @@ say "arm R: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh /root/zc-ckern/HR
 mkdir -p $E && chmod 777 $E
 exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9212 "$cli:$E" || exit 1
 $SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12 $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
-F="--directory=$M --ioengine=libaio --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=terse --terse-version=3"
-run() { local name=$1; shift; out=$($SSHC "fio --name=$name $F $*" 2>&1); rc=$?
-	say "$name: exit $rc, errors $(echo "$out" | awk -F';' '/^3;/ {print $5}'), $(echo "$out" | grep -c -i 'verify.*fail\|bad magic\|crc32c.*wanted') verify failure lines"
-	echo "$out" | grep -i 'fail\|bad\|wanted\|error' | head -5; return $rc; }
+G=/var/tmp/zc-run-logs/verify-rs-212; mkdir -p $G; k=0
+F="--directory=$M --ioengine=libaio --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=json"
+run() { local name=$1; shift; k=$((k + 1)); local j=$G/$k-$name.json
+	$SSHC "fio --name=$name $F $*" > $j 2> $j.err; local rc=$?
+	say "$name ($*): exit $rc, $(python3 -c '
+import json, sys
+t = open(sys.argv[1]).read(); t = t[t.index("{"):]
+j = json.loads(t)["jobs"][0]
+print("error %d, written %.2f GiB, read %.2f GiB, %.1f s" % (j["error"], j["write"]["io_bytes"] / 2**30, j["read"]["io_bytes"] / 2**30, j["job_runtime"] / 1000))
+' $j 2>&1 | tail -1)"
+	grep -i 'fail\|bad\|wanted\|error' $j.err | head -5; return $rc; }
 ok=1
 run w4k --rw=randwrite --bs=4k --size=512m --numjobs=8 --iodepth=32 --do_verify=1 || ok=0
 run w256k --rw=randwrite --bs=256k --size=2g --numjobs=4 --iodepth=16 --do_verify=1 || ok=0
@@ -31,7 +38,7 @@ run w4k --rw=randread --bs=4k --size=512m --numjobs=8 --iodepth=64 --verify_only
 run w256k --rw=randread --bs=256k --size=2g --numjobs=4 --iodepth=64 --verify_only=1 || ok=0
 $SSHC "umount $M" ; exportfs -u "$cli:$E"; rm -rf $E
 say "arm B: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh stock 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
-say "new kernel warnings on the client: $($SSHC "dmesg --since '-15 min' 2>/dev/null | grep -c -i -E 'warn|bug|rpc.*error|oops'")"
+say "new kernel warnings on the client: $($SSHC "dmesg --since '-15 min' 2>/dev/null | grep -c -E 'WARNING|BUG|Oops|Call Trace|RPC: .*error|not responding|server .* OK'")"
 ./settled.sh audit rest 2>&1 | tail -1
 [ $ok = 1 ] && say "verify-rs PASS" || say "verify-rs FAIL"
 say "verify-rs all done"
