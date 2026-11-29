@@ -254,3 +254,36 @@ the destination lines are fetched only to be written.  A copy with
 non-temporal stores would not fetch them; whether a locked
 instruction still waits for such stores to drain on this CPU is to be
 measured, not assumed.
+
+## Option 1 sized, option 2 built, and the client lost to it (29 November, 01:20 to 01:40)
+
+Mike: "yes, try 1 first then 2".  **1, the drain put where it overlaps,
+was not built**: [ntstore/ntstore.c](ntstore/ntstore.c) on the idle
+client (CPU 10; 34 the same within a few ns), a 4 KiB `rep movsb` into
+a cold block, then work that takes no lock, then `lock xadd`: with 26
+or 33 ns of work the lock still waits 418 and 414 ns (433 with none),
+with 236 ns 216, and only about 500 ns of work hides it, while the
+total (copy, work and lock) stays 512 to 583 ns.  The stall moves into
+whatever runs next, and the receive path's next locked instruction
+(the next reply's lookup, a reference) comes within tens of ns.  The
+kernel's `__memcpy_flushcache()` loop (4x8 `movnti`) costs 154 ns to
+issue and leaves the lock 165 ns, 332 ns in all against `rep movsb`'s
+531 (AVX-512 non-temporal stores: 56 and 251, 322); an `sfence` before
+the lock changes nothing.
+
+**2 is `8fd042f80ad60`** ("SUNRPC: Copy a TCP reply's pages with
+non-temporal stores on x86-64"), built as `/root/zc-ckern/HN` (sunrpc
+`1303B973D2B489418777FF0`).  [ab-nt.sh](ab-nt.sh) swapped it in at
+01:29:22 for verify-rs.sh, and within 40 s the client stopped
+answering (fio: "Timeout, server 10.20.12.106 not responding"; no
+ping, no ssh).  There is no console log of the client: netconsole runs
+from tardis2 to the client, not back.  **The cause, from the code**:
+`skb_seq_read()` returns the rest of the current block (the head or a
+whole frag), not clipped to the end given to `skb_prepare_seq_read()`,
+and the copy wrote all of it, past the end of the reply's bvec array
+into pages that are not the request's.  `ef517c6196926` ("SUNRPC: Clip
+a non-temporal reply copy to the bytes requested") clips each block,
+releases the read's mapping and fails a short copy; it has been
+neither built nor run.  The A/B (t2-r1899 to r1903) did not run.  The
+client needs a power reset (Mike); its `updates/` stack is unchanged
+(HC), and the swap to HN was not persistent, so it boots on HC.
