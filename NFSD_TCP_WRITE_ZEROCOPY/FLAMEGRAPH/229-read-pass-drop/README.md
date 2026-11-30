@@ -273,3 +273,10 @@ GB/s, port b's 10.3 to 10.4.
 Confirming passes (Mike: "run two more READ passes to confirm 81
 holds"): t2-r2011, 81.46 GB/s, PASS; port a's drives 10.3 to 10.5, port
 b's 9.9 to 10.0.
+t2-r2012, straight after it: 79.98 GB/s, **FAIL** (below 80.5), no new
+kernel warning; port a's drives 10.1 to 10.2, port b's 9.9 to 10.0.
+Nothing changed between the passes, so it is the spread, not a
+regression.  Without the trim seven passes read 81.51, 82.89, 82.64,
+81.92, 81.88, 81.46 and 79.98: six of seven at 81 or more, mean 81.75.
+The mark of 81 holds most passes but not every one; whether to keep it
+is Mike's.
