@@ -42,3 +42,4 @@ settled config is perfectly fine").
 
 | run | what | result |
 |---|---|---|
+| t2-r2013 | READ pass, `SRV_ALIAS=1` (128 connections) | **64.72 GB/s, FAIL**; drives 7.5 to 8.5 GB/s each (a), 7.7 to 8.5 (b); no new kernel warning |
