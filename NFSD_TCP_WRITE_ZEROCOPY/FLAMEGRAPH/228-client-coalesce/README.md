@@ -79,3 +79,35 @@ took; inside the runs' spread).  Not worth changing the benchmark for.
 All eight runs at the settled setting, A and F0 alike, read 4.55 to
 4.64 M: with the server's pool floor fixed (round 225) every IOPS run
 since is above 4.5 M but one (t2-r1975, 4.48).
+
+### Part 3: adaptive against 64 us
+
+| run | arm | IOPS | server us a READ | client us a READ | client interrupts a READ (M/s) | completion ms mean / p99, a; b |
+|---|---|---|---|---|---|---|
+| `t2-r1993` | A, adaptive | 4.59 M | 10.88 | 9.31 | 0.268 (1.23) | 1.15 / 2.67; 1.18 / 2.74 |
+| `t2-r1994` | C, 64 us | 4.41 M | 11.17 | 9.36 | 0.181 (0.80) | 1.21 / 2.80; 1.21 / 2.67 |
+| `t2-r1995` | A, adaptive | 4.53 M | 11.02 | 9.43 | 0.258 (1.17) | 1.18 / 2.80; 1.17 / 2.70 |
+| `t2-r1996` | C, 64 us | 4.39 M | 11.08 | 9.51 | 0.178 (0.78) | 1.22 / 2.77; 1.21 / 2.70 |
+
+No new kernel warning in any.  **64 us loses 3.6%**: 4.40 M against
+4.56.  It takes a third fewer interrupts a READ (0.18 against 0.26 to
+0.27), and the client's CPU a READ does not fall for it (9.36 and 9.51
+against 9.31 and 9.43); the completions wait longer (mean 1.21 to 1.22
+ms against 1.15 to 1.18), and at iodepth 96 a longer completion is
+fewer IOPS.
+
+## So
+
+**Adaptive stays**, as Mike expected ("adaptive seems like a solid
+default so we'll need to see a solid win to justify hardcoding some
+magic number"): 32 us takes more interrupts and gains nothing, 64 us
+takes fewer and loses 3.6%, and the client's CPU a READ does not move
+with its interrupts either way.  `registerfiles=1` gains 0.3%, inside
+the spread.  No part has a winner, so no WRITE or READ pass was run for
+one (Mike: "run the WRITE and READ passes on the winner").  The
+client's coalescing is back as at rest (the scripts' exit traps), the
+audit clean.
+
+With round 227, every named cost on the client has now been tried.
+The IOPS runs since round 225's fix read 4.48 to 4.64 M, twenty of
+twenty-one at 4.5 M or more.
