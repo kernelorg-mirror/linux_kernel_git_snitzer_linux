@@ -37,7 +37,7 @@
 #
 # No trim before the pass since 30 November (Mike: "yes, make TRIM=0
 # the READ pass default"; FLAMEGRAPH round 229).  Each fstrim discards
-# about 13.7 TB of free space on every drive (XFS does not remember what
+# about 13.7 TiB of free space on every drive (XFS does not remember what
 # it trimmed), and back-to-back passes with it fell from 83.38 to 79.67
 # GB/s (t2-r2000 to r2005), while four without it read 81.51 to 82.89
 # with no fall (t2-r2006 to r2009).  TRIM=1 trims as before.
