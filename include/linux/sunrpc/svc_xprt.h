@@ -275,8 +275,10 @@ struct svc_rtc_conn {
 };
 
 /*
- * Pool rqsts per service.  Once armed the pool holds one rqst per nfsd
- * thread.  It grows past that only for calls parked on async I/O: an
+ * Pool rqsts per service.  Once armed the pool holds half again as many
+ * rqsts as nfsd threads (nfsd threads + max(nfsd threads / 2,
+ * SVC_RTC_POOL_STEP)), so that each CPU keeps spare rqsts of its own.
+ * It grows past that only for calls parked on async I/O: an
  * RQ_RTC_ASYNC call is parked from its submit until its rqst is
  * released or handed to a thread.  Calls handed to threads never count:
  * a call that finds no free rqst while at least 3/4 of the pool is

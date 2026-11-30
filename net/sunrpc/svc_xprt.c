@@ -4356,7 +4356,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_no_grow_hits);
  * The pool starts empty, so a service whose hook never wants a call
  * (nfsd with buffered reads) holds no rqsts.  The first call that wants
  * the fast path arms it; that call goes to a thread while the pool
- * fills.  Once armed the pool holds one rqst per thread until
+ * fills.  Once armed the pool holds svc_rtc_pool_floor() rqsts until
  * unregistered.  A later call that finds no free rqst goes to a thread
  * too and asks the fill (SVC_RTC_POOL_GROW) to grow the pool if most of
  * it is parked on async I/O (see %SVC_RTC_POOL_STEP).  After a failed
@@ -4583,6 +4583,20 @@ static unsigned int svc_rtc_pool_headroom(unsigned int parked)
 				       SVC_RTC_POOL_STEP) : 0;
 }
 
+/*
+ * The pool's floor: the headroom of one call per nfsd thread.  A free
+ * rqst goes back to the list of the CPU that released it, and a CPU
+ * whose list is empty takes one another CPU released, whose svc_rqst is
+ * then cold in its cache.  With only one rqst per thread most of the
+ * pool is in flight under load, so every CPU's list runs empty and
+ * nearly every call takes such a rqst; the spare half keeps each CPU
+ * reusing its own.
+ */
+static unsigned int svc_rtc_pool_floor(const struct svc_serv *serv)
+{
+	return svc_rtc_pool_headroom(READ_ONCE(serv->sv_nrthreads));
+}
+
 static void svc_rtc_pool_decay_arm(struct svc_rtc_pool *pool)
 {
 	queue_delayed_work(system_dfl_wq, &pool->decay, SVC_RTC_POOL_DECAY);
@@ -4590,7 +4604,7 @@ static void svc_rtc_pool_decay_arm(struct svc_rtc_pool *pool)
 
 /*
  * Move @serv's armed pool toward
- * max(threads, min(@pool->want, svc_rtc_parked_max())), at most
+ * max(svc_rtc_pool_floor(), min(@pool->want, svc_rtc_parked_max())), at most
  * %SVC_RTC_POOL_STEP allocations per svc_rtc_mutex hold.  The pool is
  * looked up under the mutex on every pass, so no pass touches a pool
  * svc_rtc_unregister() has taken off @serv.  An allocation failure keeps
@@ -4611,7 +4625,7 @@ static void svc_rtc_pool_size(struct svc_serv *serv)
 			mutex_unlock(&svc_rtc_mutex);
 			return;
 		}
-		target = max(READ_ONCE(serv->sv_nrthreads),
+		target = max(svc_rtc_pool_floor(serv),
 			     min(pool->want, svc_rtc_parked_max(serv)));
 		if (test_bit(SVC_RTC_POOL_NOGROW, &pool->flags))
 			target = min(target, pool->nr);
@@ -4635,8 +4649,9 @@ static void svc_rtc_pool_size(struct svc_serv *serv)
  * svc_rtc_pool_resize - Follow the service's thread count
  * @serv: service
  *
- * An armed pool holds one rqst per nfsd thread, or the target its parked
- * calls set (@pool->want) if that is larger, capped at
+ * An armed pool holds svc_rtc_pool_floor(), half again as many rqsts as
+ * nfsd threads, or the target its parked calls set (@pool->want) if that
+ * is larger, capped at
  * svc_rtc_parked_max(); see %SVC_RTC_POOL_STEP for the bound.  Failure
  * to grow only means more pool_empty fallbacks.  A pool no call has
  * wanted yet (not armed) stays empty.
@@ -4650,7 +4665,7 @@ EXPORT_SYMBOL_GPL(svc_rtc_pool_resize);
 
 /*
  * A call found no free rqst (SVC_RTC_POOL_GROW): if there is still none,
- * the pool holds its thread-count floor and at least 3/4 of it is parked
+ * the pool holds its floor and at least 3/4 of it is parked
  * on async I/O, raise the target to the parked calls' headroom, capped
  * at svc_rtc_parked_max().  Calls handed to threads are not parked, so
  * they never grow the pool.
@@ -4667,7 +4682,7 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	    test_and_clear_bit(SVC_RTC_POOL_GROW, &pool->flags) &&
 	    !test_bit(SVC_RTC_POOL_NOGROW, &pool->flags) &&
 	    svc_rtc_pool_empty(pool) &&
-	    pool->nr >= READ_ONCE(serv->sv_nrthreads)) {
+	    pool->nr >= svc_rtc_pool_floor(serv)) {
 		parked = svc_rtc_pool_parked(pool);
 		/* The high water is taken here and at decay only. */
 		if (parked > READ_ONCE(pool->hw))
@@ -4687,14 +4702,14 @@ static void svc_rtc_pool_fill(struct work_struct *work)
  * SVC_RTC_POOL_DECAY after a growth: drop the target to the headroom of
  * the parked high water of the period just ended, free idle rqsts above
  * it, lift a failed growth's back-off, and run again while above the
- * thread count.
+ * floor.
  */
 static void svc_rtc_pool_decay(struct work_struct *work)
 {
 	struct svc_rtc_pool *pool = container_of(to_delayed_work(work),
 						 struct svc_rtc_pool, decay);
 	struct svc_serv *serv = pool->serv;
-	unsigned int now, recent, nrthreads;
+	unsigned int now, recent, floor;
 
 	mutex_lock(&svc_rtc_mutex);
 	if (serv->sv_rtc_pool != pool) {
@@ -4706,8 +4721,8 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 	WRITE_ONCE(pool->hw, now);
 	pool->want = min(pool->want, svc_rtc_pool_headroom(recent));
 	clear_bit(SVC_RTC_POOL_NOGROW, &pool->flags);
-	nrthreads = READ_ONCE(serv->sv_nrthreads);
-	if (pool->want > nrthreads || pool->nr > max(nrthreads, pool->want))
+	floor = svc_rtc_pool_floor(serv);
+	if (pool->want > floor || pool->nr > max(floor, pool->want))
 		svc_rtc_pool_decay_arm(pool);
 	mutex_unlock(&svc_rtc_mutex);
 	svc_rtc_pool_size(serv);
