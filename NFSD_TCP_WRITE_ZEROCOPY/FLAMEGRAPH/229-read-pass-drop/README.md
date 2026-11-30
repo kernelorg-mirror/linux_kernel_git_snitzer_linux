@@ -260,3 +260,8 @@ default").**  `read-check.sh` no longer trims before a READ pass;
 `TRIM=1` trims as before.  AGENTS.md's READ rule says so.  The WRITE
 pass keeps its trim.  Still open: why the trimmed passes of 19 to 27
 November did not fall.
+
+**The READ mark is 81.0 (Mike, 30 November: "yes, raise the READ mark
+to 81").**  `read-check.sh` passes at 81.0 GB/s or more, runs 80.5 to
+80.99 once more, and fails below 80.5 or below 81.0 twice.  AGENTS.md's
+READ rule says so.  The WRITE mark stays at 77.6.
