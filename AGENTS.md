@@ -394,7 +394,10 @@ above) is checked with `xeu-rig/read-check.sh <n>` on the changed
 host at the settled setting: one two-port read run on all eight
 drives, fio reading 1 MiB at a time with the client's rsize at
 256 KiB (the drives' largest command, MDTS 6), `WARM=10 RUNTIME=40`
-after a trim and 120 s of rest, **fio on io_uring with registered
+after 120 s of rest (**no trim since 30 November, Mike: "yes, make
+TRIM=0 the READ pass default"**: back-to-back passes after a trim fell
+from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
+FLAMEGRAPH round 229), **fio on io_uring with registered
 buffers since 17 November (Mike: "make io_uring with fixedbufs the
 READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
 on libaio.  The WRITE pass stays on libaio. It passes at **77.6 GB/s or
