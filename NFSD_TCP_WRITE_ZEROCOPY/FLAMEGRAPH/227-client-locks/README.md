@@ -65,9 +65,23 @@ Of the two callers this round pointed at, **both were tried**:
   kept, and not to be tried again.
 - **The slot table, round 162**: preallocated slots gained nothing.
 
-What round 211 left untried, and still is: the NIC transmit queue's
-lock (`sch_direct_xmit`, 0.12 us a READ here) and the socket lock in
-`release_sock()` after each receive (0.21 from `tcp_recvmsg`), both a
-line passed between the CPU sending or receiving on a transport and
-the softirq on another.  Round 211's try at keeping a transport's work
-on one CPU (`sunrpc.nconnect_percpu=Y`) cost 41% of IOPS.
+**Nor are the two round 211 left untried**: round 212 (28 and 29
+November) took both.
+
+- **The socket's lock** (`release_sock` after `tcp_recvmsg`, 0.21 us a
+  READ here): the client read its stream with `->read_sock`
+  (`b171560bd0e01`), which took the socket's lock and release pairs
+  from 0.384 to 0.098 us a READ but moved the cost to the completion's
+  `queue_lock`, about 0.1 us a READ net and no gain in the runs; Mike
+  had it dropped to `patches/client/dropped/0004-...` (tip before
+  `kernel-7.3/canary.pre-drop-rs`).  The receiving kworker already
+  runs on its socket's interrupt CPU (91%, t2-r1884), so placing it
+  has nothing to give.
+- **The NIC transmit queue's lock** (`sch_direct_xmit`, 0.12 here):
+  not waited for, its line moved by the about six CPUs that send on a
+  transport; keeping it still means fewer senders a transport, which is
+  what `sunrpc.nconnect_percpu=Y` did and lost (round 211, 41% of
+  IOPS).  Judged about 1% at most and not recommended alone.
+
+So every lock this round names has been tried, or judged not worth it,
+in rounds 138, 162, 211 and 212.
