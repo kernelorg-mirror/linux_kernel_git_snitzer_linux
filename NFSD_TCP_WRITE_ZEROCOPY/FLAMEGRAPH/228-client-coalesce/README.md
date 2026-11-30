@@ -109,5 +109,8 @@ client's coalescing is back as at rest (the scripts' exit traps), the
 audit clean.
 
 With round 227, every named cost on the client has now been tried.
-The IOPS runs since round 225's fix read 4.48 to 4.64 M, twenty of
-twenty-one at 4.5 M or more.
+At the settled setting the IOPS runs since round 225's fix are
+fourteen (t2-r1973, r1975, r1977, r1980 to r1985, r1987, r1989, r1991,
+r1993, r1995), 4.43 to 4.63 M: twelve at 4.5 M or more, below it only
+t2-r1975 (4.48) and t2-r1983 (4.43, under round 227's `perf record
+-g`).
