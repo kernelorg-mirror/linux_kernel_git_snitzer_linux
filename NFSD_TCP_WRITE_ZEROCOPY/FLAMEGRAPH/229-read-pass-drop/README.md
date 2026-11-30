@@ -1,0 +1,90 @@
+# FLAMEGRAPH round 229: why the READ pass fell from about 82 to about 80
+
+Mike, 30 November: "please revisit recent round that worked to
+identify why READ pass has slowed below the 82.5 GB/s.  This is why we
+have the 77.6, so we really should raise it to 81 and make it pass
+reliably.  I know there is complexity it ensuring that high rate given
+the mesh and it being prone to stall at the IO nodes (bridge to NVMe)
+but we were at least getting 81 quite reliably."  The mark stays at
+77.6 until Mike moves it; 81 is the target.
+
+No new run: the READ passes' own records in `/var/tmp/zc-run-logs`
+(every `read check:` line since t2-r1100, [passes.txt](passes.txt):
+run, verdict, GB/s), each pass's `run/` directory, and the client as it
+is now.
+
+## The passes
+
+| when | runs | READ passes | GB/s |
+|---|---|---|---|
+| 19 November 00:19 to 27 November 19:35 | t2-r1135 to r1770 | about 120 | **81.5 to 83.2** nearly all (a few to 79.7 to 81, and the failures of 23 November, r1533 to r1535) |
+| 27 November 21:44 to 28 November 04:50 | r1778 to r1822 | 38 | 78.7 to 83.5: round 205's TX-volatile A/B and sweep, not the settled setting |
+| 28 November 05:21 to 15:52 | r1834 to r1851 | 15 | ten FAILs at 74.3 to 75.4: round 205's RI runs, then the first pass after the server's boot into build 553 |
+| 28 November 19:50 to 22:50 | r1858 to r1883 | 4 | 80.65 to 82.41 |
+| **since 29 November 17:13** | r1910 to r1979 | 13 | **78.83 to 80.59** |
+
+Round 218 called t2-r1867's 82.41 "the high end of the READ pass's
+spread".  **That was wrong**: for more than a week the pass held about
+82, and every pass since 29 November 17:13 is below 81.
+
+## What lies between t2-r1883 and t2-r1910
+
+- **The server**: nothing.  The same boot of build 553 (from 28
+  November 15:27), the same modules (sunrpc 4DC9, nfsd 547A, xeu 4FE2)
+  until round 225's 7C99 on 30 November, no commit to `settled.sh` or
+  `common.sh` but `b3e5878620912` (below), every step a rig run (round
+  217).
+- **The client**: build 554's packages installed from 15:44 to 16:32 on
+  29 November (the kernel, its modules, `kmod-drbd`, `kmod-rozo`,
+  `kernel-tools`, `-devel`, `-internal`; nothing else), and the reboot
+  into it; `b3e5878620912` holds the client to 554 in `settled.sh`.
+  **Every ~82 pass ran on one client boot, from 20 to 29 November**
+  (round 168); the client has booted three times since (554 on 29
+  November, 545 for round 217, 554 again on 30 November), and every
+  pass since is below 81.
+
+## Ruled out
+
+| candidate | how | result |
+|---|---|---|
+| the client's build | round 217: build 545 with 3CA0, t2-r1867's client exactly | 79.57 to 80.05 |
+| the client's NFS stack | round 216: 3CA0 on 554 | 79.69, 79.58 |
+| the drives | round 218: local fio | 104.71, as on 17 November |
+| memory a byte, cache fills, the sockets' queues, drives' reads in flight | round 218's framed passes | within t2-r1866 and r1867's |
+| RFS off (round 206, 27 November) | round 206's own READ passes with RFS off | 81.54 and 82.90 (t2-r1768, r1770) |
+| the rsize | every pass's `geometry.txt` | 256 KiB in all |
+| the client's CPU clock | each pass's `cli-turbostat.txt` | 3600 MHz in all |
+| the client's XPS | `cli-xps-*.txt` | the same |
+| how the reply streams fall on the client's RX queues | each pass's `cli-ethtool-*` deltas: queues used, both ports ([rx-queues.txt](rx-queues.txt)) | fast passes 19 to 30, slow 21 to 31: no relation |
+| the client's module parameters, `modprobe.d`, packages | as it is now against the installs | only the kernel's packages since 20 November; `rozo` and `drbd` were installed for 545 on 20 November too |
+| the client's NIC firmware | `ethtool -i` | 28.47.1026 (not recorded before) |
+
+## What the slow passes look like on the client
+
+Each pass's `cli-mpstat.txt`:
+
+| pass | GB/s | client busy (sys, soft) | CPUs over 90% | busiest |
+|---|---|---|---|---|
+| t2-r1735 | 82.24 | 84.7% (52.4, 11.4) | 5 | 99% |
+| t2-r1770 | 82.90 | 84.9% (53.2, 11.4) | 4 | 98% |
+| t2-r1801 | 83.18 | 84.3% (52.5, 10.8) | 5 | 99% |
+| t2-r1867 | 82.41 | 84.9% (52.9, 11.5) | 4 | 98% |
+| t2-r1883 | 81.17 | 84.7% (52.7, 11.6) | 5 | 94% |
+| t2-r1910 | 78.83 | 82.7% (50.4, 11.0) | 0 | 90% |
+| t2-r1942 | 79.69 | 83.2% (50.9, 11.2) | 1 | 94% |
+| t2-r1950 | 80.09 | 82.7% (50.1, 11.1) | 1 | 92% |
+| t2-r1979 | 80.59 | 84.1% (52.1, 11.4) | 2 | 98% |
+
+The client is less busy in the slow passes, and fewer of its CPUs are
+full: it waits, it does not set the rate.  The drives read 10.4 to 10.5
+GB/s each in the fast passes and 9.7 to 10.2 in the slow (round 216).
+
+## Where it stands
+
+Not found.  What is established: the same software on both hosts read
+about 82 on 28 November and about 80 since (round 217), and the change
+falls on the client's boot of 29 November, after which the client
+waits more; what the client's boot changes has not been found among
+what is recorded.  The server is on one boot through both, but its
+uptime grew from about 6 hours (t2-r1867) to about 26 (t2-r1910), so a
+state the server builds over its boot is not ruled out either.
