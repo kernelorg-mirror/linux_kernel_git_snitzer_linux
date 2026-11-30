@@ -17,7 +17,7 @@
 # settled setting that day.
 #
 # The shape is round 104's read runs (run645.sh) without the profile:
-# WARM=10 RUNTIME=40, the drives trimmed and a 120 s rest, but fio
+# WARM=10 RUNTIME=40 after a 120 s rest, but fio
 # reads 1 MiB at a time (Mike, 16 November: 8 MiB was for the MD
 # stripes, which are gone), the client's rsize 256 KiB, the drives'
 # largest command (MDTS 6, max_hw_sectors_kb 256).  Build 534 read
@@ -29,6 +29,13 @@
 # the first fills them and marks every export, the next read them as
 # they are.  The trim leaves them (fstrim discards only free blocks).
 # KEEP_FILES=0 fills new files and deletes them after.
+#
+# No trim before the pass since 30 November (Mike: "yes, make TRIM=0
+# the READ pass default"; FLAMEGRAPH round 229).  Each fstrim discards
+# about 13.7 TB of free space on every drive (XFS does not remember what
+# it trimmed), and back-to-back passes with it fell from 83.38 to 79.67
+# GB/s (t2-r2000 to r2005), while four without it read 81.51 to 82.89
+# with no fall (t2-r2006 to r2009).  TRIM=1 trims as before.
 #
 # fio reads on io_uring with registered buffers (Mike, 17 November:
 # "make io_uring with fixedbufs the READ pass's engine"; FLAMEGRAPH round
@@ -52,8 +59,8 @@ O=$L/t2-r$n; mkdir -p $O
 client_free || { say "client not free"; exit 1; }
 ./settled.sh apply > $O/apply.txt 2>&1 || { say "not settled: $(grep -E 'BAD|FAILED' $O/apply.txt | head -3)"; exit 1; }
 ping -c1 -W2 192.168.1.106 > /dev/null && ping -c1 -W2 192.168.0.106 > /dev/null || { say "a port does not answer"; exit 1; }
-# TRIM=0 skips the trim (a quick strobe: reads do not need it)
-sync; [ "${TRIM:-1}" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-120}
+# TRIM=1 trims the drives first, as the pass did until 30 November
+sync; [ "${TRIM:-0}" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-120}
 dmesg > $O/dmesg.0
 env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \
 	WARM=${WARM:-10} RUNTIME=${RUNTIME:-40} RW=read BS=${BS:-1M} RSIZE=${RSIZE:-262144} KEEP_FILES=${KEEP_FILES:-1} RWTSV=$O/rw.tsv TAG=read-check \
