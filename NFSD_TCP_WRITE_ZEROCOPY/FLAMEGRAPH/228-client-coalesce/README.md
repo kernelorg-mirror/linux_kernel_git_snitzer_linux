@@ -41,6 +41,23 @@ The WRITE and READ passes then run on each part's winner, if a part
 has one beyond the runs' spread (Mike: "run the WRITE and READ passes
 on the winner").
 
-## Results
+## Results (30 November, from 05:07)
 
-(as they come in)
+(The script's own line labels each port's "mean / p99" as "p99 p99";
+the figures below are labelled as they are.)
+
+### Part 1: adaptive against 32 us
+
+| run | arm | IOPS | server us a READ | client us a READ | client interrupts a READ (M/s) | completion ms mean / p99, a; b |
+|---|---|---|---|---|---|---|
+| `t2-r1985` | A, adaptive | 4.55 M | 11.11 | 9.60 | 0.300 (1.37) | 1.16 / 2.74; 1.18 / 2.83 |
+| `t2-r1986` | B, 32 us | 4.56 M | 10.95 | 9.58 | 0.371 (1.70) | 1.17 / 2.77; 1.17 / 2.80 |
+| `t2-r1987` | A, adaptive | 4.55 M | 10.97 | 9.49 | 0.255 (1.16) | 1.18 / 2.74; 1.16 / 2.74 |
+| `t2-r1988` | B, 32 us | 4.60 M | 10.85 | 9.50 | 0.360 (1.66) | 1.17 / 2.80; 1.15 / 2.77 |
+
+No new kernel warning in any.  **No win**: B 4.58 M on average
+against A's 4.55 (+0.7%), inside the runs' spread, the client's CPU a
+READ the same (9.50 to 9.58 against 9.49 to 9.60).  B takes more
+interrupts, not fewer (0.36 to 0.37 a READ against 0.26 to 0.30):
+adaptive coalesces more than 32 us at this load, so 32 us was the
+wrong side of it; part 3 tries 64.
