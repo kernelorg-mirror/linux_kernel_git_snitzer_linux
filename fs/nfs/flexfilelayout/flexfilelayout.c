@@ -313,9 +313,7 @@ static void ff_layout_free_mirror(struct nfs4_ff_layout_mirror *mirror)
 		cred = rcu_access_pointer(mirror->dss[dss_id].rw_cred);
 		put_cred(cred);
 		nfs_close_local_fh(&mirror->dss[dss_id].nfl);
-		/* the last reference to the mirror is gone; no concurrency */
-		nfs4_ff_layout_put_deviceid(rcu_dereference_protected(
-				mirror->dss[dss_id].mirror_ds, 1));
+		nfs4_ff_layout_put_deviceid(mirror->dss[dss_id].mirror_ds);
 	}
 
 	kfree(mirror->dss);
@@ -2580,29 +2578,22 @@ static void ff_layout_cancel_io(struct pnfs_layout_segment *lseg)
 	for (idx = 0; idx < flseg->mirror_array_cnt; idx++) {
 		mirror = flseg->mirror_array[idx];
 		for (dss_id = 0; dss_id < mirror->dss_count; dss_id++) {
-			rcu_read_lock();
-			mirror_ds = rcu_dereference(mirror->dss[dss_id].mirror_ds);
-			if (IS_ERR_OR_NULL(mirror_ds) ||
-			    !atomic_inc_not_zero(&mirror_ds->id_node.ref)) {
-				rcu_read_unlock();
+			mirror_ds = mirror->dss[dss_id].mirror_ds;
+			if (IS_ERR_OR_NULL(mirror_ds))
 				continue;
-			}
-			rcu_read_unlock();
-			ds = mirror_ds->ds;
+			ds = mirror->dss[dss_id].mirror_ds->ds;
 			if (!ds)
-				goto next;
+				continue;
 			ds_clp = ds->ds_clp;
 			if (!ds_clp)
-				goto next;
+				continue;
 			clnt = ds_clp->cl_rpcclient;
 			if (!clnt)
-				goto next;
+				continue;
 			if (!rpc_cancel_tasks(clnt, -ECANCELED,
 					      ff_layout_match_io, lseg))
-				goto next;
+				continue;
 			rpc_clnt_disconnect(clnt);
-next:
-			nfs4_ff_layout_put_deviceid(mirror_ds);
 		}
 	}
 }
@@ -3064,13 +3055,12 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 	struct nfs4_ff_layout_ds *mirror_ds;
 	int i = 0, dss_id;
 
-	rcu_read_lock();
 	list_for_each_entry(mirror, &ff_layout->mirrors, mirrors) {
 		for (dss_id = 0; dss_id < mirror->dss_count; ++dss_id) {
 			dss_info = &mirror->dss[dss_id];
 			if (i >= dev_limit)
 				break;
-			mirror_ds = rcu_dereference(dss_info->mirror_ds);
+			mirror_ds = dss_info->mirror_ds;
 			if (IS_ERR_OR_NULL(mirror_ds))
 				continue;
 			if (!test_and_clear_bit(NFS4_FF_MIRROR_STAT_AVAIL,
@@ -3080,8 +3070,10 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 			/* mirror refcount put in cleanup_layoutstats */
 			if (!refcount_inc_not_zero(&mirror->ref))
 				continue;
-			/* The pin holds a reference; it is exchanged out only
-			 * under i_lock.  Put in ff_layout_free_layoutstats().
+			/*
+			 * The mirror's pin holds the node while we're under
+			 * i_lock; take a reference for the encode, put in
+			 * ff_layout_free_layoutstats().
 			 */
 			atomic_inc(&mirror_ds->id_node.ref);
 			memcpy(&devinfo->dev_id,
@@ -3110,7 +3102,6 @@ ff_layout_mirror_prepare_stats(struct pnfs_layout_hdr *lo,
 			i++;
 		}
 	}
-	rcu_read_unlock();
 	return i;
 }
 
