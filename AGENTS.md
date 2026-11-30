@@ -403,9 +403,11 @@ READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
 on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
 more since 30 November (Mike: "yes, raise the READ mark to 81"; round
 229's passes without the trim read 81.51 to 82.89, t2-r2006 to r2009)**
-with no new kernel warning; 80.5 to 80.99 is run once more (`RERUN`);
-below 80.5, or below 81.0 twice, is a regression, and is not kept
-unless Mike decides.  The mark was 77.6 from 18 November, late (Mike:
+with no new kernel warning; 80.0 to 80.99 is run once more (`RERUN`;
+from 80.0 since 30 November, Mike: "keep 81 and widen the rerun band
+to 80.0", after t2-r2012 read 79.98 with nothing changed); below 80.0,
+or below 81.0 twice, is a regression, and is not kept unless Mike
+decides.  The mark was 77.6 from 18 November, late (Mike:
 "raise the READ mark to the same" as the WRITE mark).  FLAMEGRAPH round 136's passes
 read 79.27 to 82.24 (t2-r1113, r1116, r1121; t2-r1119's 77.84 was one
 port's drives), with the client on a stack from the tip as above.  The
