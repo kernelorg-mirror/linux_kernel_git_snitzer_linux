@@ -59,16 +59,25 @@ and three IOPS runs, and the client back on 554's own modules.
 | run | what | result |
 |---|---|---|
 | `t2-r1941` | WRITE pass | PASS, 78.82 GB/s, no drive stepped down, no new kernel warning |
-| `t2-r1942`, `t2-r1943` | READ passes | running |
-| `t2-r1944` to `t2-r1946` | IOPS, iodepth 96 | to come |
+| `t2-r1942` | READ pass | PASS, 79.69 GB/s; drives of a 10.1 to 10.2, of b 9.8 to 9.9 |
+| `t2-r1943` | READ pass | PASS, 79.58 GB/s; every drive 9.9 to 10.0 |
+| `t2-r1944` | IOPS | 4.56 M; server 11.09, client 9.68 us a READ |
+| `t2-r1945` | IOPS | 4.42 M; server 11.15, client 9.88 us a READ |
+| `t2-r1946` | IOPS | 4.43 M; server 11.41, client 9.86 us a READ |
 
-## What it decides
+The client back on 554's own modules after (nfs 2872), the setting
+audited clean.
 
-- READ back near 82 on 3CA0: the regression is in the client's NFS or
-  SUNRPC modules; an A/B of `b15d858f0e062` and of the xprtsock change
-  on 554 tells which.
-- READ still near 79: the cause is in 554's kernel image (`struct
-  tcp_sock`'s layout first); the comparison is then build 545 itself
-  with 3CA0, t2-r1867's client exactly.
-- The IOPS runs show what 3CA0 costs on 554 against 554's own (round
-  213: 4.48 to 4.59 M, client 9.41 to 9.64 us a READ).
+**3CA0 on 554 reads as 554's own** (78.83 to 79.38), not as 545 with
+3CA0 (80.65, 82.41): the client's modules are not the READ pass's
+difference.  The IOPS runs were not needed for the question (Mike: "client
+with 554 and 3CA0 seems quite contrived considering that going back to
+545 was/is motivated by READ pass, not IOPS pass") and say nothing
+about it; 3CA0 is not a client to run IOPS on.  Round 217 boots 545
+itself with 3CA0.
+
+## What it decided
+
+READ stayed near 79, so the next comparison was build 545 itself with
+3CA0, t2-r1867's client exactly: round 217, which read 79.57 to 80.05
+there too.  So the client was not the cause at all.
