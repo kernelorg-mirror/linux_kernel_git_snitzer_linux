@@ -170,3 +170,39 @@ is still there, and port b's drives are the next place to look.
 | t2-r2002 | 81.07 | 10.2 to 10.3 | 9.9 to 10.0 |
 | t2-r2003 | 80.54 | 10.1 to 10.3 | 10.0 to 10.1 |
 | t2-r2004 | 79.67 | 9.9 to 10.0 | 9.9 to 10.0 |
+| t2-r2005 | 80.12 | 10.0 to 10.1 | 10.0 to 10.1 |
+
+**The pass falls with each pass run straight after another, and comes
+back after a long rest.**  With the step 1 passes, and the rest before
+each (on top of the pass's own trim and 120 s):
+
+| pass | GB/s | rest before it |
+|---|---|---|
+| t2-r1997 | 82.37 | 9.5 hours |
+| t2-r1998 | 80.99 | 2 minutes |
+| t2-r1999 | 80.93 | 2 minutes |
+| t2-r2000 | 83.38 | 54 minutes |
+| t2-r2001 | 81.95 | 2 minutes |
+| t2-r2002 | 81.07 | 2 minutes |
+| t2-r2003 | 80.54 | 2 minutes |
+| t2-r2004 | 79.67 | 2 minutes |
+| t2-r2005 | 80.12 | 2 minutes |
+
+All eight drives slow together, from 10.3 to 10.5 GB/s each in
+t2-r2000 to 9.9 to 10.1 by t2-r2004, at 100% busy throughout.  Across
+the whole history the rest is not recorded as such, and the time since
+the previous run is not a clean measure of it: the passes of 29
+November on were mostly run straight after other runs (IOPS, WRITE
+passes), and that has not yet been checked against the fast passes of
+19 to 27 November.
+
+**Not the drives' temperature.**  After t2-r2005 their SMART logs
+read 34 to 50 C, with every thermal-management count and time at 0,
+and no warning or critical time.  The server shows no thermal zone,
+cpufreq or IPMI to Linux.  The client ran at 3600 MHz in every pass.
+
+**What recovers with rest is not found.**  One candidate is the
+drives' own work after the trim each pass starts with: `fstrim` on
+all eight, then 120 s, so that back-to-back passes stack trims.
+`read-check.sh` has `TRIM=0` and `REST`, which can test it without
+changing the pass.
