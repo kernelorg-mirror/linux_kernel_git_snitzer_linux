@@ -44,17 +44,30 @@ t2-r1984):
 
 ## So
 
-Of the 1.85 us a READ in spin-lock code, the largest single caller
-that is not the socket is **`xprt_alloc_slot()`, 0.21 us**: every call
-takes its transport's `reserve_lock` to pop a slot off `xprt->free`
-(nconnect 12, so twelve transports a mount, each lock taken from every
-CPU that sends on it).  **The iostats, 0.13 us**, are one `om_lock` for
-each procedure of each `rpc_clnt` (`rpc_alloc_iostats()`): every READ
-of the mount, from all 48 CPUs, takes the same lock to add its counts,
-a line that moves between CPUs on nearly every READ.  Per-CPU counts
-(summed where `/proc/self/mountstats` reads them, as
-`6caf8c87d3171` did for the client's call counts) take it out.
-Together the two are about 0.34 us a READ, the 0.3 to 0.4 us that 4.5
-M every run needs (round 226).  The socket's lock (0.42) and the
-transport's queue locks are TCP's and the transport's own ordering,
-harder to take apart.
+**This repeats round 211** (28 November, from round 210's profile),
+which made the same table with the same figures: the socket's lock
+0.20 us a READ, the slot table's `reserve_lock` 0.22, the transport's
+queues 0.18, the NIC queue's 0.11, the iostats 0.11, the workqueue's
+0.11.  It was not looked up before this round; the two figures
+agreeing two days and a client build apart says only that nothing in
+them moved.
+
+Of the two callers this round pointed at, **both were tried**:
+
+- **The iostats per CPU, round 138** (18 November, `772a7f50696af`):
+  the lock gone, but the client's CPU a READ unchanged (11.73 against
+  11.76 us), at about 72 bytes a procedure a CPU (76 KiB an NFSv3
+  client on 48 CPUs against 2.8 KiB, NFSv4's table about three times
+  longer).  Most of `rpc_count_iostats_metrics()`'s time is its first
+  read of the task's `rpc_rqst` (`req->rq_ntrans`), a line last written
+  on the receiving CPU, which moves to the next reader if the counting
+  goes; the counters and their lock were about 0.08 us a READ.  Not
+  kept, and not to be tried again.
+- **The slot table, round 162**: preallocated slots gained nothing.
+
+What round 211 left untried, and still is: the NIC transmit queue's
+lock (`sch_direct_xmit`, 0.12 us a READ here) and the socket lock in
+`release_sock()` after each receive (0.21 from `tcp_recvmsg`), both a
+line passed between the CPU sending or receiving on a transport and
+the softirq on another.  Round 211's try at keeping a transport's work
+on one CPU (`sunrpc.nconnect_percpu=Y`) cost 41% of IOPS.
