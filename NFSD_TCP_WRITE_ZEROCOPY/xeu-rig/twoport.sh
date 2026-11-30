@@ -37,7 +37,8 @@
 # port down and up first, which zeroes its rings' counters, and puts the
 # rings' interrupts back on their CPUs afterwards.
 # IOENGINE=<fio engine> (libaio; io_uring, with FIXEDBUFS=1 for registered
-# buffers, FLAMEGRAPH round 107; the fill stays on libaio),
+# buffers, FLAMEGRAPH round 107, and REGISTERFILES=1 for registered files,
+# round 228; the fill stays on libaio),
 # RUNTIME=<s> (45), JOBS=<n> (16), BS (8M), NCONN (16 on one port; on two,
 # common.sh's TWO_NCONN: 12 on tardis2, 16 on tardis1), PLACE=0 to leave
 # the flows where they fall.  For a run and put back after it:
@@ -365,7 +366,7 @@ if [ -n "${CLI_PREP:-}" ]; then
 	echo "client prep: $CLI_PREP ($(tail -1 $OUT/cli-prep.txt))" | tee -a geometry.txt
 fi
 echo "client: kernel $(cl "uname -r"), writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && echo per-cpu || cat \$d/affinity_strict 2>/dev/null || echo -; done | paste -sd/") (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
-echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}" | tee -a geometry.txt
+echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}${REGISTERFILES:+ registerfiles $REGISTERFILES}" | tee -a geometry.txt
 
 for p in $PORTS; do
 	d=${DEV[$p]}
@@ -452,6 +453,7 @@ job() {	# job <port> <prefix> <seconds> [seconds of warm-up fio leaves out of it
 	local n=${NFS[$1]} per i
 	per=$(( JOBS / n )); [ $per -lt 1 ] && per=1
 	FB=; [ "${FIXEDBUFS:-0}" = 1 ] && FB=$'\nfixedbufs=1'
+	[ "${REGISTERFILES:-0}" = 1 ] && FB+=$'\nregisterfiles=1'
 	cat <<J
 [global]
 rw=${5:-$RW}
@@ -540,7 +542,7 @@ for p in $PORTS; do job $p f $RUNTIME $WARM | clput /tmp/twoport-$p.fio; done
 # fill's sizes, so the read after it skips the fill (write-check.sh, then
 # read-check.sh).  A write that finds no valid marker, and any run without
 # KEEP_FILES, deletes the files and the markers after its load.
-for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' -e 's/^ioengine=.*/ioengine=libaio/' -e '/^fixedbufs=/d' -e 's/^iodepth=.*/iodepth=16/' > fill-$p.fio; done	# the fill always on libaio at iodepth 16, so its marker holds whatever IOENGINE and IODEPTH a run reads with
+for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' -e 's/^ioengine=.*/ioengine=libaio/' -e '/^fixedbufs=/d' -e '/^registerfiles=/d' -e 's/^iodepth=.*/iodepth=16/' > fill-$p.fio; done	# the fill always on libaio at iodepth 16, so its marker holds whatever IOENGINE and IODEPTH a run reads with
 FILLSUM=$(cat $(for p in $PORTS; do echo fill-$p.fio; done) | md5sum | cut -c1-32)
 filled=1
 for p in $PORTS; do for fs in ${FS[$p]}; do
