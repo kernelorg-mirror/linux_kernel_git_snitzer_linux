@@ -151,3 +151,17 @@ Since 29 November, port b's four drives read 9.8 to 10.1 in every pass
 but t2-r1997, while port a's mostly hold 10.1 to 10.5 (t2-r1910 is
 low on both).  The drives are 100% busy throughout, so it is not that
 they wait for commands: each command takes longer.
+
+## Step 2: six passes back to back
+
+Mike, 30 November: nothing was set by hand on the client during its
+boot of 20 to 29 November, so "running the 6 additional passes is
+fine".  [six229.sh](six229.sh) runs six READ passes at the settled
+setting with nothing changed between them, each audited first.  They
+show where the pass sits now and how widely it spreads, with each
+port's drives beside it.  If most read 81 or more, the mark of 81 is
+within reach as things stand.  If they read about 80 to 81, the drop
+is still there, and port b's drives are the next place to look.
+
+| pass | GB/s | port a's drives | port b's drives |
+|---|---|---|---|
