@@ -254,3 +254,9 @@ and what is Mike's to decide: whether the READ pass keeps its trim
 of 19 to 27 November had the same trim (`read-check.sh` has trimmed
 since 16 November, so a change in what the trim does, such as free
 space on the drives, is the next thing to check).
+
+**Decided (Mike, 30 November: "yes, make TRIM=0 the READ pass
+default").**  `read-check.sh` no longer trims before a READ pass;
+`TRIM=1` trims as before.  AGENTS.md's READ rule says so.  The WRITE
+pass keeps its trim.  Still open: why the trimmed passes of 19 to 27
+November did not fall.
