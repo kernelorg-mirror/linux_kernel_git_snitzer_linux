@@ -51,7 +51,7 @@ spread".  **That was wrong**: for more than a week the pass held about
 | the client's NFS stack | round 216: 3CA0 on 554 | 79.69, 79.58 |
 | the drives | round 218: local fio | 104.71, as on 17 November |
 | memory a byte, cache fills, the sockets' queues, drives' reads in flight | round 218's framed passes | within t2-r1866 and r1867's |
-| RFS off (round 206, 27 November) | round 206's own READ passes with RFS off | 81.54 and 82.90 (t2-r1768, r1770) |
+| RFS off (round 206, 27 November) | round 206's own READ passes with RFS off, not run again here | 81.54 and 82.90 (t2-r1768, r1770, 27 November), and the fast passes ran on two more days with RFS off |
 | the rsize | every pass's `geometry.txt` | 256 KiB in all |
 | the client's CPU clock | each pass's `cli-turbostat.txt` | 3600 MHz in all |
 | the client's XPS | `cli-xps-*.txt` | the same |
@@ -88,3 +88,20 @@ waits more; what the client's boot changes has not been found among
 what is recorded.  The server is on one boot through both, but its
 uptime grew from about 6 hours (t2-r1867) to about 26 (t2-r1910), so a
 state the server builds over its boot is not ruled out either.
+
+## Step 1: the server's caches dropped and its memory compacted
+
+Mike, 30 November: "go ahead".  [drop229.sh](drop229.sh): one control
+pass as the server is (uptime about 48 hours), then `drop_caches` 3
+and `compact_memory`, then two passes.  Before each pass it records
+the server's meminfo, buddyinfo, largest slabs and compaction counters
+in `/var/tmp/zc-run-logs/drop-229/`.  If the passes after the drop
+read near 82 and the control near 80, it is a state the server builds
+over its boot.  If all three read about 80, it is not that state, and
+the client's boot is left.  The server's page cache holds about 18 GiB
+before the drop.  That is the files' data, which the drop discards
+too, so a pass that reads part from it would read slower after the
+drop, not faster.
+
+| pass | when | GB/s |
+|---|---|---|
