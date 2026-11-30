@@ -5169,7 +5169,8 @@ static int decode_lock_denied(struct xdr_stream *xdr, struct file_lock *fl)
 	p = xdr_decode_hyper(p, &clientid); /* read 8 bytes */
 	namelen = be32_to_cpup(p); /* read 4 bytes */  /* have read all 32 bytes now */
 	p = xdr_inline_decode(xdr, namelen); /* variable size field */
-	/* We have an owner here, return DENIED */
+	if (likely(!p))
+		return -EIO;
 	return -NFS4ERR_DENIED;
 }
 
