@@ -166,13 +166,36 @@ writes it), never from a name written in a document or copied from
 another commit. Never `Co-Authored-By`, whatever a tool's default says,
 and never leave the Signed-off-by off.
 
+**Never type an email address into a Signed-off-by yourself (Mike, 28
+November: "never type your own email address for use in Signed-off-by,
+always use the email configured in the user's git config") (hard
+rule).** Whatever address an agent has been given for the user, by its
+own context or anywhere else, is not the one to sign with: on 28
+November an agent wrote the address from its context into 35 commits'
+messages by hand, while `git config user.email` said
+`snitzer@kernel.org`, and 13 of them had to be rewritten.  So:
+
+- **Let git write it:** `git commit -s` (with `-F <file>` holding the
+  message without a Signed-off-by), and `git commit --amend -s` when
+  rewording.  A message built for `git commit-tree` (plumbing, when the
+  tree must not be touched) takes its line from `git var
+  GIT_COMMITTER_IDENT` or `git config user.name` and `user.email`,
+  read in the same command, never typed.
+- **Check before going on:** `git log -1 --format=%B | grep
+  '^Signed-off-by:'` must print exactly
+  `Signed-off-by: $(git config user.name) <$(git config user.email)>`.
+  A commit that does not is amended at once.
+
 **Wrap every commit message at 72 columns (Mike, 2026-11-07), the
 subject included, which is one line of at most 72.** This is a mistake
 agents keep making: a body written as one long line per paragraph, or a
 `git commit -m` with a long paragraph. Write the message to a file or a
 heredoc already wrapped, and before committing check it:
 `git log -1 --format=%B | awk 'length > 72'` must print nothing. Amend
-(at the tip) or reword the commit when it does.
+(at the tip) or reword the commit when it does.  **A `Fixes:` line may be longer
+(Mike, 17 November: "its fine for Fixes to be longer"):** it keeps the
+whole subject of the commit it names on one line, as upstream does, and
+is the one line the check may print.
 
 A commit message says what the change is and why. It carries no
 disclaimer about the state of the work ("Not booted.", "untested",
@@ -264,6 +287,229 @@ docs. What was done:
 
 The tips before the regroup are kept with the suffix
 `.pre-regroup-1104` (branch and the four markers).
+
+## One change to a commit, within a group too (hard rule)
+
+**Within a group, strict separation (Mike, 21 November: "within a
+group we need to follow strict separation.. please make this a hard
+rule").**  Each commit is one change, made in the order
+code, then KUnit interface, then KUnit tests:
+
+- **A change and its follow-up are two commits.**  A refactor that
+  shares the new code with existing code (helpers factored out of
+  both, say) comes after the change, in its own commit, and its
+  message says what it depends on.  If the change is dropped, the
+  follow-up is dropped with it (Mike: "if 1 is dropped we also drop
+  2").
+- **Code is as static as it can be.**  A function is non-static in a
+  code commit only when other kernel code calls it, never for a test
+  (Mike: "if it makes sense for a method to be static, make it
+  static").
+- **What only the suites need is a KUnit interface commit of its own**
+  (`VISIBLE_IF_KUNIT`, `EXPORT_SYMBOL_IF_KUNIT`, a `CONFIG_KUNIT`
+  helper), after the code commits it exposes, its subject ending "for
+  the KUnit suites" (Mike: "only make it not static in the Kunit
+  interface code, which is supposed to come after core code changes
+  ... in a separate commit").  When the suites need nothing new, there
+  is no interface commit.
+- **A new or changed test is a KUnit tests commit of its own**, after
+  the interface commit if there is one (Mike: "and then the Kunit test
+  added in yet another separate commit").
+- **Docs** (a round's README, the rig's scripts, this file) are their
+  own commits, as above.
+
+Before each commit, check `git diff --cached --stat` names one change
+of one group, and nothing else.
+
+## Every READ round keeps WRITEs at 78 GB/s (hard rule)
+
+**From round 104 on, the work turns to READ performance, and every
+round that changes a path WRITEs also take is checked with a quick
+WRITE pass before it is kept (Mike, 2026-11-14).** That is any change
+to the kernel's network, TCP, SUNRPC, nfsd, VFS, block or NVMe paths,
+to xeu (kmod-xsight), or to `xeu-rig/settled.sh`, at any layer, even
+one made for reads only; a change that only a read can reach (the
+READ procedure's own encode, for one) is checked too unless the round
+says why WRITEs cannot reach it.
+
+- **The pass:** `xeu-rig/write-check.sh <n>` on the changed host, at
+  the settled setting: one short two-port write run on all eight
+  drives (`WARM=3 RUNTIME=15`, a 30 s rest; it need only show that
+  78 GB/s is still reached, and round 103's 40 s runs are at full rate
+  from their second second, every 15 s of them within 0.2 GB/s of the
+  whole). It passes at **77.6 GB/s or more again since 18 November,
+  late (Mike: "yes, put the WRITE mark back to 77.6")**, no drive
+  stepped down and no new kernel warning; below 77.6 it is run once
+  more (`RERUN`), and below 77.6 twice is a regression.  FLAMEGRAPH
+  round 136 found the client's regression: build 541's client carries
+  `5555163d661a0`, the per-CPU transport choice for nconnect, which
+  writes 74.5 to 74.9; the tip reverts it (78.00, t2-r1118).  **So a
+  pass runs with the client on a stack built from the tip, not its
+  kernel's own.  The client runs build 545
+  (`7.3.3-16.hs.545.canary.el9.x86_64`) since 20 November (FLAMEGRAPH
+  round 168), and its
+  `/lib/modules/7.3.3-16.hs.545.canary.el9.x86_64/updates/` holds the
+  17 NFS client modules built with `cbuild136.sh` from `0474c66d0e5fc`
+  (that day's tip: build 545's source `193e54d5f2918` with rounds 165
+  to 167, whose code nets to nothing) with FLAMEGRAPH round 208's
+  `ac8e88107b21d` and round 211's `b15d858f0e062` (the attribute
+  generation from the monotonic clock, the counter kept on 32-bit
+  kernels) since 28 November, late (Mike: "yes, install in
+  client's updates/"; the build is `/root/zc-ckern/HC`, nfs
+  `BAEFCB8C7FD2E88CCFB896C`, sunrpc `3CECD056E5F3BA0A42D7359`; `COMMIT`
+  and `README` beside them; the stack before, with `ac8e88107b21d`
+  alone, nfs `3CA0F76EBA5CA58A299C280`, is in
+  `/root/zc-ckern/updates-b44504fc86054/`, and `0474c66d0e5fc`'s alone,
+  nfs `948F5E2841950593C284CCA`, in
+  `/root/zc-ckern/updates-0474c66d0e5fc/`), so `modprobe`, a boot and
+  `cswap131.sh stock` all load it.  `0474c66d0e5fc` is no longer on the
+  branch, which has been rebuilt since, but it is still in the object
+  store, and the branch's `fs/nfs` is the same as its, so a client
+  round builds from it with its own change applied.**  nfsd is not
+  built, so the rpm's nfsd does not load on the client.  Before build
+  545, from 18 November, late (Mike: "yes, put the reverted stack in
+  the client's updates/"), build 541's `updates/` held the stack from
+  `f5c0543b9f377` with `4352483fa4691` and `0e9aa447e911e` (sunrpc
+  `F55891CC4033B4C039DED19`), and it is still there; the stacks before
+  it are in the client's `/root/zc-ckern/updates-<commit>/`.  The mark was 74.6 from 18 November (Mike: "just lower to
+  74.6, this is a known issue we need to get back to later.. IOPS is
+  what matters for now") and 75.0 from 17 November.  **From 16 to 17
+  November it passed at 77.6.  Until 16 November
+  it passed at 78.0 and ran 77.8 to 77.99 again; Mike: "77.8 to 77.99
+  aren't worth concern, anything before 77.6 should be flagged for
+  re-run".** A drive that steps down or a new kernel warning still
+  fails it.
+- **A regression is not kept**, whatever the read gains: the change is
+  reworked or dropped, or Mike decides. Do not move the 78 GB/s mark,
+  or the pass's shape, without Mike's word.
+- **Every round's README records its pass** (run number and GB/s)
+  beside its read results, and a round's report gives it. A round
+  with no pass is not finished.
+
+## READs are locked at 81.0 GB/s (hard rule)
+
+**From 16 November READs are held too (Mike: "lock it at 256K for
+73GB/s").** Every change to a path READs take (the same list as
+above) is checked with `xeu-rig/read-check.sh <n>` on the changed
+host at the settled setting: one two-port read run on all eight
+drives, fio reading 1 MiB at a time with the client's rsize at
+256 KiB (the drives' largest command, MDTS 6), `WARM=10 RUNTIME=40`
+after 120 s of rest (**no trim since 30 November, Mike: "yes, make
+TRIM=0 the READ pass default"**: back-to-back passes after a trim fell
+from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
+FLAMEGRAPH round 229), **fio on io_uring with registered
+buffers since 17 November (Mike: "make io_uring with fixedbufs the
+READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
+on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
+more since 30 November (Mike: "yes, raise the READ mark to 81"; round
+229's passes without the trim read 81.51 to 82.89, t2-r2006 to r2009)**
+with no new kernel warning; 80.0 to 80.99 is run once more (`RERUN`;
+from 80.0 since 30 November, Mike: "keep 81 and widen the rerun band
+to 80.0", after t2-r2012 read 79.98 with nothing changed); below 80.0,
+or below 81.0 twice, is a regression, and is not kept unless Mike
+decides.  The mark was 77.6 from 18 November, late (Mike:
+"raise the READ mark to the same" as the WRITE mark).  FLAMEGRAPH round 136's passes
+read 79.27 to 82.24 (t2-r1113, r1116, r1121; t2-r1119's 77.84 was one
+port's drives), with the client on a stack from the tip as above.  The
+mark was 71.5 from 16 November, and **73.0 until Mike relaxed it on 16
+November for the spread from run to run ("relax it down to 71.5 until
+we're able to eek out more wins and get performance to be more
+reliable")**: build 534's own sunrpc read 69.82 to 73.47 at the
+settled setting that day. Its first run was t2-r737, 73.47 GB/s
+(round 104's README). Do not move the mark, the rsize or the pass's shape
+without Mike's word. A round's README records its read pass beside
+its WRITE pass.
+
+## A round's README is written as the round runs (hard rule)
+
+**Mike, 30 November: "please let's not making updating READMEs be
+something I need to keep encouraging you to do.  That is something you
+just do as part of each round as it progresses".**  Rounds 219 to 225
+went without READMEs until he asked.
+
+- **When the round's script is committed, its README is too**, with
+  the plan: why the round, what it runs, what would decide it.
+- **Each run's result goes into the README as it comes in**, in a docs
+  commit of its own, and the conclusion when the round ends.  A round
+  whose README does not have its results is not finished.
+- Never leave READMEs for a later "write up rounds N to M".
+
+## Look up earlier rounds before proposing (hard rule)
+
+**Mike, 30 November: "didn't we already try comprehensive percpu stats
+for client but because they are per nfs operation it really
+bloated".**  Round 227 proposed the client's iostats per CPU (round
+138: no gain, 76 KiB an NFSv3 client) and its slot lock (round 162:
+nothing), and repeated round 211's lock table, none of it looked up.
+
+- **Before proposing a change or a measurement, search for it:** `grep
+  -rli '<function or idea>' NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/*/README.md`
+  and `git log --all --oneline -i --grep='<idea>'`.
+- **Every proposal says what was tried before and what it found**, or
+  that the search found nothing.
+
+## Every READ figure is framed against fio and iperf3 (hard rule)
+
+**Mike, 17 November: "we need to keep framing our progress in contrast
+to what worked with fio and iperf3".**  Round 104's contrast runs
+(`FLAMEGRAPH/104-rx-cpus/README.md`, "What works, beside NFS") are the
+measure: the drives read 104.58 GB/s with local fio, the ports send
+98.31 with iperf3 `-Z`, memory carries about 140 GB/s with both
+directions mixed, and NFS at the settled setting reads 73 at 116.5
+GB/s of memory, 1.60 bytes a byte sent.  Every READ round's README
+and report sets its runs in that table (drives, wire, DMA, memory,
+memory a byte sent, cache fills, below TCP and Send-Q a socket),
+beside those rows: the frame is in
+`FLAMEGRAPH/106-pending-base/README.md`, "The frame".  A rate alone is
+not a result.
+
+## No git worktrees on tardis2 (hard rule)
+
+**Mike, 22 November: "Until I say otherwise, do not use git worktrees
+on this project."**  tardis2's root volume (`/dev/nvme8n1p2`, 60G,
+the kernel tree and `/var/tmp/zc-run-logs` both on it) runs within a
+few GB of full, and an agent's worktree filled it and crashed the
+host more than once, the last on 22 November, which also left
+`.git/index` empty.  On tardis2, until Mike lifts this: no `git
+worktree add`, no worktree tool, no agent run in a worktree.
+
+- **To build or test another commit**, use the main checkout (commit
+  or stash first), or take the files needed with `git show` or `git
+  archive` into a directory of their own, and say what it holds.
+- **Check `df -h /` before anything that writes much to root**, and
+  remove a build's objects (`*.o`, `.*.cmd`) once its modules are
+  installed.
+
+## Never find a process by a pattern your own command contains (hard rule)
+
+**Mike, 18 November: agents keep making this mistake, in every
+session.**  A wait or kill loop that looks for a run with `pgrep -f`,
+`pkill -f` or `ps | grep` on a string that is also in the loop's own
+command line matches itself: the loop's shell (`bash -c "... nfs4k.sh
+982 ..."`) carries the pattern, so `while pgrep -f 'nfs4k.sh 982'` never
+ends and the next step never starts, and `pkill -f` kills the wrong
+process or the agent's own shell.  On 18 November this held up a queued
+A/B twice (round 114), each time reported as the run hanging.  Also:
+`grep -v pgrep` to tidy the output hides the loop, because its text
+contains "pgrep".
+
+What to do instead, in this order:
+
+- **Wait on the PID you started**, not on a name: `cmd & pid=$!; wait
+  $pid` (or `while kill -0 $pid 2>/dev/null; do sleep 5; done` from
+  another shell), or chain the steps in one command (`a; b`), so the
+  next starts when the last one ends.
+- **Wait on a marker the run writes**: a line in its log (`until grep
+  -q 'sequence done' $L; do sleep 10; done`), a file it creates, or its
+  `step.sh` "done" line.  The rig's scripts all write one.
+- **If a process must be found by its command**, check
+  `/proc/<pid>/cmdline` and skip `$$`, your own shell and anything whose
+  command line is your search (a `pgrep` or a loop of yours), and print
+  what matched before killing it.  Never `pkill -f` a pattern you typed
+  in the same command.
+- **Before telling Mike a run is hung, look at the run itself**: its
+  log's last line, `step.sh`'s "done" line in `dmesg`, `ss` for
+  connections.  A loop of yours that has not moved on is not a hung run.
 
 ## NFSD TCP write-path zero-copy (page-loan series)
 
@@ -391,6 +637,261 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's boot into the kernel Mike builds from the tip with
+TCP's change for RI (`938e97d2f1c1d`, 28 November), start at "Next
+boot: RI's integrity with TCP's change" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/205-tx-volatile/README.md`:** the
+boot's checks, then `ri-boot-205.sh` (an xeu with the read that
+invalidates built for that kernel, integrity with forced loss), and RI
+set aside after it until Xsight answers X10's question 8.  The
+paragraph below is the boot before it.
+
+**After tardis2's boot into the kernel Mike builds from
+`kernel-7.3/canary-WIP7` (`776d31d1dc937`, 27 November), start at
+"Stage 1: after the boot into Mike's kernel from the tip" in
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/205-tx-volatile/README.md`:** the
+TX idea's stage 1 (a reply's pages reused once the NIC has sent them,
+`sunrpc.svc_reply_tx_volatile`, default N), integrity with forced loss
+before any A/B.  **Then round 208 on the client (Mike, 27 November):
+`nfs_fattr_init` and `nfs_pgheader_init`, then `sch_direct_xmit`**,
+from round 207's profile: "What comes next" in
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/207-client-profile/README.md`.
+
+**Where READ stands (26 November, 21:00), start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-read-1126.md`:** the marks, today's
+four settled settings (256 KiB WRITEs at window 20, the client's RX
+rings at 256, `tcp_limit_output_bytes` 128 KiB, `svc_rtc_send_max`
+1.25 MiB), the limit (each drive command slowed by the memory once the
+bytes in flight exceed the system cache), what has been tried, and
+X10's email to Xsight early next week.
+
+**After tardis2's reboot of 24 November into the gitlab kernel with
+the rx_loan copy counters, start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-rxloan.md`:** the boot's
+checks, round 182's stack rebuilt against that kernel into its
+`updates/` (Mike: "I need you to apply 182's changes to this new gitlab
+kernel in updates/"), the passes, then the copy counters' cost against
+round 179's 0.069 us a READ.
+
+**After tardis2's power reset of 22 November, late (the host crashed
+at 22:26 on a full root volume, and the boot after it lost both
+ports), start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-after-crash-1122.md`:**
+what was repaired in `.git`, the boot's checks, then round 177's
+coalescing A/B and the counters-reverted A/B.
+
+**If tardis2 went down or a suite failed during the run of every
+KUnit suite (22 November, `FLAMEGRAPH/175-xfs-ilock/kunit-all.sh`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-all.md`.**  Mike
+asked for every suite on 22 November, `svc_rtc_kunit` included, after
+its teardown's call to address 0 was fixed (`c029c67a3f285`).
+
+**If tardis2 went down or the borrow suite failed while it ran with
+the raised-cred cases (21 November, `FLAMEGRAPH/175-xfs-ilock/kunit-fhcred.sh`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-kunit-fhcred.md`:** what the
+two cases test, where the run's record is, what each failure means
+and how to bring the host back.
+
+**After tardis2's reboot of 21 November into the kernel built at
+`ee747d2be4576` (the cleaned-up tip: round 172's batch and round 173's
+flush commits in the kernel, no A/B switch, nothing in `updates/`),
+start at `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-ee747d2.md`.**  The
+paragraph below is the boot before it.
+
+**After the reboot of 20 November (both hosts onto kernels built at
+`5dff696b2c0b5`), start at
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-reboot-5dff696.md`:** which commit
+the kernels carry, the bring-up, what (if anything) goes in each
+host's `updates/`, then the passes and one IOPS run.
+
+**On tardis2 now (17 November, 19:20), start at "Handoff (17
+November, 19:20): where IOPS stand" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/IOPS.md`:** 4 KiB READs at 1.05 M IOPS on
+David Flynn's setting, the client the limit on its workqueue lock, and
+the client's boot into the canary-WIP tip (Mike is building it) the
+next step.  The READ rate work's handoff before it is "Handoff (17
+November, 10:00): where round 106 stands" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/106-pending-base/README.md`: the
+promised count settled at 1.5 MiB (READ pass 79.24 GB/s, 80.39 on
+io_uring with registered buffers).
+
+**4 KiB random-READ IOPS and the client's scaling have their own
+project document since 17 November (Mike):
+`NFSD_TCP_WRITE_ZEROCOPY/IOPS.md`.**  It has where IOPS stand (1.05 M
+on David Flynn's setting, `xeu-rig/settled-iops.sh`), what limits the
+client (the workqueue pool lock rpciod and xprtiod share, t2-r880), the
+canary-WIP commits that remove it, and the next steps once the client
+runs the canary-WIP tip.
+
+**WRITE throughput has its project document since 17 November (Mike):
+`NFSD_TCP_WRITE_ZEROCOPY/WRITE.md`**: the WRITE pass on each client
+build (77.8 GB/s on build 469, 75.0 on build 541), the client and
+server commits and settings that carry a WRITE, and the TODO to recover
+the client's WRITE path on build 541, which waits on IOPS (Mike: "I
+don't want to take the time to do that at the expense of IOPS right
+now").
+
+**tardis2's build 553 runs sunrpc 7C99 from its `updates/` since 30
+November (Mike: "yes, keep it"):** `7C993AE8AB6C048CA7827C0`, build
+553's source (`938e97d2f1c1d`) with `c36fb6f294654` ("SUNRPC: Keep
+spare run-to-completion rqsts above the thread count", the rtc pool's
+floor half again the thread count, 1152 at 768 threads), built with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-225-k`, its
+exports the kernel's own 4DC9's, so it goes into `updates/` alone.
+FLAMEGRAPH round 225: IOPS 4.48 to 4.63 M with nfsd's L2 refills flat
+at 223 to 244 a READ, against 4.46 to 4.47 M at 282 to 332 without it;
+WRITE pass t2-r1978 78.85 GB/s, READ pass t2-r1979 80.59,
+`svc_rtc_kunit` 47/47 with the pool tests of `9cdf2f65acbce`.  To go
+back: remove `updates/sunrpc.ko`, `depmod -a`, `SUNRPC_KO=none
+./swap-sunrpc.sh`, `settled.sh apply`.
+
+**tardis2's reply page recycle at 128 since 24 November (Mike: "if 128
+holds, settle it at 128 in settled.sh"): `settled.sh` holds
+`sunrpc.svc_reply_recycle` at 128, so a sunrpc without it audits
+BAD.**  At 1024, from 23 November, READ passes ran slow (80.90 to 81.70
+GB/s, the rings 26 to 30%); at 128 they read 82.21 and 82.45 and IOPS
+keeps the gain (FLAMEGRAPH round 181).  **Build 546's `updates/` holds
+the stack of eight with sunrpc BEBF since 24 November (Mike: "The
+change is a slam dunk.. it works.."):** `BEBFD8311197657450651EA`,
+built from `69663cadec80c` with `build-svcstack.sh` into
+`/var/tmp/zc-run-logs/svcstack-182-parked/stack`, 5C3E's source with
+FLAMEGRAPH round 182's two commits (each CPU's rtc free list on a line
+of its own, the parked count on those lines), and nfsd 3B32's source,
+lockd, auth_rpcgss and the rest built against it, since the change to
+`struct svc_rtc_pool` re-versions 289 of sunrpc's exports: so no other
+`sunrpc.ko` or `nfsd.ko` goes into `updates/` alone, and
+`swap-sunrpc.sh` with `STACK=` swaps the set whole.  **Build 550's `updates/` (the gitlab kernel with the rx_loan copy
+counters, built at `9677f79cfb4c2`) holds the same eight since 24
+November (Mike: "apply 182's changes to this new gitlab kernel in
+updates/"):** rebuilt against it with `build-svcstack.sh` into
+`/var/tmp/zc-run-logs/svcstack-550-182/stack` from the tree reset to
+`origin/kernel-7.3/hs-7.3.3-16.canary`, whose sunrpc, nfsd and
+`include/` are `69663cadec80c`'s; same source, so the same
+srcversions (sunrpc BEBF, nfsd 3B32, lockd E80C, auth_rpcgss E068).
+**Since 24 November, 14:05, its sunrpc is 3767** (FLAMEGRAPH round
+184; Mike: "keep 3767"): `37670ED6708B44455DA35C3`, built from
+`f6abd18635a83` with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-184-count`, BEBF's source with round
+184's loop (an rtc pass takes the connection's next call itself, up to
+four) and its two fixes (a synchronous reply counted against the send
+bound, the FIFO sent when the pool runs empty), its exports BEBF's;
+the set in `updates/` is `…/sunrpc-184-count/stackE`, the same eight
+with that sunrpc.  It replaced FC56 (`FC56D9E8FBA1890A2C78E65`, the
+loop alone, kept by Mike that morning, then found by the svc_rtc
+suite to let the send bound slip for synchronous calls;
+`…/sunrpc-183-again/stackB`).  BEBF's set stays in
+`/var/tmp/zc-run-logs/svcstack-550-182/stack`.  **Since 24 November,
+15:03, its sunrpc is EF5C** (round 184; Mike: "keep EF5C"):
+`EF5C4F276ACB7ADF5A4CCA3`, 3767's source with `7d444f443f831` (the
+rtc reply batch no longer warns when full), built with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-184-bvec`, its
+exports BEBF's; the set is `…/sunrpc-184-bvec/stackF`, and 3767's
+stays in `…/sunrpc-184-count/stackE`.  The stack before
+BEBF, sunrpc 5C3E and nfsd 3B32, is kept in
+`/var/tmp/zc-run-logs/kunit-svcrtc-182/stackA/`.  Before that it held sunrpc
+5C3E (`5C3EB57139D50BC5C69EE53`, built from `e57fe55efa679` with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-180-stime`: AC4A's
+source with FLAMEGRAPH round 180's `rq_stime` commit, its exports
+F1BC's, kept by Mike on 23 November; AC4A, `AC4AFEBE290C83ACFEC76D6`
+from `3efa5886d23fe`, is kept in
+`/var/tmp/zc-run-logs/sunrpc-178-scanfix`) beside nfsd 3B32 (`3B322B07C681FF4DDC51542`, built
+from `7ceb4978df57f` into `/var/tmp/zc-run-logs/nfsd-179-file`: D9A1's
+source with FLAMEGRAPH round 179's lent `nfsd_file`; D9A1, the lent
+dentry and `nfsd_file` flags, is kept in
+`/var/tmp/zc-run-logs/nfsd-179-lend`, and FDC9 in
+`/var/tmp/zc-run-logs/ab-lend-179/nfsd-FDC9.ko`).  At settled-iops.sh
+it reads 3.77 to
+3.80 M IOPS against 3.55 to 3.67 without it; the account is
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/178-reply-recycle/README.md`.
+
+**tardis2's settled setting since 17 November (Mike: "settle the
+bound at 1.5 MiB in settled.sh, effectively replacing settled.sh with
+pending-settled.sh"): FLAMEGRAPH round 105's base and round 106's
+bound.**  `settled.sh` holds on tardis2 `svc_rtc_balance` Y, RFS
+32768 (off since 27 November, FLAMEGRAPH round 206: IOPS 4.34 to 4.42 M
+against 3.81 to 3.96, READ and WRITE held), `tcp_limit_output_bytes` 256 KiB (128 KiB since 26 November,
+FLAMEGRAPH round 201) and `svc_rtc_send_max` 1.5 MiB (1.25 MiB since 26
+November, round 201), and `common.sh`'s
+`TWO_NCONN` is 16; `pending-settled.sh` now sets
+nothing of its own.  Its passes are t2-r858 (WRITE, 77.83 GB/s) and
+t2-r859 (READ, 79.24), and the account is
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/106-pending-base/README.md`.  The
+bound needs the promised count: build 534's `updates/` holds the whole
+rebuilt stack with it (sunrpc `CFADF668BD58CB4A39A77E0`, nfsd
+`603083CAF5F5B5E8DE898AC`, lockd `E80CADD7B3A4CF927760A78`, and five
+more), built with `build-svcstack.sh` because the change to a struct
+re-versions sunrpc's exports.  A sunrpc without the count (the earlier
+`AF72…`, which `settled.sh` cannot tell from it) costs READs at the
+bound (t2-r840: 67.75 at 512 KiB), so no other `sunrpc.ko` goes into
+`updates/` without those three modules' build.
+
+**tardis2's next boot (Mike, 17 November): build 534 with EFI pstore
+(the one-shot entry `ofp-rocky-534-pstore.conf`) and, since then, the
+promise stack above in `updates/`.  Start
+at "Next boot: the hold-back fix on the rig" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/105-read-base/README.md`, then the
+settled setting above; the
+`svc_rtc_kunit` suite took the host down on 17 November and is not
+to be run again until its crash is understood.**
+
+**KUnit on tardis2, 18 November (Mike: "we do also need to actually
+test the Kunit tests.. you wrote some recently for the export borrow
+that were never tested", then "yes, and write a KUnit suite for the
+auth borrow too"): the two borrow suites, `nfsd_export_borrow` (linked
+into nfsd, run by swapping in a test nfsd) and `svcauth_unix_borrow`
+(its own module), are run on the host with no client connected, each
+step through `xeu-rig/step.sh` and committed before it runs.  Every
+other suite stays off tardis2 as above; `svc_rtc_kunit` above all.
+The account is round 111's README, "The borrow suites run".**
+
+**Withdrawn (Mike, 17 November: "I'm not pursuing that gitlab build
+given its unlikely to help"): the boot below.  tardis2 stays on build
+534 with `sunrpc-nosplit-534`.**  ~~tardis2's next boot (Mike, 16
+November, late): the kernel Mike builds on gitlab from the tip with
+David Flynn's 15 READ-confinement patches.  Start at "Next boot: the kernel from the tip, READ
+confinement again" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/104-rx-cpus/README.md`: the boot's
+checks, the WRITE and READ passes, then `ab-reads.sh` (region_reads N
+and Y in turns, the region's exact peak beside the rate).~~  The
+paragraphs below are the boots before it.**
+
+**tardis2's next boot (Mike, 16 November, 20:00): build 534 with
+pseudo-NMI after a power reset, then the split's teardown made robust
+(Mike: "focus on module teardown with split enabled").  Start at "Next:
+the split's teardown made robust" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/104-rx-cpus/README.md`.  Save state
+before every step (Mike: "I have explained this repeatedly today"):
+`bringup.sh` runs `xeu-rig/crashlog.sh` (journal on disk, netconsole to
+the client); every risky step goes through `xeu-rig/step.sh`, one
+command to a step; commit what is about to run before running it.**
+
+**tardis2's next boot (Mike, 16 November): build 534 with pseudo-NMI
+(the one-shot entry `ofp-rocky-534-pnmi.conf`), to retry
+`svc_rtc_tx_split` on one port after it hung the host on two (t2-r759,
+nothing saved).  Start at "Next boot: build 534 with pseudo-NMI, the
+split on one port" at the end of
+`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/104-rx-cpus/README.md`.**
+**Its first boot (16 November, 18:00) lost port a and ran nothing;
+after the power reset start at "Next boot: after the power reset", the
+last section of that README.**  The
+split `sunrpc.ko` is in build 534's `updates/` (Mike: leave it there).
+
+**tardis2's next two boots (Mike, 15 November): build 531 with `psi=0`,
+then the kernel Mike builds on gitlab from the tip.  Start at "Next
+boot (15 November)" at the top of
+`NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-tardis2-canary.md`.**  The first is
+round 101 (`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/101-psi-off/README.md`),
+a one-shot entry on the same kernel, so the `updates/` modules load
+again: the DRC commits' `nfsd.ko` (round 100) and a `sunrpc.ko` with
+`278b74ad8a0d9`, `2e2811d21f8c4` and `fe25e474fa3de` (round 104).
+`settled.sh` holds nfsd's `rtc_read` at Y and `svc_rtc_cpus` at 8-55 on
+tardis2 and audits that sunrpc for both, so a kernel without those
+commits audits BAD.  The second carries all of them and round 104's
+`ddb07c31c1b39` and `7bd353fb130ef` (`net.core.skb_tx_defer_max`,
+freeing an acknowledged TCP skb on the CPU that built it), which only
+a new kernel can test.  Every boot's checks: kdump armed, both ports
+pinged, `settled.sh apply` ending in "the settled setting", and the
+boot's outcome committed before any run.
+
 **The held mark's A/B ran on the held-mark kernel's sixth boot (7
 November, `t2-r198..r201`) and Mike kept the mark (`bb7fd3100c3b`):
 "The sixth boot into it" in `NFSD_TCP_WRITE_ZEROCOPY/HANDOFF-tardis2-canary.md`.
@@ -398,7 +899,8 @@ The held-mark kernel is now tardis2's default (`ofp-rocky-held-514.conf`)
 and the A/B kernel is gone from `/boot`.  **Stay on that boot (Mike, 7 November): it has
 both ports, and a reboot risks losing one.  No reboot, no KUnit, no
 reload of `xeu`: "Stay on this boot" in the same handoff.**  The paragraph below is the boot
-plan it ran.**
+plan it ran.**  (Mike lifted the no-reboot rule for the two boots of 15
+November, above; no KUnit and no reload of `xeu` still hold.)
 
 **After tardis2's next reboot (7 November) into the held-mark kernel (the
 one-shot entry `ofp-rocky-held-514.conf`: build 514's source with "page_pool:

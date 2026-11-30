@@ -810,58 +810,6 @@ void rpc_wake_up_status(struct rpc_wait_queue *queue, int status)
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_status);
 
-static void rpc_completion_init(struct rpc_completion *rc)
-{
-	rc->done = 0;
-	rpc_init_wait_queue(&rc->queue, "rpc_completion");
-}
-
-static void rpc_completion_destroy(struct rpc_completion *rc)
-{
-	rpc_destroy_wait_queue(&rc->queue);
-}
-
-struct rpc_completion *rpc_completion_alloc(gfp_t flags)
-{
-	struct rpc_completion *rc;
-
-	rc = kmalloc(sizeof(*rc), flags);
-	if (rc)
-		rpc_completion_init(rc);
-	return rc;
-}
-EXPORT_SYMBOL_GPL(rpc_completion_alloc);
-
-void rpc_completion_free_rcu(struct rpc_completion *rc)
-{
-	rpc_completion_destroy(rc);
-	kfree_rcu(rc, rcu_head);
-}
-EXPORT_SYMBOL_GPL(rpc_completion_free_rcu);
-
-void rpc_completion_complete(struct rpc_completion *rc)
-{
-	spin_lock(&rc->queue.lock);
-	rc->done = 1;
-	rpc_wake_up_locked(&rc->queue);
-	spin_unlock(&rc->queue.lock);
-}
-EXPORT_SYMBOL_GPL(rpc_completion_complete);
-
-bool rpc_completion_wait(struct rpc_completion *rc, struct rpc_task *task)
-{
-	bool ret = false;
-
-	spin_lock(&rc->queue.lock);
-	if (!rc->done) {
-		__rpc_sleep_on_priority(&rc->queue, task, task->tk_priority);
-		ret = true;
-	}
-	spin_unlock(&rc->queue.lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(rpc_completion_wait);
-
 static void __rpc_queue_timer_fn(struct work_struct *work)
 {
 	struct rpc_wait_queue *queue = container_of(work,
@@ -1403,6 +1351,11 @@ void rpciod_down(void)
 	module_put(THIS_MODULE);
 }
 
+static bool rpciod_per_cpu = true;
+module_param(rpciod_per_cpu, bool, 0444);
+MODULE_PARM_DESC(rpciod_per_cpu,
+		 "Run rpciod per-CPU (Y) or unbound (N)");
+
 /*
  * Start up the rpciod workqueue.
  */
@@ -1413,18 +1366,22 @@ static int rpciod_start(void)
 	/*
 	 * Create the rpciod thread and wait for it to start.
 	 *
-	 * rpciod is per-CPU: an async task is woken on the CPU that saw its
-	 * reply and runs there.  An unbound rpciod shares one nr_active limit
-	 * per NUMA node, so with tens of thousands of RPCs in flight most
-	 * work items go inactive and every completion must activate one under
-	 * the node's lock.  A per-CPU pwq has its own max_active and never
-	 * touches the node limit.  WQ_MEM_RECLAIM still gives it a rescuer.
+	 * rpciod is per-CPU by default: an async task is woken on the CPU
+	 * that saw its reply and runs there.  An unbound rpciod shares one
+	 * nr_active limit per NUMA node, so with tens of thousands of RPCs
+	 * in flight most work items go inactive and every completion must
+	 * activate one under the node's lock.  A per-CPU pwq has its own
+	 * max_active and never touches the node limit.  An unbound rpciod
+	 * (rpciod_per_cpu=N) lets the scheduler spread a CPU's backlog of
+	 * tasks over its node instead.  WQ_MEM_RECLAIM gives either a
+	 * rescuer.
 	 */
-	wq = alloc_workqueue("rpciod", WQ_MEM_RECLAIM | WQ_PERCPU, 0);
+	wq = alloc_workqueue("rpciod", WQ_MEM_RECLAIM | WQ_SYSFS |
+			     (rpciod_per_cpu ? WQ_PERCPU : WQ_UNBOUND), 0);
 	if (!wq)
 		goto out_failed;
 	rpciod_workqueue = wq;
-	wq = alloc_workqueue("xprtiod", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	wq = alloc_workqueue("xprtiod", WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS, 0);
 	if (!wq)
 		goto free_rpciod;
 	xprtiod_workqueue = wq;

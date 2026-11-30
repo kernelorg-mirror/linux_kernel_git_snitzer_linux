@@ -662,6 +662,7 @@ DEFINE_EVENT(nfsd_read_dio_class, nfsd_read_dio_##name,		\
 DEFINE_NFSD_READ_DIO_EVENT(no_alignment);
 DEFINE_NFSD_READ_DIO_EVENT(too_small);
 DEFINE_NFSD_READ_DIO_EVENT(pages_in_use);
+DEFINE_NFSD_READ_DIO_EVENT(range_too_large);
 DEFINE_NFSD_READ_DIO_EVENT(not_last_op);
 DEFINE_NFSD_READ_DIO_EVENT(past_max);
 
@@ -698,7 +699,6 @@ DEFINE_EVENT(nfsd_err_class, nfsd_##name,	\
 
 DEFINE_NFSD_ERR_EVENT(read_err);
 DEFINE_NFSD_ERR_EVENT(write_err);
-DEFINE_NFSD_ERR_EVENT(commit_err);
 
 TRACE_EVENT(nfsd_dirent,
 	TP_PROTO(struct svc_fh *fhp,
@@ -1698,7 +1698,7 @@ TRACE_EVENT(nfsd_drc_found,
 TRACE_EVENT(nfsd_drc_mismatch,
 	TP_PROTO(
 		const struct nfsd_net *nn,
-		const struct nfsd_cacherep *key,
+		const struct nfsd_cache_key *key,
 		const struct nfsd_cacherep *rp
 	),
 	TP_ARGS(nn, key, rp),
@@ -1710,8 +1710,8 @@ TRACE_EVENT(nfsd_drc_mismatch,
 	),
 	TP_fast_assign(
 		__entry->boot_time = nn->boot_time;
-		__entry->xid = be32_to_cpu(key->c_key.k_xid);
-		__entry->cached = (__force u32)key->c_key.k_csum;
+		__entry->xid = be32_to_cpu(key->k_xid);
+		__entry->cached = (__force u32)key->k_csum;
 		__entry->ingress = (__force u32)rp->c_key.k_csum;
 	),
 	TP_printk("boot_time=%16llx xid=0x%08x cached-csum=0x%08x ingress-csum=0x%08x",

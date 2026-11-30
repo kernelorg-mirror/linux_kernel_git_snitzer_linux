@@ -36,6 +36,9 @@
 # port-setup.sh (MTU 7792, 4 rings of 256, in the region).  It takes each
 # port down and up first, which zeroes its rings' counters, and puts the
 # rings' interrupts back on their CPUs afterwards.
+# IOENGINE=<fio engine> (libaio; io_uring, with FIXEDBUFS=1 for registered
+# buffers, FLAMEGRAPH round 107, and REGISTERFILES=1 for registered files,
+# round 228; the fill stays on libaio),
 # RUNTIME=<s> (45), JOBS=<n> (16), BS (8M), NCONN (16 on one port; on two,
 # common.sh's TWO_NCONN: 12 on tardis2, 16 on tardis1), PLACE=0 to leave
 # the flows where they fall.  For a run and put back after it:
@@ -74,6 +77,10 @@
 #                    placement), and every ring's interrupts on the four-ring layout,
 #                    Rx-i on 2i and Tx-i on 2i+1 of the port's eight, two rings a CPU
 #                    over four: more transmit queues without more receiving rings
+#   XPS=rxqs         each transmit queue tx-i steered by receive queue rx-i (xps_rxqs),
+#                    no CPU map: a connection's sends leave by the queue paired with
+#                    the ring it is placed on (needs an xeu that records the RX queue,
+#                    kmod-xsight 2.0.1-17)
 #   XPS=spread       each transmit queue's XPS map a block of nfsd's CPUs (8-55), so
 #                    every sender has a queue of its own (settled: tx-i on 8+i only)
 #   NFSD_CPUS=<list> nfsd's threads on these CPUs for the run (8-55 after it), to
@@ -92,6 +99,10 @@
 #                    CLIENT-SUNRPC.md)
 #   CLI_IRQB=keep    leave the client's irqbalance running (it is stopped for the run
 #                    and started again after it, so the NICs' interrupts stay put)
+#   CLI_PREP=<cmd>   run <cmd> on the client once its irqbalance is stopped, before
+#                    the mounts (an A/B's client setting, such as its interrupts'
+#                    placement), and CLI_UNPREP=<cmd> in the cleanup, before the end
+#                    audit and the irqbalance restart (FLAMEGRAPH round 195)
 #   PIN=0            leave the client's writers unpinned (PIN=1, the default since
 #                    7 November: each port's writers on the client CPUs of its NIC's
 #                    NUMA node, about 6% more on 514, t2-r209 to t2-r214)
@@ -103,11 +114,33 @@
 #                    writes every file whole once (8 MiB direct writes) and rests 20 s
 #   RWMIX=<n>        the share of reads in a mixed run, percent (fio's 50)
 #   IODEPTH=<n> (16), SIZE=<fio size> (512M): each writer's queue and file
+#   WSIZE=<bytes>    the client's wsize: on both ports common.sh's TWO_WSIZE
+#                    unless given (512 KiB on tardis2), on one port 1048576;
+#                    WRITES' budget is still worked out for 1 MiB WRITEs
+#                    (BUDGET_PAGES to hold it).  WSIZE=server mounts with no
+#                    rsize or wsize: the client takes what the server's
+#                    FSINFO offers
+#   RSIZE=<bytes>    the client's rsize (1048576)
+#   SRV_ALIAS=1      each filesystem mounted from its own server address on its
+#                    port (192.168.1.23<n> on a, 192.168.0.23<n> on b, added for
+#                    the run and removed after it), so that each mount has its
+#                    own nconnect connections: the Linux client shares one set of
+#                    connections among mounts of the same server address
+#   MAXBLK=<bytes>   nfsd's max_block_size for the run (settled.sh apply with
+#                    EXP_MAX_BLOCK_SIZE, which restarts nfs-server); put back
+#                    the same way after it
 #   WRITES=<n>       loan: a budget that lets <n> 1 MiB WRITEs hold loaned pages at
 #                    once, worked out as sweep.sh does from run-budget.sh's geometry
 #                    (charge per WRITE, reserve); unset or 0 copies, as settled
 #   BUDGET_PAGES=<n> with WRITES: the budget in pages instead (the reserve as
 #                    WRITES gives it)
+#   TARGET_WINDOW=<n> with WRITES: the window of loaned WRITEs in flight for
+#                    each export (svc_tcp_rx_target_window; 0 none); on both
+#                    ports common.sh's TWO_WINDOW unless given, on one port 0.
+#                    Put back after the run.  A script that writes the
+#                    parameter itself must pass TARGET_WINDOW= instead, or the
+#                    run overrides it.  Not WINDOW=: GNU screen exports WINDOW
+#                    (its window's number) to every shell it starts.
 # Every run reports how nfsd issued its WRITEs (segments direct, dontcache and
 # buffered, from the nfsd_write_* tracepoints) and, with WRITES, what the
 # budget admitted, denied and paused.
@@ -121,12 +154,13 @@ which_ok "$WHICH" || exit 1
 # one-port setting, unless it asks otherwise (settled.sh, README.md "Where
 # it stands").
 if [ ${#WHICH} = 2 ]; then
-	MODE_SET=two; RCVBUF=${RCVBUF-$TWO_RCVBUF}; ENTRIES=${ENTRIES-128}; LINGER=${LINGER-0}; NCONN=${NCONN:-$TWO_NCONN}
+	MODE_SET=two; WSIZE=${WSIZE:-$TWO_WSIZE}; RCVBUF=${RCVBUF-$TWO_RCVBUF}; ENTRIES=${ENTRIES-128}; LINGER=${LINGER-0}; NCONN=${NCONN:-$TWO_NCONN}
 else
 	MODE_SET=one
 fi
 RUNTIME=${RUNTIME:-45}; WARM=${WARM:-15}; JOBS=${JOBS:-16}; BS=${BS:-8M}; NCONN=${NCONN:-16}
-RW=${RW:-write}; IODEPTH=${IODEPTH:-16}; SIZE=${SIZE:-512M}
+RW=${RW:-write}; IODEPTH=${IODEPTH:-16}; SIZE=${SIZE:-512M}; WSIZE=${WSIZE:-1048576}; RSIZE=${RSIZE:-1048576}
+WOPT=,rsize=$RSIZE,wsize=$WSIZE; [ "$WSIZE" = server ] && WOPT=
 YNL="$H/../tools/net/ynl/pyynl/cli.py --no-schema --spec $H/../Documentation/netlink/specs/ethtool.yaml"
 declare -A DEV=([a]=${PDEVS[a]} [b]=${PDEVS[b]}) SRV=([a]=${SRVP[a]} [b]=${SRVP[b]})
 declare -A CLI=([a]=${CLIP[a]} [b]=${CLIP[b]}) FS=([a]="${FS_A:-${PFS[a]}}" [b]="${FS_B:-${PFS[b]}}")
@@ -145,12 +179,69 @@ client_free || exit 1	# the client is shared with the other server
 mkdir -p $OUT; cd $OUT || exit 1
 # The host has to be at the settled setting before the run changes anything.
 audit_or_die rest audit-start.txt
+if [ -n "${MAXBLK:-}" ]; then
+	EXP_MAX_BLOCK_SIZE=$MAXBLK "$RIG/settled.sh" apply > maxblk-apply.txt 2>&1 || { echo "max_block_size $MAXBLK not applied:"; grep -E 'BAD|FAILED' maxblk-apply.txt; "$RIG/settled.sh" apply > /dev/null 2>&1; exit 1; }
+	echo "nfsd max_block_size $(cat /proc/fs/nfsd/max_block_size) for this run" | tee -a maxblk-apply.txt
+fi
 sleep ${REST:-30}	# 20 s of idle gives a drive its fast region back
 fifo() { ethtool -S $1 | awk '/port_rx_fifo_tc[0-9]_drop_packets/{s+=$2} END{print s+0}'; }
 ringdrop() { ethtool -S $1 | awk '/rx_hw_tail_drop_packets/{s+=$2} END{print s+0}'; }
 rxbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{s+=$2} END{print s+0}'; }
 txbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_tx_bytes:$/{s+=$2} END{print s+0}'; }
 ringshare() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{print $2}' | tr '\n' ' '; }
+# ringstats <port>: each of the port's rings over the window, from the
+# whole ethtool -S taken at its start and end (srv-ethtool-<port>.0 and
+# .1) and the CPU of each ring's interrupt (srv-irqs-<port>.txt): its
+# share of the frames received, and what it dropped and why (tail: the
+# ring had no buffer for a frame; pp: its page_pool had none; sw: the
+# driver dropped it), with the page_pool's slow allocations, empty
+# caches, refills and returns that found the ring full.  FLAMEGRAPH
+# round 195: t2-r1652 and r1664 dropped on port a for the whole pass,
+# and the rig had only the port's sum.  Since t2-r1673 found one ring
+# so (port a's ring 1, CPU 2), also the frames it received for each it
+# sent (a ring polled late merges more into each GRO packet and ACKs
+# less: 21.6 there against 16.1) and its CPU's softnet counts over the
+# window (srv-softnet.0 and .1: frames processed, dropped at the
+# backlog, and net_rx_action's time squeezes, out of budget or time).
+ringstats() {
+	paste srv-ethtool-$1.0 srv-ethtool-$1.1 | awk -v p=$1 -v irqs="$(cat srv-irqs-$1.txt 2>/dev/null)" -v sn0="$(cat srv-softnet.0 2>/dev/null)" -v sn1="$(cat srv-softnet.1 2>/dev/null)" '
+	function sn(text, arr,   l, n, i, f) { n = split(text, l, "\n"); for (i = 1; i <= n; i++) if (split(l[i], f, " ") >= 13) { c = strtonum("0x" f[13]); arr[c, 1] = strtonum("0x" f[1]); arr[c, 2] = strtonum("0x" f[2]); arr[c, 3] = strtonum("0x" f[3]) } }
+	$1 ~ /^ring_[0-9]+_(rx|tx)_/ && $1 == $3 {
+		k = $1; sub(/:$/, "", k); r = k; sub(/^ring_/, "", r); sub(/_.*/, "", r); k = substr(k, length("ring_" r "_") + 1)
+		if (k ~ /^rx_/) k = substr(k, 4)
+		d[r, k] = $4 - $2; if (r + 1 > nr) nr = r + 1
+	}
+	END {
+		n = split(irqs, a, " "); for (i = 1; i <= n; i++) { split(a[i], b, "="); cpu[b[1]] = b[2] }
+		sn(sn0, s0); sn(sn1, s1)
+		for (r = 0; r < nr; r++) t += d[r, "packets"]
+		printf "rings of %s in the window:", p
+		for (r = 0; r < nr; r++) {
+			c = cpu["Rx-" r]
+			printf "%s ring %d (CPU %s) %.0f%%, drops tail %d pp %d sw %d, pp slow %d empty %d refill %d, ring full %d, %.1f frames a frame sent", (r ? ";" : ""), r, (c != "" ? c : "-"), (t ? 100 * d[r, "packets"] / t : 0), d[r, "hw_tail_drop_packets"], d[r, "hw_pp_drop_packets"], d[r, "sw_dropped"], d[r, "pp_alloc_slow"], d[r, "pp_alloc_empty"], d[r, "pp_alloc_refill"], d[r, "pp_recycle_ring_full"], (d[r, "tx_packets"] ? d[r, "packets"] / d[r, "tx_packets"] : 0)
+			if (c ~ /^[0-9]+$/ && (c, 1) in s1)
+				printf ", softnet %d processed, %d dropped, %d squeezed", s1[c, 1] - s0[c, 1], s1[c, 2] - s0[c, 2], s1[c, 3] - s0[c, 3]
+		}
+		print ""
+	}'
+}
+# ringsec <seconds>: each ring's tail drops, slow allocations and frames
+# received, every second of the window, into ring-sec-<port>.tsv, to see
+# when a ring's drops begin and whether they come in bursts.  On CPU 55,
+# as wframe.sh's depth sampler.
+ringsec() {
+	local i p
+	for p in $PORTS; do echo "t ring tail slow rx_packets" > ring-sec-$p.tsv; done
+	for ((i = 0; i < $1; i++)); do
+		for p in $PORTS; do
+			taskset -c 55 ethtool -S ${DEV[$p]} | awk -v t=$i '
+				$1 ~ /^ring_[0-9]+_rx_(hw_tail_drop_packets|pp_alloc_slow|packets):$/ {
+					k = $1; sub(/:$/, "", k); r = k; sub(/^ring_/, "", r); sub(/_.*/, "", r); k = substr(k, length("ring_" r "_rx_") + 1); v[r, k] = $2; if (r + 1 > nr) nr = r + 1 }
+				END { for (r = 0; r < nr; r++) print t, r, v[r, "hw_tail_drop_packets"], v[r, "pp_alloc_slow"], v[r, "packets"] }' >> ring-sec-$p.tsv
+		done
+		sleep 1
+	done
+}
 cretr() { cl "awk '/^Tcp:/ && !h {for (i = 1; i <= NF; i++) if (\$i == \"RetransSegs\") c = i; h = 1; next} /^Tcp:/ {print \$c}' /proc/net/snmp"; }
 
 SP=/sys/module/sunrpc/parameters
@@ -161,6 +252,7 @@ for k in rcvbuf linger_us copy_threads lowat keep want_eighths; do SAVE[$k]=$(ca
 SAVE[spare]=$(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null)
 SAVE[refill]=$(cat /sys/module/xeu/parameters/rx_refill_thresh)
 SAVE[budget]=$(cat $SP/svc_tcp_rx_budget_pages); SAVE[reserve]=$(cat $SP/svc_tcp_rx_budget_reserve)
+SAVE[window]=$(cat $SP/svc_tcp_rx_target_window 2>/dev/null)
 # The loan's budget, from the same geometry and charge as sweep.sh's cells.
 BUDGET=; RESERVE=
 if [ "${WRITES:-0}" -gt 0 ]; then
@@ -171,7 +263,9 @@ if [ "${WRITES:-0}" -gt 0 ]; then
 	CHARGE=$(( ( (1048716 + PS - 1) / PS * F9 + 99 ) / 100 + 2 ))
 	BUDGET=$(( WRITES * CHARGE + RESERVE + 4 ))
 	BUDGET=${BUDGET_PAGES:-$BUDGET}
+	[ $MODE_SET = two ] && TARGET_WINDOW=${TARGET_WINDOW-$TWO_WINDOW}
 fi
+TARGET_WINDOW=${TARGET_WINDOW:-0}
 T=/sys/kernel/tracing; WREV="nfsd_write_direct nfsd_write_dontcache nfsd_write_vector"
 wr_hits() { local e; for e in $WREV; do awk '/^ *Hits:/ {print $2; f = 1} END {if (!f) print 0}' $T/events/nfsd/$e/hist 2>/dev/null || echo 0; done | paste -sd ' '; }
 bstat() { tr ' ' '\n' < $SP/svc_tcp_rx_budget_stats | awk -v k=$1 'p == k {print; exit} {p = $0}'; }
@@ -184,19 +278,27 @@ setq() {	# setq <client dev> <codel|fq|fqNN>
 	fq*)   cl "tc qdisc replace dev $1 root handle 1: mq && for i in \$(seq 1 48); do tc qdisc replace dev $1 parent 1:\$(printf %x \$i) fq maxrate ${2#fq}gbit || exit 1; done" ;;
 	esac
 }
+declare -A ALIASES
 cleanup() {
 	for k in rcvbuf linger_us copy_threads lowat keep want_eighths; do [ -e $SP/svc_tcp_rx_$k ] && echo ${SAVE[$k]} > $SP/svc_tcp_rx_$k; done
 	[ -n "${SAVE[spare]}" ] && echo ${SAVE[spare]} > $SP/svc_tcp_spare_bytes_max
 	echo ${SAVE[refill]} > /sys/module/xeu/parameters/rx_refill_thresh
 	rx_w $SP/svc_tcp_rx_budget_pages 0; rx_w $SP/svc_tcp_rx_budget_reserve "${SAVE[reserve]}"; rx_w $SP/svc_tcp_rx_budget_pages "${SAVE[budget]}"
+	[ -n "${SAVE[window]}" ] && echo ${SAVE[window]} > $SP/svc_tcp_rx_target_window
 	for e in $WREV; do echo '!hist:keys=common_type' > $T/events/nfsd/$e/trigger 2>/dev/null; done
 	[ -n "${QDISC:-}" ] && for p in $PORTS; do setq ${CDEV[$p]} codel; done
 	# The RSS table may name rings that are going: spread it over four first.
 	[ -n "${RINGS:-}" ] && { for p in $PORTS; do ethtool -X ${DEV[$p]} equal 4 2>/dev/null; ip link set ${DEV[$p]} down; sleep 1; ethtool -L ${DEV[$p]} combined 4; ip link set ${DEV[$p]} up; done; sleep 7; }
 	[ -n "${ENTRIES:-}${RINGS:-}" ] && { for p in $PORTS; do ethtool -G ${DEV[$p]} rx 256 2>/dev/null; done; sleep 7; }
 	for p in $PORTS; do
-		cl "rm -f /mnt/rxr-$p[0-9]*/f-* /mnt/rxr-$p[0-9]*/bal-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+		if [ "${KEEP_FILES:-0}" = 1 ]; then
+			cl "for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+		else
+			cl "rm -f /mnt/rxr-$p[0-9]*/f-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+			for fs in ${FS[$p]}; do rm -f $fs/zcbudget/.twoport-filled; done
+		fi
 		for fs in ${FS[$p]}; do exportfs -u "${CLI[$p]}:$fs/zcbudget" 2>/dev/null; done
+		for a in ${ALIASES[$p]:-}; do ip addr del $a/24 dev ${DEV[$p]} 2>/dev/null; done
 	done
 	echo N > /sys/module/xeu/parameters/rx_port_stats
 	[ -n "${SRV_QDISC:-}" ] && for p in $PORTS; do "$RIG/settled.sh" srvq ${DEV[$p]}; done	# the settled qdisc back
@@ -205,6 +307,8 @@ cleanup() {
 	# An open of a port put its interrupts back on CPUs 0-7, and NFSD_CPUS=
 	# moved nfsd: the settled CPU layout back, and the host as the run left it.
 	"$RIG/settled.sh" place $PORTS
+	[ -n "${MAXBLK:-}" ] && "$RIG/settled.sh" apply > $OUT/maxblk-back.txt 2>&1	# max_block_size back, nfs-server restarted
+	[ -n "${PREPPED:-}" ] && { cl "${CLI_UNPREP:-true}" > $OUT/cli-unprep.txt 2>&1 || { echo "the client's CLI_UNPREP failed:"; cat $OUT/cli-unprep.txt; }; }
 	sleep 2
 	"$RIG/settled.sh" audit rest > $OUT/audit-end.txt 2>&1 || { echo "the host is not at the settled setting after the run:"; grep -E 'BAD|FAILED' $OUT/audit-end.txt; }
 	puppet_resume	# the client's puppet agent on again, if this run turned it off
@@ -236,9 +340,10 @@ setp "${THREADS:-}" copy_threads 0
 setp "${LOWAT:-}" lowat 0
 setp "${KEEP:-}" keep N
 setp "${WANT_EIGHTHS:-}" want_eighths 4
+setp "$TARGET_WINDOW" target_window 0
 if [ -n "$BUDGET" ]; then	# reserve first, as run-budget.sh sets them
 	rx_w $SP/svc_tcp_rx_budget_pages 0; rx_w $SP/svc_tcp_rx_budget_reserve $RESERVE; rx_w $SP/svc_tcp_rx_budget_pages $BUDGET
-	echo "loan: $G; charge $CHARGE pages a 1 MiB WRITE, budget $BUDGET pages for $WRITES WRITEs, reserve $RESERVE" | tee -a geometry.txt
+	echo "loan: $G; charge $CHARGE pages a 1 MiB WRITE, budget $BUDGET pages for $WRITES WRITEs, reserve $RESERVE, window $TARGET_WINDOW" | tee -a geometry.txt
 fi
 for e in $WREV; do grep -q '^hist:' $T/events/nfsd/$e/trigger 2>/dev/null || echo 'hist:keys=common_type' > $T/events/nfsd/$e/trigger; done
 [ -n "${SPARE:-}" ] && { echo $SPARE > $SP/svc_tcp_spare_bytes_max || { echo "no svc_tcp_spare_bytes_max in this sunrpc"; exit 1; }; }
@@ -249,11 +354,19 @@ SAVE[cscope]=$(cl "cat $WQS"); SAVE[cirqb]=$(cl "systemctl is-active irqbalance"
 cl "echo $CLI_SCOPE > $WQS" && [ "$(cl "cat $WQS")" = $CLI_SCOPE ] || { echo "the client's workqueue scope not set to $CLI_SCOPE"; exit 1; }
 # rpciod and xprtiod held to the node of the CPU that queues their work
 # (affinity_strict): none of the client's sends leaves from the far node.
-cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
+# A per-CPU workqueue (per_cpu 1: rpciod on the canary-WIP tip, David
+# Flynn's ccaaf769083fe) runs each item on the CPU that queued it, which
+# is stricter still, and has no affinity_strict: it is left as it is.
+cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && continue; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
 	{ [ $CLI_STRICT = 0 ] || { echo "the client's rpciod and xprtiod not made strict: is its sunrpc.ko the one in updates/ (WQ_SYSFS)? CLI_STRICT=0 runs without"; exit 1; }; }
 [ $CLI_IRQB = stop ] && [ "${SAVE[cirqb]}" = active ] && { cl "systemctl stop irqbalance" || { echo "the client's irqbalance not stopped"; exit 1; }; }
-echo "client: writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "cat /sys/devices/virtual/workqueue/{rpciod,xprtiod}/affinity_strict 2>/dev/null | paste -sd/" || echo -) (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
-echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN" | tee -a geometry.txt
+if [ -n "${CLI_PREP:-}" ]; then
+	PREPPED=1
+	cl "$CLI_PREP" > $OUT/cli-prep.txt 2>&1 || { echo "the client's CLI_PREP failed:"; cat $OUT/cli-prep.txt; exit 1; }
+	echo "client prep: $CLI_PREP ($(tail -1 $OUT/cli-prep.txt))" | tee -a geometry.txt
+fi
+echo "client: kernel $(cl "uname -r"), writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && echo per-cpu || cat \$d/affinity_strict 2>/dev/null || echo -; done | paste -sd/") (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
+echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}${REGISTERFILES:+ registerfiles $REGISTERFILES}" | tee -a geometry.txt
 
 for p in $PORTS; do
 	d=${DEV[$p]}
@@ -291,6 +404,15 @@ for p in $PORTS; do
 			echo 0 > $q/xps_rxqs
 		done
 		echo "$p: XPS $(for q in /sys/class/net/$d/queues/tx-*; do echo -n "$(basename $q):$(cat $q/xps_cpus) "; done)" | tee -a geometry.txt
+	elif [ "${XPS:-}" = rxqs ]; then
+		for q in /sys/class/net/$d/queues/tx-*; do
+			i=${q##*-}
+			echo 0 > $q/xps_cpus
+			printf '%x\n' $(( 1 << i )) > $q/xps_rxqs
+		done
+		echo "$p: XPS by receive queue $(for q in /sys/class/net/$d/queues/tx-*; do echo -n "$(basename $q):cpus $(cat $q/xps_cpus) rxqs $(cat $q/xps_rxqs) "; done)" | tee -a geometry.txt
+	elif [ -n "${XPS:-}" ]; then
+		echo "XPS=$XPS: spread or rxqs"; exit 1
 	fi
 	echo "$p: $d mtu $(cat /sys/class/net/$d/mtu) rings $(ethtool -l $d | awk '/Combined/{v=$2} END{print v}') x $(ethtool -g $d | awk '/^RX:/{v=$2} END{print v}')" | tee -a geometry.txt
 	# Straight after the port is opened the client's entry for the server's
@@ -305,7 +427,18 @@ for p in $PORTS; do
 		fstrim $fs
 		mkdir -p $fs/zcbudget; chmod 777 $fs/zcbudget
 		exportfs -o rw,${EXPORT_SYNC:-sync},no_root_squash,insecure,no_subtree_check,fsid=${FSID[$p]}$i "${CLI[$p]}:$fs/zcbudget" || exit 1
-		cl "mkdir -p /mnt/rxr-$p$i && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=$NCONN,rsize=1048576,wsize=1048576 ${SRV[$p]}:$fs/zcbudget /mnt/rxr-$p$i" || { echo "$p: mount of $fs failed"; exit 1; }
+		srv=${SRV[$p]}
+		if [ "${SRV_ALIAS:-0}" = 1 ]; then
+			srv=${SRV[$p]%.*}.23$i
+			ip -br addr show dev $d | grep -qw "$srv/24" || {
+				ping -c1 -W1 $srv > /dev/null 2>&1 && { echo "$p: $srv answers already; not adding it"; exit 1; }
+				ip addr add $srv/24 dev $d || exit 1
+				ALIASES[$p]="${ALIASES[$p]:-} $srv"
+			}
+			for k in 1 2 3 4 5; do cl "ping -c1 -W1 $srv > /dev/null" && break; sleep 1; done
+		fi
+		cl "mkdir -p /mnt/rxr-$p$i && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=$NCONN$WOPT $srv:$fs/zcbudget /mnt/rxr-$p$i" || { echo "$p: mount of $fs failed"; exit 1; }
+		echo "$p: $fs mounted from $srv" >> geometry.txt
 	done
 	NFS[$p]=$i
 	echo "$p: $i filesystems: ${FS[$p]}" | tee -a geometry.txt
@@ -319,6 +452,8 @@ done
 job() {	# job <port> <prefix> <seconds> [seconds of warm-up fio leaves out of its figures]
 	local n=${NFS[$1]} per i
 	per=$(( JOBS / n )); [ $per -lt 1 ] && per=1
+	FB=; [ "${FIXEDBUFS:-0}" = 1 ] && FB=$'\nfixedbufs=1'
+	[ "${REGISTERFILES:-0}" = 1 ] && FB+=$'\nregisterfiles=1'
 	cat <<J
 [global]
 rw=${5:-$RW}
@@ -329,8 +464,8 @@ time_based
 runtime=$3
 ${4:+ramp_time=$4}
 direct=1
-ioengine=libaio
-iodepth=$IODEPTH
+ioengine=${IOENGINE:-libaio}
+iodepth=$IODEPTH$FB
 numjobs=$per
 group_reporting
 $([ "$PIN" = 1 ] && echo "cpus_allowed=${CPUS[$1]}")
@@ -372,7 +507,16 @@ wrote > wrote.0
 # at a ring.  The mounts stay up, so the flows measured are those placed.
 if [ "${PLACE:-1}" != 0 ]; then
 	for p in $PORTS; do job $p bal 16 "" write | clput /tmp/twoport-bal-$p.fio; done
-	for p in $PORTS; do cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1; rm -f /mnt/rxr-$p[0-9]*/bal-*" & done
+	# The bal-* files are kept and written in place each run (Mike, 21
+	# November: "yes, keep the bal files"): deleted, their extents were
+	# freed by XFS's inodegc on a ring CPU of the server, into the load
+	# (FLAMEGRAPH round 175, "Why the runs spread").
+	# BAL_RM=1 deletes them after the placement load as before, for a run
+	# that is to show where their inodegc goes (round 175's trace).
+	for p in $PORTS; do
+		brm=; [ "${BAL_RM:-0}" = 1 ] && brm="; rm -f /mnt/rxr-$p[0-9]*/bal-*"
+		cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1$brm" &
+	done
 	sleep 3
 	for p in $PORTS; do
 		d=${DEV[$p]}
@@ -390,17 +534,40 @@ if [ "${PLACE:-1}" != 0 ]; then
 fi
 
 for p in $PORTS; do job $p f $RUNTIME $WARM | clput /tmp/twoport-$p.fio; done
+# KEEP_FILES=1: a run that reads keeps its files for the next, and skips the
+# fill when every export holds the marker of a fill from the same fio job
+# files (Mike, 17 November: "the file read shouldn't be recreated").  A run
+# that writes keeps them too when they are whole from such a fill (every
+# marker valid at its start): it overwrites the same files in place, at the
+# fill's sizes, so the read after it skips the fill (write-check.sh, then
+# read-check.sh).  A write that finds no valid marker, and any run without
+# KEEP_FILES, deletes the files and the markers after its load.
+for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' -e 's/^ioengine=.*/ioengine=libaio/' -e '/^fixedbufs=/d' -e '/^registerfiles=/d' -e 's/^iodepth=.*/iodepth=16/' > fill-$p.fio; done	# the fill always on libaio at iodepth 16, so its marker holds whatever IOENGINE and IODEPTH a run reads with
+FILLSUM=$(cat $(for p in $PORTS; do echo fill-$p.fio; done) | md5sum | cut -c1-32)
+filled=1
+for p in $PORTS; do for fs in ${FS[$p]}; do
+	[ "$(cat $fs/zcbudget/.twoport-filled 2>/dev/null)" = "$FILLSUM" ] || filled=0
+done; done
+if [ "$RW" = write ] && [ "${KEEP_FILES:-0}" = 1 ] && [ $filled = 1 ]; then
+	echo "files kept from the last fill, written in place: $(cl "du -sch /mnt/rxr-*/f-* | tail -1")" | tee -a geometry.txt
+fi
 if [ "$RW" != write ]; then	# a run that reads: every file written whole first, then a rest
-	for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' | clput /tmp/twoport-fill-$p.fio; done
-	for p in $PORTS; do cl "fio /tmp/twoport-fill-$p.fio > /tmp/twoport-fill-$p.out 2>&1" & done; wait
-	echo "files written before the run: $(cl "du -sch /mnt/rxr-*/f-* | tail -1")" | tee -a geometry.txt
-	sleep 20
+	if [ "${KEEP_FILES:-0}" = 1 ] && [ $filled = 1 ]; then
+		echo "files kept from the last run: $(cl "du -sch /mnt/rxr-*/f-* | tail -1")" | tee -a geometry.txt
+	else
+		for p in $PORTS; do for fs in ${FS[$p]}; do rm -f $fs/zcbudget/.twoport-filled; done; done
+		for p in $PORTS; do clput /tmp/twoport-fill-$p.fio < fill-$p.fio; done
+		for p in $PORTS; do cl "fio /tmp/twoport-fill-$p.fio > /tmp/twoport-fill-$p.out 2>&1" & done; wait
+		echo "files written before the run: $(cl "du -sch /mnt/rxr-*/f-* | tail -1")" | tee -a geometry.txt
+		[ "${KEEP_FILES:-0}" = 1 ] && for p in $PORTS; do for fs in ${FS[$p]}; do echo $FILLSUM > $fs/zcbudget/.twoport-filled; done; done
+		sleep ${FILL_REST:-20}	# FILL_REST: the rest after the fill (3 for a quick strobe)
+	fi
 fi
 # After the ports are placed: settled.sh place pins nfsd to its settled CPUs.
 [ -n "${NFSD_CPUS:-}" ] && { for t in $(pgrep -x nfsd); do taskset -cp $NFSD_CPUS $t > /dev/null 2>&1; done; echo "nfsd on CPUs $NFSD_CPUS for this run" | tee -a geometry.txt; }
 # Just before the load: the live state, all of it, against the setting this
 # run is at; anything the run set on purpose is held to what it set.
-EXPENV="EXP_BUDGET=$BUDGET EXP_BUDGET_RESERVE=$RESERVE EXP_RCVBUF=${RCVBUF:-} EXP_LINGER=${LINGER:-} EXP_LOWAT=${LOWAT:-} EXP_SPARE=${SPARE:-} EXP_COPY_THREADS=${THREADS:-} EXP_KEEP=${KEEP:-} EXP_WANT_EIGHTHS=${WANT_EIGHTHS:-} EXP_NFSD_CPUS=${NFSD_CPUS:-} EXP_REFILL=${REFILL:-} EXP_SKB_DEFER_MAX=${SKB_DEFER_MAX:-} EXP_SRV_QDISC=${SRV_QDISC:-} EXP_NOTRACK=${NOTRACK:-} EXP_GRO_MAX=${GRO_MAX:-} EXP_DEFER=${DEFER:-}"
+EXPENV="EXP_BUDGET=$BUDGET EXP_BUDGET_RESERVE=$RESERVE EXP_TARGET_WINDOW=$TARGET_WINDOW EXP_RCVBUF=${RCVBUF:-} EXP_LINGER=${LINGER:-} EXP_LOWAT=${LOWAT:-} EXP_SPARE=${SPARE:-} EXP_COPY_THREADS=${THREADS:-} EXP_KEEP=${KEEP:-} EXP_WANT_EIGHTHS=${WANT_EIGHTHS:-} EXP_NFSD_CPUS=${NFSD_CPUS:-} EXP_REFILL=${REFILL:-} EXP_SKB_DEFER_MAX=${SKB_DEFER_MAX:-} EXP_SRV_QDISC=${SRV_QDISC:-} EXP_NOTRACK=${NOTRACK:-} EXP_GRO_MAX=${GRO_MAX:-} EXP_DEFER=${DEFER:-} EXP_MAX_BLOCK_SIZE=${MAXBLK:-}"
 for p in $PORTS; do [ -n "${ENTRIES:-}" ] && EXPENV="$EXPENV EXP_ENTRIES_$(tr a-z A-Z <<< $p)=$ENTRIES"; done
 [ -n "${RINGS:-}${TXIRQ_A:-}${TXIRQ_B:-}${XPS:-}" ] && EXPENV="$EXPENV EXP_RINGS=${RINGS:-} EXP_LAYOUT=RINGS=${RINGS:-4},RX_RINGS=${RX_RINGS:-},TXIRQ_A=${TXIRQ_A:-},TXIRQ_B=${TXIRQ_B:-},XPS=${XPS:-}"
 # the client's qdisc is set only on the ports of this run
@@ -423,7 +590,12 @@ DRIVES="$(data_drives)" "$RIG/drvsample.py" drives-sec.tsv $(( WARM + RUNTIME + 
 "$RIG/wiresample.py" wire-sec.tsv $(( WARM + RUNTIME + 3 )) $(for p in $PORTS; do echo ${DEV[$p]}; done) &	# the same seconds, row for row
 cl "for i in \$(seq $(( WARM + RUNTIME + 5 ))); do echo \$(date +%s.%N) \$(awk '/^Tcp:/ && !h {for (i = 1; i <= NF; i++) if (\$i == \"RetransSegs\") c = i; h = 1; next} /^Tcp:/ {print \$c}' /proc/net/snmp); sleep 1; done" > client-sec.tsv 2>&1 &
 for p in $PORTS; do
-	cl "fio --output-format=json --output=/tmp/twoport-$p.json /tmp/twoport-$p.fio; rm -f /mnt/rxr-$p[0-9]*/f-*" &
+	if [ "${KEEP_FILES:-0}" = 1 ] && { [ "$RW" != write ] || [ $filled = 1 ]; }; then
+		cl "fio --output-format=json --output=/tmp/twoport-$p.json /tmp/twoport-$p.fio" &
+	else
+		cl "fio --output-format=json --output=/tmp/twoport-$p.json /tmp/twoport-$p.fio; rm -f /mnt/rxr-$p[0-9]*/f-*" &
+		for fs in ${FS[$p]}; do rm -f $fs/zcbudget/.twoport-filled; done
+	fi
 done
 W=$(( RUNTIME - 50 )); [ $W -lt 10 ] && W=10
 LEAD=25; [ $(( LEAD + W + 3 )) -gt $RUNTIME ] && LEAD=$(( (RUNTIME - W) / 2 ))	# a short run: the window in its middle
@@ -445,6 +617,28 @@ ss -tmi '( sport = :2049 )' > ss-server.txt 2>&1
 cl "ss -tmi '( dport = :2049 )'" > ss-client.txt 2>&1
 declare -A F0 T0 B0 S0 TB0 X0
 R0=$(cretr)
+for p in $PORTS; do
+	ethtool -S ${DEV[$p]} > srv-ethtool-$p.0 2>&1
+	awk -v d=${DEV[$p]} '$NF ~ ("^" d "-Rx-[0-9]+$") {sub(/:/, "", $1); n = $NF; sub(/^.*-Rx-/, "Rx-", n); printf "%s=%s\n", n, $1}' /proc/interrupts |
+		while IFS== read -r n i; do echo -n "$n=$(cat /proc/irq/$i/effective_affinity_list) "; done > srv-irqs-$p.txt
+done
+cat /proc/net/softnet_stat > srv-softnet.0
+ringsec $W > /dev/null 2>&1 &
+# NAPI=1: 3 s of the window's end, each ring's NAPI polls (napi_poll,
+# by NAPI id: polls, polls that used their whole budget, frames, and the
+# time from one poll of it to the next as a histogram in us), into
+# napi-polls.txt.  It costs the rings' CPUs a little: opt in.
+if [ "${NAPI:-0}" = 1 ]; then
+	( sleep $(( W > 8 ? W - 5 : 1 )); timeout -s INT 3 bpftrace -e '
+	tracepoint:napi:napi_poll /str(args.dev_name) == "'${DEV[a]:-x}'" || str(args.dev_name) == "'${DEV[b]:-x}'"/ {
+		$id = ((struct napi_struct *)args.napi)->napi_id;
+		@polls[$id] = count(); @frames[$id] = sum(args.work);
+		if (args.work == args.budget) { @full[$id] = count(); }
+		if (@last[$id]) { @gap_us[$id] = hist((uint64)(nsecs - (uint64)@last[$id]) / (uint64)1000); }
+		@last[$id] = nsecs; @cpu[$id] = cpu;
+	}
+	END { clear(@last); }' > napi-polls.txt 2>&1 < /dev/null ) &
+fi
 for p in $PORTS; do d=${DEV[$p]}; F0[$p]=$(fifo $d); T0[$p]=$(ringdrop $d); B0[$p]=$(rxbytes $d); X0[$p]=$(txbytes $d); TB0[$p]=$(now); S0[$p]=$(ringshare $d); done
 N0=$(nfsdc); TN0=$(now)
 mpstat -P ALL $W 1 > srv-mpstat.txt 2>&1 &
@@ -493,6 +687,8 @@ for p in $PORTS; do
 		     if (rmax > 0.05) printf " and reading %.1f to %.1f", rmin, rmax
 		     printf ", busiest %.0f%% busy\n", umax}'
 done > drives.txt
+for p in $PORTS; do ethtool -S ${DEV[$p]} > srv-ethtool-$p.1 2>&1; done
+cat /proc/net/softnet_stat > srv-softnet.1
 {
 	echo "port dev fio_GBps wire_GBps fifo_drops ring_drops ring_shares window_s"
 	for p in $PORTS; do
@@ -643,6 +839,7 @@ for q in sys.argv[1:]:
             if t and qc:
                 print("client NIC of %s: %.1f%% of its packets sent from the far node's CPUs" % (q, 100 * far / t))
 EOF
+for p in $PORTS; do ringstats $p; done | tee -a summary.txt
 region_sampled() {
 	echo "region pages in use, sampled every ${REGION_MS:-20} ms, the slots and caches free (a lower bound of the peak): $(awk 'NR > 1 {h[++n] = $2} END {asort(h); printf "median %d, 99th percentile %d, at most %d", h[int(n / 2) + 1], h[int(n * 0.99) + 1], h[n]}' region-sec.tsv)" | tee -a summary.txt
 }

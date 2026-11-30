@@ -486,9 +486,341 @@ try. With the source each is a few lines, and a test is an xeu reload
 (Mike's to authorize). For the reply (X7), the two numbers, with the
 flamegraphs of `../FLAMEGRAPH/02-refs-valid/`.
 
+### X9. Small messages: flow steering, rings and coalescing (from FLAMEGRAPH rounds 150 to 152, 19 November)
+
+**What we measured (tardis2, xeu Release 17, 4 KiB random NFS READs at
+3.6 M a second, two ports, 4 rings of 256 a port).**  The server spends
+15.8 us of CPU a READ, some 9 of it in the network (round 150).  There
+are no extra packets to save: 0.87 in and 0.79 out a READ, pure ACKs
+0.09, no delayed ACKs or retransmits (round 151).  Where the softirqs go
+(round 152, t2-r1201, per READ):
+
+| | ring CPUs (0-7, 56-63) | nfsd's CPUs (8-55) |
+|---|---|---|
+| NET_RX softirqs | 0.348 | 0.447 |
+| of them RPS IPIs | 0.077 | **0.447** |
+| packets up the stack | 0.125 | **0.742** |
+
+The rings' own polls batch well enough: about 0.27 a READ for 0.87
+frames in and 0.79 completions out, some 6 a poll.  The cost is the
+hop: 86% of received frames are handed by RFS from the ring's CPU to
+the nfsd CPU that owns the connection, an IPI and a softirq of their
+own (1.66 frames each), with the skb's lines moving between cores and
+the reply's skb freed back on another (`tcp_wfree` is the top DRAM
+miss, 3.5% of them).  Every softirq on nfsd's CPUs is one of these IPIs.
+
+**What only the card and driver can remove.**
+
+1. **Accelerated RFS.**  xeu has no `ndo_rx_flow_steer`, ntuple filters
+   or `rx_cpu_rmap`.  With them the card steers each connection to a
+   ring whose vector is on the CPU that consumes it, and the hop goes.
+   Questions: can the E1 match a TCP 4-tuple to a ring, how many such
+   rules, and at what cost to insert and remove one?
+2. **Many small rings.**  The other way to land a frame on its CPU:
+   a ring a CPU, with RSS spreading flows over them and no RPS.  Each
+   ring posts its own receive buffers from the fixed region, which must
+   stay inside the L3 (32 MiB), so rings must shrink as they multiply:
+   48 rings of 32 post what 4 of 256 a port do now.  Questions: the
+   E1's limits on rings a function and the smallest ring that keeps
+   up (`XEU_MIN_RING_SIZE` is 16, "arbitrary"); at 8 rings a port, at
+   load, Release 15 once ran the region dry (`alloc_fail`).
+3. **Completion coalescing in the card.**  `ethtool -c` is not
+   supported; `xsl_rm_ring_config()` is passed 0 for
+   `cmpl_prod_refl_coalesce_val`, and `XSL_DMA_INT_COALESCE_MODE_HW`
+   is never used.  We stand in for it with NAPI's deferral (2 polls,
+   10 us timer).  Questions: what do the coalescing value and the HW
+   mode do, and can xeu expose them (and adaptive moderation) through
+   `ethtool -c`?
+4. **One NAPI context a ring pair.**  Each pair has two contexts and
+   two vectors, on two CPUs.  This one we could do ourselves:
+   `kernel-rpmtree` `081f549`, Patch16
+   `xeu-reap-a-TX-ring-s-completions-in-its-RX-ring-s-poll.patch`
+   (Release 18, parameter `tx_in_rx_napi`, needs `irq_msix_mask`).
+   **Tried and dropped (FLAMEGRAPH round 153):** it worked (no TX poll
+   ran) and halved the ring CPUs' softirqs at 8 rings of 64, but saved
+   no CPU (15.75 us of server CPU a READ against 15.80 on Release 17),
+   and 8 rings alone saved none either (15.66).  The patch is
+   `patches/dropped/0029`; kernel-rpmtree is back at Release 17.  Not a
+   question for Xsight.
+
+**Decides.**  Questions 1 to 3 go in the next reply (X7).  4 is done.
+
+### X10. Sent READ data, and WRITE data on the drives, written back to DRAM (from FLAMEGRAPH rounds 190 to 201, 24 to 26 November)
+
+**What we measured (tardis2, READ passes at 81 to 82 GB/s, EF5C at the
+settled setting).**  The drives write 82.2 GB/s into the mesh and the
+NIC reads 84.9; the memory takes 101.9 GB/s of requests, of which the
+system cache's evictions, 66.6, are the drives' data written back to
+DRAM, nearly all of it replies the NIC has read or is about to (round
+192).  The NIC sends these replies at about 10 GB/s a TX queue, where
+it sends iperf3's pages at up to 22 on the same four queues (round 191;
+iperf3 99.35 GB/s on both ports against NFS's 82): the NIC's reads
+share the memory with the drives' writes and their write-backs, 164.7
+GB/s of DMA in all.  From the host we cannot drop a sent reply's dirty
+lines: `dc ivac` (`dcache_inval_poc()`) at EL2 costs as much memory
+traffic as leaving the line to be evicted, 1.84 against 1.83 a line
+(round 194, a test module at rest), and 4.1 us per 256 KiB.  The
+account is `../SLC_WRITEBACK_RESEARCH.md`.
+
+**The drives slowed under NFS (FLAMEGRAPH round 201, 26 November;
+added at Mike's request).**  On the setting since then (the NFS
+socket's bytes in flight bounded lower: 1.25 MiB a connection, 128 KiB
+below TCP), a READ pass reads 82.19 GB/s with each drive 12.3 to 15.3
+commands deep, 10.2 GB/s a drive and 0.31 to 0.39 ms a 256 KiB read
+(iostat), the drives writing 82.4 GB/s into the mesh and the NIC
+reading 85.1, the memory taking 97.6 GB/s of requests of which 64.9
+are the system cache's evictions (t2-r1742).  The same drives read
+locally with fio, all eight at once and nothing else running, 256 KiB
+reads (`../FLAMEGRAPH/201-tsq-128k/depth-fio.sh`):
+
+| | GB/s, all eight | each drive | commands in flight | each read | memory |
+|---|---|---|---|---|---|
+| fio, 8 deep | 80.99 | 10.0 to 10.2 | 7.7 | 0.200 ms | 0.6 GB/s |
+| fio, 14 deep | 100.39 | 12.5 to 12.6 | 13.5 | 0.280 ms | 11.7 GB/s |
+| fio, 32 deep | 104.96 | 13.1 | 31.3 | 0.627 ms | 74.9 GB/s |
+| fio, 64 deep | 105.11 | 13.1 | 63.0 | 1.260 ms | 105.0 GB/s |
+| NFS READ, t2-r1742 | 82.19 | 10.2 | 12.3 to 15.3 | 0.31 to 0.39 ms | 96.7 GB/s |
+
+At the depth NFS gives them, the drives read 12.5 GB/s alone and 10.2
+under NFS: each 256 KiB read takes 0.28 ms alone and about 0.36 with
+the NIC's reads and the write-backs beside it.  The memory follows
+what is in flight against the 32 MiB system cache: fio 14 deep holds
+8 x 14 x 256 KiB = 28 MiB and the memory carries 11.7 GB/s, 32 deep
+holds 64 MiB and it carries 74.9; NFS holds about 26 MiB on the drives
+and about 11 MB in its sockets waiting for the NIC, about 37 MB, and
+the memory carries 96.7.  So it is not the drives (105 GB/s alone) nor
+the ports (98.31 with iperf3) that hold the READ at 82, but each drive
+command slowed by about a quarter once the drives' writes and the
+NIC's reads exceed the system cache together, and question 6 asks
+what the E1 does to a device's write then.
+
+**Questions (only the E1 can answer them).**
+
+1. **A NIC read that invalidates.**  Can the E1's PCIe nodes issue
+   CHI's ReadOnceMakeInvalid (or the like) for the NIC's TX DMA reads,
+   for all of them or for a marked region or stream (a memory
+   attribute, a TLP processing hint, an SMMU attribute), so that a line
+   the NIC has read is dropped without a write-back?
+2. **A discard for the CPU.**  Can the E1 be set so that `dc ivac`
+   invalidates without writing back, or does it offer another cache
+   maintenance operation that discards lines the kernel knows are
+   dead?
+3. **The system cache's policy for device traffic.**  How does it
+   allocate and replace for PCIe writes and reads, and are there
+   settings (no-allocate reads, partitioning, MPAM for devices) that
+   keep a reply resident until the NIC reads it, or evict a line the
+   NIC has read first?  For WRITEs the same the other way: keep the
+   NIC's writes into the receive region resident until a drive reads
+   them, and evict first a line a drive has read.
+4. **Mixed DMA.**  What memory ceiling do they see with devices
+   writing and reading at once?  We measure about 120 to 125 GB/s of
+   memory traffic for mixed DMA (round 104), against 148 one way.
+
+**The WRITE side (FLAMEGRAPH rounds 195 and 196, 25 November; added at
+Mike's request).**  WRITEs have the same waste the other way round: the
+NIC's DMA writes a WRITE's payload into the system cache, the drive's
+DMA reads it from there, and the lines stay dirty after the drive has
+the data, so they are written back to DRAM though the data is already
+on media and the page is about to be refilled by the NIC.  Two-port
+WRITE passes at 77.7 GB/s carry 124.6 GB/s of memory, 1.60 bytes a
+byte written; a change that keeps the drives' queues deeper writes
+78.1 but at 136.7 GB/s, 1.75 a byte, near the ~140 the memory carries
+with both directions mixed, with the CPUs two thirds idle.  The mesh's
+counters (round 196, `../FLAMEGRAPH/196-write-writebacks/`, t2-r1690
+and r1691) split it: of the drives' 79.3 GB/s of reads, about 59 come
+from DRAM (75%; 84% with the deeper queues), so most of a WRITE's data
+is evicted before the drive reads it and makes two trips, while the
+write-backs of data the drive has already read are only about 5.6 GB/s
+(0.6 with the deeper queues).  Question 5 would save those 5.6 GB/s,
+4.5% of the memory's traffic on a memory near its ceiling, and likely
+more: a line dropped as the drive reads it frees room in the cache at
+once, so other WRITEs' data still waiting for a drive is evicted less
+often before it is read.  Question 3 asks for the rest: a policy that
+keeps the NIC's writes resident until a drive reads them.
+
+5. **A drive read that invalidates.**  As question 1 asks for the
+   NIC's TX reads: can the E1's PCIe nodes issue ReadOnceMakeInvalid
+   (or the like) for the NVMe drives' DMA reads of a WRITE's data, for
+   all of them or for a marked region or stream, so that a line the
+   drive has read is dropped without a write-back?  Nearly all the
+   data the drives read for a WRITE lies in the receive region, a
+   fixed range of pages set aside at boot (the 6% of WRITEs copied
+   are not in it), so a per-range attribute would do.
+6. **A device write when the system cache is full of dirty lines.**
+   What does a PCIe write (the NVMe drives' DMA of READ data) wait on
+   when the system cache must first write a dirty line back to admit
+   it, and can device writes be set to bypass the cache or to allocate
+   only into a share of it (write no-allocate, a partition, MPAM), so
+   that the drives' commands keep the 0.28 ms they take alone?  Are
+   there mesh or PCIe counters that show that wait?
+
+**Reused pages: the memory saved, the mesh's data path the next
+limit (FLAMEGRAPH round 205, 27 and 28 November; added at Mike's
+request).**  A reply's pages are now reused for the next reply once
+TCP knows the NIC has read them (`sunrpc.svc_reply_tx_volatile`, a
+connection's sent pages moved to the reuse list when it fills its next
+reply).  Then the drives' DMA lands on lines still in the system cache
+instead of evicting a line to admit itself: memory falls from 1.18 to
+1.02 bytes a byte sent, iperf3's level, but the READ falls 2.6 GB/s
+and each drive command takes about 3.5% longer (round 201's per-command
+trace).  A switch that holds a sent page that long before it may be
+reused sweeps the page's age at reuse (tardis2, framed READ passes,
+the NFS frame of the hard rule; `../FLAMEGRAPH/205-tx-volatile/`,
+t2-r1803 to r1808):
+
+| page's age at reuse, median | NFS READ GB/s | memory GB/s | a byte sent | HN-F data channel stalled, mean of 64 | each drive's reads in flight |
+|---|---|---|---|---|---|
+| as before (oldest first) | 82.42, 81.34 | 97.2, 97.9 | 1.18, 1.20 | 8.9%, 8.7% | 13.6, 14.3 |
+| 32 to 64 us | 78.66 | 80.0 | **1.02** | **9.9%** | **15.3** |
+| 128 to 256 us | 82.29 | 98.3 | 1.19 | 9.2% | 13.3 |
+| 256 to 512 us | 81.26 | 114.5 | 1.41 | 7.4% | 12.5 |
+| 256 to 512 us (mean 1,077) | 77.43 | **125.4** | **1.62** | **4.8%** | **9.8** |
+
+(HN-F stalls: `arm_cmn` `hnf_txdat_stall` over the mesh's cycles.)
+For reference, iperf3 sends 98.31 GB/s on the two ports and the drives
+read 104.58 with local fio.  Reused young, the pages stay in the
+cache and the memory is spared, but the home nodes' outgoing data
+channels stall most and the drives slow; reused old, the stalls clear
+and the drives' commands are fastest, but the memory reaches its
+ceiling for mixed DMA (about 125 GB/s, question 4) and replies wait in
+the sockets for the NIC.  The rate is best between, where it was
+before.  The memory saved (about 17 GB/s) does not become rate,
+because the cache's data path is the other limit.
+
+**Where the stall is: the home nodes farthest from the ports (t2-r1811 and
+r1812, 28 November).**  tardis2's mesh is 10 x 6, with 64 HN-Fs (two
+at each crosspoint, x = 1 to 8 on rows 1 to 4), the memory's SN-Fs at
+x = 0 and 9, and the I/O nodes (RN-I, RN-D) on rows 5 (13 of them) and
+0 (8).  Counted on each HN-F by `nodeid` (`bynodeid=1`), the share of
+its cycles its data channel is stalled, by row:
+
+| HN-F row | reuse as before (81.19 GB/s) | reused young (80.50 GB/s) |
+|---|---|---|
+| 4, next to the drives' row | **30.9%** (by x = 1 to 8: 21 20 34 43 43 37 23 26) | **34.3%** (26 25 39 46 48 39 25 27) |
+| 3 | 4.4% | 5.8% |
+| 2 | 0.26% | 0.27% |
+| 1, next to the ports' row | 0.03% | 0.02% |
+
+**Which links are full (t2-r1813, 28 November).**  Counting each I/O
+node's beats with one device working at a time places the eight drives
+on row 5 (RN-Is at x = 0, 2, 7 and 9, two drives each) and the ports
+on row 0 (port a at (7, 0), port b at (2, 0)).  Every home node does
+the same work (evictions within 1% by row), so row 4's stall is its
+place.  Each crosspoint's data flits by direction
+(`mxp_*_dat_txflit_valid` and `_stall`) show it: the mesh routes along
+the row, then the column, so all of a port's read data turns south at
+its column and goes down one set of links, which carry 36, 51, 64 and
+78% from row 4 to row 1 (every other column 6 to 18%) and hand the
+port 75% of a link: 43 of the 57.6 GB/s a link of 32-byte flits
+carries.  Those two columns' south links stall 36% at row 4 down to 0
+at row 1, the row links feeding them stall with them (row 4's 27 to
+40%, row 1's under 3%), and so do the links of row 5: the drives'
+writes turn south at their home node's column, the ones for columns 2
+and 7 wait (32 and 35% stalled), and the rest of the row waits behind
+them (17 to 44% stalled, most next to the drives).  The memory's own
+links are not full (14% carried).  So the drives' commands are slowed
+by the NIC's reads on the mesh, one column a port.
+
+**From the driver's source** (`xsl_dma_hsi.h`, `dma_drv.c`,
+`xsl_rm_punit.c` of kmod-xsight 2.0.1): the TX buffer descriptor has
+`TX_BD_CTRL_RI` (read-invalidate, the ROMI bit of ARUSER) and
+`TX_BD_CTRL_RCI` (clean, then invalidate), "The Home Nodes must be
+configured to enable this feature", which xeu does not set; the DMA
+engine's rings and profiles take AxCACHE, AxQOS, snoop, routing and
+stash settings; and the PCIe controllers have a steering table for
+inbound reads and writes with stash, cache and snoop overrides, all
+off.  **RCI tried (t2-r1814 to r1818, 28 November).**  An xeu patched to
+set `TX_BD_CTRL_RCI` on transmitted page fragments (`xeu.tx_rci`):
+integrity holds (fio verify, clean and with loss, 0 errors), and in
+READ passes N, Y, N, Y the system cache's evictions fall from 1,047
+and 1,056 M/s to 172 and 153, so tardis2's home nodes honour the bit.
+The memory is about the same (1.22 and 1.21 a byte sent against 1.19
+and 1.18: the line is written back at the read), the home nodes' data
+channel stalls 14.6 and 14.3% against 8.9 and 8.6%, and the rate does
+not gain (81.52, 81.20, 81.43, 79.07 GB/s).  Question 1 becomes: is RI
+(`TX_BD_CTRL_RI`) supported the same way on tardis2, what does it do
+with a line only partly inside the buffer (a segment's last line), and
+is there anything beside a retransmit that reads a sent line again?
+
+**RI tried (t2-r1825, 28 November).**  A prototype (sunrpc marks the
+reply pages that are never read again; xeu sets `TX_BD_CTRL_RI` on
+their whole cache lines only, a segment's shared end lines in buffers
+of their own): 640 GiB read back clean with 0 verify errors, but 5
+errors in 621 GiB with 0.05% loss.  Our TCP still retransmits data the
+card has read but not yet completed, which RI has already dropped from
+the cache; that is ours to fix (no retransmit at all on such a socket)
+before RI's saving can be measured.  Seven more passes of RCI: 80.3
+GB/s on average against 81.6 without, evictions 153 to 173 M/s against
+1,028 to 1,114.
+
+**RI measured (t2-r1832 to r1842, 28 November; no loss forced).**  With
+`TX_BD_CTRL_RI` on the reply pages' whole lines the memory carries
+0.25 bytes for each byte sent (19 GB/s against 93; memory requests 300
+M/s against 1,490): READ data goes from the drives through the system
+cache to the NIC without reaching DRAM, and the SN-Fs' links on the
+mesh carry 1.8% against 13.8%.  But the READ falls from 80 to 81 GB/s
+to 74.9 to 75.4, in five passes of five.  It is not our driver (the
+same buffer descriptors with the bit unset read 79.48 against 79.33
+without them) and not the mesh's stalls, which are unchanged on the
+ports' columns and the drives' row.  Each drive command takes 20%
+longer, 560 us against 468 for a 256 KiB read, and not in the home
+nodes' request queues: no request is refused with or without RI, and
+their occupancy is lower with it (172 against 222, t2-r1845 and
+r1846).  It shows at the drives' four I/O bridges (0x28, 0x12c, 0x3ac,
+0x4ac): `rnid_wrt_occ_ovfl` for each write is 0.100 with RI against
+0.082, 22% more, at every one of the four, while the ports' bridges'
+`rnid_rrt_occ_ovfl` for each read falls 29% (t2-r1848 and r1849).
+`rnid_wrt_throttled` on the drives' bridges is about three counts a
+write with or without RI (3,835 M/s over the four at 81.5 GB/s): what
+throttles a write tracker there, and what does it cost?
+
+**The invalidate is not needed for it (Mike, 28 November).**  Reusing
+reply pages young, with no RI, slows the drives in the same way and
+less:
+
+| | memory, bytes a byte sent | NFS READ GB/s | drives' reads in flight |
+|---|---|---|---|
+| as shipped (t2-r1803, r1808, r1832, r1841, r1845, r1848) | 1.11 to 1.20 | 80.9 to 82.4 | 13.6 to 14.3 |
+| pages reused, at least 150 us old (t2-r1805) | 1.19 | 82.29 | 13.3 |
+| pages reused young, no RI (t2-r1804, r1833, r1840, r1847) | 1.01 to 1.02 | 78.7 to 80.1 | 14.5 to 15.3 |
+| RI (t2-r1834 to r1837, r1842, r1846, r1849) | 0.24 to 0.26 | 74.3 to 75.4 | 15.6 to 16.1 |
+
+What the two slow cases share is that a drive writes a line whose last
+contents were not written back to memory: reused young, the line is
+still in the system cache, dirty, when the drive writes it again; with
+RI it was dropped at the NIC's read.  As shipped the line has been
+evicted to memory by then, and the drive's write is the fastest of the
+three, though the system cache's miss count is the same in all.
+
+**Question 8: why does a device's write into the system cache take
+longer onto a line that has not been written back to memory since it
+was last written (overwritten while still dirty in the cache, or
+dropped by ReadOnceMakeInvalid) than onto one that has been evicted?
+With RI the write holds its I/O bridge's write tracker entry 22%
+longer while the home nodes' queues hold less.  Is there a home-node
+or bridge setting, or a counter, for it?**
+
+7. **The mesh's data path to the ports.**  Can the routing be changed
+   so that a port's read data does not all go down one column: the
+   column first for those targets (row 0's links are idle), or by both
+   orders?  Can a port's DMA enter the mesh at more than one I/O node
+   (a DMA profile's routing, the spare nodes on row 0)?  Is a link
+   32 bytes a cycle at 1.8 GHz, 57.6 GB/s, so that 43 GB/s a port is
+   already 75% of it?  (The steering table is no longer asked about:
+   FLAMEGRAPH round 209 read it, and the drives' entry, the SCP's,
+   leaves no cost to remove.)
+
+**Decides.**  Not yet (Mike, 26 November: "I don't have context at
+this moment to pass judgement on what goes into X7, etc.  Please just
+record the raw info so we don't loose context, later we will need to
+take a focused pass at drafting a succinct email to send to Xsight
+early next week that really focuses primarily on X10").  This section
+is the raw record, questions 1 to 8 with their measurements; what goes
+into the email, and in what form, is for that pass.
+
 ### X7. The reply
 
-Once X1 to X5 have results: draft `../xsight-reply-2.txt` from the
+Once X1 to X5 have results (and X9's questions 1 to 3 and X10's with them): draft `../xsight-reply-2.txt` from the
 checklist's "For the reply to them", in the note's style (results
 first, then each point with its evidence, short questions). Leading
 it: rx_ip_align restated around the payload (X3), and the DRAM being

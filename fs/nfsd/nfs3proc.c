@@ -13,6 +13,7 @@
 #include <kunit/visibility.h>
 #include <linux/cred.h>
 #include <linux/sunrpc/svc_xprt.h>
+#include <linux/sunrpc/svcsock.h>
 
 #include "cache.h"
 #include "xdr3.h"
@@ -1281,6 +1282,7 @@ static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
 static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
 {
 	struct nfsd_rtc_ctx *c = kzalloc(sizeof(*c), GFP_KERNEL);
+	struct nfsd_thread_local_info *ntli;
 
 	rqstp->rq_private = kzalloc(sizeof(struct nfsd_thread_local_info),
 				    GFP_KERNEL);
@@ -1292,6 +1294,9 @@ static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
 	}
 	c->rqstp = rqstp;
 	rqstp->rq_rtc_priv = c;
+	ntli = rqstp->rq_private;
+	nfsd_exp_slot_init(&ntli->ntli_exp_slot);
+	nfsd_exp_slot_register(&ntli->ntli_exp_slot);
 	return 0;
 }
 
@@ -1303,6 +1308,7 @@ static void nfsd3_rtc_rqst_free(struct svc_rqst *rqstp)
 	rqstp->rq_rtc_priv = NULL;
 	if (!ntli)
 		return;
+	nfsd_exp_slot_exit(&ntli->ntli_exp_slot);
 	put_cred(ntli->ntli_user_cred);
 	put_cred(ntli->ntli_fh_base);
 	put_cred(ntli->ntli_fh_cred);
@@ -1365,3 +1371,18 @@ const struct svc_rtc_ops nfsd3_rtc_ops = {
 	.rqst_free	= nfsd3_rtc_rqst_free,
 	.rqst_done	= nfsd3_rtc_rqst_done,
 };
+
+/*
+ * The transport names a WRITE's target (its export's filesystem) before it
+ * loans the record's pages, to bound the WRITEs in flight for each; the
+ * hook is nfs3svc_rx_target().
+ */
+void nfsd3_rx_target_init(void)
+{
+	svc_rx_target_register(NFS_PROGRAM, nfs3svc_rx_target);
+}
+
+void nfsd3_rx_target_exit(void)
+{
+	svc_rx_target_unregister(NFS_PROGRAM);
+}

@@ -314,19 +314,8 @@ static void nfsd_shutdown_generic(void)
 	mutex_unlock(&nfsd_global_mutex);
 }
 
-/*
- * Allow admin to disable lockd. This would typically be used to allow (e.g.)
- * a userspace NLM server of some sort to be used.
- */
-static bool nfsd_disable_lockd = false;
-module_param(nfsd_disable_lockd, bool, 0644);
-MODULE_PARM_DESC(nfsd_disable_lockd, "Allow lockd to be manually disabled.");
-
 static bool nfsd_needs_lockd(struct nfsd_net *nn)
 {
-	if (nfsd_disable_lockd)
-		return false;
-
 	return nfsd_vers(nn, 2, NFSD_TEST) || nfsd_vers(nn, 3, NFSD_TEST);
 }
 
@@ -1015,6 +1004,7 @@ nfsd(void *vrqstp)
 	/* use dynamic allocation if ntli should ever become large */
 	static_assert(sizeof(struct nfsd_thread_local_info) < 256);
 	rqstp->rq_private = &ntli;
+	nfsd_exp_slot_init(&ntli.ntli_exp_slot);
 
 	/*
 	 * The main request loop
@@ -1059,10 +1049,12 @@ nfsd(void *vrqstp)
 			break;
 		}
 		nfsd_file_net_dispose(nn);
+		nfsd_fh_dispose(nn);
 	}
 
 	atomic_dec(&nfsd_th_cnt);
 
+	nfsd_exp_slot_exit(&ntli.ntli_exp_slot);
 	put_cred(ntli.ntli_user_cred);
 	put_cred(ntli.ntli_fh_base);
 	put_cred(ntli.ntli_fh_cred);

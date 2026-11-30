@@ -53,12 +53,11 @@
 #include <linux/nfs4.h>
 #include <linux/nfs_fs.h>
 #include <linux/nfs_common.h>
-#include <uapi/linux/nfs_ioctl.h>
 
 #include "nfs4_fs.h"
 #include "nfs4trace.h"
 #include "internal.h"
-#include <linux/nfs4idmap.h>
+#include "nfs4idmap.h"
 #include "nfs4session.h"
 #include "pnfs.h"
 #include "netns.h"
@@ -122,20 +121,17 @@ static int decode_layoutget(struct xdr_stream *xdr, struct rpc_rqst *req,
 				nfs4_owner_maxsz + \
 				nfs4_group_maxsz + nfs4_label_maxsz + \
 				 decode_mdsthreshold_maxsz + \
-				 1 + 1 + 1 + 2 * nfstime4_maxsz + 1 + 1))
+				 1)) /* uncacheable_file_data / dirent_metadata */
 #define nfs4_fattr_maxsz	(nfs4_fattr_bitmap_maxsz + \
 				nfs4_fattr_value_maxsz)
 #define decode_getattr_maxsz    (op_decode_hdr_maxsz + nfs4_fattr_maxsz)
 #define encode_attrs_maxsz	(nfs4_fattr_bitmap_maxsz + \
-				 1 + 2 + 1 + 1 + 1 + \
+				 1 + 2 + 1 + \
 				nfs4_owner_maxsz + \
 				nfs4_group_maxsz + \
-				1 + \
-				1 + nfstime4_maxsz + \
-				nfstime4_maxsz + nfstime4_maxsz + \
-				1 + nfstime4_maxsz + \
 				nfs4_label_maxsz + \
-				2)
+				1 + nfstime4_maxsz + \
+				1 + nfstime4_maxsz)
 #define encode_savefh_maxsz     (op_encode_hdr_maxsz)
 #define decode_savefh_maxsz     (op_decode_hdr_maxsz)
 #define encode_restorefh_maxsz  (op_encode_hdr_maxsz)
@@ -1095,7 +1091,6 @@ xdr_encode_nfstime4(__be32 *p, const struct timespec64 *t)
 static void encode_attrs(struct xdr_stream *xdr, const struct iattr *iap,
 				const struct nfs4_label *label,
 				const umode_t *umask,
-				const struct nfs4_statx *statx,
 				const struct nfs_server *server,
 				const uint32_t attrmask[])
 {
@@ -1168,34 +1163,6 @@ static void encode_attrs(struct xdr_stream *xdr, const struct iattr *iap,
 		}
 	}
 
-	if (statx && (statx->fa_valid[0] & NFS_FA_VALID_TIME_BACKUP) &&
-	    (attrmask[1] & FATTR4_WORD1_TIME_BACKUP)) {
-		bmval[1] |= FATTR4_WORD1_TIME_BACKUP;
-		len += (nfstime4_maxsz << 2);
-	}
-	if (statx && (statx->fa_valid[0] & NFS_FA_VALID_TIME_CREATE) &&
-	    (attrmask[1] & FATTR4_WORD1_TIME_CREATE)) {
-		bmval[1] |= FATTR4_WORD1_TIME_CREATE;
-		len += (nfstime4_maxsz << 2);
-	}
-
-	if (statx && (statx->fa_valid[0] & NFS_FA_VALID_ARCHIVE) &&
-	   (attrmask[0] & FATTR4_WORD0_ARCHIVE)) {
-		bmval[0] |= FATTR4_WORD0_ARCHIVE;
-		len += 4;
-	}
-	if (statx && (statx->fa_valid[0] & NFS_FA_VALID_HIDDEN) &&
-	   (attrmask[0] & FATTR4_WORD0_HIDDEN)) {
-		bmval[0] |= FATTR4_WORD0_HIDDEN;
-		len += 4;
-	}
-
-	if (statx && (statx->fa_valid[0] & NFS_FA_VALID_SYSTEM) &&
-	   (attrmask[1] & FATTR4_WORD1_SYSTEM)) {
-		bmval[1] |= FATTR4_WORD1_SYSTEM;
-		len += 4;
-	}
-
 	if (label && (attrmask[2] & FATTR4_WORD2_SECURITY_LABEL)) {
 		len += 4 + 4 + 4 + (XDR_QUADLEN(label->len) << 2);
 		bmval[2] |= FATTR4_WORD2_SECURITY_LABEL;
@@ -1206,21 +1173,12 @@ static void encode_attrs(struct xdr_stream *xdr, const struct iattr *iap,
 
 	if (bmval[0] & FATTR4_WORD0_SIZE)
 		p = xdr_encode_hyper(p, iap->ia_size);
-	if (bmval[0] & FATTR4_WORD0_ARCHIVE)
-		*p++ = (statx->fa_flags & NFS_FA_FLAG_ARCHIVE) ?
-			cpu_to_be32(1) : cpu_to_be32(0);
-	if (bmval[0] & FATTR4_WORD0_HIDDEN)
-		*p++ = (statx->fa_flags & NFS_FA_FLAG_HIDDEN) ?
-			cpu_to_be32(1) : cpu_to_be32(0);
 	if (bmval[1] & FATTR4_WORD1_MODE)
 		*p++ = cpu_to_be32(iap->ia_mode & S_IALLUGO);
 	if (bmval[1] & FATTR4_WORD1_OWNER)
 		p = xdr_encode_opaque(p, owner_name, owner_namelen);
 	if (bmval[1] & FATTR4_WORD1_OWNER_GROUP)
 		p = xdr_encode_opaque(p, owner_group, owner_grouplen);
-	if (bmval[1] & FATTR4_WORD1_SYSTEM)
-		*p++ = (statx->fa_flags & NFS_FA_FLAG_SYSTEM) ?
-			cpu_to_be32(1) : cpu_to_be32(0);
 	if (bmval[1] & FATTR4_WORD1_TIME_ACCESS_SET) {
 		if (iap->ia_valid & ATTR_ATIME_SET) {
 			*p++ = cpu_to_be32(NFS4_SET_TO_CLIENT_TIME);
@@ -1228,10 +1186,6 @@ static void encode_attrs(struct xdr_stream *xdr, const struct iattr *iap,
 		} else
 			*p++ = cpu_to_be32(NFS4_SET_TO_SERVER_TIME);
 	}
-	if (bmval[1] & FATTR4_WORD1_TIME_BACKUP)
-		p = xdr_encode_nfstime4(p, &statx->fa_time_backup);
-	if (bmval[1] & FATTR4_WORD1_TIME_CREATE)
-		p = xdr_encode_nfstime4(p, &statx->fa_btime);
 	if (bmval[1] & FATTR4_WORD1_TIME_MODIFY_SET) {
 		if (iap->ia_valid & ATTR_MTIME_SET) {
 			*p++ = cpu_to_be32(NFS4_SET_TO_CLIENT_TIME);
@@ -1304,7 +1258,7 @@ static void encode_create(struct xdr_stream *xdr, const struct nfs4_create_arg *
 
 	encode_string(xdr, create->name->len, create->name->name);
 	encode_attrs(xdr, create->attrs, create->label, &create->umask,
-		     NULL, create->server, create->server->attr_bitmask);
+			create->server, create->server->attr_bitmask);
 }
 
 static void encode_getattr(struct xdr_stream *xdr,
@@ -1492,12 +1446,12 @@ static inline void encode_createmode(struct xdr_stream *xdr, const struct nfs_op
 	case NFS4_CREATE_UNCHECKED:
 		*p = cpu_to_be32(NFS4_CREATE_UNCHECKED);
 		encode_attrs(xdr, arg->u.attrs, arg->label, &arg->umask,
-			     NULL, arg->server, arg->server->attr_bitmask);
+				arg->server, arg->server->attr_bitmask);
 		break;
 	case NFS4_CREATE_GUARDED:
 		*p = cpu_to_be32(NFS4_CREATE_GUARDED);
 		encode_attrs(xdr, arg->u.attrs, arg->label, &arg->umask,
-			     NULL, arg->server, arg->server->attr_bitmask);
+				arg->server, arg->server->attr_bitmask);
 		break;
 	case NFS4_CREATE_EXCLUSIVE:
 		*p = cpu_to_be32(NFS4_CREATE_EXCLUSIVE);
@@ -1507,7 +1461,7 @@ static inline void encode_createmode(struct xdr_stream *xdr, const struct nfs_op
 		*p = cpu_to_be32(NFS4_CREATE_EXCLUSIVE4_1);
 		encode_nfs4_verifier(xdr, &arg->u.verifier);
 		encode_attrs(xdr, arg->u.attrs, arg->label, &arg->umask,
-			     NULL, arg->server, arg->server->exclcreat_bitmask);
+				arg->server, arg->server->exclcreat_bitmask);
 	}
 }
 
@@ -1672,24 +1626,19 @@ static void encode_readdir(struct xdr_stream *xdr, const struct nfs4_readdir_arg
 		attrs[0] |= FATTR4_WORD0_CHANGE
 			| FATTR4_WORD0_SIZE
 			| FATTR4_WORD0_FSID
-			| FATTR4_WORD0_ARCHIVE
 			| FATTR4_WORD0_FILEHANDLE
-			| FATTR4_WORD0_FILEID
-			| FATTR4_WORD0_HIDDEN;
+			| FATTR4_WORD0_FILEID;
 		attrs[1] |= FATTR4_WORD1_MODE
 			| FATTR4_WORD1_NUMLINKS
 			| FATTR4_WORD1_OWNER
 			| FATTR4_WORD1_OWNER_GROUP
 			| FATTR4_WORD1_RAWDEV
 			| FATTR4_WORD1_SPACE_USED
-			| FATTR4_WORD1_SYSTEM
 			| FATTR4_WORD1_TIME_ACCESS
-			| FATTR4_WORD1_TIME_BACKUP
 			| FATTR4_WORD1_TIME_CREATE
 			| FATTR4_WORD1_TIME_METADATA
 			| FATTR4_WORD1_TIME_MODIFY;
-		attrs[2] |= FATTR4_WORD2_SECURITY_LABEL
-			| FATTR4_WORD2_OFFLINE;
+		attrs[2] |= FATTR4_WORD2_SECURITY_LABEL;
 	}
 	/* Use mounted_on_fileid only if the server supports it */
 	if (!(readdir->bitmask[1] & FATTR4_WORD1_MOUNTED_ON_FILEID))
@@ -1793,8 +1742,8 @@ static void encode_setattr(struct xdr_stream *xdr, const struct nfs_setattrargs 
 {
 	encode_op_hdr(xdr, OP_SETATTR, decode_setattr_maxsz, hdr);
 	encode_nfs4_stateid(xdr, &arg->stateid);
-	encode_attrs(xdr, arg->iap, arg->label, NULL, arg->statx, server,
-		     server->attr_bitmask);
+	encode_attrs(xdr, arg->iap, arg->label, NULL, server,
+			server->attr_bitmask);
 }
 
 static void encode_delegattr(struct xdr_stream *xdr,
@@ -3701,29 +3650,6 @@ static int decode_attr_case_preserving(struct xdr_stream *xdr, uint32_t *bitmap,
 	return 0;
 }
 
-static int decode_attr_archive(struct xdr_stream *xdr, uint32_t *bitmap, uint32_t *res)
-{
-	int status = 0;
-	__be32 *p;
-
-	if (unlikely(bitmap[0] & (FATTR4_WORD0_ARCHIVE - 1U)))
-		return -EIO;
-	if (likely(bitmap[0] & FATTR4_WORD0_ARCHIVE)) {
-		p = xdr_inline_decode(xdr, 4);
-		if (unlikely(!p))
-			return -EIO;
-		if (be32_to_cpup(p))
-			*res |= NFS_AUX_ARCHIVE;
-		else
-			*res &= ~NFS_AUX_ARCHIVE;
-		bitmap[0] &= ~FATTR4_WORD0_ARCHIVE;
-		status = NFS_ATTR_FATTR_ARCHIVE;
-	}
-	dprintk("%s: archive file: =%s\n", __func__,
-		(*res & NFS_AUX_ARCHIVE) == 0 ? "false" : "true");
-	return status;
-}
-
 static int decode_attr_fileid(struct xdr_stream *xdr, uint32_t *bitmap, uint64_t *fileid)
 {
 	__be32 *p;
@@ -3937,29 +3863,6 @@ out:
 out_eio:
 	status = -EIO;
 	goto out;
-}
-
-static int decode_attr_hidden(struct xdr_stream *xdr, uint32_t *bitmap, uint32_t *res)
-{
-	int status = 0;
-	__be32 *p;
-
-	if (unlikely(bitmap[0] & (FATTR4_WORD0_HIDDEN - 1U)))
-		return -EIO;
-	if (likely(bitmap[0] & FATTR4_WORD0_HIDDEN)) {
-		p = xdr_inline_decode(xdr, 4);
-		if (unlikely(!p))
-			return -EIO;
-		if (be32_to_cpup(p))
-			*res |= NFS_AUX_HIDDEN;
-		else
-			*res &= ~NFS_AUX_HIDDEN;
-		bitmap[0] &= ~FATTR4_WORD0_HIDDEN;
-		status = NFS_ATTR_FATTR_HIDDEN;
-	}
-	dprintk("%s: hidden file: =%s\n", __func__,
-		(*res & NFS_AUX_HIDDEN) == 0 ? "false" : "true");
-	return status;
 }
 
 static int decode_attr_maxfilesize(struct xdr_stream *xdr, uint32_t *bitmap, uint64_t *res)
@@ -4293,29 +4196,6 @@ static int decode_attr_space_used(struct xdr_stream *xdr, uint32_t *bitmap, uint
 	return ret;
 }
 
-static int decode_attr_system(struct xdr_stream *xdr, uint32_t *bitmap, uint32_t *res)
-{
-	int status = 0;
-	__be32 *p;
-
-	if (unlikely(bitmap[1] & (FATTR4_WORD1_SYSTEM - 1U)))
-		return -EIO;
-	if (likely(bitmap[1] & FATTR4_WORD1_SYSTEM)) {
-		p = xdr_inline_decode(xdr, 4);
-		if (unlikely(!p))
-			return -EIO;
-		if (be32_to_cpup(p))
-			*res |= NFS_AUX_SYSTEM;
-		else
-			*res &= ~NFS_AUX_SYSTEM;
-		bitmap[1] &= ~FATTR4_WORD1_SYSTEM;
-		status = NFS_ATTR_FATTR_SYSTEM;
-	}
-	dprintk("%s: system file: =%s\n", __func__,
-		(*res & NFS_AUX_HIDDEN) == 0 ? "false" : "true");
-	return status;
-}
-
 static __be32 *
 xdr_decode_nfstime4(__be32 *p, struct timespec64 *t)
 {
@@ -4353,26 +4233,6 @@ static int decode_attr_time_access(struct xdr_stream *xdr, uint32_t *bitmap, str
 		bitmap[1] &= ~FATTR4_WORD1_TIME_ACCESS;
 	}
 	dprintk("%s: atime=%lld\n", __func__, time->tv_sec);
-	return status;
-}
-
-static int decode_attr_time_backup(struct xdr_stream *xdr, uint32_t *bitmap,
-				   struct timespec64 *time, uint64_t *flags)
-{
-	int status = 0;
-
-	time->tv_sec = 0;
-	time->tv_nsec = 0;
-	if (unlikely(bitmap[1] & (FATTR4_WORD1_TIME_BACKUP - 1U)))
-		return -EIO;
-	if (likely(bitmap[1] & FATTR4_WORD1_TIME_BACKUP)) {
-		status = decode_attr_time(xdr, time);
-		if (status < 0)
-			return status;
-		bitmap[1] &= ~FATTR4_WORD1_TIME_BACKUP;
-		*flags |= NFS_ATTR_FATTR_TIME_BACKUP;
-	}
-	dprintk("%s: time_backup=%ld\n", __func__, (long)time->tv_sec);
 	return status;
 }
 
@@ -4583,30 +4443,6 @@ static int decode_attr_uncacheable_dirent_metadata(struct xdr_stream *xdr, uint3
 	}
 	dprintk("%s: uncacheable_dirent_metadata: =%s\n", __func__,
 		(*res & NFS_AUX_UNCACHEABLE_DIRENT_METADATA) == 0 ? "false" : "true");
-	return status;
-}
-
-static int decode_attr_offline(struct xdr_stream *xdr, uint32_t *bitmap,
-			       uint32_t *res, uint64_t *flags)
-{
-	int status = 0;
-	__be32 *p;
-
-	if (unlikely(bitmap[2] & (FATTR4_WORD2_OFFLINE - 1U)))
-		return -EIO;
-	if (likely(bitmap[2] & FATTR4_WORD2_OFFLINE)) {
-		p = xdr_inline_decode(xdr, 4);
-		if (unlikely(!p))
-			return -EIO;
-		if (be32_to_cpup(p))
-			*res |= NFS_AUX_OFFLINE;
-		else
-			*res &= ~NFS_AUX_OFFLINE;
-		bitmap[2] &= ~FATTR4_WORD2_OFFLINE;
-		*flags |= NFS_ATTR_FATTR_OFFLINE;
-	}
-	dprintk("%s: system file: =%s\n", __func__,
-		(*res & NFS_AUX_OFFLINE) == 0 ? "false" : "true");
 	return status;
 }
 
@@ -4986,11 +4822,6 @@ static int decode_getfattr_attrs(struct xdr_stream *xdr, uint32_t *bitmap,
 	if (status < 0)
 		goto xdr_error;
 
-	status = decode_attr_archive(xdr, bitmap, &fattr->aux_flags);
-	if (status < 0)
-		goto xdr_error;
-	fattr->valid |= status;
-
 	status = decode_attr_filehandle(xdr, bitmap, fh);
 	if (status < 0)
 		goto xdr_error;
@@ -5001,11 +4832,6 @@ static int decode_getfattr_attrs(struct xdr_stream *xdr, uint32_t *bitmap,
 	fattr->valid |= status;
 
 	status = decode_attr_fs_locations(xdr, bitmap, fs_loc);
-	if (status < 0)
-		goto xdr_error;
-	fattr->valid |= status;
-
-	status = decode_attr_hidden(xdr, bitmap, &fattr->aux_flags);
 	if (status < 0)
 		goto xdr_error;
 	fattr->valid |= status;
@@ -5047,20 +4873,10 @@ static int decode_getfattr_attrs(struct xdr_stream *xdr, uint32_t *bitmap,
 		goto xdr_error;
 	fattr->valid |= status;
 
-	status = decode_attr_system(xdr, bitmap, &fattr->aux_flags);
-	if (status < 0)
-		goto xdr_error;
-	fattr->valid |= status;
-
 	status = decode_attr_time_access(xdr, bitmap, &fattr->atime);
 	if (status < 0)
 		goto xdr_error;
 	fattr->valid |= status;
-
-	status = decode_attr_time_backup(xdr, bitmap, &fattr->time_backup,
-					 &fattr->valid);
-	if (status < 0)
-		goto xdr_error;
 
 	status = decode_attr_time_create(xdr, bitmap, &fattr->btime);
 	if (status < 0)
@@ -5094,11 +4910,6 @@ static int decode_getfattr_attrs(struct xdr_stream *xdr, uint32_t *bitmap,
 	if (status < 0)
 		goto xdr_error;
 	fattr->valid |= status;
-
-	status = decode_attr_offline(xdr, bitmap, &fattr->aux_flags,
-				     &fattr->valid);
-	if (status < 0)
-		goto xdr_error;
 
 	status = decode_attr_uncacheable_file_data(xdr, bitmap, &fattr->aux_flags,
 					 &fattr->valid);

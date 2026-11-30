@@ -211,6 +211,8 @@ enum xprt_transports {
 };
 
 struct rpc_sysfs_xprt;
+#define XPRT_RECV_TABLE_SIZE	256	/* a power of two */
+
 struct rpc_xprt {
 	struct kref		kref;		/* Reference count */
 	const struct rpc_xprt_ops *ops;		/* transport methods */
@@ -294,6 +296,7 @@ struct rpc_xprt {
 #endif /* CONFIG_SUNRPC_BACKCHANNEL */
 
 	struct rb_root		recv_queue;	/* Receive queue */
+	unsigned int		recv_table_count; /* requests in recv_table */
 
 	struct {
 		unsigned long		bind_count,	/* total number of binds */
@@ -325,6 +328,13 @@ struct rpc_xprt {
 	int			xprt_home_cpu;	/* per-CPU switch: CPU owning this xprt, or -1 */
 	int			xprt_numa_node;	/* NIC node of the route to addr, or NUMA_NO_NODE */
 	int			xprt_numa_home;	/* home core on xprt_numa_node, or -1 */
+	/*
+	 * Requests awaiting a reply, by the low bits of their XID, which a
+	 * transport hands out in sequence; one whose slot is taken is in
+	 * recv_queue.  Protected by queue_lock.
+	 */
+	struct rpc_rqst		*recv_table[XPRT_RECV_TABLE_SIZE]
+						____cacheline_aligned;
 };
 
 /*

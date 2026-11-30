@@ -48,6 +48,14 @@ int rpc_clients_notifier_register(void);
 void rpc_clients_notifier_unregister(void);
 void auth_domain_cleanup(void);
 void svc_sock_update_bufs(struct svc_serv *serv);
+void svc_reply_recycle_exit(void);
 enum svc_auth_status svc_authenticate(struct svc_rqst *rqstp);
 void svc_thread_return_handoff(struct svc_rqst *rqstp);
+struct rpc_stat;
+struct rpc_program;
+void rpc_stat_alloc_version(struct rpc_stat *statp,
+			    const struct rpc_program *program, u32 vers);
+extern bool rpc_xprt_nconnect_percpu;
+void rpc_xprt_numa_map_check(void);
+
 #endif /* _NET_SUNRPC_SUNRPC_H */

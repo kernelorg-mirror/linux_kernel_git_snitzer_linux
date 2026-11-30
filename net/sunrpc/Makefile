@@ -6,7 +6,6 @@
 
 obj-$(CONFIG_SUNRPC) += sunrpc.o
 obj-$(CONFIG_SUNRPC_GSS) += auth_gss/
-obj-$(CONFIG_SUNRPC_NAME) += auth_name.o
 obj-$(CONFIG_SUNRPC_XPRT_RDMA) += xprtrdma/
 
 # KUnit suites are built as standalone modules (not linked into sunrpc.o) so the
@@ -16,6 +15,8 @@ obj-$(CONFIG_SUNRPC_SVCSOCK_KUNIT_TEST) += svcsock_kunit.o
 obj-$(CONFIG_SUNRPC_SVC_POOL_KUNIT_TEST) += svc_pool_kunit.o
 obj-$(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST) += svc_rtc_kunit.o
 obj-$(CONFIG_SUNRPC_CACHE_KUNIT_TEST) += cache_kunit.o
+obj-$(CONFIG_SUNRPC_REPLY_RECYCLE_KUNIT_TEST) += svc_reply_recycle_kunit.o
+obj-$(CONFIG_SUNRPC_SVCAUTH_UNIX_KUNIT_TEST) += svcauth_unix_kunit.o
 
 sunrpc-y := clnt.o xprt.o socklib.o xprtsock.o sched.o \
 	    auth.o auth_null.o auth_tls.o auth_unix.o \

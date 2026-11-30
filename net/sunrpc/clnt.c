@@ -493,6 +493,7 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	clnt->cl_prog     = args->prognumber ? : program->number;
 	clnt->cl_vers     = version->number;
 	clnt->cl_stats    = args->stats ? : program->stats;
+	rpc_stat_alloc_version(clnt->cl_stats, program, clnt->cl_vers);
 	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
 	rpc_init_pipe_dir_head(&clnt->cl_pipedir_objects);
 	err = -ENOMEM;
@@ -776,7 +777,6 @@ static struct rpc_clnt *__rpc_clone_client(struct rpc_create_args *args,
 	new->cl_netunreach_fatal = clnt->cl_netunreach_fatal;
 	new->cl_principal = clnt->cl_principal;
 	new->cl_max_connect = clnt->cl_max_connect;
-	new->cl_idmap = clnt->cl_idmap;
 	return new;
 
 out_err:
@@ -1255,8 +1255,16 @@ EXPORT_SYMBOL_GPL(rpc_bind_new_program);
 struct rpc_xprt *
 rpc_task_get_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
+	struct rpc_xprt_switch *xps;
+
 	if (!xprt)
 		return NULL;
+	if (!rpc_xprt_nconnect_percpu) {
+		rcu_read_lock();
+		xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+		atomic_long_inc(&xps->xps_queuelen);
+		rcu_read_unlock();
+	}
 	atomic_long_inc(&xprt->queuelen);
 	return xprt;
 }
@@ -1264,7 +1272,15 @@ rpc_task_get_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 static void
 rpc_task_release_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
+	struct rpc_xprt_switch *xps;
+
 	atomic_long_dec(&xprt->queuelen);
+	if (!rpc_xprt_nconnect_percpu) {
+		rcu_read_lock();
+		xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+		atomic_long_dec(&xps->xps_queuelen);
+		rcu_read_unlock();
+	}
 	xprt_put(xprt);
 }
 
@@ -1893,7 +1909,9 @@ static void
 call_start(struct rpc_task *task)
 {
 	struct rpc_clnt	*clnt = task->tk_client;
+	struct rpc_stat *stats = clnt->cl_stats;
 	int idx = task->tk_msg.rpc_proc->p_statidx;
+	unsigned int __percpu *count = NULL;
 
 	trace_rpc_request(task);
 
@@ -1903,9 +1921,17 @@ call_start(struct rpc_task *task)
 	}
 
 	/* Increment call count (version might not be valid for ping) */
-	if (clnt->cl_program->version[clnt->cl_vers])
+	if (stats->pcpu) {
+		this_cpu_inc(stats->pcpu->rpccnt);
+		if (clnt->cl_program == stats->program)
+			count = READ_ONCE(stats->vs_count[clnt->cl_vers]);
+	} else {
+		stats->rpccnt++;
+	}
+	if (count)
+		this_cpu_inc(count[idx]);
+	else if (clnt->cl_program->version[clnt->cl_vers])
 		clnt->cl_program->version[clnt->cl_vers]->counts[idx]++;
-	clnt->cl_stats->rpccnt++;
 	task->tk_action = call_reserve;
 	rpc_task_set_transport(task, clnt);
 }
@@ -1977,9 +2003,15 @@ call_retry_reserve(struct rpc_task *task)
 static void
 call_refresh(struct rpc_task *task)
 {
+	struct rpc_stat *stats;
+
 	task->tk_action = call_refreshresult;
 	task->tk_status = 0;
-	task->tk_client->cl_stats->rpcauthrefresh++;
+	stats = task->tk_client->cl_stats;
+	if (stats->pcpu)
+		this_cpu_inc(stats->pcpu->rpcauthrefresh);
+	else
+		stats->rpcauthrefresh++;
 	rpcauth_refreshcred(task);
 }
 
@@ -2384,6 +2416,8 @@ call_connect_status(struct rpc_task *task)
 
 				xprt_release(task);
 				value = atomic_long_dec_return(&xprt->queuelen);
+				if (!rpc_xprt_nconnect_percpu)
+					atomic_long_dec(&xps->xps_queuelen);
 				if (value == 0)
 					rpc_xprt_switch_remove_xprt(xps, saved,
 								    true);
@@ -3317,7 +3351,10 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 				connect_timeout,
 				reconnect_timeout);
 
-	rpc_xprt_switch_set_percpu(xps);
+	if (rpc_xprt_nconnect_percpu)
+		rpc_xprt_switch_set_percpu(xps);
+	else
+		rpc_xprt_switch_set_roundrobin(xps);
 	if (setup) {
 		ret = setup(clnt, xps, xprt, data);
 		if (ret != 0)

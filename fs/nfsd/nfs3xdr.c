@@ -9,6 +9,7 @@
 
 #include <linux/namei.h>
 #include <linux/nfs3.h>
+#include <linux/jhash.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <kunit/visibility.h>
 
@@ -336,6 +337,24 @@ svcxdr_decode_devicedata3(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 		svcxdr_decode_specdata3(xdr, args);
 }
 
+/*
+ * In the initial user namespace every valid ID maps to itself: skip the
+ * mapping's extent lookup, done twice for every attribute encoded.
+ */
+static u32 nfsd3_uid(struct user_namespace *userns, kuid_t uid)
+{
+	if (userns == &init_user_ns && uid_valid(uid))
+		return __kuid_val(uid);
+	return from_kuid_munged(userns, uid);
+}
+
+static u32 nfsd3_gid(struct user_namespace *userns, kgid_t gid)
+{
+	if (userns == &init_user_ns && gid_valid(gid))
+		return __kgid_val(gid);
+	return from_kgid_munged(userns, gid);
+}
+
 static bool
 svcxdr_encode_fattr3(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 		     const struct svc_fh *fhp, const struct kstat *stat)
@@ -351,8 +370,8 @@ svcxdr_encode_fattr3(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 	*p++ = cpu_to_be32(nfs3_ftypes[(stat->mode & S_IFMT) >> 12]);
 	*p++ = cpu_to_be32((u32)(stat->mode & S_IALLUGO));
 	*p++ = cpu_to_be32((u32)stat->nlink);
-	*p++ = cpu_to_be32((u32)from_kuid_munged(userns, stat->uid));
-	*p++ = cpu_to_be32((u32)from_kgid_munged(userns, stat->gid));
+	*p++ = cpu_to_be32(nfsd3_uid(userns, stat->uid));
+	*p++ = cpu_to_be32(nfsd3_gid(userns, stat->gid));
 	if (S_ISLNK(stat->mode) && stat->size > NFS3_MAXPATHLEN)
 		p = xdr_encode_hyper(p, (u64)NFS3_MAXPATHLEN);
 	else
@@ -417,35 +436,6 @@ svcxdr_encode_pre_op_attr(struct xdr_stream *xdr, const struct svc_fh *fhp)
 	return svcxdr_encode_wcc_attr(xdr, fhp);
 }
 
-static bool
-__svcxdr_encode_post_op_attr(struct svc_rqst *rqstp, struct xdr_stream *xdr,
-			     const struct svc_fh *fhp, bool force)
-{
-	struct dentry *dentry = fhp->fh_dentry;
-	struct kstat stat;
-
-	/*
-	 * The inode may be NULL if the call failed because of a
-	 * stale file handle. In this case, no attributes are
-	 * returned.
-	 */
-	if (!dentry || !d_really_is_positive(dentry))
-		goto no_post_op_attrs;
-	if (__fh_getattr(fhp, &stat, force) != nfs_ok)
-		goto no_post_op_attrs;
-
-	if (xdr_stream_encode_item_present(xdr) < 0)
-		return false;
-	lease_get_mtime(d_inode(dentry), &stat.mtime);
-	if (!svcxdr_encode_fattr3(rqstp, xdr, fhp, &stat))
-		return false;
-
-	return true;
-
-no_post_op_attrs:
-	return xdr_stream_encode_item_absent(xdr) > 0;
-}
-
 /**
  * svcxdr_encode_post_op_attr - Encode NFSv3 post-op attributes
  * @rqstp: Context of a completed RPC transaction
@@ -460,24 +450,28 @@ bool
 svcxdr_encode_post_op_attr(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 			   const struct svc_fh *fhp)
 {
-	return __svcxdr_encode_post_op_attr(rqstp, xdr, fhp, true);
-}
+	struct dentry *dentry = fhp->fh_dentry;
+	struct kstat stat;
 
-static bool
-svcxdr_encode_post_op_attr_opportunistic(struct svc_rqst *rqstp,
-					 struct xdr_stream *xdr,
-					 const struct svc_fh *fhp)
-{
-	return __svcxdr_encode_post_op_attr(rqstp, xdr, fhp, !fhp->fh_no_wcc);
-}
+	/*
+	 * The inode may be NULL if the call failed because of a
+	 * stale file handle. In this case, no attributes are
+	 * returned.
+	 */
+	if (fhp->fh_no_wcc || !dentry || !d_really_is_positive(dentry))
+		goto no_post_op_attrs;
+	if (__fh_getattr(fhp, &stat) != nfs_ok)
+		goto no_post_op_attrs;
 
-static bool
-svcxdr_encode_post_op_attr_unless_nowcc(struct svc_rqst *rqstp,
-					struct xdr_stream *xdr,
-					const struct svc_fh *fhp)
-{
-	if (!fhp->fh_no_wcc)
-		return svcxdr_encode_post_op_attr(rqstp, xdr, fhp);
+	if (xdr_stream_encode_item_present(xdr) < 0)
+		return false;
+	lease_get_mtime(d_inode(dentry), &stat.mtime);
+	if (!svcxdr_encode_fattr3(rqstp, xdr, fhp, &stat))
+		return false;
+
+	return true;
+
+no_post_op_attrs:
 	return xdr_stream_encode_item_absent(xdr) > 0;
 }
 
@@ -508,7 +502,7 @@ svcxdr_encode_wcc_data(struct svc_rqst *rqstp, struct xdr_stream *xdr,
 neither:
 	if (xdr_stream_encode_item_absent(xdr) < 0)
 		return false;
-	if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr, fhp))
+	if (!svcxdr_encode_post_op_attr(rqstp, xdr, fhp))
 		return false;
 
 	return true;
@@ -604,6 +598,58 @@ nfs3svc_decode_writeargs(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 	return xdr_stream_subsegment(xdr, &args->payload, args->count);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs3svc_decode_writeargs);
+
+/**
+ * nfs3svc_rx_target - Name the filesystem an NFSv3 WRITE's payload is for
+ * @vers: the call's NFS version
+ * @proc: the call's procedure
+ * @head: the record's first bytes, from the xid
+ * @len: how many of them, a multiple of XDR_UNIT
+ *
+ * The transport asks before it loans a record's pages, so the WRITEs
+ * bound for one filesystem can be counted and the rest held back
+ * (svc_rx_target_register()).  The credential and the verifier are skipped
+ * by their lengths; the file handle's fsid is the filesystem.
+ *
+ * Return values:
+ *   %0: not an NFSv3 WRITE, or the handle is not within @head
+ *   nonzero: a key for the handle's fsid
+ */
+u32 nfs3svc_rx_target(u32 vers, u32 proc, const __be32 *head,
+		      unsigned int len)
+{
+	unsigned int n = len / XDR_UNIT, i = 7, fh_len, kl;
+	u32 cred_len, verf_len;
+	const u8 *fh;
+
+	if (vers != 3 || proc != NFS3PROC_WRITE || n <= i)
+		return 0;
+	/* the credential: its flavor at 6, its length at 7, then its body */
+	cred_len = be32_to_cpu(head[i++]);
+	if (cred_len > RPC_MAX_AUTH_SIZE)
+		return 0;
+	i += XDR_QUADLEN(cred_len);
+	/* the verifier: flavor, length, body */
+	if (i + 2 > n)
+		return 0;
+	verf_len = be32_to_cpu(head[i + 1]);
+	if (verf_len > RPC_MAX_AUTH_SIZE)
+		return 0;
+	i += 2 + XDR_QUADLEN(verf_len);
+	/* nfs_fh3: length, then the handle */
+	if (i + 1 > n)
+		return 0;
+	fh_len = be32_to_cpu(head[i++]);
+	if (fh_len < 8 || fh_len > NFS3_FHSIZE || i + XDR_QUADLEN(fh_len) > n)
+		return 0;
+	fh = (const u8 *)&head[i];
+	if (fh[0] != 1)		/* fh_version: fsid type at 2, fsid at 4 */
+		return 0;
+	kl = key_len(fh[2]);
+	if (!kl || 4 + kl > fh_len)
+		return 0;
+	return jhash(fh + 4, kl, fh[2]) ?: 1;
+}
 
 bool
 nfs3svc_decode_createargs(struct svc_rqst *rqstp, struct xdr_stream *xdr)
@@ -809,13 +855,11 @@ nfs3svc_encode_lookupres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 			return false;
 		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->dirfh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->dirfh))
 			return false;
 		break;
 	default:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->dirfh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->dirfh))
 			return false;
 	}
 
@@ -832,15 +876,13 @@ nfs3svc_encode_accessres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 		return false;
 	switch (resp->status) {
 	case nfs_ok:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 		if (xdr_stream_encode_u32(xdr, resp->access) < 0)
 			return false;
 		break;
 	default:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 	}
 
@@ -858,8 +900,7 @@ nfs3svc_encode_readlinkres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 		return false;
 	switch (resp->status) {
 	case nfs_ok:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 		if (xdr_stream_encode_u32(xdr, resp->len) < 0)
 			return false;
@@ -869,8 +910,7 @@ nfs3svc_encode_readlinkres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 			return false;
 		break;
 	default:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 	}
 
@@ -886,9 +926,10 @@ nfs3svc_encode_readres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 
 	if (!svcxdr_encode_nfsstat3(xdr, resp->status))
 		return false;
-	if (!svcxdr_encode_post_op_attr_unless_nowcc(rqstp, xdr, &resp->fh))
-		return false;
-	if (resp->status == nfs_ok) {
+	switch (resp->status) {
+	case nfs_ok:
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
+			return false;
 		if (xdr_stream_encode_u32(xdr, resp->count) < 0)
 			return false;
 		if (xdr_stream_encode_bool(xdr, resp->eof) < 0)
@@ -899,6 +940,10 @@ nfs3svc_encode_readres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 					   rqstp->rq_res.page_base,
 					   resp->count);
 		if (svc_encode_result_payload(rqstp, head->iov_len, resp->count) < 0)
+			return false;
+		break;
+	default:
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 	}
 
@@ -990,8 +1035,7 @@ nfs3svc_encode_readdirres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 		return false;
 	switch (resp->status) {
 	case nfs_ok:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 		if (!svcxdr_encode_cookieverf3(xdr, resp->verf))
 			return false;
@@ -1004,8 +1048,7 @@ nfs3svc_encode_readdirres(struct svc_rqst *rqstp, struct xdr_stream *xdr)
 			return false;
 		break;
 	default:
-		if (!svcxdr_encode_post_op_attr_opportunistic(rqstp, xdr,
-							      &resp->fh))
+		if (!svcxdr_encode_post_op_attr(rqstp, xdr, &resp->fh))
 			return false;
 	}
 
@@ -1018,12 +1061,10 @@ compose_entry_fh(struct nfsd3_readdirres *cd, struct svc_fh *fhp,
 {
 	struct svc_export	*exp;
 	struct dentry		*dparent, *dchild;
-	struct inode *dir;
 	__be32 rv = nfserr_noent;
 
 	dparent = cd->fh.fh_dentry;
 	exp  = cd->fh.fh_export;
-	dir = d_inode(dparent);
 
 	if (name_is_dot_dotdot(name, namlen)) {
 		if (namlen == 2) {
@@ -1038,22 +1079,12 @@ compose_entry_fh(struct nfsd3_readdirres *cd, struct svc_fh *fhp,
 				goto out;
 		} else
 			dchild = dget(dparent);
-	} else if (dparent->d_sb->s_export_op->flags & EXPORT_OP_REMOTE_FS &&
-		   dir) {
-		inode_lock(dir);
-		dchild = try_lookup_noperm(&QSTR_LEN(name, namlen), dparent);
-		inode_unlock(dir);
-		if (IS_ERR_OR_NULL(dchild))
-			return rv;
-		if (d_flags_negative(smp_load_acquire(&dchild->d_flags)))
-			goto out;
-	} else {
+	} else
 		dchild = lookup_one_positive_unlocked(&nop_mnt_idmap,
 						      &QSTR_LEN(name, namlen),
 						      dparent);
-		if (IS_ERR(dchild))
-			return rv;
-	}
+	if (IS_ERR(dchild))
+		return rv;
 	if (d_mountpoint(dchild))
 		goto out;
 	if (dchild->d_inode->i_ino != ino)
@@ -1163,7 +1194,7 @@ svcxdr_encode_entry3_plus(struct nfsd3_readdirres *resp, const char *name,
 	if (compose_entry_fh(resp, fhp, name, namlen, ino) != nfs_ok)
 		goto out_noattrs;
 
-	if (!svcxdr_encode_post_op_attr_opportunistic(resp->rqstp, xdr, fhp))
+	if (!svcxdr_encode_post_op_attr(resp->rqstp, xdr, fhp))
 		goto out;
 	if (!svcxdr_encode_post_op_fh3(xdr, fhp))
 		goto out;

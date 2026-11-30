@@ -129,6 +129,7 @@ init_sunrpc(void)
 #endif
 	svc_init_xprt_sock();	/* svc sock transport */
 	init_socket_xprt();	/* clnt sock transport */
+	rpc_xprt_numa_map_check();
 	return 0;
 
 out6:
@@ -157,6 +158,7 @@ cleanup_sunrpc(void)
 	cleanup_socket_xprt();
 	svc_cleanup_xprt_sock();
 	sunrpc_debugfs_exit();
+	svc_reply_recycle_exit();
 	unregister_rpc_pipefs();
 	rpc_destroy_mempool();
 	unregister_pernet_subsys(&sunrpc_net_ops);

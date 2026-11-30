@@ -42,8 +42,7 @@ If you experiment with NFSD's IO modes on a recent kernel and have
 interesting results, please report them to linux-nfs@vger.kernel.org
 
 NFSD PER-EXPORT IO MODES
-=================
-
+========================
 
 In addition to the global debugfs knobs above, the IO mode may be set
 independently for each export via the ``read_io=`` and ``write_io=``
@@ -69,35 +68,6 @@ The per-export settings are reported in
 /proc/net/rpc/nfsd.export/content, e.g.::
 
   /srv/data  client(...,read_io=direct,write_io=dontcache)
-=======
-READ and WRITE IO mode interlock
-================================
-
-Although io_cache_read and io_cache_write are separate interfaces, NFSD
-keeps them from being configured such that one of READ or WRITE uses
-DIRECT IO while the other uses the page cache. Mixing DIRECT and
-buffered IO to the same file causes needless page cache invalidation and
-writeback (see the DIRECT IO discussion in the Linux open(2) manpage),
-so writing one interface may adjust the other:
-
-- Setting io_cache_read to NFSD_IO_DIRECT (2) elevates io_cache_write
-  to NFSD_IO_DIRECT (2) if it was BUFFERED or DONTCACHE. A WRITE mode
-  that is already DIRECT (2) is left unchanged.
-- Setting io_cache_write to NFSD_IO_DIRECT (2) elevates
-  io_cache_read to NFSD_IO_DIRECT (2) if it was BUFFERED or DONTCACHE.
-- Setting io_cache_read to NFSD_IO_BUFFERED (0) or NFSD_IO_DONTCACHE (1)
-  while io_cache_write is a DIRECT mode demotes io_cache_write to that
-  same value (0 or 1). A WRITE mode that is already BUFFERED or
-  DONTCACHE is left unchanged.
-- Setting io_cache_write to NFSD_IO_BUFFERED (0) or NFSD_IO_DONTCACHE
-  (1) while io_cache_read is NFSD_IO_DIRECT demotes io_cache_read to
-  that same value (0 or 1).
-
-The interlock applies to the global debugfs knobs only; an export's
-``read_io=`` and ``write_io=`` settings are not adjusted by it.
-
-Always read both interfaces back after writing either of them to
-confirm the resulting configuration.
 
 Run-to-completion switches
 ==========================
@@ -293,6 +263,31 @@ Misaligned WRITE:
     buffered IO, or for a filesystem that does not use iomap for
     buffered writes.
 
+LOCALIO:
+    A LOCALIO client (see Documentation/filesystems/nfs/localio.rst)
+    reads and writes the file itself, without NFSD. io_cache_read,
+    io_cache_write and the read_io= and write_io= export options do not
+    apply to it. A LOCALIO READ or WRITE takes the direct path only if
+    the application opened the file with O_DIRECT on the client.
+
+    A LOCALIO O_DIRECT WRITE is split by the same rules as a misaligned
+    WRITE (above). For each WRITE, LOCALIO reads NFSD's
+    /sys/kernel/debug/nfsd/direct_misaligned_min_bytes and
+    /sys/kernel/debug/nfsd/direct_misaligned_dontcache, so a change to
+    either knob applies to LOCALIO WRITEs too.
+
+    A LOCALIO O_DIRECT READ is not expanded like a misaligned READ
+    (above). Its DIO-aligned middle is issued as O_DIRECT, and a
+    misaligned start or end as normal buffered IO. LOCALIO issues the
+    whole READ as normal buffered IO if:
+
+    - the READ is smaller than the larger of the DIO read offset
+      alignment and the memory alignment;
+    - the READ has no DIO-aligned middle;
+    - the READ's memory is not DIO-aligned.
+
+    direct_misaligned_min_bytes does not apply to READs.
+
 Tracing:
     The nfsd_read_direct trace event marks a READ that NFSD issues as
     O_DIRECT. It records the offset and length the client requested.
@@ -315,6 +310,13 @@ Tracing:
       nfsd_read_dio_pages_in_use  an earlier operation in the same
                                   COMPOUND already put data in the
                                   reply's pages
+      nfsd_read_dio_range_too_large
+                                  the DIO read offset alignment exceeds
+                                  the page size and the READ, expanded
+                                  to that alignment, needs more pages
+                                  than the reply has. An NFSv4 READ
+                                  that also meets one of the conditions
+                                  below reports that condition instead.
       nfsd_read_dio_not_last_op   an NFSv4 READ that is not the last
                                   operation of its COMPOUND
 

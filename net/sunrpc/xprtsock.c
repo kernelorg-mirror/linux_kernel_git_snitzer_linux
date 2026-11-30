@@ -471,11 +471,6 @@ xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
 	for_each_bvec(bv, bvec, bi, bi)
 		flush_dcache_page(bv.bv_page);
 }
-#else
-static inline void
-xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
-{
-}
 #endif
 
 static ssize_t
@@ -511,7 +506,10 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
 				seek + buf->page_base);
 		if (ret <= 0)
 			goto sock_err;
-		xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
+#if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE
+		if (flush_dcache_needed())
+			xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
+#endif
 		ret -= buf->page_base;
 		offset += ret;
 		if (offset == count || msg->msg_flags & (MSG_EOR|MSG_TRUNC))
@@ -1136,6 +1134,15 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 		xs_tcp_set_socket_timeouts(xprt, transport->sock);
 
 	xs_set_srcport(transport, transport->sock);
+
+	/* Splice the pages of a first transmission into the socket: TCP
+	 * delivers them before the server can reply, and the reply is
+	 * what releases them.  A retransmission is copied, since the
+	 * reply to the first transmission may complete the call and
+	 * release the pages while the socket still holds them.
+	 */
+	if (!RPC_WAS_SENT(req->rq_task))
+		msg.msg_flags |= MSG_SPLICE_PAGES;
 
 	/* Continue transmitting the packet/record. We must be careful
 	 * to cope with writespace callbacks arriving _after_ we have

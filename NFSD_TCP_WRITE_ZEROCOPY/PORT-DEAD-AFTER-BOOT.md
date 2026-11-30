@@ -109,6 +109,36 @@ the reset when the boot is into a test kernel: `bootctl set-oneshot
 | 7 Nov, 06:08 | tardis2, held-mark kernel, sixth boot | none (both answer before and after `bringup.sh`) | | |
 | 9 Nov, 04:30 | tardis2, canary from `3bdeea5a21cc` (`7.3.3-13.hs.519.canary`), first boot | **a**, dead before `bringup.sh` | 0 (and 0 on the working b) | nothing tried; power reset |
 | 9 Nov, 04:55 | tardis2, canary, second boot (after the power reset) | none (both answer before and after `bringup.sh`) | | |
+| 10 Nov, 00:45 | tardis2, build 522 (`7.3.3-14.hs.522.canary`, from `d87b7e7c664b`), first boot | **b**, dead before `bringup.sh` | 0 (and 0 on the working a) | nothing tried; power reset |
+| 10 Nov, 01:21 | tardis2, build 522, second boot (after the power reset) | none (both answer before and after `bringup.sh`) | | rounds 88 to 98 |
+| 12 Nov, 05:14 | tardis2, build 522, third boot (after a crash at about 05:10 that kdump did not catch) | **a**, dead before `bringup.sh` | 0 (and 0 on the working b) | nothing tried; power reset |
+| 12 Nov, 05:55 | tardis2, build 522, fourth boot (after the power reset) | none (both answer before and after `bringup.sh`) | | |
+| 15 Nov, 17:31 | tardis2, build 531 (`7.3.3-16.hs.531.canary`) with `psi=0`, one-shot entry | none (both answer before and after `bringup.sh`) | | round 101 |
+| 16 Nov, 18:00 | tardis2, build 534 with pseudo-NMI (`ofp-rocky-534-pnmi.conf`), first boot after the hang of t2-r759 | **a**, dead before `bringup.sh` (the client's port b mounts reconnected at nfsd's start, port a's never) | 0 (and 0 on the working b) | `bringup.sh` (port a's rings remade): still dead, 13 packets sent, none received; power reset |
+| 16 Nov, 18:14 | tardis2, build 534 with pseudo-NMI, second boot (after the power reset) | **a**, dead before `bringup.sh` (48 frames received, 119 dropped, 20 sent, neighbour FAILED; counters and dmesg in `port-dead/534-pnmi-boot2/`) | 0 (and 0 on the working b) | nothing tried; power reset |
+| 16 Nov, 18:21 | tardis2, build 534 with pseudo-NMI, third boot (after the second power reset) | none (both answer before and after `bringup.sh`) | | round 104, the split on one port |
+| 16 Nov, 19:03 | tardis2, build 534's default entry (no pseudo-NMI: the one-shot was spent), the boot after t2-r761 hung the host | **a**, dead before `bringup.sh` (96 frames received, 161 dropped, 43 sent, neighbour FAILED; counters and dmesg in `port-dead/534-after-r761/`) | 0 (and 0 on the working b) | nothing tried |
+| 16 Nov, 19:19 | tardis2, build 534 with pseudo-NMI, the boot after the power reset for t2-r761's dead port a | none (both answer before and after `bringup.sh`) | | round 104, the split's fix |
+| 16 Nov, 19:35 | tardis2, build 534's default entry (no pseudo-NMI: the one-shot was spent), the boot after the host went down putting the server back from the `sunrpc_svc_rtc` suite | **a**, dead before `bringup.sh` (58 frames received, 123 dropped, 21 sent, neighbour FAILED; counters and dmesg in `port-dead/534-boot5-after-kunit/`) | 0 (and 0 on the working b) | nothing tried; power reset |
+| 16 Nov, 19:54 | tardis2, build 534 with pseudo-NMI, the boot after the power reset of 20:00 (the split's teardown) | none (both answer before and after `bringup.sh`) | | round 104, the split's teardown made robust |
+| 20 Nov, 08:10 | tardis2, build 545 (`7.3.3-16.hs.545.canary`, the default entry), first boot | **a**, dead before `bringup.sh` (79 frames received, 143 dropped, 23 sent, neighbour FAILED both ways; the client's `ens3np0` up and pinging nothing; counters and dmesg in `port-dead/545-boot1/`) | 0 | nothing tried; power reset |
+| 20 Nov, 08:38 | tardis2, build 545, second boot (after the power reset for the first) | **a and b**, dead before `bringup.sh` (a: 185 frames received, 296 dropped, 21 sent; b: 39 received, 95 dropped, 20 sent; both neighbours FAILED, the client's two ports up and pinging neither; counters and dmesg in `port-dead/545-boot2/`) | 0 on both | nothing tried; power reset |
+| 20 Nov, 08:48 | tardis2, build 545, third boot (after the power reset for the second) | **a and b**, dead before `bringup.sh` (a: 126 frames received, 192 dropped, 20 sent; b: 103 received, 128 dropped, 20 sent; both neighbours INCOMPLETE, the client's two ports up and pinging neither; counters and dmesg in `port-dead/545-boot3/`) | 0 on both | nothing tried; power reset |
+| 20 Nov, 08:56 | tardis2, build 545, fourth boot (after the power reset for the third) | **a**, dead before `bringup.sh` (55 frames received, 121 dropped, 19 sent; neighbour FAILED; the client pings b and not a; counters, dmesg and the client's pings in `port-dead/545-boot4/`) | 0 on both | nothing tried; power reset |
+| 20 Nov, 09:03 | tardis2, build 545, fifth boot (after the power reset for the fourth) | **a and b**, dead before `bringup.sh` (a: 60 frames received, 122 dropped, 20 sent, neighbour FAILED; b: 35 received, 65 dropped, 20 sent, neighbour INCOMPLETE; the client's two ports up and pinging neither; counters, dmesg and the client's pings in `port-dead/545-boot5/`) | 0 on both | nothing tried; power reset |
+| 20 Nov, 09:10 | tardis2, build 545, sixth boot (after the power reset for the fifth; checked at 16:50) | **a and b**, dead before `bringup.sh` (a: 93328 frames received, 25413 dropped, 31 sent, neighbour FAILED; b: 35481 received, 10642 dropped, 31 sent, neighbour INCOMPLETE; the client's two ports up and pinging neither; counters, dmesg and the client's pings in `port-dead/545-boot6/`) | 0 on both | nothing tried; default entry set back to build 541, power reset |
+| 20 Nov, 16:55 | tardis2, build 541 (`7.3.3-16.hs.541.canary`, the default entry again), after the power reset for 545's sixth boot | none: both ports answer, 3 of 3 from the server and from the client on each, both neighbours REACHABLE; same xeu srcversion as 545's; counters, dmesg and the client's pings in `port-dead/541-boot1/` | 0 on both | nothing needed |
+| 20 Nov, 17:47 | tardis2, build 545 (the default entry again), seventh boot, after the power cycle following round 169 on 541 | none: both ports answer, 3 of 3 from the server and from the client on each, both neighbours REACHABLE; same xeu srcversion; counters, dmesg and the client's pings in `port-dead/545-boot7/` | | nothing needed |
+| 21 Nov, 16:52 | tardis2, build 546 (`7.3.3-16.hs.546.canary`, built at `ee747d2`), first boot | **b**, dead before `bringup.sh` (35 frames received, 64 dropped, 21 sent, neighbour INCOMPLETE; a answers 3 of 3 and is REACHABLE; the client's `ens6np0` up and pinging nothing, its `ens3np0` pinging a; counters, dmesg and the client's pings in `port-dead/546-boot1/`) | 0 on both | nothing tried; power reset |
+| 21 Nov, 17:02 | tardis2, build 546, second boot (after the power reset) | none: both ports answer, 3 of 3 from the server and from the client on each, both neighbours REACHABLE; counters, dmesg and the client's pings in `port-dead/546-boot2/` | | nothing needed |
+| 22 Nov, 22:52 | tardis2, build 546 (the default entry, `ofp-rocky-546-xfs175.conf`), the boot after the host went down at 22:26 with its root volume full (an agent's git worktree) | **a and b**, dead before `bringup.sh` (a: 0 frames received, 104 dropped, 22 sent; b: 0 received, 54 dropped, 22 sent; both neighbours FAILED; the client's two ports up and pinging neither; counters, dmesg and the client's pings in `port-dead/546-after-crash-1122/`) | 0 on both | nothing tried; power reset |
+| 22 Nov, 23:29 | tardis2, build 546 (the default entry), the boot after Mike's power reset of the crash's dead ports | none: both ports answer 3 of 3 before `bringup.sh`, and again after it and `settled.sh apply`, and the client pings both 3 of 3 | | nothing needed |
+| 24 Nov, 05:08 | tardis2, build 550 (`7.3.3-16.hs.550.canary`, gitlab, built at `9677f79cfb4c2`, the rx_loan copy counters; the default entry), first boot | **a**, dead (0 frames received, 11 dropped, 12 sent, neighbour FAILED; b answers 3 of 3; the client's `ens3np0` up and pinging nothing, its `ens6np0` pinging b; seen after `bringup.sh` and `settled.sh apply`; counters, dmesg and the client's pings in `port-dead/550-boot1/`) | 0 on both | nothing tried; power reset |
+| 24 Nov, 05:24 | tardis2, build 550, second boot (after the power reset for the first) | **a and b**, dead before `bringup.sh` (a: 75 frames received, 135 dropped, 23 sent; b: 35 received, 64 dropped, 23 sent; both neighbours FAILED; tcpdump on b saw nothing while the client pinged it; the client's two ports up and pinging neither; counters, dmesg and the client's pings in `port-dead/550-boot2/`) | 0 on both | nothing tried; power reset |
+| 27 Nov, 21:04 | tardis2, build 552 (`7.3.3-16.hs.552.canary`, gitlab, `kernel-7.3/canary-WIP7` at `776d31d1dc937`; the default entry), first boot | **b**, dead before `bringup.sh` (43 frames received, 82 dropped, 21 sent, neighbour INCOMPLETE; tcpdump on b saw nothing while the client pinged it 4 times; a answers 3 of 3 both ways; the client's `ens6np0` up and pinging nothing; counters, dmesg and the client's pings in `port-dead/552-boot1/`) | | nothing tried; power reset (Mike, 21:10) |
+| 27 Nov, 21:14 | tardis2, build 552, second boot (after the power reset of 21:10) | **a**, dead before `bringup.sh` (51 frames received, 111 dropped, 22 sent, neighbour FAILED; the server and the client each pinged 0 of 3 on a; b answers 3 of 3 both ways; the client's `ens3np0` up) | | nothing tried; power reset (Mike, 21:25) |
+| 27 Nov, 21:31 | tardis2, build 552, third boot (after the power reset of 21:25) | none: both ports answer 3 of 3 before `bringup.sh`, from the server and from the client on each, both neighbours REACHABLE, and again after `bringup.sh 32768 256` and `settled.sh apply` | | nothing needed |
+| 28 Nov, 15:28 | tardis2, build 553 (`7.3.3-16.hs.553.canary`, gitlab, from the tip with `938e97d2f1c1d`), first boot | none: both ports answer 3 of 3 before `bringup.sh`, and again after `bringup.sh 32768 256` and `settled.sh apply` | | nothing needed |
 
 The tardis1 case was seen after the first boot's slot test, which
 takes each port down and up, so it is not known whether that port was
@@ -191,3 +221,20 @@ bulk return" and "Next boot: the region's held mark" in
 Add every boot's outcome to "The cases", the boots that lose no port
 too: the count of good boots is what will say whether a kernel makes
 it more likely.
+
+## Management mailbox timeouts with the ports up (tardis2, build 522)
+
+A different failure from the ones above, recorded here because it is
+the card's: with both ports up and passing traffic, a management
+query times out in the driver's mailbox (`RM message [a1:00.0] send
+timed out, msg_id ..., box req ... resp ...`, then the query's name
+with `error: 110`).  Three on the boot of 10 November into build 522:
+`XSL_MSG_GET_LINK_CONFIG` on port a at 81,583 s (10 November); on 12
+November at 00:00, `XSL_MSG_GET_LINK_CONFIG` on port b and ten seconds
+later `XSL_MSG_RSS_HASH_GET` on port a, which made ynl's `rss-get`
+fail and `twoport.sh` refuse the run (`t2-r499`'s first attempt).  The
+two at 00:00 came about 30 s after `settled.sh apply` had resized both
+ports' rings for the run.  Each time both ports pinged, `ethtool -x`
+and ynl read the tables, and the runs after were clean (no drops, the
+rate as before).  Nothing was done to the card.  If one of these is
+followed by a port that does not answer, the cases above apply.

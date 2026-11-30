@@ -618,13 +618,6 @@ static ssize_t __write_versions(struct file *file, char *buf, size_t size)
 				if (*minorp == '.') {
 					if (nfsd_minorversion(nn, minor, cmd) < 0)
 						return -EINVAL;
-					/*
-					 * Disable NFS v4.0 when v4.2 is enabled
-					 * for compatibility with RHEL7
-					 */
-					if (minor == 2 && cmd == NFSD_SET &&
-					    nfsd_minorversion(nn, 0, NFSD_CLEAR) < 0)
-						return -EINVAL;
 				} else if ((cmd == NFSD_SET) != nfsd_vers(nn, num, NFSD_TEST)) {
 					/*
 					 * Either we have +4 and no minors are enabled,
@@ -734,16 +727,6 @@ static ssize_t __write_ports_names(char *buf, struct net *net)
 	return svc_xprt_names(nn->nfsd_serv, buf, SIMPLE_TRANSACTION_LIMIT);
 }
 
-static bool nfsd_rpcbind_error_fatal = false;
-module_param(nfsd_rpcbind_error_fatal, bool, 0644);
-MODULE_PARM_DESC(nfsd_rpcbind_error_fatal,
-		 "rpcbind errors are fatal when starting nfsd.");
-
-static bool nfsd_rpcbind_error_is_fatal(void)
-{
-	return nfsd_rpcbind_error_fatal;
-}
-
 /*
  * A single 'fd' number was written, in which case it must be for
  * a socket of a supported family/protocol, and we use it as an
@@ -754,7 +737,6 @@ static ssize_t __write_ports_addfd(char *buf, struct net *net, const struct cred
 	char *mesg = buf;
 	int fd, err;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
-	int flags = SVC_SOCK_DEFAULTS;
 	struct svc_serv *serv;
 
 	err = get_int(&mesg, &fd);
@@ -774,10 +756,8 @@ static ssize_t __write_ports_addfd(char *buf, struct net *net, const struct cred
 		return err;
 
 	serv = nn->nfsd_serv;
-	if (!nfsd_rpcbind_error_is_fatal())
-		flags |= SVC_SOCK_RPCBIND_NOERR;
-	err = svc_addsock(serv, net, fd, buf, SIMPLE_TRANSACTION_LIMIT,
-			  flags, cred);
+	err = svc_addsock(serv, net, fd, buf, SIMPLE_TRANSACTION_LIMIT, cred);
+
 	if (!serv->sv_nrthreads && list_empty(&nn->nfsd_serv->sv_permsocks))
 		nfsd_destroy_serv(net);
 
@@ -2556,6 +2536,9 @@ int nfsd_nl_cache_flush_doit(struct sk_buff *skb, struct genl_info *info)
 	    nn->svc_expkey_cache)
 		cache_purge(nn->svc_expkey_cache);
 
+	/* purges move no flush_time: drop what idle nfsd threads cache */
+	nfsd_exp_slots_drain();
+
 	mutex_unlock(&nn->nfsd_mutex);
 
 	return 0;
@@ -2609,13 +2592,14 @@ static int nfsd_nl_server_stats_scalars(struct sk_buff *skb,
 			NFSD_A_SERVER_STATS_PAD))
 		return -EMSGSIZE;
 
-	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_NETCNT, statp->netcnt) ||
+	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_NETCNT, svc_stat_netcnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETUDPCNT, statp->netudpcnt) ||
-	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCNT, statp->nettcpcnt) ||
+	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCNT,
+			svc_stat_nettcpcnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCONN, statp->nettcpconn))
 		return -EMSGSIZE;
 
-	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCCNT, statp->rpccnt) ||
+	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCCNT, svc_stat_rpccnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADFMT, statp->rpcbadfmt) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADAUTH, statp->rpcbadauth) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADCLNT, statp->rpcbadclnt))
@@ -3172,6 +3156,7 @@ static int __init init_nfsd(void)
 	if (retval)
 		goto out_free_pnfs;
 	nfsd_lockd_init();	/* lockd->nfsd callbacks */
+	nfsd3_rx_target_init();	/* a window of WRITEs for each export */
 	retval = register_pernet_subsys(&nfsd_net_ops);
 	if (retval < 0)
 		goto out_free_lockd;
@@ -3216,6 +3201,7 @@ out_free_slabs:
 
 static void __exit exit_nfsd(void)
 {
+	nfsd3_rx_target_exit();
 	remove_proc_entry("fs/nfs/exports", NULL);
 	remove_proc_entry("fs/nfs", NULL);
 	genl_unregister_family(&nfsd_nl_family);
@@ -3226,6 +3212,7 @@ static void __exit exit_nfsd(void)
 	nfsd_drc_slab_free();
 	nfsd_lockd_shutdown();
 	nfsd4_exit_pnfs();
+	nfsd_exp_borrow_shutdown();
 	nfsd_debugfs_exit();
 	nfsd4_free_slabs();
 }

@@ -2050,8 +2050,6 @@ struct inode_operations {
 			    struct dentry *dentry, struct file_kattr *fa);
 	int (*fileattr_get)(struct dentry *dentry, struct file_kattr *fa);
 	struct offset_ctx *(*get_offset_ctx)(struct inode *inode);
-	struct dentry *(*mkdir2) (const struct mnt_idmap *, struct inode *,
-				  struct dentry *, umode_t, unsigned int);
 	iop_flags_t iop_flags;
 	/* Last, not beside ->unlink, so that no other member moves */
 	int (*unlink_shared)(struct inode *dir, struct dentry *dentry);

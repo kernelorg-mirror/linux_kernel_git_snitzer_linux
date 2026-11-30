@@ -125,38 +125,56 @@ static gfp_t nfsd_cache_gfp(const struct svc_rqst *rqstp)
 	       GFP_NOWAIT | __GFP_NOWARN : GFP_KERNEL;
 }
 
+/* The key of the call @rqstp, with @csum the checksum of its arguments. */
+static void nfsd_cache_key_init(struct nfsd_cache_key *key,
+				struct svc_rqst *rqstp, __wsum csum)
+{
+	memset(key, 0, sizeof(*key));
+	key->k_xid = rqstp->rq_xid;
+	key->k_proc = rqstp->rq_proc;
+	rpc_copy_addr((struct sockaddr *)&key->k_addr, svc_addr(rqstp));
+	rpc_set_port((struct sockaddr *)&key->k_addr, rpc_get_port(svc_addr(rqstp)));
+	key->k_prot = rqstp->rq_prot;
+	key->k_vers = rqstp->rq_vers;
+	key->k_len = rqstp->rq_arg.len;
+	key->k_csum = csum;
+}
+
+/* Ready @rp, new or taken from the cache, to hold the call @key names. */
+static void nfsd_cacherep_init(struct nfsd_cacherep *rp,
+			       const struct nfsd_cache_key *key)
+{
+	rp->c_state = RC_UNUSED;
+	rp->c_type = RC_NOCACHE;
+	rp->c_prebuf = NULL;
+	RB_CLEAR_NODE(&rp->c_node);
+	INIT_LIST_HEAD(&rp->c_lru);
+	rp->c_key = *key;
+}
+
 static struct nfsd_cacherep *
-nfsd_cacherep_alloc(struct svc_rqst *rqstp, __wsum csum,
-		    struct nfsd_net *nn)
+nfsd_cacherep_alloc(struct svc_rqst *rqstp, const struct nfsd_cache_key *key)
 {
 	gfp_t gfp = nfsd_cache_gfp(rqstp);
 	struct nfsd_cacherep *rp;
 
 	rp = nfsd_cache_inject_no_mem(gfp, NFSD_CACHE_KUNIT_NO_ENTRY) ? NULL :
 	     kmem_cache_alloc(drc_slab, gfp);
-	if (rp) {
-		rp->c_state = RC_UNUSED;
-		rp->c_type = RC_NOCACHE;
-		rp->c_prebuf = NULL;
-		RB_CLEAR_NODE(&rp->c_node);
-		INIT_LIST_HEAD(&rp->c_lru);
-
-		memset(&rp->c_key, 0, sizeof(rp->c_key));
-		rp->c_key.k_xid = rqstp->rq_xid;
-		rp->c_key.k_proc = rqstp->rq_proc;
-		rpc_copy_addr((struct sockaddr *)&rp->c_key.k_addr, svc_addr(rqstp));
-		rpc_set_port((struct sockaddr *)&rp->c_key.k_addr, rpc_get_port(svc_addr(rqstp)));
-		rp->c_key.k_prot = rqstp->rq_prot;
-		rp->c_key.k_vers = rqstp->rq_vers;
-		rp->c_key.k_len = rqstp->rq_arg.len;
-		rp->c_key.k_csum = csum;
-	}
+	if (rp)
+		nfsd_cacherep_init(rp, key);
 	return rp;
+}
+
+/* A cached reply that is not kept in its entry has a buffer of its own. */
+static bool nfsd_cacherep_reply_allocated(const struct nfsd_cacherep *rp)
+{
+	return rp->c_type == RC_REPLBUFF && rp->c_replvec.iov_base &&
+	       rp->c_replvec.iov_base != rp->c_inline;
 }
 
 static void nfsd_cacherep_free(struct nfsd_cacherep *rp)
 {
-	if (rp->c_type == RC_REPLBUFF)
+	if (nfsd_cacherep_reply_allocated(rp))
 		kfree(rp->c_replvec.iov_base);
 	kfree(rp->c_prebuf);
 	kmem_cache_free(drc_slab, rp);
@@ -181,13 +199,12 @@ static void
 nfsd_cacherep_unlink_locked(struct nfsd_net *nn, struct nfsd_drc_bucket *b,
 			    struct nfsd_cacherep *rp)
 {
-	if (rp->c_type == RC_REPLBUFF && rp->c_replvec.iov_base)
+	if (nfsd_cacherep_reply_allocated(rp))
 		nfsd_stats_drc_mem_usage_sub(nn, rp->c_replvec.iov_len);
 	if (rp->c_state != RC_UNUSED) {
 		rb_erase(&rp->c_node, &b->rb_head);
 		list_del(&rp->c_lru);
 		atomic_dec(&nn->num_drc_entries);
-		nfsd_stats_drc_mem_usage_sub(nn, sizeof(*rp));
 	}
 }
 
@@ -420,35 +437,36 @@ VISIBLE_IF_KUNIT __wsum nfsd_cache_csum(struct xdr_buf *buf,
 EXPORT_SYMBOL_IF_KUNIT(nfsd_cache_csum);
 
 static int
-nfsd_cache_key_cmp(const struct nfsd_cacherep *key,
+nfsd_cache_key_cmp(const struct nfsd_cache_key *key,
 		   const struct nfsd_cacherep *rp, struct nfsd_net *nn)
 {
-	if (key->c_key.k_xid == rp->c_key.k_xid &&
-	    key->c_key.k_csum != rp->c_key.k_csum) {
+	if (key->k_xid == rp->c_key.k_xid &&
+	    key->k_csum != rp->c_key.k_csum) {
 		nfsd_stats_payload_misses_inc(nn);
 		trace_nfsd_drc_mismatch(nn, key, rp);
 	}
 
-	return memcmp(&key->c_key, &rp->c_key, sizeof(key->c_key));
+	return memcmp(key, &rp->c_key, sizeof(*key));
 }
 
 /*
- * Search the request hash for an entry that matches the given rqstp.
- * Must be called with cache_lock held. Returns the found entry or
- * inserts an empty key on failure.
+ * Search @b's tree for @key, with cache_lock held.  Returns the entry
+ * that matches, or NULL with *@parentp and *@linkp where an entry for
+ * @key is to be linked.  *@entries is the number of entries compared.
  */
 static struct nfsd_cacherep *
-nfsd_cache_insert(struct nfsd_drc_bucket *b, struct nfsd_cacherep *key,
-			struct nfsd_net *nn)
+nfsd_cache_search(struct nfsd_drc_bucket *b, const struct nfsd_cache_key *key,
+		  struct nfsd_net *nn, struct rb_node **parentp,
+		  struct rb_node ***linkp, unsigned int *entries)
 {
-	struct nfsd_cacherep	*rp, *ret = key;
 	struct rb_node		**p = &b->rb_head.rb_node,
 				*parent = NULL;
-	unsigned int		entries = 0;
+	struct nfsd_cacherep	*rp;
 	int cmp;
 
+	*entries = 0;
 	while (*p != NULL) {
-		++entries;
+		++*entries;
 		parent = *p;
 		rp = rb_entry(parent, struct nfsd_cacherep, c_node);
 
@@ -457,15 +475,17 @@ nfsd_cache_insert(struct nfsd_drc_bucket *b, struct nfsd_cacherep *key,
 			p = &parent->rb_left;
 		else if (cmp > 0)
 			p = &parent->rb_right;
-		else {
-			ret = rp;
-			goto out;
-		}
+		else
+			return rp;
 	}
-	rb_link_node(&key->c_node, parent, p);
-	rb_insert_color(&key->c_node, &b->rb_head);
-out:
-	/* tally hash chain length stats */
+	*parentp = parent;
+	*linkp = p;
+	return NULL;
+}
+
+/* Tally the hash chain length stats for a search of @entries entries. */
+static void nfsd_cache_tally_chain(struct nfsd_net *nn, unsigned int entries)
+{
 	if (entries > nn->longest_chain) {
 		nn->longest_chain = entries;
 		nn->longest_chain_cachesize = atomic_read(&nn->num_drc_entries);
@@ -475,7 +495,15 @@ out:
 				nn->longest_chain_cachesize,
 				atomic_read(&nn->num_drc_entries));
 	}
-	return ret;
+}
+
+/* Whether the longest reply @rqstp's procedure can encode fits in its entry. */
+static bool nfsd_cache_reply_fits_inline(const struct svc_rqst *rqstp)
+{
+	const struct svc_procedure *proc = rqstp->rq_procinfo;
+
+	return proc && proc->pc_xdrressize &&
+	       proc->pc_xdrressize <= NFSD_CACHE_INLINE_REPLY / sizeof(__be32);
 }
 
 /**
@@ -503,8 +531,11 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 	struct nfsd_thread_local_info *ntli = rqstp->rq_private;
 	struct nfsd_cacherep	*rp, *found;
 	__be32			csum_scratch[RC_CSUMLEN / sizeof(__be32)];
-	__wsum			csum;
+	struct nfsd_cache_key	key;
+	struct rb_node		*parent, **link;
+	void			*prebuf = NULL, *old_reply = NULL, *old_prebuf = NULL;
 	struct nfsd_drc_bucket	*b;
+	unsigned int		entries;
 	int type = ntli->ntli_cachetype;
 	LIST_HEAD(dispose);
 	int rtn = RC_DOIT;
@@ -514,38 +545,26 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 		goto out;
 	}
 
-	csum = nfsd_cache_csum(&rqstp->rq_arg, start, len, csum_scratch);
+	nfsd_cache_key_init(&key, rqstp,
+			    nfsd_cache_csum(&rqstp->rq_arg, start, len,
+					    csum_scratch));
 
-	/*
-	 * Since the common case is a cache miss followed by an insert,
-	 * preallocate an entry.
-	 */
-	rp = nfsd_cacherep_alloc(rqstp, csum, nn);
-	if (!rp) {
-		/*
-		 * An rtc attempt reruns on a thread, whose GFP_KERNEL
-		 * allocation may wait, rather than run uncached.
-		 */
-		if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
-			svc_rtc_miss(rqstp, SVC_RTC_FB_NO_MEM);
-			rtn = RC_DROPIT;
-		}
-		goto out;
-	}
 	/*
 	 * An rtc attempt allocates its reply buffer now, while a miss is
 	 * still free: nfsd_cache_update() runs after the call has executed,
 	 * when a failed allocation could only leave the reply uncached.
-	 * A cached reply is at most NFSD_CACHE_REPLBUFF_MAX bytes.
+	 * A cached reply is at most NFSD_CACHE_REPLBUFF_MAX bytes.  One
+	 * that cannot be longer than NFSD_CACHE_INLINE_REPLY bytes is kept
+	 * in the entry and needs no buffer.
 	 */
-	if (type == RC_REPLBUFF && test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+	if (type == RC_REPLBUFF && test_bit(RQ_RTC_TRY, &rqstp->rq_flags) &&
+	    !nfsd_cache_reply_fits_inline(rqstp)) {
 		gfp_t gfp = nfsd_cache_gfp(rqstp);
 
-		rp->c_prebuf = nfsd_cache_inject_no_mem(gfp,
+		prebuf = nfsd_cache_inject_no_mem(gfp,
 					NFSD_CACHE_KUNIT_NO_REPLY) ? NULL :
-			       kmalloc(NFSD_CACHE_REPLBUFF_MAX, gfp);
-		if (!rp->c_prebuf) {
-			nfsd_cacherep_free(rp);
+			 kmalloc(NFSD_CACHE_REPLBUFF_MAX, gfp);
+		if (!prebuf) {
 			svc_rtc_miss(rqstp, SVC_RTC_FB_NO_MEM);
 			rtn = RC_DROPIT;
 			goto out;
@@ -554,24 +573,71 @@ int nfsd_cache_lookup(struct svc_rqst *rqstp, unsigned int start,
 
 	b = nfsd_cache_bucket_find(rqstp->rq_xid, nn);
 	spin_lock(&b->cache_lock);
-	found = nfsd_cache_insert(b, rp, nn);
-	if (found != rp)
+	found = nfsd_cache_search(b, &key, nn, &parent, &link, &entries);
+	nfsd_cache_tally_chain(nn, entries);
+	if (found)
 		goto found_entry;
-	*cacherep = rp;
-	rp->c_state = RC_INPROG;
+
+	/*
+	 * A miss prunes the bucket, as it always has, and the new call
+	 * takes the first entry pruned rather than one newly allocated.
+	 * Its search is made again: the prune may have rebalanced the tree.
+	 */
 	nfsd_prune_bucket_locked(nn, b, 3, &dispose);
+	rp = list_first_entry_or_null(&dispose, struct nfsd_cacherep, c_lru);
+	if (rp) {
+		list_del(&rp->c_lru);
+		if (nfsd_cacherep_reply_allocated(rp))
+			old_reply = rp->c_replvec.iov_base;
+		old_prebuf = rp->c_prebuf;
+		nfsd_cacherep_init(rp, &key);
+		found = nfsd_cache_search(b, &key, nn, &parent, &link,
+					  &entries);
+	} else {
+		/*
+		 * Nothing to take: allocate a new entry with the lock dropped,
+		 * then search again, in case the same call was inserted
+		 * meanwhile.
+		 */
+		spin_unlock(&b->cache_lock);
+		rp = nfsd_cacherep_alloc(rqstp, &key);
+		if (!rp) {
+			kfree(prebuf);
+			/*
+			 * An rtc attempt reruns on a thread, whose GFP_KERNEL
+			 * allocation may wait, rather than run uncached.
+			 */
+			if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
+				svc_rtc_miss(rqstp, SVC_RTC_FB_NO_MEM);
+				rtn = RC_DROPIT;
+			}
+			goto out;
+		}
+		spin_lock(&b->cache_lock);
+		found = nfsd_cache_search(b, &key, nn, &parent, &link,
+					  &entries);
+		if (found) {
+			list_add(&rp->c_lru, &dispose);
+			goto found_entry;
+		}
+	}
+	*cacherep = rp;
+	rp->c_prebuf = prebuf;
+	rp->c_state = RC_INPROG;
+	rb_link_node(&rp->c_node, parent, link);
+	rb_insert_color(&rp->c_node, &b->rb_head);
 	spin_unlock(&b->cache_lock);
 
+	kfree(old_reply);
+	kfree(old_prebuf);
 	nfsd_cacherep_dispose(&dispose);
 
 	nfsd_stats_rc_misses_inc(nn);
 	atomic_inc(&nn->num_drc_entries);
-	nfsd_stats_drc_mem_usage_add(nn, sizeof(*rp));
 	goto out;
 
 found_entry:
 	/* We found a matching entry which is either in progress or done. */
-	nfsd_reply_cache_free_locked(NULL, rp, nn);
 	nfsd_stats_rc_hits_inc(nn);
 	rtn = RC_DROPIT;
 	rp = found;
@@ -607,6 +673,8 @@ out_trace:
 	trace_nfsd_drc_found(nn, rqstp, rtn);
 out_unlock:
 	spin_unlock(&b->cache_lock);
+	kfree(prebuf);
+	nfsd_cacherep_dispose(&dispose);
 out:
 	return rtn;
 }
@@ -640,7 +708,7 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 	struct kvec	*resv = &rqstp->rq_res.head[0], *cachv;
 	struct nfsd_drc_bucket *b;
 	int		len;
-	size_t		bufsize = 0;
+	size_t		bufsize, allocated = 0;
 
 	if (!rp)
 		return;
@@ -667,16 +735,24 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 		cachv = &rp->c_replvec;
 		bufsize = len << 2;
 		/*
-		 * An entry from an rtc attempt carries the buffer it allocated
-		 * at lookup (bufsize <= NFSD_CACHE_REPLBUFF_MAX here), also
-		 * for its thread rerun; any other allocates as on a thread.
+		 * A short reply is kept in the entry.  An entry from an rtc
+		 * attempt whose reply may be longer carries the buffer it
+		 * allocated at lookup (bufsize <= NFSD_CACHE_REPLBUFF_MAX
+		 * here), also for its thread rerun; any other allocates as on
+		 * a thread.
 		 */
-		if (rp->c_prebuf) {
+		if (bufsize <= NFSD_CACHE_INLINE_REPLY) {
+			cachv->iov_base = rp->c_inline;
+			kfree(rp->c_prebuf);
+			rp->c_prebuf = NULL;
+		} else if (rp->c_prebuf) {
 			cachv->iov_base = rp->c_prebuf;
 			rp->c_prebuf = NULL;
+			allocated = bufsize;
 		} else {
 			cachv->iov_base = kmalloc(bufsize,
 						  nfsd_cache_gfp(rqstp));
+			allocated = bufsize;
 		}
 		if (!cachv->iov_base) {
 			nfsd_reply_cache_free(b, rp, nn);
@@ -689,8 +765,9 @@ void nfsd_cache_update(struct svc_rqst *rqstp, struct nfsd_cacherep *rp,
 		nfsd_reply_cache_free(b, rp, nn);
 		return;
 	}
+	if (allocated)
+		nfsd_stats_drc_mem_usage_add(nn, allocated);
 	spin_lock(&b->cache_lock);
-	nfsd_stats_drc_mem_usage_add(nn, bufsize);
 	lru_put_end(b, rp);
 	rp->c_secure = test_bit(RQ_SECURE, &rqstp->rq_flags);
 	rp->c_type = cachetype;
@@ -722,13 +799,17 @@ int nfsd_reply_cache_stats_show(struct seq_file *m, void *v)
 {
 	struct nfsd_net *nn = net_generic(file_inode(m->file)->i_sb->s_fs_info,
 					  nfsd_net_id);
+	s64 mem;
 
 	seq_printf(m, "max entries:           %u\n", nn->max_drc_entries);
 	seq_printf(m, "num entries:           %u\n",
 		   atomic_read(&nn->num_drc_entries));
 	seq_printf(m, "hash buckets:          %u\n", 1 << nn->maskbits);
-	seq_printf(m, "mem usage:             %lld\n",
-		   percpu_counter_sum_positive(&nn->counter[NFSD_STATS_DRC_MEM_USAGE]));
+	/* The entries themselves, then the reply buffers not kept in them. */
+	mem = (s64)atomic_read(&nn->num_drc_entries) *
+	      (s64)sizeof(struct nfsd_cacherep) +
+	      percpu_counter_sum_positive(&nn->counter[NFSD_STATS_DRC_MEM_USAGE]);
+	seq_printf(m, "mem usage:             %lld\n", mem);
 	seq_printf(m, "cache hits:            %lld\n",
 		   percpu_counter_sum_positive(&nn->counter[NFSD_STATS_RC_HITS]));
 	seq_printf(m, "cache misses:          %lld\n",

@@ -5,6 +5,7 @@
 #include <linux/sunrpc/svc_xprt.h>
 
 #include "nfsd.h"
+#include "export.h"
 
 static struct dentry *nfsd_top_dir __read_mostly;
 
@@ -28,17 +29,6 @@ static int nfsd_dsr_get(void *data, u64 *val)
 {
 	*val = nfsd_disable_splice_read ? 1 : 0;
 	return 0;
-}
-
-/*
- * NFS READ is no longer using direct I/O: demote NFS WRITE from direct
- * I/O to the same buffered mode, to avoid needless buffered vs direct
- * contention.
- */
-static void nfsd_io_cache_write_demote(u64 io_mode)
-{
-	if (nfsd_io_cache_write >= NFSD_IO_DIRECT)
-		nfsd_io_cache_write = io_mode;
 }
 
 static int nfsd_dsr_set(void *data, u64 val)
@@ -77,17 +67,8 @@ static int nfsd_io_cache_read_set(void *data, u64 val)
 	switch (val) {
 	case NFSD_IO_BUFFERED:
 	case NFSD_IO_DONTCACHE:
-		nfsd_io_cache_read = val;
-		nfsd_io_cache_write_demote(val);
-		break;
 	case NFSD_IO_DIRECT:
 		nfsd_io_cache_read = val;
-		/*
-		 * Elevate nfsd_io_cache_write if not already
-		 * configured to use NFSD_IO_DIRECT.
-		 */
-		if (nfsd_io_cache_write < NFSD_IO_DIRECT)
-			nfsd_io_cache_write = NFSD_IO_DIRECT;
 		break;
 	default:
 		ret = -EINVAL;
@@ -127,16 +108,6 @@ static int nfsd_io_cache_write_set(void *data, u64 val)
 	case NFSD_IO_DONTCACHE:
 	case NFSD_IO_DIRECT:
 		nfsd_io_cache_write = val;
-		/*
-		 * Adjust nfsd_io_cache_{read,write} to avoid
-		 * needless buffered vs direct contention.
-		 */
-		if (nfsd_io_cache_write >= NFSD_IO_DIRECT &&
-		    nfsd_io_cache_read < NFSD_IO_DIRECT)
-			nfsd_io_cache_read = NFSD_IO_DIRECT;
-		else if (nfsd_io_cache_write < NFSD_IO_DIRECT &&
-			 nfsd_io_cache_read == NFSD_IO_DIRECT)
-			nfsd_io_cache_read = nfsd_io_cache_write;
 		break;
 	default:
 		ret = -EINVAL;
@@ -163,12 +134,42 @@ static int nfsd_rtc_stats_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(nfsd_rtc_stats);
 
+/*
+ * /sys/kernel/debug/nfsd/export_borrow
+ *
+ * Per-thread export borrow counters, summed over CPUs: NFSv3 file handles
+ * served from one of the thread's cached exports (hit), lookups whose key
+ * was the entry used last (mru, stale ones included), entries filled on
+ * a miss (fill), fills that dropped a live entry to make room (evict),
+ * requests that took the plain lookup (skip), slot drains, and returns
+ * without a borrow; then the file handle borrow's: dentries lent (fh_hit),
+ * eligible handles not kept (fh_miss), decoded handles kept (fh_fill),
+ * fills that dropped a kept one (fh_evict), kept handles found unlinked
+ * (fh_stale), kept handles the sweep dropped (fh_aged) and, of those,
+ * unlinked files' handed to the nfsd threads (fh_handed).  Read-only.
+ */
+static int nfsd_export_borrow_show(struct seq_file *m, void *v)
+{
+	struct nfsd_exp_borrow_counts c;
+
+	nfsd_exp_borrow_read_counts(&c);
+	seq_printf(m, "hit %lu mru %lu fill %lu evict %lu skip %lu drain %lu bad_return %lu fh_hit %lu fh_miss %lu fh_fill %lu fh_evict %lu fh_stale %lu fh_aged %lu fh_handed %lu\n",
+		   c.hit, c.mru, c.fill, c.evict, c.skip, c.drain, c.bad_return,
+		   c.fh_hit, c.fh_miss, c.fh_fill, c.fh_evict, c.fh_stale,
+		   c.fh_aged, c.fh_handed);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nfsd_export_borrow);
+
 void nfsd_debugfs_init(void)
 {
 	nfsd_top_dir = debugfs_create_dir("nfsd", NULL);
 
 	debugfs_create_file("rtc_stats", 0444, nfsd_top_dir, NULL,
 			    &nfsd_rtc_stats_fops);
+
+	debugfs_create_file("export_borrow", 0444, nfsd_top_dir, NULL,
+			    &nfsd_export_borrow_fops);
 
 	debugfs_create_file("disable-splice-read", S_IWUSR | S_IRUGO,
 			    nfsd_top_dir, NULL, &nfsd_dsr_fops);

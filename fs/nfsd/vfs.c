@@ -1068,15 +1068,6 @@ static __be32 nfsd_finish_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		trace_nfsd_read_io_done(rqstp, fhp, offset, *count);
 		return 0;
 	} else {
-		switch (host_err) {
-		case -EIO:
-		case -EBADF:
-		case -EOPENSTALE:
-			pr_err_ratelimited("nfsd: underlying filesystem "
-					"returned read error %zd "
-					"for file %pD2\n",
-					host_err, file);
-		}
 		trace_nfsd_read_err(rqstp, fhp, offset, host_err);
 		return nfserrno(host_err);
 	}
@@ -1268,9 +1259,11 @@ nfsd_direct_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				struct nfsd_file *nf, loff_t offset,
-				unsigned long count, bool dio_ok)
+				unsigned long count, struct page **page,
+				bool dio_ok)
 {
 	u32 offset_align = nf->nf_dio_read_offset_align;
+	u64 dio_len;
 
 	/* When dio_read_offset_align is zero, dio is not supported */
 	if (!offset_align) {
@@ -1297,6 +1290,14 @@ static bool nfsd_direct_read_ok(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	}
 	if (!dio_ok)
 		return false;
+	/* An alignment above PAGE_SIZE can round the range past rq_page_end */
+	dio_len = round_up((u64)offset + count, offset_align) -
+		  round_down(offset, offset_align);
+	if ((s64)dio_len > (s64)PAGE_SIZE * (rqstp->rq_page_end - page)) {
+		trace_nfsd_read_dio_range_too_large(rqstp, fhp, offset, count,
+						    offset_align);
+		return false;
+	}
 	return true;
 }
 
@@ -1406,7 +1407,8 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * and for NFSv4 only as the COMPOUND's last op (@dio_ok).
 	 */
 	if (svc_rqst_rx_region_held(rqstp)) {
-		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, dio_ok))
+		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, page,
+					dio_ok))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
 						count, page, eof,
 						storage_start);
@@ -1418,7 +1420,7 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		break;
 	case NFSD_IO_DIRECT:
 		if (nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
-					dio_ok))
+					page, dio_ok))
 			return nfsd_direct_read(rqstp, fhp, nf, offset,
 						count, page, eof,
 						storage_start);
@@ -1918,15 +1920,6 @@ out_nfserr:
 	} else {
 		trace_nfsd_write_err(rqstp, fhp, offset, host_err);
 		nfserr = nfserrno(host_err);
-		switch (host_err) {
-		case -EIO:
-		case -EBADF:
-		case -EOPENSTALE:
-			pr_err_ratelimited("nfsd: underlying filesystem "
-					"returned write error %d "
-					"for file %pD2\n",
-					host_err, file);
-		}
 	}
 	if (restore_flags)
 		current_restore_flags(pflags, PF_LOCAL_THROTTLE);
@@ -1984,19 +1977,8 @@ __be32 nfsd_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_file_acquire_gc(rqstp, fhp, NFSD_MAY_READ, &nf);
-	switch (err) {
-	case nfs_ok:
-		break;
-	case nfserr_acces:
-	case nfserr_jukebox:
+	if (err)
 		return err;
-	default:
-		pr_err_ratelimited("nfsd: underlying filesystem "
-				"returned file_acquire error %d "
-				"when reading file %pd2\n",
-				-be32_to_cpu(err), fhp->fh_dentry);
-		return err;
-	}
 
 	file = nf->nf_file;
 	if (file->f_op->splice_read && nfsd_read_splice_ok(rqstp) &&
@@ -2038,19 +2020,8 @@ nfsd_write(struct svc_rqst *rqstp, struct svc_fh *fhp, loff_t offset,
 	trace_nfsd_write_start(rqstp, fhp, offset, *cnt);
 
 	err = nfsd_file_acquire_gc(rqstp, fhp, NFSD_MAY_WRITE, &nf);
-	switch (err) {
-	case nfs_ok:
-		break;
-	case nfserr_acces:
-	case nfserr_jukebox:
+	if (err)
 		goto out;
-	default:
-		pr_err_ratelimited("nfsd: underlying filesystem "
-				"returned file_acquire error %d "
-				"when writing file %pd2\n",
-				-be32_to_cpu(err), fhp->fh_dentry);
-		goto out;
-	}
 
 	err = nfsd_vfs_write(rqstp, fhp, nf, offset, payload, cnt,
 			     iocb_flags, verf);
@@ -2124,18 +2095,9 @@ nfsd_commit(struct svc_rqst *rqstp, struct svc_fh *fhp, struct nfsd_file *nf,
 		case -EINVAL:
 			err = nfserr_notsupp;
 			break;
-		case -EIO:
-		case -EBADF:
-		case -EOPENSTALE:
-			pr_err_ratelimited("nfsd: underlying filesystem "
-					   "returned write error %d "
-					   "for file %pD2\n",
-					   err2, nf->nf_file);
-			fallthrough;
 		default:
 			nfsd_maybe_reset_write_verifier(nn, rqstp, err2);
 			err = nfserrno(err2);
-			trace_nfsd_commit_err(rqstp, fhp, offset, err2);
 		}
 	} else
 		nfsd_copy_write_verifier(verf, nn);
@@ -3499,19 +3461,6 @@ out:
 	}
 }
 
-__be32
-nfsd_getattr(struct path *p, struct kstat *stat, u32 request_mask, bool force)
-{
-	const struct export_operations *ops = p->dentry->d_sb->s_export_op;
-	int err;
-
-	if (ops->getattr)
-		err = ops->getattr(p, stat, request_mask, force);
-	else
-		err = vfs_getattr(p, stat, request_mask, AT_STATX_SYNC_AS_STAT);
-	return err ? nfserrno(err) : 0;
-}
-
 /*
  * Run-to-completion NFSv3 READ.  On an rtc work item (RQ_RTC_TRY) the READ
  * is the thread path's direct read (nfsd_read() -> nfsd_iter_read() ->
@@ -3539,6 +3488,19 @@ static void nfsd_rtc_read_complete(struct kiocb *kiocb, long ret)
 	/* Any context (bio completion): record and queue only. */
 	c->res = ret;
 	svc_rtc_complete(c->rqstp);
+}
+
+/*
+ * Put the file a run-to-completion READ looked up, unless the fh
+ * borrow lent it (fh_file_lent): that one stays the slot's.
+ */
+static void nfsd_rtc_file_put(struct svc_fh *fhp, struct nfsd_file *nf)
+{
+	if (fhp->fh_file_lent) {
+		fhp->fh_file_lent = false;
+		return;
+	}
+	nfsd_file_put(nf);
 }
 
 /**
@@ -3608,14 +3570,16 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	    (!svc_rqst_rx_region_held(rqstp) &&
 	     nfsd_read_io_mode(fhp->fh_export) != NFSD_IO_DIRECT) ||
 	    !(file->f_mode & FMODE_NOWAIT) ||
-	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count, true)) {
-		nfsd_file_put(nf);
+	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
+				 rqstp->rq_res.pages +
+				 (rqstp->rq_res.page_len >> PAGE_SHIFT), true)) {
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, SVC_RTC_FB_UNALIGNED);
 		return nfs_ok;
 	}
 
 	if (unlikely(!READ_ONCE(file_inode(file)->i_sb->s_dio_done_wq))) {
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, SVC_RTC_FB_NO_DIO_WQ);
 		return nfs_ok;
 	}
@@ -3643,7 +3607,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 		 * because of IOCB_NOWAIT (-EOPNOTSUPP on a !bdev_nowait()
 		 * stack).  A read has no side effect to undo.
 		 */
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, host_err == -EAGAIN ?
 				    SVC_RTC_FB_EAGAIN_SUBMIT :
 				    SVC_RTC_FB_NOWAIT_ERR);
@@ -3654,7 +3618,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_direct_read_end(rqstp, fhp, nf, offset, c->dio_start,
 				   count, eof, host_err, c->storage_start);
-	nfsd_file_put(nf);
+	nfsd_rtc_file_put(fhp, nf);
 	trace_nfsd_read_done(rqstp, fhp, offset, *count);
 	return err;
 }
@@ -3679,7 +3643,7 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	c->nf = NULL;
 	if (c->res < 0) {
 		/* As at submit; svc_rtc_run_completions() counts -EAGAIN. */
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		if (c->res != -EAGAIN)
 			svc_rtc_miss(rqstp, SVC_RTC_FB_NOWAIT_ERR);
 		return -EAGAIN;
@@ -3689,7 +3653,7 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	*status = nfsd_direct_read_end(rqstp, fhp, nf, c->offset,
 				       c->dio_start, count, eof, c->res,
 				       c->storage_start);
-	nfsd_file_put(nf);
+	nfsd_rtc_file_put(fhp, nf);
 	trace_nfsd_read_done(rqstp, fhp, c->offset, *count);
 	return 0;
 }

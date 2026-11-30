@@ -324,13 +324,18 @@ static inline bool between(__u32 seq1, __u32 seq2, __u32 seq3)
 	return seq3 - seq2 >= seq1 - seq2;
 }
 
-static inline void tcp_wmem_free_skb(struct sock *sk, struct sk_buff *skb)
+static inline void tcp_wmem_uncharge_skb(struct sock *sk, struct sk_buff *skb)
 {
 	sk_wmem_queued_add(sk, -skb->truesize);
 	if (!skb_zcopy_pure(skb))
 		sk_mem_uncharge(sk, skb->truesize);
 	else
 		sk_mem_uncharge(sk, SKB_TRUESIZE(skb_end_offset(skb)));
+}
+
+static inline void tcp_wmem_free_skb(struct sock *sk, struct sk_buff *skb)
+{
+	tcp_wmem_uncharge_skb(sk, skb);
 	__kfree_skb(skb);
 }
 
@@ -959,6 +964,11 @@ static inline void tcp_update_max_rcv_wnd_seq(struct tcp_sock *tp)
  */
 u32 __tcp_select_window(struct sock *sk);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+/* KUnit only: the static tcp_select_window(), defined in tcp_output.c. */
+u16 tcp_kunit_select_window(struct sock *sk);
+#endif
+
 void tcp_send_window_probe(struct sock *sk);
 
 /* TCP uses 32bit jiffies to save some space.
@@ -1572,6 +1582,24 @@ static inline __u32 tcp_max_tso_deferred_mss(const struct tcp_sock *tp)
 }
 
 /* Returns end sequence number of the receiver's advertised window */
+/**
+ * tcp_tx_done_seq - Where the device has let go of a volatile socket's data
+ * @sk: socket set with tcp_sock_set_tx_volatile()
+ *
+ * Every byte before the returned sequence has been sent by the device (its
+ * skb freed at transmit completion) or acknowledged, so its owner may
+ * reuse the pages that held it: TCP resets the connection rather than
+ * retransmit any of it.  Lockless; it only moves forward.
+ */
+static inline u32 tcp_tx_done_seq(const struct sock *sk)
+{
+	const struct tcp_sock *tp = tcp_sk(sk);
+	u32 done = READ_ONCE(tp->tx_done_seq);
+	u32 una = READ_ONCE(tp->snd_una);
+
+	return after(una, done) ? una : done;
+}
+
 static inline u32 tcp_wnd_end(const struct tcp_sock *tp)
 {
 	return tp->snd_una + tp->snd_wnd;
@@ -2322,7 +2350,13 @@ static inline void tcp_rtx_queue_unlink_and_free(struct sk_buff *skb, struct soc
 {
 	list_del(&skb->tcp_tsorted_anchor);
 	tcp_rtx_queue_unlink(skb, sk);
-	tcp_wmem_free_skb(sk, skb);
+	tcp_wmem_uncharge_skb(sk, skb);
+	/*
+	 * An acknowledged skb is freed where the ACK was processed; its
+	 * pages are better freed on the cpu that sent them, which will
+	 * allocate the next ones (net.core.skb_tx_defer_max).
+	 */
+	skb_attempt_defer_free_tx(skb);
 }
 
 static inline void tcp_write_collapse_fence(struct sock *sk)

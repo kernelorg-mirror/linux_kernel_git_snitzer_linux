@@ -3,6 +3,291 @@
 Written 2026-11-04.  Background and every port decision:
 `CANARY-SPLIT.md` beside this file.
 
+## Next boot (15 November): build 531 with `psi=0`, then the kernel from the tip
+
+**Read this first.**  Mike, 15 November: "let's reboot with psi=0 using
+the current kernel as test kernel, in parallel I'll build the kernel
+with all the latest commits using gitlab".  Two boots follow, in
+order.
+
+**The host before the reboot.**  Build 531 (`7.3.3-16.hs.531.canary`),
+xeu Release 17 (`4FE2E7FF217385CDB5D4BB2`, records the receive queue),
+and in `updates/`:
+
+- `nfsd.ko` `603083CAF5F5B5E8DE898AC`, the DRC commits (round 100);
+- `sunrpc.ko` `B1AE4F3F0262A3E5AD387FA` (built as
+  `/var/tmp/zc-run-logs/sunrpc-rtcbal-531/`): `278b74ad8a0d9` (calls
+  the rtc hook does not serve go straight to a thread),
+  `2e2811d21f8c4` (`svc_rtc_cpus`) and `fe25e474fa3de`
+  (`svc_rtc_balance`).
+
+The settled setting (`xeu-rig/settled.sh`) on tardis2: `xps_rxqs`,
+nfsd's `rtc_read` Y, `svc_rtc_cpus` 8-55, `svc_rtc_balance` N, RFS off,
+`skb_tx_defer_max` 0 (absent on 531).  `settled.sh audit rest` ended
+in "the settled setting" before the reboot.  To go back to build 531's
+own sunrpc: `SUNRPC_KO=none xeu-rig/swap-sunrpc.sh` (Mike's to ask
+for).
+
+**Where the READ work stands (FLAMEGRAPH round 104).**  Two-port reads
+on eight drives at about 64 GB/s, WRITEs at 78.  On reads the eight
+receive-ring CPUs are 71 to 90% busy, almost all of it freeing the
+READ replies' pages under the one `zone->lock` (r647, r650): nfsd
+allocates them on its CPUs and the ACKs free them on the ring CPUs,
+so each page crosses the zone lock twice.  Tried and not kept:
+`percpu_pagelist_high_fraction`, `svc_tcp_rx_region_reads`,
+`svc_rtc_balance` (spreads the connections, reads 1 to 2 GB/s less),
+RFS (piles the rtc work items onto two transmit CPUs).  Written and
+not yet run: **`ddb07c31c1b39` and `7bd353fb130ef`**, which free an
+acknowledged TCP skb on the CPU that built it, behind
+`net.core.skb_tx_defer_max` (0 by default).  They are in the kernel
+image, so they need the second boot.
+
+**Every READ round keeps WRITEs at 78 GB/s** (AGENTS.md, hard rule):
+`xeu-rig/write-check.sh <n>` before anything is kept.
+
+### Boot 1: build 531 with `psi=0` (round 101)
+
+**Done 15 November** (`FLAMEGRAPH/101-psi-off/README.md`): PSI costs
+2.9k nfsd cycles a WRITE (1.8%) and no rate; Mike keeps PSI on.
+
+The one-shot entry `ofp-rocky-531-psi0.conf` (`FLAMEGRAPH/101-psi-off/README.md`,
+"The boot"); the default stays plain 531, so the boot after it needs
+nothing undone.  Both `updates/` modules load again (same kernel).
+Before the reboot, on PSI: four counted WRITE runs `t2-r692` to
+`r695` and two reads `r696`, `r697` (`101-psi-off/run692.out`,
+`run696.out`).  After it:
+
+1. `grep -o psi=0 /proc/cmdline` and no `/proc/pressure`; otherwise
+   the boot fell back to plain 531: say so and stop.
+2. sunrpc `B1AE4F3F0262A3E5AD387FA`, nfsd `603083CAF5F5B5E8DE898AC`,
+   xeu `4FE2E7FF217385CDB5D4BB2` (`/sys/module/*/srcversion`).
+3. `xeu-rig/bringup.sh` (kdump first), ping both ports
+   (`PORT-DEAD-AFTER-BOOT.md`), mount the eight drives, then
+   `settled.sh apply` ending in "the settled setting".
+4. Commit the boot's outcome before any run.
+5. `RUNS="698:C 699:G 700:C 701:C 702:C"
+   FLAMEGRAPH/100-build531-baseline/run601.sh`, then `PROBE=none
+   RUNS="703:read 704:read" FLAMEGRAPH/104-rx-cpus/run645.sh`; read
+   as round 101's README says, against r692 to r697.
+
+### Boot 2: the kernel Mike builds on gitlab from the tip
+
+From `kernel-7.3/canary` with every commit above (the DRC commits,
+the three sunrpc commits, the two `net`/`tcp` commits).  Its own
+`/lib/modules/<version>/` has no `updates/`, so its sunrpc and nfsd
+are its own, and they carry what 531's `updates/` did.  Then:
+
+1. kdump armed (a real copy of the new kernel in `/var/lib/kdump/boot/`:
+   `bringup.sh` makes it), the new kernel's version in `uname -r`,
+   `/proc/sys/net/core/skb_tx_defer_max` present and 0,
+   `/sys/module/sunrpc/parameters/svc_rtc_balance` present, and
+   `^undiverted ` in `/sys/kernel/debug/nfsd/rtc_stats`.
+2. xeu: the kmod-xsight 2.0.1-17 RPM is built per kernel; if no xeu
+   loads for the new kernel, say so and stop (rebuilding it is in
+   kernel-rpmtree, `b4f1a54`, Patch15).
+3. As boot 1's steps 3 and 4.
+4. A WRITE pass (`write-check.sh`) and two reads at
+   `skb_tx_defer_max` 0, to see the new kernel at build 531's rates.
+5. Round 104's plan, "Freeing a sent skb on the cpu that built it" in
+   `FLAMEGRAPH/104-rx-cpus/README.md`: reads at 0 and 128 in turns,
+   the zone lock at 128 against r650, the WRITE pass at 128.
+
+**The boot (15 November, 20:08): whole.**  Build 534
+(`7.3.3-16.hs.534.canary`, Mike's gitlab build of the tip, which has
+all five commits above), its own sunrpc `19A83B182CB392E30E42C81` and
+nfsd `0E473D4AA58E3F70608609A`, no `updates/`.  xeu
+`4FE2E7FF217385CDB5D4BB2` (kmod-16k-xsight 2.0.1-17 for 534) loaded.
+kdump was not armed at boot (`/var/lib/kdump/boot/` held a symlink for
+534); `bringup.sh 32768 256` made the copy and armed it (1024 MiB,
+`kexec_crash_loaded` 1).  Both ports answered 5 of 5 before
+`bringup.sh` and 3 of 3 after `settled.sh apply`; the eight drives
+mounted `noatime,lazytime`; `settled.sh apply` ended in "the settled
+setting".  `skb_tx_defer_max` present and 0, `svc_rtc_balance`
+present (N), `undiverted` in `rtc_stats`.  No kernel warning but
+xeu's usual `rx_ip_align` notes.  Root has 12 GB free.  Runs start at
+`t2-r706`.
+
+**Step 4, build 534 at `skb_tx_defer_max` 0: build 531's rates.**  The
+WRITE pass `t2-r706` read 77.89 GB/s (RERUN), `t2-r707` **78.06,
+PASS**, no drive stepped down, no new kernel warning.  Two-port reads
+(`run645.sh`, `PROBE=none`): `t2-r708` 63.48 GB/s and `t2-r709` 64.20,
+against 531's 64.16 and 63.91 with PSI on (`t2-r696`, `r697`, as this
+boot) and 64.53 and 63.57 with `psi=0` (`r703`, `r704`); mean
+completion 67.45 and 66.84 ms against 67.95 and 67.30.  No ring drop,
+no drive stepped down.  The change compiled in and at 0 costs nothing
+seen.  (A `RUNS` field takes six colons after `read` for `txd`:
+`n:read::::::128`; one more makes the audit refuse it, as a first try
+did, before anything ran.)
+
+## Where it stands (12 November, afternoon): round 99 and the window settled
+
+Read `FLAMEGRAPH/99-held-split-splice/README.md`.  With the client
+splicing, two ports carry 75 GB/s; the held split put all of the growth
+at the drives' queue (394 us a request against 335 to 341), and round
+94's window of loaned WRITEs an export now costs no rate down to 7.
+**Settled on Mike's word: window 7, budget 64** (`common.sh`'s
+`TWO_WINDOW` and `TWO_WRITES`; `twoport.sh`'s `TARGET_WINDOW=`, never
+`WINDOW=`, which GNU screen exports).  At it: 75 GB/s, 56 MiB held at the
+median, peak about 4,300 pages, 1.76 bytes through memory a payload
+byte, no loan denied; the extra client retransmits (about 300 a run)
+are spurious tail loss probes, DSACKed.  Round 97's mark A/B again at
+window 7: mark 2 buys nothing, 6 stays.  What holds 75 now is the
+drives, 9.3 to 9.5 GB/s each of their 10.2.  The host is at the settled
+setting, the client on its splice sunrpc; xeu is out of build 522's
+initrd, so the next boot should load Release 15 from `updates/` with
+four rings.
+
+## Next boot: after the crash of 12 November, with the client's splice
+
+**What happened.**  tardis2 crashed at about 05:10 on 12 November
+(`last -x`: the session begun at 04:08 ended in `crash`; the host was up
+again at 05:13:59), after round 98's last run (`t2-r533`, 04:43) and
+its commits, while a worktree for the client's patch was being checked
+out; nothing was running on the ports.  kdump was armed but saved
+nothing: `/var/crash` is empty and the journal is not persistent, so
+the cause is not known (as the KUnit crashes of 2 November, "KUnit
+crashes on build 506" in `TESTING.md`).  The boot is into build 522
+again, the default entry.
+
+**The boot's checks, nothing changed on the host (`bringup.sh` not
+run):**
+
+- **Port a is dead from boot:** 0 of 5 to 192.168.1.106, the neighbour
+  FAILED; it sent 23 packets and received 112 with 173 dropped,
+  `port_rx_fifo_tc0_packets` 0 on both ports.  Port b 5 of 5.  From the
+  client both ports are up at 400 Gb/s, and it pings the server's port b
+  (192.168.0.213) and not port a (192.168.1.213): the server's receiver,
+  as `PORT-DEAD-AFTER-BOOT.md`, where the case is in the table.
+  Counters, dmesg and the client's view:
+  `/var/tmp/zc-run-logs/t2-canary/port-dead/canary-522-boot3/`.
+  **Nothing was tried on the port; the host is Mike's for the power
+  reset.**
+- kdump armed (`kexec_crash_loaded` 1, `crashkernel=1G`), the kernel's
+  copy in `/var/lib/kdump/boot/`.
+- The server's module stack loaded from `updates/`: sunrpc
+  `FC78BAE8A6C2B0A92A1366A`, round 94's stack with the window.
+- **xeu did not load from `updates/`.**  The loaded `xeu` is
+  `CA0931345E46C929B11D01F` with `num_rings` 8, not Release 15
+  (`C3071685F0211EF8EBA2A7F`) with 4: the initrd rebuilt on 10 November
+  (`zc-no-nfs`) carries `xeu.ko` (`lsinitrd` finds it) and a copy of
+  `/etc/modprobe.d/xeu.conf` from before `num_rings=4` was written on
+  11 November, so a boot loads the initrd's xeu with eight rings, and
+  `settled.sh audit rest` reads BAD on each port's rings (8, want 4) and
+  ring depth, beside the items nfsd's start would set.  The boot of 10
+  November had the same and was put right by the reload of 11 November
+  on Mike's word.  Before the power reset the initrd could be rebuilt
+  so that it carries the current `xeu.conf` and the `updates/` xeu, or
+  omits xeu as it omits the NFS stack (`omit_drivers+=" xeu "` in
+  `/etc/dracut.conf.d/zc-no-nfs.conf`, then `dracut -f
+  /boot/ofp-rocky/$(uname -r)/initrd $(uname -r)`, keeping the one
+  before beside it): that is the host's boot and Mike's call; otherwise
+  the next boot needs a reload on his word before any run.
+- Root had 1.7 GB free (98%); the worktree for the client's patch (1.9
+  GB) is removed, its branch kept.  `run524.sh` refuses under 1 GB.
+
+**The client runs the splice (12 November; Mike: "get the client
+updated with the patched sunrpc").**  Round 98's wall at 72 GB/s is the
+client's copy of every payload byte into TCP.  The patch is
+`kernel-7.3/hs-469.sunrpc-splice` (`edf08ea097e5`, "SUNRPC: Splice a
+request's pages into the TCP socket", `patches/client/0002`), S's
+branch plus one commit: `xs_tcp_send_request()` asks for
+`MSG_SPLICE_PAGES` on a first transmission and `xprt_sock_sendmsg()`
+applies it to the page array only, the head and tail copied; a
+retransmission is copied, the rule of a6b31d18b02f.  Built on the
+client as B was (`/root/zc-csunrpc/C/`, srcversion
+`AB674CEE87351D814F68CEE`, exports identical to B's and stock's),
+**installed as the client's `updates/sunrpc.ko` in S's place and loaded
+by `cswap.sh stock` at 05:49 with nothing mounted; both workqueues
+strict 1; its NFS server and 16 exports back.**  The way back to S and
+the account: `CLIENT-SUNRPC.md`, first section.  The client is not
+rebooted by the server's power reset.
+
+**After the power reset:**
+
+1. Ping both ports before `bringup.sh` (`ping -c5 192.168.1.106`,
+   `ping -c5 192.168.0.106`) and add the boot to
+   `PORT-DEAD-AFTER-BOOT.md`'s table either way.
+2. `bringup.sh 32768 256`; then `/sys/module/sunrpc/srcversion` reads
+   `FC78BAE8A6C2B0A92A1366A`, and `/sys/module/xeu/srcversion` with
+   `parameters/num_rings` says whether the initrd was fixed
+   (`C3071685F0211EF8EBA2A7F`, 4) or the boot has the initrd's xeu again
+   (`CA0931345E46C929B11D01F`, 8: a reload on Mike's word, as on 11
+   November, then `port-setup.sh enp161s0f0 0`, `enp164s0f0 56`).
+   `settled.sh apply` ends in "the settled setting".
+3. On the client: `cat /sys/module/sunrpc/srcversion` reads
+   `AB674CEE87351D814F68CEE`, `affinity_strict` 1 on `rpciod` and
+   `xprtiod`.
+4. The run, from `xeu-rig/`: `CELLS=ab:none CLIPERF=1 N0=534
+   ../FLAMEGRAPH/98-two-ceilings/run524.sh`, the settled two-port load
+   with the client's profile, against `t2-r531` (71.56 GB/s; on the
+   client `__pi_memcpy` under `tcp_sendmsg_locked` 18.4% of 48 CPUs,
+   `tcp_sendmsg_locked` 2.9%, idle 28%).  Read: that memcpy chain gone
+   from `cli-perf.txt` and the idle up; the rate, which the cap of about
+   3 GB/s a connection no longer holds, so two ports may rise toward the
+   drives' 81.6 until round 98's other two walls, the rings' drops and
+   the server's memory, take over (`ring drops` and `to memory` in the
+   run's line); `cli_retrans` in `results.tsv` (the copied path); and
+   the client's `dmesg` after the run for a `WARN_ON_ONCE` in
+   `skb_splice_from_iter()` (a page not `sendpage_ok()`; none expected).
+   Three runs (534 to 536) if the first shows a change.
+5. Then round 98's order: the server's bytes a payload byte at rings of
+   128 toward 1.6, and the rings' drops at the higher rate.
+
+**The boot after the power reset (12 November, 05:55).**  Both ports
+answer, 5 of 5, before and after `bringup.sh 32768 256` (in
+`PORT-DEAD-AFTER-BOOT.md`'s table); kdump armed, sunrpc
+`FC78BAE8A6C2B0A92A1366A`.  The initrd was not fixed: `xeu` is the
+initrd's again (`CA0931345E46C929B11D01F`, `num_rings` 8), and
+`settled.sh apply` ends FAILED on `xeu num_rings` (8, want 4) and
+`xeu rx_refill_mid` (want 16), nothing else.  The client reads
+`AB674CEE87351D814F68CEE`, `affinity_strict` 1 on both workqueues,
+nothing mounted.  The run waits on the reload of `xeu`, Mike's word.
+
+**xeu reloaded and the initrd rebuilt without it (Mike, 12 November).**
+`rmmod xeu; modprobe xeu` at 05:58:39 with no NFS connection: Release 15
+(`C3071685F0211EF8EBA2A7F`), `num_rings` 4; `port-setup.sh` on both
+ports, `settled.sh apply` ends in "the settled setting", both ports
+5 of 5 (`/var/tmp/zc-run-logs/xeu-reload-1112/`).  Then
+`omit_drivers+=" xeu "` in `/etc/dracut.conf.d/zc-no-nfs.conf` (the
+file before is `/root/zc-no-nfs.conf.pre-omit-xeu-2026-11-12`) and
+`dracut -f` of build 522's initrd, the one before kept as
+`initrd.pre-omit-xeu`: `lsinitrd` finds no `xeu.ko` (nor sunrpc or
+nfs); `xsl_core.ko` and `xsl-emi.ko` stay in it, and its copy of
+`xeu.conf` is the current one.  The next boot should load
+`updates/xeu.ko` with four rings and need no reload.
+
+**`t2-r534`: the client's splice takes two ports to 75.08 GB/s** (37.24
+and 37.84; `t2-r531` 71.56), ring drops 0, no drive stepped down, no new
+kernel warning.  On the client `__pi_memcpy` is 0.06% of the 48 CPUs
+(18.4% in `t2-r531`) and `tcp_sendmsg_locked` 0.05% (2.9%);
+`skb_splice_from_iter` 0.76%; idle 56% (28%)
+(`$L/t2-r534/cli-perf-sym.txt`); no `WARN` in its `dmesg`.
+`cli_retrans` 70 (40).  On the server the wire carries 75.73 GB/s and
+memory 141.6 GB/s, 1.89 bytes a payload byte (122.8 and 1.72 in
+`t2-r531`), about 96% of the 148: the server's memory is now the wall,
+round 98's third.  [run534.out](FLAMEGRAPH/98-two-ceilings/run534.out).
+
+**Runs 535 and 536 repeat it:** 74.99 and 75.26 GB/s (mean of the three
+75.11), ring drops 0, memory 141.3 and 140.4 GB/s at 1.88 and 1.86
+bytes a byte, held median 62 MiB (1.93 and 1.94 L3), a page held 0.86
+to 0.87 ms; `cli_retrans` 39 and 62 (70, 40 in `t2-r531`), and still
+no `WARN` in the client's `dmesg`.  [run535.out](FLAMEGRAPH/98-two-ceilings/run535.out),
+[run536.out](FLAMEGRAPH/98-two-ceilings/run536.out).
+
+**What comes next (proposed, for Mike).**  At 148 GB/s of memory and
+1.87 bytes a byte the ceiling is about 79 GB/s; 81 needs about 1.8
+(1.74 at 95%).  The bytes rose with the rate because the held pages
+are the rate times a page's life (round 97), so the lever is the
+stages of that life which are not fixed: the drive's queue (about 16
+MiB, needed) and the rings (8 MiB) are; the records in assembly
+(about 11 MiB, the client's pace, which the splice changed) and the
+way back (about 8 MiB, the server's own) are not.  In order: (1)
+round 94's held split again on the splice client, a measurement; (2)
+a `wsize` of 512 KiB, which halves the assembly; (3) the way back's
+time, from the drive's completion to the page back in the region,
+measured and then shortened.  Ring drops only when the rate rises.
+Realistically 77 to 78 GB/s.
+
 ## Next boot: the canary from `3bdeea5a21cc` (9 November)
 
 **Where things stand.**  tardis2 ran the held-mark kernel's sixth boot
@@ -299,12 +584,109 @@ copy before is `/root/xeu.conf.pre-num-rings-2026-11-11`; xeu is not in
 the initramfs), and `settled.sh` holds it at 4 on tardis2.  It is read
 only at load: `rmmod xeu; modprobe xeu`, `port-setup.sh enp161s0f0 0`
 and `enp164s0f0 56`, `settled.sh apply`, both ports pinged.  The same
-xeu (C3071685F0211EF8EBA2A7F), four rings a port at most and now; the
-apply ends in the settled setting, `alloc_fail` stayed at 13 (the Release
-15 reload's), no kernel warning.  Eight rings now take a reload.  xeu
-has moved: `/var/tmp/zc-run-logs/xeu-num-rings-4-reload/kallsyms-xeu.txt`
-is its kallsyms now, for a perf profile's `[unknown]` (round 92's
-`ringcost.py` reads the old one, right for its runs only).
+xeu (C3071685F0211EF8EBA2A7F), four rings a port at most and now;
+the apply ends in the settled setting, `alloc_fail` stayed at 13 (the
+Release 15 reload's), no kernel warning.  Eight rings now take a
+reload.  xeu has moved: its kallsyms are now
+`/var/tmp/zc-run-logs/xeu-num-rings-4-reload/kallsyms-xeu.txt`, for a
+perf profile's `[unknown]` (round 92's `ringcost.py` reads the old
+one, right for its runs only).
+
+**The server's module stack is the tip's, with the window of WRITEs
+per export (11 November, Mike: "go ahead, build it and run W 0, 5,
+4").**  `FLAMEGRAPH/94-held-split/` found 22 of the 50 MiB held to be
+WRITEs queued at the drives, three a drive where two fill one, and
+built a window of loaned records per export's filesystem
+(`DESIGN-per-export-window.md`; `05844df27a1f`, `db48abad7ef5`,
+`9e4eb880bb91`).  The fields it adds to `svc_sock` and the record's
+state renumber most of sunrpc's exports, so `build-svcstack.sh` built
+sunrpc, auth_rpcgss, rpcsec_gss_krb5, rpcrdma, lockd, nfs_acl,
+nfs_localio and nfsd from the tip and `swap-sunrpc.sh STACK=` put them
+in `updates/` (`.svcstack` lists them): `/sys/module/sunrpc/srcversion`
+reads `FC78BAE8A6C2B0A92A1366A`, nfsd `B692CCE771BEB35E44E4085`
+(the first stack's `2250400763E6EC917BB7F48` ran `t2-r494..r496`).  The
+window is `sunrpc.svc_tcp_rx_target_window`, 0 (off) at rest and left
+so; `settled.sh` does not know it.  The window from 7 down to 4
+(`t2-r497..r500`) holds 49 to 39 MiB in place of 55 and costs 3.5 to
+15% of the rate, about 1% a MiB with no knee; the account is the
+round's README.  **The card's management mailbox has timed out three
+times on this boot** (`RM message [a1:00.0] send timed out`, error
+110: once on 10 November on a link query, twice at 00:00 on 12
+November, a link query on port b and the RSS read on port a ten
+seconds apart, which stopped `t2-r499`'s first attempt before its
+load); each time the ports answered and the next run was clean.  Noted
+in `PORT-DEAD-AFTER-BOOT.md`.  To go back to the tip's own sunrpc:
+`SUNRPC_KO=none STACK=none ./swap-sunrpc.sh`, then copy the tip's
+`$L/sunrpc-522-tip/sunrpc/sunrpc.ko` to
+`/lib/modules/$(uname -r)/updates/`, `depmod -a`, and the swap again;
+`settled.sh apply` after either.
+
+**The budget is settled at 64 WRITEs (Mike, 12 November), the window
+stays at 0, and round 95's profile names the next focus.**
+`common.sh`'s `TWO_WRITES` is the two-port loan budget; the runners
+pass `WRITES=$TWO_WRITES`.  `FLAMEGRAPH/95-budget64-profile/`
+(`t2-r501..r503`): 71.2 to 72.2 GB/s, the exact peak 7,052 pages
+against 11,919 at 128, the median held 56 MiB as before, nfsd's
+profile round 88's to within 2%.  The finding: all 24 client
+connections are `rwnd_limited` 99.5% of the time, the server
+advertises 244 KiB a connection and the loaded round trip is 85 to
+93 us against a 13 us floor, so the rate is the window over a round
+trip the server mostly makes.  **Round 96's suggested focus is the
+server's share of that round trip** (arrival to read, read to the
+window-opening ACK, passes and wakes a record): the one lever that
+raises the rate at the same footprint, or lowers the footprint at the
+same rate.  Start at the README's last section.
+
+**Round 96 measured it (`t2-r504..r509`,
+`FLAMEGRAPH/96-server-rtt/`): 93% of the server's ACKs wait for nfsd's
+read, 34 us after the segment arrived, because TCP leaves the ACK to
+the reader when the window would shrink; the read waits for the
+`svc_tcp_rx_want_eighths` mark of 6 (38 us for the first unread byte;
+a wake is 1.3 us, nfsd's CPUs 15% busy).  The server's share of the
+client's 81 us round trip is 40 to 60%.  The window itself is never
+far closed (170 to 218 KiB of 244); the unacknowledged bytes fill it.
+**Round 97's suggested A/B is the mark, 6 against 4 and 2, by the
+round trip, the rate and the held pages, with a route `quickack 1` as
+the control**; then the held buffer at 256 KiB with the lower mark.
+Nothing has been changed on the host for it.  (The round's first three
+runs had a kprobe and kretprobe pair, which bpftrace 0.26 breaks, as
+round 54 found: use fentry/fexit.)
+
+**Round 97 ran the mark A/B (`t2-r510..r515`,
+`FLAMEGRAPH/97-want-mark/`): the mark at 2 brings the read's ACK from
+32 to 14 us after arrival for 19% more nfsd cycles a WRITE, but the
+client's round trip stays at about 78 us and the rate rises 2.7%
+(70.2 to 72.2 GB/s, round 56's ceiling): the window stays full, the
+bytes wait elsewhere, and the round trip is the window over the rate,
+not the other way.  The mark stays 6 (`settled.sh`).  The test left on
+this line is the held buffer at 384 KiB with the mark at 2 against 6,
+for the footprint at the rate; after that, what the ceiling is.
+**Run (`t2-r516..r521`): at 384 KiB the mark at 2 carries 69 GB/s
+against 56 to 60 at 6, but holds 52 MiB against 55 at 512 KiB: every
+cell of rounds 94 to 97 holds about 0.77 MiB a GB/s, and the stage
+split shows the window moves no stage but the drive's, by the rate.
+The receive side is closed as a lever for the 32 MiB; what is left is
+the way back (8 MiB, the server's own) and the rings' 8 MiB.**  Mark 6
+and 512 KiB stay settled; nothing changed on the host.
+
+**Round 98 (12 November; Mike: "ultimately I want to achieve 81GB/s, I
+don't care _how_"), `FLAMEGRAPH/98-two-ceilings/`:** with no NFS the
+eight drives give 81.58 GB/s (10.20 each, however fed) and memory
+about 148 GB/s.  Under the two-port load every drive is idle a tenth
+of the time (the depth read from the driver's tag maps; the block
+tracepoints overcount a requeue), which is the arithmetic of 72
+arriving at 81.6 of capacity.  One port alone drives its four drives
+to the cap; two ports hold at 72 against every server knob (window,
+rings, mark, budget, writers).  **The wall at 72 is the client: its
+sunrpc copies every payload byte into TCP (`xprt_send_pagedata()`
+sends a bvec with no `MSG_SPLICE_PAGES`), one RPC at a time a
+connection, about 3 GB/s a connection, 24 connections** (perf on the
+client, `t2-r531`).  32 connections give 73.4 on rings of 128 with
+2,250 drops, and 71.8 on rings of 256 with memory at 93%.  So 81
+needs the client's copy gone first (a client kernel patch; and its
+`CONFIG_DEBUG_LIST=y` costs it 6%), then the server's bytes a payload
+byte down toward 1.6 at rings of 128; 76 to 78 is the realistic
+figure.  Nothing changed on the host.
 
 **State of the host before the reboot.**  Root has about 13 GB free after
 the cleanup of 9 November.  Every worktree but the main tree is gone.  In

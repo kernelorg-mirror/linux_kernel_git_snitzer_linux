@@ -1,4 +1,4 @@
-* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-15.canary]
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-16.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.3-15: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.3-16: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -38,19 +38,18 @@
   NFSD_TCP_WRITE_ZEROCOPY-canary: the rest of the
   hammerspace-7.3-performance series.  SUNRPC gets one svc pool per CPU
   with sibling wake and steal and an adaptive idle spin
-  (sunrpc.pool_mode, default auto), a per-CPU rpciod and one transport
-  per CPU under nconnect (now up to 128).  NFSD runs NFSv3 READ, and on
-  request WRITE, to completion on a per-connection work item (debugfs
-  rtc_read, default Y; rtc_write, default N).  The receive region gets
-  a read partition (page_pool.rx_region_read_pages), per-CPU caches and
-  shards, and moves with the page loans into net/core/rx_loan.c, sized
-  from its users with per-namespace budgets; nvmet-tcp receives WRITE
-  data into region loans.  NFSD writes a direct segment the device
-  refuses on geometry buffered, and reads buffered a direct READ window
-  that would pass OFFSET_MAX.  Also NOWAIT direct writes over RPC, a
-  local hand-off for unbound workqueues' nr_active, flat-combined TCP
-  reply sends, KCSAN annotations, and Hammerspace's private O_NOMODE,
-  mkdirat2 and NFS extensions carried forward (from David Flynn)
+  (sunrpc.pool_mode, default auto), a per-CPU rpciod and nconnect up to
+  128.  NFSD runs NFSv3 READ, and on request WRITE, to completion on a
+  per-connection work item (debugfs rtc_read, default Y; rtc_write,
+  default N).  The receive region gets a read partition
+  (page_pool.rx_region_read_pages), per-CPU caches and shards, and moves
+  with the page loans into net/core/rx_loan.c, sized from its users with
+  per-namespace budgets; nvmet-tcp receives WRITE data into region
+  loans.  NFSD writes a direct segment the device refuses on geometry
+  buffered, and reads buffered a direct READ window that would pass
+  OFFSET_MAX.  Also NOWAIT direct writes over RPC, a local hand-off for
+  unbound workqueues' nr_active, flat-combined TCP reply sends and KCSAN
+  annotations (from David Flynn)
 - Add NFSD_TCP_WRITE_ZEROCOPY-canary-part2, built on
   nfs-and-nfsd-performance-canary: the code of
   kernel-7.3/main.NFSD_TCP_WRITE_ZEROCOPY authored after that base,
@@ -74,34 +73,125 @@
   Y).  NFSv4.1 honours nconnect on session-trunked server addresses,
   nfs_layout_flexfiles.dataserver_nconnect sets the transports per data
   server instead of capping them, a server's capabilities are updated in
-  one step, and silly-delete is guarded against blocked and removal-target
-  dentries.  The rpc_clnt task list is sharded to remove cl_lock
-  contention; nconnect transports are homed on their NIC's NUMA node and
-  each switch's transports on distinct cores (sunrpc.xprt_numa_map,
-  default Y), with xprtrdma interrupting a transport's completions on its
-  home core; svcrdma spreads each device's connections one per core of
-  its NUMA node and each client's connections on distinct cores,
+  one step, and silly-delete is guarded against blocked and
+  removal-target dentries.  The rpc_clnt task list is sharded to remove
+  cl_lock contention; svcrdma spreads each device's connections one per
+  core of its NUMA node and each client's connections on distinct cores,
   releasing a core when its client disconnects (rpcrdma.svc_cq_per_core,
   default Y), and a placed transport's work is queued on its home CPU's
   pool, kept on that pool's own threads under the LAB ONLY
   sunrpc.svc_pool_siblings=N.  NFS no longer reverts the iov_iter of a
   queued async O_DIRECT request and traces O_DIRECT read completion, and
-  the last close's LAYOUTCOMMIT is sent in the CLOSE compound (from Keith
-  Mannthey), settable at run time with the LAB ONLY
+  the last close's LAYOUTCOMMIT is sent in the CLOSE compound (from
+  Keith Mannthey), settable at run time with the LAB ONLY
   nfsv4.close_layoutcommit (default Y)
-- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part3, built on jflynn-io500-canary:
-  hs-gitlab's kernel-7.3/canary after v7.3-11.canary and its canary-WIP
-  after that.  The receive region counts the pages each partition holds
-  and their peak since its debugfs file was last written, shown there as
-  held and max_held, behind a static key and the new parameter
-  page_pool.rx_region_held_mark (default off).  SUNRPC hands an enqueued
-  transport to the idle thread claimed for it, prefetches a pool's
-  transport queue at the start of svc_recv(), reads a pool's flags before
-  clearing them on each wakeup, keeps each of struct svc_pool's counters
-  within one cache line and the fault hook's flag for the KUnit suites
-  off hot lines, and prefetches a loaned record's table lines ahead of
-  its appends.  With them the project's notes and rig scripts
-- The topics are adapted to 7.3.3-15 where it changed under them, each
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part3, built on
+  jflynn-io500-canary: hs-gitlab's kernel-7.3/canary after
+  v7.3-11.canary and its canary-WIP after that.  The receive region
+  counts the pages each partition holds and their peak since its debugfs
+  file was last written, shown there as held and max_held, behind a
+  static key and the new parameter page_pool.rx_region_held_mark
+  (default off).  SUNRPC hands an enqueued transport to the idle thread
+  claimed for it, prefetches a pool's transport queue at the start of
+  svc_recv(), reads a pool's flags before clearing them on each wakeup,
+  keeps each of struct svc_pool's counters within one cache line and the
+  fault hook's flag for the KUnit suites off hot lines, and prefetches a
+  loaned record's table lines ahead of its appends.  SUNRPC also bounds
+  the loaned records in flight for each target, an export's filesystem
+  as nfsd names it from an NFSv3 WRITE's file handle, at the new
+  parameter svc_tcp_rx_target_window (default 0, none), each target in
+  its own slot of the budget's table, a record past the window pausing
+  at its first region skb until a place frees.  With them come the
+  project's notes and rig scripts
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part3: the rest of hs-gitlab's
+  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP8, the NFSv3
+  4 KiB IOPS work, each commit cherry-picked, its NFS client and client
+  SUNRPC commits at its front in
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS-client.  NFSD lends each
+  thread's cached exports to NFSv3 file handles with no lookup and no
+  refcount write (export_borrow_slots, default 16) and keeps the
+  dentries of the file handles each thread decoded last
+  (fh_borrow_slots, default 16); SUNRPC caches AUTH_SYS ip_maps and gids
+  in each svc_rqst and takes no module reference on its own auth
+  flavors.  With svc_rtc_rebalance_ms (default 0, off) the rtc balance
+  moves a connection off the busiest of svc_rtc_cpus as it runs, and
+  with svc_rtc_rebalance_count (default N) first off the CPU holding the
+  most connections while busyness cannot tell them apart; a moved
+  connection's work item runs on its new CPU, and a connection whose
+  receives all arrive while its work item holds the socket is placed
+  too; the rtc send FIFO can batch replies with MSG_MORE
+  (svc_rtc_send_more, default N), and the rtc work item waits for the
+  rest of a call header itself.  An rtc pass takes its connection's next
+  calls itself, up to SVC_RTC_RECV_BUDGET, instead of queueing its work
+  item again for each; a synchronous call's reply counts against
+  svc_rtc_send_max from when it is queued, and a pass that finds the
+  rqst pool empty sends its queued replies before it hands a call to a
+  thread.  An rtc drain hands its pass's replies to the new
+  ->xpo_sendto_batch, which over TCP sends them in one sock_sendmsg(),
+  so they leave as one multi-segment skb pushed once; a reply holding
+  receive region pages, or under kTLS, still goes on its own.  On arm64
+  CPUs whose I and D caches are coherent (CTR_EL0.IDC and DIC),
+  flush_dcache_page() and flush_dcache_folio() make no call at all, and
+  the receive loops of the server and the client that only flush are
+  skipped through the new flush_dcache_needed().  With svc_reply_recycle
+  (the pages each CPU may keep, default 0, none) a reply's pages stay on
+  a FIFO of the CPU that releases them, for that CPU's next replies,
+  instead of going back to the page allocator, and a shrinker lets them
+  go under memory pressure (svc_reply_recycle_stats counts them).  With
+  svc_reply_tx_volatile (default N, needs svc_reply_recycle) a
+  connection's socket is made volatile, through the new
+  tcp_sock_set_tx_volatile(): TCP lets its owner reuse the pages of data
+  the device has sent, resetting the connection rather than
+  retransmitting them (counted as TCPTxVolatileLost), and a reply's
+  pages are filled newest first from a LIFO of the pages the device has
+  let go of, ahead of the FIFO (svc_reply_tx_volatile_stats counts
+  them).  Two prototypes of round 205, to be dropped, are carried off by
+  default: svc_reply_tx_discard marks a volatile connection's reply
+  pages for a device that drops their cache lines as it reads them, on a
+  socket that never retransmits (tcp_sock_set_tx_read_once()), and
+  svc_reply_tx_min_age_us holds a sent page that long before its reuse.
+  The rtc counters also report the rtc pools' size and the drain passes
+  by replies sent, over the server and per connection.  The rtc pool
+  keeps half again as many rqsts as nfsd threads as its floor, so that
+  its CPUs' free lists still hold their own rqsts under load, and its
+  parked count and the server's per-call statistics become per CPU, a
+  reply's post-op attributes no longer ask for direct I/O alignment, and
+  IDs in the initial user namespace are encoded without an ID-map
+  lookup.  The file handle borrow's sweep hands an unlinked file's
+  dentry to the nfsd threads to release, as the open file cache hands
+  them its closes, through dispose list helpers the two now share
+  (export_borrow counts them as fh_handed), and a decode raises a
+  kworker's real cred once rather than once per kworker.  A borrowed
+  file handle's kept dentry, and for a READ the open file kept with it,
+  are lent with no reference taken or dropped, and nfsd_file_put() sets
+  an nfsd_file's LRU flags only when they are clear.  XFS no longer
+  takes the inode log item's lock to map a read.  On the client, call
+  counts become per CPU, rpciod_per_cpu=N allocates rpciod unbound
+  again, AUTH_UNIX's reply sizes are stored only when they change, the
+  attribute generation is read from CLOCK_MONOTONIC where a long is 64
+  bits, writing nothing shared, and elsewhere stays a counter on a cache
+  line of its own, the nconnect round-robin finds its cursor's place in
+  an array of the switch's transports, a transport's idle timer is
+  stopped only when it is pending, a new pgio header's flags are set
+  without atomic operations, and a request awaiting its reply is found
+  by its XID's low bits in a table of 256 slots before the rb-tree.
+  With them come the project's notes and rig scripts
+- Add nfs-client-transport-percpu-with-nconnect, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS: the per-CPU nconnect
+  transports of hs-gitlab's kernel-7.3/canary-WIP, from David Flynn,
+  with Jonathan Flynn's NUMA and core homing.  Under
+  sunrpc.nconnect_percpu=Y an nconnect switch gives each online CPU its
+  own active transport, each NUMA node a share of them in proportion to
+  its online CPUs, and queues a transport's socket receive work on its
+  home CPU; a CPU whose transport holds 64 tasks takes the round-robin
+  choice when that holds fewer than half as many.  N, the default, keeps
+  the balanced round-robin.  The LAB ONLY sunrpc.xprt_numa_map=Y
+  (default N, set at load), which needs nconnect_percpu=Y, homes each
+  transport on a core of the NUMA node of the NIC its route leaves by, a
+  switch's transports on distinct cores, and xprtrdma interrupts a homed
+  transport's completions on its home core
+- The topics are adapted to 7.3.3-16 where it changed under them, each
   such commit saying so: nfs-localio-performance-canary's per-CPU
   admission is rebuilt on "nfs/localio: pin UUIDs during global
   invalidation", whose temporary UUID references and sequence-bounded
@@ -113,13 +203,51 @@
   READ sink page from the reply buffer" and take the export's read_io=
   mode, nfsd_iter_read()'s dio_ok and the export's storage-read count,
   and a run-to-completion READ misses when the export does not read
-  direct; the NFSD_IO_DIRECT interlock drops its splice coupling, as the
-  per-export I/O modes did; the per-CPU nconnect transports drop the
-  switch queue-length decrement "SUNRPC: Balance switch queue length on
-  transport removal" adds, since the switch's length is summed from its
-  transports; the KUnit suites take nn->nfsd_mutex; and ->mkdir2(),
-  nfs_mkdir2(), nfs_getattr(), __vfs_unlink() and vfs_unlink_shared()
-  take a const struct mnt_idmap
+  direct; the per-CPU nconnect transports drop the switch queue-length
+  decrement "SUNRPC: Balance switch queue length on transport removal"
+  adds, since the switch's length is summed from its transports; the
+  KUnit suites take nn->nfsd_mutex; __vfs_unlink() and
+  vfs_unlink_shared() take a const struct mnt_idmap;
+  nfs-localio-performance-canary's localio.rst entries follow the
+  removal of localio_O_DIRECT_semantics; the per-CPU rpciod keeps
+  WQ_SYSFS, which "SUNRPC: Make rpciod and xprtiod visible in sysfs"
+  adds; and the confined and run-to-completion READs pass
+  nfsd_direct_read_ok() their first reply page, as "NFSD: Refuse a
+  direct READ whose aligned range exceeds the reply pages" requires
+
+* Thu Nov 12 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-16]
+- nfsd-testing takes "NFSD: Refuse a direct READ whose aligned range
+  exceeds the reply pages" from cel/nfsd-testing: with a direct I/O
+  alignment larger than the page size, a READ expanded to that alignment
+  can need one more reply page than the svc_rqst has, and the truncated
+  range fails in iomap with -EINVAL; nfsd_direct_read_ok() now falls back
+  to a buffered read when the aligned range does not fit, traced as
+  nfsd_read_dio_range_too_large; nfsd-testing-canary-dontcache is rebased
+  on it and is v12 of the series as posted
+  (https://lore.kernel.org/linux-nfs/20261112190911.84702-1-snitzer@kernel.org/):
+  folio_mark_dropbehind() leaves a mapped folio unmarked, since through
+  its page table a mapped folio can be dirtied without the folio lock
+  and, with a stale dirty tag, be counted twice in WB_DONTCACHE_DIRTY,
+  and filemap_dontcache_edge_complete() leaves a mapped folio alone,
+  dirty or clean, to match; nfsd-testing-canary-dontcache-LOCALIO is
+  rebased on it, code unchanged: localio.rst no longer documents the
+  retired localio_O_DIRECT_semantics parameter and says what LOCALIO does
+  with an application's O_DIRECT, and nfsd-io-modes.rst gains a LOCALIO
+  section; nfs-testing-canary-reduce-i_lock-contention-LOCALIO is rebased
+  on it
+- snitzer-nfs-fixes-canary adds two SUNRPC changes: rpciod and xprtiod
+  are created with WQ_SYSFS, so their affinity_scope, affinity_strict and
+  cpumask can be set under /sys/devices/virtual/workqueue/, nothing
+  changing until an administrator writes them; and xprt_sock_sendmsg()
+  sends a request's page array to a TCP socket with MSG_SPLICE_PAGES on
+  its first transmission, so the socket holds the pages instead of
+  copying every byte under the socket lock, as the server's
+  svc_tcp_sendmsg() does; a retransmission, the head and the tail, and
+  UDP and AF_LOCAL are copied as before; nfs-testing-canary and the
+  topics built on it (reduce-i_lock-contention, reduce-ff-layout-
+  contention, rdma) are rebased on it, and the base merge of
+  nfsd-testing-canary-dontcache-LOCALIO and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
 
 * Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-15]
 - nfsd-testing-canary-dontcache is v11 of the series as posted
