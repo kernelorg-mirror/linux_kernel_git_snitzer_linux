@@ -6,10 +6,12 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 #include <linux/hex.h>
 #include <linux/module.h>
+#include <linux/nsproxy.h>
 #include <linux/random.h>
 #include <linux/rculist.h>
 #include <linux/pci-p2pdma.h>
 #include <linux/scatterlist.h>
+#include <net/net_namespace.h>
 
 #include <generated/utsrelease.h>
 
@@ -340,6 +342,16 @@ int nvmet_enable_port(struct nvmet_port *port)
 		return -EINVAL;
 
 	/*
+	 * A transport that listens in a network namespace listens in the
+	 * caller's: configfs runs this from the process that links the first
+	 * subsystem into the port.  Everything else is recorded in init_net.
+	 */
+	if (ops->flags & NVMF_PORT_NETNS)
+		port->net = current->nsproxy->net_ns;
+	else
+		port->net = &init_net;
+
+	/*
 	 * If the user requested PI support and the transport isn't pi capable,
 	 * don't enable the port.
 	 */
@@ -383,6 +395,7 @@ int nvmet_enable_port(struct nvmet_port *port)
 	return 0;
 
 out_put:
+	port->net = NULL;
 	module_put(ops->owner);
 	return ret;
 }
@@ -398,8 +411,76 @@ void nvmet_disable_port(struct nvmet_port *port)
 
 	ops = nvmet_transports[port->disc_addr.trtype];
 	ops->remove_port(port);
+	port->net = NULL;
 	module_put(ops->owner);
 }
+
+static void __nvmet_disable_net_ports(struct net *net,
+		const struct nvmet_fabrics_ops *ops)
+{
+	struct nvmet_subsys_link *s;
+	struct nvmet_port *port;
+
+	lockdep_assert_held(&nvmet_config_sem);
+
+	list_for_each_entry(port, nvmet_ports, global_entry) {
+		if (!port->enabled || !net_eq(port->net, net))
+			continue;
+		if (ops ? port->tr_ops != ops :
+		    !(port->tr_ops->flags & NVMF_PORT_NETNS))
+			continue;
+
+		pr_info("disabling port %d: its network namespace is exiting\n",
+			le16_to_cpu(port->disc_addr.portid));
+		list_for_each_entry(s, &port->subsystems, entry)
+			nvmet_port_del_ctrls(port, s->subsys);
+		nvmet_port_disc_changed(port, NULL);
+		nvmet_disable_port(port);
+	}
+}
+
+/**
+ * nvmet_disable_net_ports - disable a transport's ports in a namespace
+ * @net: network namespace that is exiting
+ * @ops: transport whose ports to disable
+ *
+ * Called from the transport's pernet pre_exit.  Deletes the controllers of
+ * every @ops port enabled in @net and disables the port, which shuts down its
+ * queues; the transport must still wait for them to be released.  The ports
+ * keep their configuration and subsystem links: linking a subsystem into one
+ * again re-enables it, in the linking process's namespace.
+ */
+void nvmet_disable_net_ports(struct net *net,
+		const struct nvmet_fabrics_ops *ops)
+{
+	down_write(&nvmet_config_sem);
+	__nvmet_disable_net_ports(net, ops);
+	up_write(&nvmet_config_sem);
+}
+EXPORT_SYMBOL_GPL(nvmet_disable_net_ports);
+
+/*
+ * Runs after the transports' pre_exit (pernet operations exit in reverse
+ * registration order): drop the referrals visible in @net and, as a backstop,
+ * any port of a namespace-aware transport still enabled there.
+ */
+static void __net_exit nvmet_net_pre_exit(struct net *net)
+{
+	struct nvmet_port *port, *r, *tmp;
+
+	down_write(&nvmet_config_sem);
+	list_for_each_entry(port, nvmet_ports, global_entry) {
+		list_for_each_entry_safe(r, tmp, &port->referrals, entry)
+			if (net_eq(r->net, net))
+				nvmet_referral_disable_locked(port, r);
+	}
+	__nvmet_disable_net_ports(net, NULL);
+	up_write(&nvmet_config_sem);
+}
+
+static struct pernet_operations nvmet_net_ops = {
+	.pre_exit	= nvmet_net_pre_exit,
+};
 
 static void nvmet_keep_alive_timer(struct work_struct *work)
 {
@@ -1184,6 +1265,9 @@ bool nvmet_req_init(struct nvmet_req *req, struct nvmet_sq *sq,
 	req->ops = ops;
 	req->sg = NULL;
 	req->metadata_sg = NULL;
+	req->data_bvec = NULL;
+	req->data_bvec_cnt = 0;
+	req->data_bvec_ok = false;
 	req->sg_cnt = 0;
 	req->metadata_sg_cnt = 0;
 	req->transfer_len = 0;
@@ -1255,6 +1339,109 @@ void nvmet_req_uninit(struct nvmet_req *req)
 		nvmet_put_namespace(req->ns);
 }
 EXPORT_SYMBOL_GPL(nvmet_req_uninit);
+
+/**
+ * nvmet_req_set_data_bvec - Lend a request's data pages as a bvec
+ * @req: a parsed read or write
+ * @bvec: the data, transfer_len bytes in all; the transport owns it
+ * @nr: entries in @bvec
+ *
+ * In place of an sgl the transport allocates (nvmet_req_alloc_sgls()):
+ * the backend does its I/O on these pages directly, with no copy.  For a
+ * write the transport may take the pages back as soon as
+ * nvmet_req_data_done() calls its ->data_done, else when it frees the
+ * request.
+ *
+ * Every segment's offset and length must be aligned as the namespace
+ * needs (&nvmet_ns.data_bvec_addr_mask, &nvmet_ns.data_bvec_len_mask),
+ * and no page may be PCI peer-to-peer memory.  Where the namespace's I/O
+ * goes to a queue (&nvmet_ns.data_bvec_lim) they must meet what
+ * bio_split_io_at() checks, so that it can always cut the bio on a logical
+ * block boundary: each DMA aligned and one segment to the queue, no block
+ * touched by more segments than a bio may have, and a gap behind the
+ * queue's virtual boundary only on a block boundary.  Nothing more: the
+ * lengths need not be block multiples, nor the joints page aligned.
+ *
+ * Return: true when the backend will use @bvec; false, lending nothing,
+ * when the command's backend takes only an sgl (passthru, zone append,
+ * protection information) or a segment is not aligned so.  The transport
+ * then uses an sgl.
+ */
+bool nvmet_req_set_data_bvec(struct nvmet_req *req, struct bio_vec *bvec,
+		unsigned int nr)
+{
+	struct nvmet_ns *ns = req->ns;
+	const struct queue_limits *lim = ns->data_bvec_lim;
+	u32 addr_mask = ns->data_bvec_addr_mask;
+	u32 len_mask = ns->data_bvec_len_mask;
+	unsigned int shift = 0, i, segs = 0;
+	size_t len = 0, blk = 0;
+
+	if (!req->data_bvec_ok || req->metadata_len || !nr || req->sg)
+		return false;
+	if (lim) {
+		addr_mask |= lim->dma_alignment;
+		len_mask |= lim->dma_alignment;
+		shift = blksize_bits(lim->logical_block_size);
+	}
+	for (i = 0; i < nr; i++) {
+		const struct bio_vec *bv = &bvec[i];
+		phys_addr_t start = bvec_phys(bv);
+		size_t first = len >> shift;
+		size_t last = (len + bv->bv_len - 1) >> shift;
+
+		if ((bv->bv_offset & addr_mask) || (bv->bv_len & len_mask) ||
+		    !bv->bv_len || is_pci_p2pdma_page(bv->bv_page))
+			return false;
+		if (!lim)
+			goto next;
+		if (bv->bv_len > lim->max_segment_size ||
+		    ((start ^ (start + bv->bv_len - 1)) &
+		     ~(phys_addr_t)lim->seg_boundary_mask))
+			return false;
+		/* the queue cuts the bio at a gap */
+		if (i && lim->virt_boundary_mask &&
+		    ((bv->bv_offset | (bv[-1].bv_offset + bv[-1].bv_len)) &
+		     lim->virt_boundary_mask) &&
+		    (len & (lim->logical_block_size - 1)))
+			return false;
+		/* count the segments touching each block */
+		if (first != blk) {
+			blk = first;
+			segs = 0;
+		}
+		if (++segs > lim->max_segments)
+			return false;
+		if (last != first) {
+			blk = last;
+			segs = 1;
+		}
+next:
+		len += bv->bv_len;
+	}
+	if (WARN_ON_ONCE(len != req->transfer_len))
+		return false;
+	req->data_bvec = bvec;
+	req->data_bvec_cnt = nr;
+	return true;
+}
+EXPORT_SYMBOL_GPL(nvmet_req_set_data_bvec);
+
+/**
+ * nvmet_req_data_done - The backend is done with a write's data
+ * @req: the request
+ *
+ * Called by a backend once it has a write's data (the device or the file
+ * system has it, or the I/O failed) and before it completes @req, so a
+ * transport that lent the data pages returns them now rather than when the
+ * response has gone out: the early write loan release kNFSd does with
+ * svc_rqst_release_payload().  Reads hold their pages until they are sent.
+ */
+void nvmet_req_data_done(struct nvmet_req *req)
+{
+	if (req->ops->data_done && req->cmd->common.opcode == nvme_cmd_write)
+		req->ops->data_done(req);
+}
 
 size_t nvmet_req_transfer_len(struct nvmet_req *req)
 {
@@ -2000,12 +2187,18 @@ static int __init nvmet_init(void)
 	if (error)
 		goto out_exit_debugfs;
 
-	error = nvmet_init_configfs();
+	error = register_pernet_subsys(&nvmet_net_ops);
 	if (error)
 		goto out_exit_discovery;
 
+	error = nvmet_init_configfs();
+	if (error)
+		goto out_unregister_pernet;
+
 	return 0;
 
+out_unregister_pernet:
+	unregister_pernet_subsys(&nvmet_net_ops);
 out_exit_discovery:
 	nvmet_exit_discovery();
 out_exit_debugfs:
@@ -2026,6 +2219,7 @@ out_destroy_bvec_cache:
 static void __exit nvmet_exit(void)
 {
 	nvmet_exit_configfs();
+	unregister_pernet_subsys(&nvmet_net_ops);
 	nvmet_exit_discovery();
 	nvmet_exit_debugfs();
 	ida_destroy(&cntlid_ida);
