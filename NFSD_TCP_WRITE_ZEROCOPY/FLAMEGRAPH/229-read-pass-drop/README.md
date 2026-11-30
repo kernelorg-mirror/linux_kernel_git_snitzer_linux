@@ -217,3 +217,18 @@ November, late, to 28 November also holds passes of 74 to 80
 (t2-r1788 to r1849), which belong to rounds' A/B arms on other
 settings.  The "about 120 passes at 81.5 to 83.2" at the top of this
 README needs checking against each pass's setting.
+
+## Step 3: four passes back to back without the trim
+
+Mike, 30 November: "yes, run the four TRIM=0 passes".
+[notrim229.sh](notrim229.sh) runs four READ passes back to back with
+`TRIM=0`, so there is no `fstrim` and only the pass's 120 s rest
+before each.  Everything else is the settled setting.  This is a test,
+not a change to the pass.  The first pass follows about 30 minutes
+idle since t2-r2005, so it may read high in any case: what counts is
+the three after it.  If they hold near the first, the stacked trims
+are the fall.  If they fall as in step 2, something else recovers with
+rest.
+
+| pass | GB/s | port a's drives | port b's drives |
+|---|---|---|---|
