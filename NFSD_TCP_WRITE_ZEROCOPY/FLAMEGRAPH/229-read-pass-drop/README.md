@@ -265,3 +265,7 @@ November did not fall.
 to 81").**  `read-check.sh` passes at 81.0 GB/s or more, runs 80.5 to
 80.99 once more, and fails below 80.5 or below 81.0 twice.  AGENTS.md's
 READ rule says so.  The WRITE mark stays at 77.6.
+
+**The first pass at the new defaults** (no trim, mark 81.0): t2-r2010,
+81.88 GB/s, PASS, no new kernel warning; port a's drives 10.1 to 10.2
+GB/s, port b's 10.3 to 10.4.
