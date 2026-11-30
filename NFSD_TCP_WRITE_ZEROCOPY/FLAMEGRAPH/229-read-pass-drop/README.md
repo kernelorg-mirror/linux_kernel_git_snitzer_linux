@@ -206,3 +206,14 @@ drives' own work after the trim each pass starts with: `fstrim` on
 all eight, then 120 s, so that back-to-back passes stack trims.
 `read-check.sh` has `TRIM=0` and `REST`, which can test it without
 changing the pass.
+
+**But back-to-back passes did not fall on 26 November.**  t2-r1710 to
+r1717 ran 1.8 to 3.9 minutes apart and read 82.70, 81.60, 82.72,
+81.93, 83.21, 81.56, 82.69 and 81.69, with no trend; t2-r1724 to r1730
+read 80.46 to 82.34, also flat.  So passes straight after each other
+held about 82 then.  If the fall with each pass is real, it is new
+since 29 November, or it is how the drop shows.  The history from 27
+November, late, to 28 November also holds passes of 74 to 80
+(t2-r1788 to r1849), which belong to rounds' A/B arms on other
+settings.  The "about 120 passes at 81.5 to 83.2" at the top of this
+README needs checking against each pass's setting.
