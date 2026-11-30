@@ -2125,10 +2125,8 @@ call_bind_status(struct rpc_task *task)
 		goto retry_timeout;
 	case -ENETDOWN:
 	case -ENETUNREACH:
-		if (task->tk_flags & RPC_TASK_NETUNREACH_FATAL) {
-			status = task->tk_status;
+		if (task->tk_flags & RPC_TASK_NETUNREACH_FATAL)
 			break;
-		}
 		fallthrough;
 	case -ECONNREFUSED:		/* connection problems */
 	case -ECONNRESET:
