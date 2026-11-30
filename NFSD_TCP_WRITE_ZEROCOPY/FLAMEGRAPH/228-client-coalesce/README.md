@@ -29,7 +29,17 @@ interrupts and READs from the load's eighth second.
   can save.  It changes the benchmark (David Flynn's setting), not the
   code: Mike's to keep or not.
 
-A part kept needs the WRITE and READ passes after it.
+- **Part 3, 64 us** (Mike: "ok try 64 in this round too though
+  adaptive seems like a solid default so we'll need to see a solid win
+  to justify hardcoding some magic number"): B at 32 us took more
+  interrupts a READ than adaptive, so adaptive coalesces more than 32
+  us at this load.  [coal228b.sh](coal228b.sh), once coal228.sh is
+  done: C, adaptive off at rx-usecs 64 and tx-usecs 64 (frames 256),
+  against A, A C A C.
+
+The WRITE and READ passes then run on each part's winner, if a part
+has one beyond the runs' spread (Mike: "run the WRITE and READ passes
+on the winner").
 
 ## Results
 
