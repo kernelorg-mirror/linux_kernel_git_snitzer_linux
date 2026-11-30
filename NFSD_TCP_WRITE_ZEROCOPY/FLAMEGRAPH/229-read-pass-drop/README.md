@@ -165,3 +165,4 @@ is still there, and port b's drives are the next place to look.
 
 | pass | GB/s | port a's drives | port b's drives |
 |---|---|---|---|
+| t2-r2000 | 83.38 | 10.4 to 10.5 | 10.3 to 10.5 |
