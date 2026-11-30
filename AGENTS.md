@@ -695,6 +695,20 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**tardis2's build 553 runs sunrpc 7C99 from its `updates/` since 30
+November (Mike: "yes, keep it"):** `7C993AE8AB6C048CA7827C0`, build
+553's source (`938e97d2f1c1d`) with `c36fb6f294654` ("SUNRPC: Keep
+spare run-to-completion rqsts above the thread count", the rtc pool's
+floor half again the thread count, 1152 at 768 threads), built with
+`build-sunrpc.sh` into `/var/tmp/zc-run-logs/sunrpc-225-k`, its
+exports the kernel's own 4DC9's, so it goes into `updates/` alone.
+FLAMEGRAPH round 225: IOPS 4.48 to 4.63 M with nfsd's L2 refills flat
+at 223 to 244 a READ, against 4.46 to 4.47 M at 282 to 332 without it;
+WRITE pass t2-r1978 78.85 GB/s, READ pass t2-r1979 80.59,
+`svc_rtc_kunit` 47/47 with the pool tests of `9cdf2f65acbce`.  To go
+back: remove `updates/sunrpc.ko`, `depmod -a`, `SUNRPC_KO=none
+./swap-sunrpc.sh`, `settled.sh apply`.
+
 **tardis2's reply page recycle at 128 since 24 November (Mike: "if 128
 holds, settle it at 128 in settled.sh"): `settled.sh` holds
 `sunrpc.svc_reply_recycle` at 128, so a sunrpc without it audits
