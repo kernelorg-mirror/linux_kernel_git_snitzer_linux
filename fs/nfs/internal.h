@@ -309,7 +309,7 @@ void nfs_set_pgio_error(struct nfs_pgio_header *hdr, int error, loff_t pos);
 int nfs_iocounter_wait(struct nfs_lock_context *l_ctx);
 
 extern const struct nfs_pageio_ops nfs_pgio_rw_ops;
-struct nfs_pgio_header *nfs_pgio_header_alloc(const struct nfs_rw_ops *);
+struct nfs_pgio_header *nfs_pgio_header_alloc(struct nfs_pageio_descriptor *);
 void nfs_pgio_header_free(struct nfs_pgio_header *);
 int nfs_generic_pgio(struct nfs_pageio_descriptor *, struct nfs_pgio_header *);
 int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
@@ -473,6 +473,7 @@ struct nfs_local_dio {
 
 extern void nfs_local_probe_async(struct nfs_client *);
 extern void nfs_local_probe_async_work(struct work_struct *);
+void nfs_local_open_prepare(struct file *file);
 extern struct nfsd_file *nfs_local_open_fh(struct nfs_client *,
 					   const struct cred *,
 					   struct nfs_fh *,
@@ -486,10 +487,13 @@ extern int nfs_local_commit(struct nfsd_file *,
 			    struct nfs_commit_data *,
 			    const struct rpc_call_ops *);
 extern bool nfs_server_is_local(const struct nfs_client *clp);
+int nfs_local_direct_write_flush(struct kiocb *iocb);
+bool nfs_local_dsync_enabled(void);
 
 #else /* CONFIG_NFS_LOCALIO */
 static inline void nfs_local_probe(struct nfs_client *clp) {}
 static inline void nfs_local_probe_async(struct nfs_client *clp) {}
+static inline void nfs_local_open_prepare(struct file *file) {}
 static inline struct nfsd_file *
 nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
 		  struct nfs_fh *fh, struct nfs_file_localio *nfl,
@@ -511,6 +515,16 @@ static inline int nfs_local_commit(struct nfsd_file *localio,
 	return -EINVAL;
 }
 static inline bool nfs_server_is_local(const struct nfs_client *clp)
+{
+	return false;
+}
+
+static inline int nfs_local_direct_write_flush(struct kiocb *iocb)
+{
+	return FLUSH_COND_STABLE;
+}
+
+static inline bool nfs_local_dsync_enabled(void)
 {
 	return false;
 }
@@ -680,6 +694,7 @@ int  nfs_show_stats(struct seq_file *, struct dentry *);
 int  nfs_reconfigure(struct fs_context *);
 
 /* write.c */
+int nfs_commit_file(struct file *file);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,
 			const struct nfs_pgio_completion_ops *compl_ops);
@@ -725,6 +740,7 @@ void nfs_init_cinfo(struct nfs_commit_info *cinfo,
 		    struct inode *inode,
 		    struct nfs_direct_req *dreq);
 int nfs_key_timeout_notify(struct file *filp, struct inode *inode);
+int nfs_key_timeout_notify_nowait(struct file *filp);
 bool nfs_ctx_key_to_expire(struct nfs_open_context *ctx, struct inode *inode);
 void nfs_pageio_stop_mirroring(struct nfs_pageio_descriptor *pgio);
 
@@ -824,9 +840,26 @@ nfs_async_rename(struct inode *old_dir, struct inode *new_dir,
 extern int nfs_sillyrename(struct inode *dir, struct dentry *dentry);
 
 /* direct.c */
+#ifdef CONFIG_NFS_LOCALIO
+extern bool nfs_localio_optimized_completion;
+
+static inline bool nfs_localio_optimized_completion_enabled(void)
+{
+	return nfs_localio_optimized_completion;
+}
+#else
+static inline bool nfs_localio_optimized_completion_enabled(void)
+{
+	return false;
+}
+#endif
+
+bool nfs_direct_queue_task_work(struct nfs_direct_req *dreq,
+				struct callback_head *work);
 void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 			      struct nfs_direct_req *dreq);
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
+void nfs_direct_set_error(struct nfs_direct_req *dreq, int error, loff_t pos);
 
 /* nfs4proc.c */
 extern struct nfs_client *nfs4_init_client(struct nfs_client *clp,
@@ -1085,8 +1118,11 @@ struct nfs_direct_req {
 	loff_t			io_start;	/* Start offset for I/O */
 	ssize_t			count,		/* bytes actually processed */
 				max_count,	/* max expected count */
+				max_good_end,	/* NOWAIT write success before prefix clamp */
 				error;		/* any reported error */
 	struct completion	completion;	/* wait for i/o completion */
+	/* Protected by completion.wait.lock; non-NULL only inside the wait. */
+	struct task_struct	*completion_task;
 
 	/* commit state */
 	struct nfs_mds_commit_info mds_cinfo;	/* Storage for cinfo */
