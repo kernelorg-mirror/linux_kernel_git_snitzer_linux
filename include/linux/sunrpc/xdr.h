@@ -162,6 +162,8 @@ int	xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp);
 void	xdr_free_bvec(struct xdr_buf *buf);
 int xdr_buf_to_bvec(struct bio_vec *bvec, unsigned int bvec_size,
 		    const struct xdr_buf *xdr);
+int xdr_buf_to_bvec_nowarn(struct bio_vec *bvec, unsigned int bvec_size,
+			   const struct xdr_buf *xdr);
 int xdr_buf_to_sg(const struct xdr_buf *buf, unsigned int offset,
 		  unsigned int len, struct scatterlist *sg, unsigned int nsg);
 int xdr_buf_to_sg_alloc(const struct xdr_buf *buf, unsigned int offset,

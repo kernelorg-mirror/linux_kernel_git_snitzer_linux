@@ -1,0 +1,369 @@
+From a9b19fecebeec9764761e78fa29b2cb97974014e Mon Sep 17 00:00:00 2001
+From: Mike Snitzer <snitzer@kernel.org>
+Date: Wed, 25 Nov 2026 16:26:58 +0000
+Subject: [PATCH] SUNRPC: Hold a record its target's window refuses, not its
+ connection
+
+A loaned record refused by its target's full window pauses its
+connection at its first region skb, and every record queued behind it
+on that connection waits too, whatever filesystem it writes.  With
+several exports' WRITEs sharing a client's connections, one busy
+export's window starves the others, and once a place frees the refused
+record has its remainder still to arrive.
+
+Read a connection's first refused record on instead, as an admitted
+one: its pages are borrowed and bounded by the budget as any loan's,
+and the connection is released at the record's publication so that
+the next record is received.  The record's thread then waits on the
+target's FIFO for a place, ordered by the same tickets as the paused
+transports, and the record returning a place hands it over directly.
+A connection holds at most one such record; a refusal while it holds
+one pauses it as before.  A work item's pass never holds or sleeps.
+
+The budget's stats line counts the records held and their waits.
+
+Signed-off-by: Mike Snitzer <snitzer@kernel.org>
+---
+ include/linux/sunrpc/svcsock.h |   5 +
+ net/sunrpc/svcsock.c           | 194 ++++++++++++++++++++++++++++++---
+ 2 files changed, 186 insertions(+), 13 deletions(-)
+
+diff --git a/include/linux/sunrpc/svcsock.h b/include/linux/sunrpc/svcsock.h
+index fe9448e6af9e2..ea1fdd3403c7f 100644
+--- a/include/linux/sunrpc/svcsock.h
++++ b/include/linux/sunrpc/svcsock.h
+@@ -142,6 +142,11 @@ struct svc_sock {
+ 	struct list_head	sk_rx_target_node;
+ 	struct svc_tcp_rx_target *sk_rx_target_wait;
+ 	u64			sk_rx_target_ticket;
++	/*
++	 * A record of this connection read on past its target's full window
++	 * and held for a place, at most one: its ticket, or 0
++	 */
++	u64			sk_rx_target_held;
+ 	/*
+ 	 * What an incomplete loaned record still lacks after a read that
+ 	 * drained the socket, or 0: svc_data_ready() wakes no thread for
+diff --git a/net/sunrpc/svcsock.c b/net/sunrpc/svcsock.c
+index e7ac42e40daf7..3de70112bc34e 100644
+--- a/net/sunrpc/svcsock.c
++++ b/net/sunrpc/svcsock.c
+@@ -485,6 +485,8 @@ struct svc_tcp_rx_target {
+ 	u32			key;		/* 0: free; else the one key here */
+ 	atomic_t		inflight;
+ 	struct list_head	waiters;	/* svc_sock.sk_rx_target_node */
++	/* held records' threads, by ticket: svc_tcp_rx_target_holder.node */
++	struct list_head	holders;
+ 	struct svc_tcp_rx_budget *budget;
+ };
+ 
+@@ -522,6 +524,8 @@ struct svc_tcp_rx_budget {
+ 	u64			target_next_ticket;
+ 	atomic64_t		target_paused;
+ 	atomic64_t		target_unkeyed;
++	atomic64_t		target_held;	/* records read on and held */
++	atomic64_t		target_held_ns;	/* their waits for a place */
+ };
+ 
+ static DEFINE_PER_CPU(struct rx_loan_stock, svc_rx_stock_default);
+@@ -986,6 +990,14 @@ MODULE_PARM_DESC(svc_tcp_rx_region_conn_share,
+  * record's return wakes the oldest waiters, one for each free place.  So
+  * a drive keeps what fills it and the rest waits on the client, in the
+  * client's window.  0: no window.
++ *
++ * A paused connection holds every record behind the refused one, whatever
++ * its target.  So a connection's first refused record is read on instead
++ * and held: it is received as an admitted one (its pages bounded by the
++ * budget as any loan's), the connection goes on to its next record, and
++ * the record's thread waits on the target's FIFO, by the same tickets, for
++ * a place handed to it by the record returning it.  A connection holds one
++ * such record at most; a refusal while it holds one pauses it as before.
+  */
+ static unsigned int svc_tcp_rx_target_window __read_mostly;
+ module_param_named(svc_tcp_rx_target_window, svc_tcp_rx_target_window,
+@@ -1069,6 +1081,7 @@ static void svc_tcp_rx_targets_init(struct svc_tcp_rx_budget *c)
+ 	spin_lock_init(&c->target_lock);
+ 	for (i = 0; i < SVC_TCP_RX_TARGETS; i++) {
+ 		INIT_LIST_HEAD(&c->targets[i].waiters);
++		INIT_LIST_HEAD(&c->targets[i].holders);
+ 		c->targets[i].budget = c;
+ 	}
+ }
+@@ -1130,33 +1143,78 @@ static void svc_tcp_rx_target_forget(struct svc_sock *svsk)
+ 	spin_unlock_bh(&t->budget->target_lock);
+ }
+ 
++/* A held record's thread, waiting for a place in its target's window. */
++struct svc_tcp_rx_target_holder {
++	struct list_head	node;		/* svc_tcp_rx_target.holders */
++	u64			ticket;
++	/* the waiting thread; NULL (released) once a place is its */
++	struct task_struct	*task;
++};
++
++/* Queue @h on @t's holders by ticket; the budget's target lock held. */
++static void svc_tcp_rx_target_hold_queue(struct svc_tcp_rx_target *t,
++					 struct svc_tcp_rx_target_holder *h)
++{
++	struct svc_tcp_rx_target_holder *pos;
++
++	list_for_each_entry(pos, &t->holders, node)
++		if (pos->ticket > h->ticket)
++			break;
++	list_add_tail(&h->node, &pos->node);
++}
++
+ /*
+  * A record of @t returned: wake its oldest waiters, one for each place
+- * free in the window (all of them with the window off).  Each is taken off
+- * the FIFO here and enqueued with every lock dropped, as the budget's
+- * waiters are; a waiter refused again goes back by its ticket.
++ * free in the window (all of them with the window off), paused transports
++ * and held records by ticket.  A held record is given its place here, and
++ * its thread woken; a transport is taken off the FIFO and enqueued with
++ * every lock dropped, as the budget's waiters are, and one refused again
++ * goes back by its ticket.
+  */
+ #define SVC_TCP_RX_TARGET_WAKE_MAX	16
+ static void svc_tcp_rx_target_wake(struct svc_tcp_rx_target *t)
+ {
+ 	struct svc_tcp_rx_budget *c = t->budget;
+ 	struct svc_sock *woken[SVC_TCP_RX_TARGET_WAKE_MAX];
+-	unsigned int w = READ_ONCE(svc_tcp_rx_target_window), n = 0, i;
++	struct task_struct *held[SVC_TCP_RX_TARGET_WAKE_MAX];
++	unsigned int w = READ_ONCE(svc_tcp_rx_target_window);
++	unsigned int n = 0, nh = 0, i;
+ 
+-	if (list_empty_careful(&t->waiters))
++	if (list_empty_careful(&t->waiters) && list_empty_careful(&t->holders))
+ 		return;
+ 	spin_lock_bh(&c->target_lock);
+-	while (n < SVC_TCP_RX_TARGET_WAKE_MAX && !list_empty(&t->waiters) &&
++	while (n < SVC_TCP_RX_TARGET_WAKE_MAX &&
++	       nh < SVC_TCP_RX_TARGET_WAKE_MAX &&
+ 	       (!w || atomic_read(&t->inflight) + (int)n < (int)w)) {
+-		struct svc_sock *svsk = list_first_entry(&t->waiters,
+-							 struct svc_sock,
+-							 sk_rx_target_node);
+-
++		struct svc_tcp_rx_target_holder *h =
++			list_first_entry_or_null(&t->holders,
++				struct svc_tcp_rx_target_holder, node);
++		struct svc_sock *svsk =
++			list_first_entry_or_null(&t->waiters, struct svc_sock,
++						 sk_rx_target_node);
++
++		if (h && (!svsk || h->ticket < svsk->sk_rx_target_ticket)) {
++			struct task_struct *task = h->task;
++
++			list_del_init(&h->node);
++			atomic_inc(&t->inflight);
++			get_task_struct(task);
++			/* @h may be gone once its task is released */
++			smp_store_release(&h->task, NULL);
++			held[nh++] = task;
++			continue;
++		}
++		if (!svsk)
++			break;
+ 		svc_tcp_rx_target_unwait_locked(svsk);
+ 		svc_xprt_get(&svsk->sk_xprt);
+ 		woken[n++] = svsk;
+ 	}
+ 	spin_unlock_bh(&c->target_lock);
++	for (i = 0; i < nh; i++) {
++		wake_up_process(held[i]);
++		put_task_struct(held[i]);
++	}
+ 	for (i = 0; i < n; i++) {
+ 		set_bit(XPT_DATA, &woken[i]->sk_xprt.xpt_flags);
+ 		svc_xprt_enqueue(&woken[i]->sk_xprt);
+@@ -1205,7 +1263,8 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
+ 	unsigned int n;
+ 	u32 key;
+ 
+-	if (state->target_counted)
++	/* counted, or held: a held record's target is set, not counted */
++	if (state->target)
+ 		return true;
+ 	if (!w)
+ 		goto pass;
+@@ -1227,6 +1286,24 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
+ 	if (svc_tcp_rx_target_take(t, w))
+ 		goto counted;
+ 	spin_lock_bh(&c->target_lock);
++	/*
++	 * Read on and hold the record if the connection holds none: only an
++	 * nfsd thread may, as it waits for the place once the record is in;
++	 * a work item's pass pauses.
++	 */
++	if (!svsk->sk_rx_target_held && in_task() && !current_work()) {
++		u64 ticket = svsk->sk_rx_target_ticket ?:
++			     ++c->target_next_ticket;
++
++		if (!list_empty(&svsk->sk_rx_target_node))
++			svc_tcp_rx_target_unwait_locked(svsk);
++		spin_unlock_bh(&c->target_lock);
++		WRITE_ONCE(svsk->sk_rx_target_held, ticket);
++		svsk->sk_rx_target_ticket = 0;
++		state->target = t;
++		atomic64_inc(&c->target_held);
++		return true;
++	}
+ 	if (list_empty(&svsk->sk_rx_target_node)) {
+ 		if (!svsk->sk_rx_target_ticket)
+ 			svsk->sk_rx_target_ticket = ++c->target_next_ticket;
+@@ -1256,6 +1333,84 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
+ 	return true;
+ }
+ 
++/* Was @state's record read on past its target's full window, and held? */
++static bool svc_tcp_rx_target_is_held(const struct svc_tcp_rx_state *state)
++{
++	return state && state->target && !state->target_counted;
++}
++
++/*
++ * The held record of @svsk is in and its transport released: wait for a
++ * place in its target's window, then count it.  A record copied at its
++ * publication (@state reset, its target gone) waits for none.  The places
++ * come back as the target's records in flight return, whatever this
++ * connection does; the wait looks again every second all the same, and
++ * takes a place itself if one is free, so a wake lost to a transport that
++ * never came back for its place strands no one.
++ */
++static void svc_tcp_rx_target_hold_wait(struct svc_sock *svsk,
++					struct svc_tcp_rx_state *state)
++{
++	struct svc_tcp_rx_target_holder h = {
++		.ticket	= READ_ONCE(svsk->sk_rx_target_held),
++		.task	= current,
++	};
++	struct svc_tcp_rx_target *t;
++	struct svc_tcp_rx_budget *c;
++	unsigned int w;
++	u64 start;
++
++	if (!svc_tcp_rx_target_is_held(state))
++		goto out;
++	t = state->target;
++	c = t->budget;
++	w = READ_ONCE(svc_tcp_rx_target_window);
++	/*
++	 * No window, or a work item's pass that resumed the record (it never
++	 * sleeps for a place): over the window.
++	 */
++	if (!w || current_work()) {
++		atomic_inc(&t->inflight);
++		goto counted;
++	}
++	if (svc_tcp_rx_target_take(t, w))
++		goto counted;
++	start = ktime_get_ns();
++	spin_lock_bh(&c->target_lock);
++	if (svc_tcp_rx_target_take(t, w)) {
++		spin_unlock_bh(&c->target_lock);
++		goto waited;
++	}
++	svc_tcp_rx_target_hold_queue(t, &h);
++	spin_unlock_bh(&c->target_lock);
++	for (;;) {
++		set_current_state(TASK_IDLE);
++		if (!smp_load_acquire(&h.task))
++			break;
++		if (schedule_timeout(HZ))
++			continue;
++		/* a second with no place handed over: look for one */
++		spin_lock_bh(&c->target_lock);
++		if (h.task) {
++			w = READ_ONCE(svc_tcp_rx_target_window);
++			if (!w)
++				atomic_inc(&t->inflight);
++			if (!w || svc_tcp_rx_target_take(t, w)) {
++				list_del_init(&h.node);
++				h.task = NULL;
++			}
++		}
++		spin_unlock_bh(&c->target_lock);
++	}
++	__set_current_state(TASK_RUNNING);
++waited:
++	atomic64_add(ktime_get_ns() - start, &c->target_held_ns);
++counted:
++	state->target_counted = true;
++out:
++	WRITE_ONCE(svsk->sk_rx_target_held, 0);
++}
++
+ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
+ 				    size_t size)
+ {
+@@ -1284,7 +1439,7 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
+ 	len = scnprintf(buf, size,
+ 			"budget %u reserve_size %u avail %ld reserve %ld inflight %ld waiters %u admitted %llu denied %llu paused %llu overrun %llu orphaned %llu cost_factor %u hold_factor %u lent %u bounced %llu bounce_refused %llu"
+ 			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
+-			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu\n",
++			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu target_held %llu target_held_us %llu\n",
+ 			c->lb->budget, c->lb->reserve_size, c->lb->avail + sum.pages,
+ 			c->lb->reserve, (long)c->lb->inflight_count + sum.records,
+ 			waiters, c->lb->admitted + sum.admitted, c->lb->denied,
+@@ -1300,7 +1455,9 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
+ 			(u64)atomic64_read(&c->share_stalls), copies, copy_bytes,
+ 			READ_ONCE(svc_tcp_rx_target_window), target_inflight,
+ 			(u64)atomic64_read(&c->target_paused),
+-			(u64)atomic64_read(&c->target_unkeyed));
++			(u64)atomic64_read(&c->target_unkeyed),
++			(u64)atomic64_read(&c->target_held),
++			(u64)atomic64_read(&c->target_held_ns) / NSEC_PER_USEC);
+ 	spin_unlock_bh(&c->lb->lock);
+ 	return len;
+ }
+@@ -6422,6 +6579,7 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
+ 		.count		= serv->sv_max_mesg + sizeof(rpc_fraghdr),
+ 	};
+ 	struct socket *sock = svsk->sk_sock;
++	bool held = false;
+ 	ssize_t len;
+ 	__be32 *p;
+ 	__be32 calldir;
+@@ -6497,6 +6655,8 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
+ 
+ 	if (flush_dcache_needed())
+ 		svc_tcp_flush_pages(svsk, rqstp);
++	/* publication resets a record it copies, its target with it */
++	held = svc_tcp_rx_target_is_held(rqstp->rq_tcp_rx);
+ 	len = svc_tcp_rx_publish(svsk, rqstp);
+ 	if (len < 0)
+ 		goto err_nuts;
+@@ -6526,6 +6686,9 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
+ 
+ 	svc_sock_secure_port(rqstp);
+ 	svc_xprt_received(rqstp->rq_xprt);
++	/* the connection reads on: this record waits for its place */
++	if (held)
++		svc_tcp_rx_target_hold_wait(svsk, rqstp->rq_tcp_rx);
+ 	return rqstp->rq_arg.len;
+ 
+ err_incomplete:
+@@ -6545,6 +6708,9 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
+ 		trace_svcsock_tcp_recv_eagain(&svsk->sk_xprt, 0);
+ 	goto err_noclose;
+ error:
++	/* a held record never returned waits for no place */
++	if (held)
++		WRITE_ONCE(svsk->sk_rx_target_held, 0);
+ 	trace_svcsock_tcp_recv_eagain(&svsk->sk_xprt, 0);
+ 	goto err_noclose;
+ err_nuts:
+@@ -6562,6 +6728,8 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
+ 	 */
+ 	svsk->sk_datalen = 0;
+ err_delete:
++	/* the connection closes: a held record of it holds it no longer */
++	WRITE_ONCE(svsk->sk_rx_target_held, 0);
+ 	trace_svcsock_tcp_recv_err(&svsk->sk_xprt, len);
+ 	svc_xprt_deferred_close(&svsk->sk_xprt);
+ err_noclose:
+-- 
+2.52.0
+

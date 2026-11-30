@@ -5,7 +5,19 @@
 # settled.sh) is checked with one two-port write run on all eight
 # drives at the settled setting.  It passes at 77.6 GB/s or more with no
 # drive stepped down and no new kernel warning; below 77.6 it is run once
-# more (RERUN), and below 77.6 twice is a regression.  Until 16 November
+# more (RERUN), and below 77.6 twice is a regression.  The mark is 77.6
+# again since 18 November, late (Mike: "yes, put the WRITE mark back to
+# 77.6"), after FLAMEGRAPH round 136 found the client's regression (the
+# per-CPU transport choice, reverted: 78.00, t2-r1118).  It was 74.6
+# from 18 November (Mike: "just lower to 74.6, this is a known issue we
+# need to get back to later.. IOPS is what matters for now"), after the
+# export borrow's build read 74.55 and 74.98 (FLAMEGRAPH round 110); it
+# was 75.0 from 17 November (Mike: "for now we must tolerate that WRITE has
+# dropped down to 75 GB/s, we will hunt down the client regression
+# after we get IOPS performance up"): the client's build 541 writes
+# 75.0 where build 469 wrote 77.8 (WRITE.md).  It goes back to 77.6
+# once that client's WRITE path is recovered (WRITE.md's TODO 2).
+# From 16 to 17 November it passed at 77.6.  Until 16 November
 # it passed at 78.0 and ran 77.8 to 77.99 again (Mike, 16 November:
 # "77.8 to 77.99 aren't worth concern, anything before 77.6 should be
 # flagged for re-run").
@@ -41,7 +53,7 @@ env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs
 	WRITES=$TWO_WRITES BUDGET_PAGES=8198 ./twoport.sh $O/run ab > $O/run.log 2>&1 ||
 	{ say "run failed: $(grep -E 'BAD|FAILED|no answer|not free' $O/run.log | head -3)"; exit 1; }
 dmesg > $O/dmesg.1
-hung=$(diff $O/dmesg.0 $O/dmesg.1 | grep -v 'tracing to debugfs is deprecated' | grep -c -i -E 'hung|blocked for more|soft lockup|rcu.*stall|WARNING|BUG')
+hung=$(diff $O/dmesg.0 $O/dmesg.1 | grep -v 'tracing to debugfs is deprecated' | grep -c -i -E 'hung|blocked for more|soft lockup|rcu.*stall|WARNING|BUG|NETDEV WATCHDOG|timed out|timeout')
 gbs=$(grep '^total' $O/run.log | grep -oE '[0-9]+\.[0-9]+' | head -1)
 down=$(grep -q 'no drive stepped down' $O/run.log && echo 0 || echo 1)
 v=$(awk -v g="$gbs" -v d=$down -v h=$hung 'BEGIN {

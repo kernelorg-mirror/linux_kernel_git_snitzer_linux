@@ -1,0 +1,14 @@
+// tsq.bt: FLAMEGRAPH round 166, 2 s of what holds a reply back for a TX
+// completion.  tcp_small_queue_check() true: TSQ's limit throttled a send.
+// tcp_tsq_handler(): a throttled (or autocorked) socket sent again, from
+// tcp_tsq_workfn() on the CPU that completed the TX, or from
+// tcp_release_cb() when the socket was owned.  CPUs 0-7, 56-63 are the
+// rings', 8-55 nfsd's.
+kretprobe:tcp_small_queue_check.isra.0 { @sqc_throttled[retval] = count(); }
+kprobe:tcp_push { @tcp_push = count(); }
+kprobe:tcp_tsq_handler {
+	if (cpu < 8 || cpu > 55) { @tsq_handler["ring"] = count(); }
+	else { @tsq_handler["nfsd"] = count(); }
+}
+kprobe:tcp_tsq_workfn { @tsq_workfn = count(); }
+interval:s:2 { exit(); }
