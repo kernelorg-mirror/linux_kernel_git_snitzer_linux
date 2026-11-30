@@ -31,5 +31,14 @@ its own, so each mount has its own 16: 128 in all.
 round 229's seven READ passes without the trim (79.98 to 82.89, mean
 81.75) and round 225's IOPS (4.48 to 4.63 M).
 
+Then the contrast (Mike: "yes, also run IOPS with SRV_ALIAS=0 for
+contrast"): [noalias230.sh](noalias230.sh), after alias230.sh ends, one
+IOPS run with `SRV_ALIAS=0 NCONN=48`, so a port's four mounts share 48
+connections: 96 in all, as the settled 12 a mount on eight addresses,
+and only the sharing changes (two rpc_clnts instead of eight).  Round
+117 ran this once (t2-r1001, 18 November: 2.44 M IOPS, on an older
+stack) before Mike stopped it ("using separate addresses and the
+settled config is perfectly fine").
+
 | run | what | result |
 |---|---|---|
