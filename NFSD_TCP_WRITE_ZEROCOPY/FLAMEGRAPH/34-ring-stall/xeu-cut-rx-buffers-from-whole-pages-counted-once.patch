@@ -1,0 +1,68 @@
+--- a/xeu-esdk-v2.0.1/xeu_drv.c
++++ b/xeu-esdk-v2.0.1/xeu_drv.c
+@@ -696,11 +696,35 @@
+ 
+ 	for (i = 0; i < n; i++) {
+ 		/* Allocate a page, or a piece of one, from the page pool */
+-		if (buf_size < PAGE_SIZE)
+-			rx_page = page_pool_alloc_frag(rxr->page_pool, &offset,
+-						       buf_size, GFP_ATOMIC);
+-		else
++		if (rxr->split_left) {
++			/* A piece of the page cut last, counted already */
++			rx_page = rxr->split_page;
++			offset = rxr->split_offset;
++			rxr->split_offset += buf_size;
++			rxr->split_left--;
++		} else if (buf_size < PAGE_SIZE) {
++			/*
++			 * Cut the page here, not with page_pool_alloc_frag():
++			 * it charges a new page BIAS_MAX references and, when
++			 * it moves on to the next page, takes back the part not
++			 * handed out with an atomic on pp_ref_count that it has
++			 * to wait for.  The ring knows how many pieces a page
++			 * gives, so it sets the count to that once, a store,
++			 * and keeps the pieces not yet posted for the next
++			 * refill.  Each piece is freed through the page pool as
++			 * before, and the last one recycles the page.
++			 */
+ 			rx_page = page_pool_alloc_pages(rxr->page_pool, GFP_ATOMIC);
++			if (likely(rx_page)) {
++				page_pool_fragment_page(rx_page, PAGE_SIZE / buf_size);
++				offset = 0;
++				rxr->split_page = rx_page;
++				rxr->split_offset = buf_size;
++				rxr->split_left = PAGE_SIZE / buf_size - 1;
++			}
++		} else {
++			rx_page = page_pool_alloc_pages(rxr->page_pool, GFP_ATOMIC);
++		}
+ 		if (unlikely(!rx_page)) {
+ 			if (net_ratelimit())
+ 				netdev_err(ring->dev, "Failed to allocate Rx page from pool\n");
+@@ -1520,6 +1544,12 @@
+ 				  ring->sr_cons_idx,
+ 				  ring->sr_prod_idx - ring->sr_cons_idx);
+ 
++	/* And the pieces of a cut page not yet posted, one reference each */
++	while (rxr->split_left) {
++		page_pool_put_page(rxr->page_pool, rxr->split_page, -1, false);
++		rxr->split_left--;
++	}
++
+ 	/* Destroy page pool */
+ 	xeu_rx_ring_page_pool_destroy(rxr);
+ 
+--- a/xeu-esdk-v2.0.1/xeu_ring.h
++++ b/xeu-esdk-v2.0.1/xeu_ring.h
+@@ -237,6 +237,10 @@
+ 	struct xeu_ring       base;
+ 	u64              pp_drops;
+ 	struct page_pool      *page_pool; /* Page pool for RX buffer management */
++	/* rx_buf_size below a page: the page cut last, its pieces not yet posted */
++	struct page           *split_page;
++	unsigned int          split_offset;
++	unsigned int          split_left;
+ 	/* Runs the poll again when a refill left the ring short of buffers */
+ 	struct timer_list     refill_timer;
+ 

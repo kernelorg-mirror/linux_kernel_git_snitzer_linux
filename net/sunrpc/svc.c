@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/kthread.h>
 #include <linux/slab.h>
+#include <kunit/visibility.h>
 
 #include <linux/sunrpc/types.h>
 #include <linux/sunrpc/xdr.h>
@@ -613,6 +614,7 @@ static void
 svc_rqst_free(struct svc_rqst *rqstp)
 {
 	folio_batch_release(&rqstp->rq_fbatch);
+	svc_tcp_rx_state_free(rqstp->rq_tcp_rx);
 	kfree(rqstp->rq_bvec);
 	svc_release_buffer(rqstp);
 	if (rqstp->rq_scratch_folio)
@@ -652,10 +654,16 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
 	if (!svc_init_buffer(rqstp, serv, node))
 		goto out_enomem;
 
-	rqstp->rq_bvec = kcalloc_node(rqstp->rq_maxpages,
+	rqstp->rq_maxbvecs = svc_serv_maxbvecs(serv);
+	rqstp->rq_bvec = kcalloc_node(rqstp->rq_maxbvecs,
 				      sizeof(struct bio_vec),
 				      GFP_KERNEL, node);
 	if (!rqstp->rq_bvec)
+		goto out_enomem;
+
+	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc(rqstp->rq_maxpages, GFP_KERNEL,
+						    node);
+	if (!rqstp->rq_tcp_rx)
 		goto out_enomem;
 
 	rqstp->rq_err = -EAGAIN; /* No error yet */
@@ -693,8 +701,21 @@ void svc_pool_wake_idle_thread(struct svc_pool *pool)
 	ln = READ_ONCE(pool->sp_idle_threads.first);
 	if (ln) {
 		rqstp = llist_entry(ln, struct svc_rqst, rq_idle);
-		WRITE_ONCE(rqstp->rq_qtime, ktime_get());
-		if (!task_is_running(rqstp->rq_task)) {
+		/*
+		 * Only trace_svc_xprt_dequeue() reads this. The store is to
+		 * another thread's svc_rqst, made even when that thread is
+		 * already running, so it is skipped unless the event is on.
+		 */
+		if (trace_svc_xprt_dequeue_enabled())
+			WRITE_ONCE(rqstp->rq_qtime, ktime_get());
+		/* A woken thread stays first on the idle list until it
+		 * runs, and while its wake is in flight it is not yet
+		 * running. RQ_WAKING lets one caller wake it; the others
+		 * leave it to that wake, as they would a running thread.
+		 * The thread clears the bit each time it goes idle.
+		 */
+		if (!task_is_running(rqstp->rq_task) &&
+		    !test_and_set_bit(RQ_WAKING, &rqstp->rq_flags)) {
 			wake_up_process(rqstp->rq_task);
 			trace_svc_pool_thread_wake(pool, rqstp->rq_task->pid);
 			percpu_counter_inc(&pool->sp_threads_woken);
@@ -982,6 +1003,24 @@ void svc_rqst_release_pages(struct svc_rqst *rqstp)
 	if (rqstp->rq_fbatch.nr)
 		__folio_batch_release(&rqstp->rq_fbatch);
 }
+
+/**
+ * svc_rqst_release_payload - Return a request's received payload early
+ * @rqstp: RPC transaction context
+ *
+ * The caller has consumed the argument payload (for example, copied a
+ * WRITE into the page cache) and will not read it again. A transport that
+ * loans its receive buffers returns them now instead of when the RPC
+ * completes; other transports do nothing.
+ */
+void svc_rqst_release_payload(struct svc_rqst *rqstp)
+{
+	struct svc_xprt *xprt = rqstp->rq_xprt;
+
+	if (xprt && xprt->xpt_ops->xpo_release_payload)
+		xprt->xpt_ops->xpo_release_payload(rqstp);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_release_payload);
 
 /**
  * svc_exit_thread - finalise the termination of a sunrpc server thread
@@ -1365,18 +1404,39 @@ void svc_printk(struct svc_rqst *rqstp, const char *fmt, ...)
 static __printf(2,3) void svc_printk(struct svc_rqst *rqstp, const char *fmt, ...) {}
 #endif
 
+__be32 svc_proc_lookup(const struct svc_program *progp, u32 version,
+		       u32 procedure, const struct svc_version **verspp,
+		       const struct svc_procedure **procpp)
+{
+	const struct svc_version *versp;
+
+	*verspp = NULL;
+	*procpp = NULL;
+	if (version >= progp->pg_nvers)
+		return rpc_prog_mismatch;
+	versp = progp->pg_vers[version];
+	if (!versp)
+		return rpc_prog_mismatch;
+	*verspp = versp;
+	if (procedure >= versp->vs_nproc)
+		return rpc_proc_unavail;
+	*procpp = &versp->vs_proc[procedure];
+	return rpc_success;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_proc_lookup);
+
 __be32
 svc_generic_init_request(struct svc_rqst *rqstp,
 		const struct svc_program *progp,
 		struct svc_process_info *ret)
 {
-	const struct svc_version *versp = NULL;	/* compiler food */
-	const struct svc_procedure *procp = NULL;
+	const struct svc_procedure *procp;
+	const struct svc_version *versp;
+	__be32 status;
 
-	if (rqstp->rq_vers >= progp->pg_nvers )
-		goto err_bad_vers;
-	versp = progp->pg_vers[rqstp->rq_vers];
-	if (!versp)
+	status = svc_proc_lookup(progp, rqstp->rq_vers, rqstp->rq_proc,
+				 &versp, &procp);
+	if (status == rpc_prog_mismatch)
 		goto err_bad_vers;
 
 	/*
@@ -1394,9 +1454,9 @@ svc_generic_init_request(struct svc_rqst *rqstp,
 	    !test_bit(XPT_CONG_CTRL, &rqstp->rq_xprt->xpt_flags))
 		goto err_bad_vers;
 
-	if (rqstp->rq_proc >= versp->vs_nproc)
+	if (status == rpc_proc_unavail)
 		goto err_bad_proc;
-	rqstp->rq_procinfo = procp = &versp->vs_proc[rqstp->rq_proc];
+	rqstp->rq_procinfo = procp;
 
 	/* Initialize storage for argp and resp */
 	memset(rqstp->rq_argp, 0, procp->pc_argzero);

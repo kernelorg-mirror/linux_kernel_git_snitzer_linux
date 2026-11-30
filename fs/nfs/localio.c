@@ -568,6 +568,7 @@ void nfs_local_open_prepare(struct file *file)
 			nfs_to->nfsd_file_dio_policy(localio, ITER_SOURCE, &policy);
 			ctx->nfl.nowait_mem_align = policy.mem_align;
 			ctx->nfl.nowait_offset_align = policy.offset_align;
+			ctx->nfl.nowait_seg_boundary = policy.seg_boundary;
 			nfs_to->nfsd_file_dio_policy(localio, ITER_DEST, &policy);
 			ctx->nfl.nowait_read_offset_align = policy.offset_align;
 			nfs_local_mapping_set_gfp_nofs_context(backing->f_mapping);
@@ -622,7 +623,8 @@ nfs_local_iocb_alloc(struct nfs_pgio_header *hdr,
 /*
  * Report a split through the tracepoints that predate the shared helper:
  * the geometry whenever one was computed, and "misaligned" when the payload
- * memory ruled the direct middle out.
+ * memory, its alignment or where its fragments' gaps fall, ruled the direct
+ * middle out.
  */
 static void
 nfs_local_dio_trace(struct nfs_local_kiocb *iocb, int rw, loff_t offset,
@@ -648,7 +650,8 @@ nfs_local_dio_trace(struct nfs_local_kiocb *iocb, int rw, loff_t offset,
 		trace_nfs_local_dio_read(inode, offset, len, &local_dio);
 	else
 		trace_nfs_local_dio_write(inode, offset, len, &local_dio);
-	if (disposition == NFS_DIO_MEM_MISALIGNED)
+	if (disposition == NFS_DIO_MEM_MISALIGNED ||
+	    disposition == NFS_DIO_GAP_MISALIGNED)
 		trace_nfs_local_dio_misaligned(inode, local_dio.middle_offset,
 					       local_dio.middle_len, &local_dio);
 }
@@ -700,6 +703,7 @@ nfs_local_iters_init(struct nfs_local_kiocb *iocb, int rw)
 			policy.offset_align = rw == ITER_DEST ?
 				READ_ONCE(nfl->nowait_read_offset_align) :
 				READ_ONCE(nfl->nowait_offset_align);
+			policy.seg_boundary = READ_ONCE(nfl->nowait_seg_boundary);
 		} else {
 			nfs_to->nfsd_file_dio_policy(iocb->localio, rw, &policy);
 		}
