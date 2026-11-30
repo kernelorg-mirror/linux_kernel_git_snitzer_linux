@@ -243,8 +243,8 @@ step 2's six with the trim fell from 83.38 to 79.67 (mean 81.12), and
 step 1's two after the first read 80.99 and 80.93.  The first pass
 without the trim, after 30 minutes idle, was not the highest, so rest
 alone is not what lifts a pass: it is the trim the pass before it ran.
-Each drive is 14 TB with about 300 GB used, so each `fstrim` discards
-about 13.7 TB of free space on every drive (XFS does not remember
+Each drive is 15.36 TB (14 TiB) with about 300 GB used, so each `fstrim` discards
+about 13.7 TiB of free space on every drive (XFS does not remember
 what it has trimmed), and the next pass reads while the drives may
 still be working through it.
 
@@ -285,3 +285,9 @@ is Mike's.
 band to 80.0").**  A pass at 80.0 to 80.99 runs once more; below 80.0,
 or below 81.0 twice, is a regression.  t2-r2012's 79.98 would still
 have failed, by 0.02.
+
+**The data drives** (asked by Mike): DapuStor R6101 (model
+`DPRP51016TTL15T3000`, firmware FE003208), 15.36 TB, U.2 (the PCI
+subsystem names it "Enterprise NVMe SSD U.2 15.36TB (R6101)"), each on
+a PCIe link of its own at 32 GT/s (Gen5) x4, buses 01 to 71.  The root
+volume, `nvme8`, is a Micron `MTFDHBK064TDP` at 8 GT/s x4.
