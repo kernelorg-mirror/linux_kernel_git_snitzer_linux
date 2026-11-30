@@ -43,3 +43,21 @@ settled config is perfectly fine").
 | run | what | result |
 |---|---|---|
 | t2-r2013 | READ pass, `SRV_ALIAS=1` (128 connections) | **64.72 GB/s, FAIL**; drives 7.5 to 8.5 GB/s each (a), 7.7 to 8.5 (b); no new kernel warning |
+| t2-r2014 | IOPS at `settled-iops.sh` (`SRV_ALIAS=1`, nconnect 12) | stopped at 19:44 during its load; no figure |
+
+## Stopped (30 November, 19:44)
+
+Mike: "please stop these tests, they aren't insightful".  t2-r2014 was
+stopped with TERM during its load (its line reads exit 143; the rate it
+prints is from a cut-short run and is not a result), and noalias230.sh
+was stopped before it began.  The TERM skipped twoport.sh's cleanup,
+so it was done by hand: the client's eight mounts unmounted, the
+exports dropped, the eight alias addresses removed, `rx_port_stats` N,
+the client's workqueue scope back to cache_shard and its irqbalance
+started, its puppet agent enabled, `settled.sh place` and `apply`.
+`settled.sh audit rest` then read "the settled setting", and both ports
+answer.
+
+What the round showed: the READ pass with a server address a drive
+read 64.72 GB/s, as rounds 104 and 195 found for READ and WRITE: more
+connections make the drives slower.
