@@ -36,6 +36,14 @@ of round 161's profile (`perf record -a -g` at 999 Hz, its READs
 counted, `cstages.awk`'s stages and leaves by command).  The cheapest
 and the costliest run are then set side by side by stage and leaf.
 
-## Results
+## Results (30 November, from 04:18)
 
-(as they come in)
+| run | IOPS | server us a READ | client us a READ (mpstat) | client us a READ (profile: fio, kworker) | perf's us a READ by second | client L2 misses a READ by second |
+|---|---|---|---|---|---|---|
+| `t2-r1980` | 4.54 M | 10.85 | 9.52 | 9.65 (2.28, 7.08) | 10.49 to 10.61 | 498 to 510 |
+
+perf's figure by second counts every cycle of the 48 CPUs, the idle
+ones' too, which spin in `cpu_idle_poll` (the client runs `idle=poll`):
+it is higher than mpstat's and the profile's, which leave idle out,
+and is read only for how it moves.  **It does not move**: no sawtooth
+on the client, its cost flat through each 12 s.
