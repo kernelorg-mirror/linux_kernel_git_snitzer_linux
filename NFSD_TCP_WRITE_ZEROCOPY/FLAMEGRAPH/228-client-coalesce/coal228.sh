@@ -41,7 +41,7 @@ iops() {	# iops <arm> <n> [env...]
 	./step.sh $G iops-$n env "$@" ./settled-iops.sh run ../FLAMEGRAPH/108-4k-randread/nfs4k.sh $n:96 > $G/t2-r$n.log 2>&1
 	wait $sp
 	line=$(grep -E "t2-r$n 4k" $G/t2-r$n.log | tail -1)
-	say "$a t2-r$n: $(cpu "$line") | $(awk '{ printf "client interrupts a READ %.3f (%.2f M/s)", $4 / $2, $4 / 8e6 }' $O/cirq.txt) | p99 $(echo "$line" | grep -oE 'p99 [0-9.]+ / [0-9.]+; [0-9.]+ / [0-9.]+') | $(grep -oE 'new kernel warnings [0-9]+' $G/t2-r$n.log | tail -1)"
+	say "$a t2-r$n: $(cpu "$line") | $(awk '{ printf "client interrupts a READ %.3f (%.2f M/s)", $4 / $2, $4 / 8e6 }' $O/cirq.txt) | completion ms mean / p99, a; b: $(echo "$line" | grep -oE 'p99 [0-9.]+ / [0-9.]+; [0-9.]+ / [0-9.]+' | sed 's/^p99 //') | $(grep -oE 'new kernel warnings [0-9]+' $G/t2-r$n.log | tail -1)"
 }
 n=$N0
 for a in A B A B; do
