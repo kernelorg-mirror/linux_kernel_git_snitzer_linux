@@ -85,3 +85,24 @@ November) took both.
 
 So every lock this round names has been tried, or judged not worth it,
 in rounds 138, 162, 211 and 212.
+
+## Outside the locks: what is left (searched 30 November)
+
+Mike: "yes, search what's left on the client outside the locks".
+Round 226's profile (t2-r1982, 9.67 us a READ) by stage, against the
+rounds that worked on each (their READMEs and `git log`):
+
+| stage, us a READ | what is in it | tried | left |
+|---|---|---|---|
+| sunrpc client 3.05 | the locks above; nconnect's choice of transport (`xprt_switch_array_next_roundrobin` 0.13, `xprt_iter_get_next` 0.06); the rpciod trips | the choice: rounds 146 (less loaded of two, dropped) and 149 (the array, kept); the first rpciod leg inline (`50eee8803afc5`, David Flynn); per-CPU call counts (131, 132) | nothing named |
+| NFS client 1.16 | the READ header's set-up (`nfs_direct_pgio_init` 0.16: stores into lines the completing CPU last wrote), `nfs_file_direct_read` 0.12, `nfs_page_create` 0.06 | round 208 (change 1 kept), 211 part 2 (not zeroing 3 of 15 lines: 0.04, not worth it), 211 part 3 (the attribute generation from the clock, kept) | nothing named |
+| TCP receive 1.12, send 0.90 | the socket's lock, the transmit queue's, ACKs, `memcpy` of the reply 0.34 | rounds 172, 202 (ACKs: nothing to cut), 212 (`->read_sock`, dropped; the queue not worth it); the copy is the one a READ must make | nothing named |
+| scheduler 0.71, workqueue 0.57 | rpciod's and xprtiod's wakeups and pools | rounds 131 to 133 (per-CPU workqueues, kept), 211 (one CPU a transport: -41%) | nothing named |
+| NIC driver (mlx5) 0.60, IRQs 0.10 | receive, refill, the transmit completions | round 199 (RX rings at 256, kept) | **interrupt coalescing: never measured on the client.**  Both ports run mlx5's adaptive coalescing (`Adaptive RX: on TX: on`, rx-usecs 8, rx-frames 128); `settled.sh` neither sets nor audits it |
+| io_uring 0.34, fio and liburing 0.41, syscalls 0.16 | submission and reaping; `fget` 0.09 | fio on io_uring with registered buffers (`fixedbufs`) since 17 November | **fio's `registerfiles=1`** (takes `fget` out, up to 0.09) and its `iodepth_batch_submit` / `_complete` (fewer `io_uring_enter` calls): never on an NFS run (round 108's local fio uses `registerfiles`) |
+
+So the client's kernel path has nothing named left that has not been
+tried; what is untried is the client's NIC coalescing and fio's own
+submission settings, each well under the 0.3 us a READ that 4.5 M
+every run needs, and the second a change to the benchmark (David
+Flynn's setting) rather than to the code.
