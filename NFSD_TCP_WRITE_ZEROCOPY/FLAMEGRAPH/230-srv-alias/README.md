@@ -61,3 +61,8 @@ answer.
 What the round showed: the READ pass with a server address a drive
 read 64.72 GB/s, as rounds 104 and 195 found for READ and WRITE: more
 connections make the drives slower.
+
+WRITE pass after the round (Mike: "run a WRITE pass to confirm it
+still holds"): t2-r2015, 78.83 GB/s, PASS, every drive writing 9.8 to
+9.9 GB/s, none stepped down, no new kernel warning, the settled setting
+after.
