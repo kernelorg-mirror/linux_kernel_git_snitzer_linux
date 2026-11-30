@@ -1430,6 +1430,16 @@ static void rtc_e2e_pool_empty(struct kunit *test)
 }
 
 /*
+ * The pool's floor for @nthreads threads, as svc_rtc_pool_floor() sets
+ * it: half again as many rqsts, at least SVC_RTC_POOL_STEP more.
+ */
+static unsigned int rtc_pool_floor(unsigned int nthreads)
+{
+	return nthreads ? nthreads + max_t(unsigned int, nthreads / 2,
+					   SVC_RTC_POOL_STEP) : 0;
+}
+
+/*
  * The pool stays empty, whatever the thread count, until a call wants
  * the fast path; that call goes to a thread and the pool then fills.
  */
@@ -1451,8 +1461,8 @@ static void rtc_e2e_pool_lazy(struct kunit *test)
 	e->serv->sv_nrthreads = 0;
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
-	/* The fill work alone sized the pool to the thread count. */
-	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	/* The fill work alone sized the pool to its floor, 2 + max(1, 8). */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), rtc_pool_floor(2));
 	rtc_e2e_expect_thread_unreceived(test, e);
 	rtc_e2e_done(test, e);
 }
@@ -1523,8 +1533,8 @@ static void rtc_pool_decay_pass(struct svc_rtc_pool *pool)
 
 /*
  * A wanted call arms the empty pool with @nthreads threads counted (none
- * run): the fill work alone sizes it to @nthreads.  Leaves sv_nrthreads
- * at @nthreads.
+ * run): the fill work alone sizes it to its floor,
+ * rtc_pool_floor(@nthreads).  Leaves sv_nrthreads at @nthreads.
  */
 static struct svc_rtc_pool *rtc_pool_armed_n(struct kunit *test,
 					     struct rtc_e2e *e,
@@ -1540,7 +1550,8 @@ static struct svc_rtc_pool *rtc_pool_armed_n(struct kunit *test,
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
 	rtc_e2e_expect_thread_unreceived(test, e);
 	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_ARMED, &pool->flags));
-	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), nthreads);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
+			rtc_pool_floor(nthreads));
 	return pool;
 }
 
@@ -1596,8 +1607,9 @@ static void rtc_e2e_done2(struct kunit *test, struct rtc_e2e *e,
 /*
  * Every rqst parked on async I/O: the next call misses as pool_empty
  * through the real fast path, and the fill grows the pool to the parked
- * calls' headroom.  The third growth, 18 -> 27, is more than one
- * SVC_RTC_POOL_STEP batch: the fill keeps allocating until the target.
+ * calls' headroom.  With two threads the pool starts at its floor, 10.
+ * The second growth, 18 -> 27, is more than one SVC_RTC_POOL_STEP
+ * batch: the fill keeps allocating until the target.
  */
 static void rtc_e2e_pool_grow_inflight(struct kunit *test)
 {
@@ -1607,14 +1619,10 @@ static void rtc_e2e_pool_grow_inflight(struct kunit *test)
 
 	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED < 19);
 	pool = rtc_pool_armed(test, e);
-	rtc_e2e_park(test, e, p, 2);
-	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 2);
-	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 2);
-	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
-	rtc_e2e_kick_empty(test, e);
-	/* 2 + max(2 / 2, 8) */
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
-	rtc_e2e_park(test, e, &p[2], 8);
+	rtc_e2e_park(test, e, p, 10);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 10);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 10);
 	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
 	rtc_e2e_kick_empty(test, e);
 	/* 10 + max(10 / 2, 8) */
@@ -1638,42 +1646,48 @@ static void rtc_e2e_pool_grow_inflight(struct kunit *test)
 /*
  * A parked call whose completion returns -EAGAIN is handed to a thread:
  * it stops counting as parked (svc_rtc_handoff()) while its rqst waits
- * on sp_rtc_rqsts, so the hand-off never grows the pool.
+ * on sp_rtc_rqsts, so the hand-off never grows the pool.  Three of the
+ * floor's ten rqsts are handed off and the other seven park: the pool is
+ * empty with 7 of 10 parked, under 3/4, and does not grow.
  */
 static void rtc_e2e_pool_handoff_no_grow(struct kunit *test)
 {
 	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
 	struct svc_rtc_stats a, b;
 	struct svc_rtc_pool *pool;
-	struct svc_rqst *p[2], *thr;
+	struct svc_rqst *p[10], *thr;
+	unsigned int i;
 
 	pool = rtc_pool_armed(test, e);
-	rtc_e2e_park(test, e, p, 1);
-	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 1);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
+	rtc_e2e_park(test, e, p, 3);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 3);
+	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 3);
 	e->complete_eagain = true;
 	svc_rtc_stats_sum(&a);
-	svc_rtc_complete(p[0]);
+	for (i = 0; i < 3; i++)
+		svc_rtc_complete(p[i]);
 	drain_workqueue(e->serv->sv_rtc_wq);
 	svc_rtc_stats_sum(&b);
 	e->complete_eagain = false;
-	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_EAGAIN_COMPLETE), 1);
+	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_EAGAIN_COMPLETE), 3);
 	KUNIT_EXPECT_FALSE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&e->xprt.xpt_rtc->parked), 0);
-	/* The other rqst parks: one of two parked, under 3/4. */
-	rtc_e2e_park(test, e, &p[1], 1);
-	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 1);
+	/* The other seven park: 7 of 10 parked, under 3/4. */
+	rtc_e2e_park(test, e, &p[3], 7);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 7);
 	KUNIT_EXPECT_TRUE(test, lwq_empty(&pool->free));
 	rtc_e2e_kick_empty(test, e);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
 	KUNIT_EXPECT_EQ(test, pool->want, 0);
 	thr = svc_rqst_alloc(e->serv, &e->serv->sv_pools[0], NUMA_NO_NODE);
 	KUNIT_ASSERT_NOT_NULL(test, thr);
-	KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_TRUE(test, svc_rtc_thread_run(thr));
 	svc_rqst_free(thr);
 	KUNIT_EXPECT_TRUE(test, lwq_empty(&e->serv->sv_pools[0].sp_rtc_rqsts));
-	rtc_e2e_unpark(e, &p[1], 1);
+	rtc_e2e_unpark(e, &p[3], 7);
 	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
 	e->serv->sv_nrthreads = 0;
 	rtc_e2e_done(test, e);
@@ -1681,9 +1695,10 @@ static void rtc_e2e_pool_handoff_no_grow(struct kunit *test)
 
 /*
  * The service ceiling: one thread counted allows SVC_RTC_CONN_PARKED
- * parked calls across all connections, and caps the pool there.  Two
- * connections park 16 each, the pool growing with them to 32 (headroom
- * 37 capped); the next call on the second connection, itself well under
+ * parked calls across all connections, and caps the pool there.  The
+ * pool starts at its floor, 1 + 8.  Two connections park 16 each, the
+ * pool growing with them to 32 (headroom 37 capped); the next call on
+ * the second connection, itself well under
  * its own ceiling, goes to a thread unreceived as serv_full without
  * asking for growth.  One completion reopens the fast path.
  */
@@ -1698,11 +1713,9 @@ static void rtc_e2e_pool_serv_ceiling(struct kunit *test)
 
 	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED != 32);
 	pool = rtc_pool_armed_n(test, e, 1);
-	e2 = rtc_e2e_conn2(test, e);
-	rtc_e2e_park(test, e, pa, 1);
-	rtc_e2e_kick_empty(test, e);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 9);
-	rtc_e2e_park(test, e, &pa[1], 8);
+	e2 = rtc_e2e_conn2(test, e);
+	rtc_e2e_park(test, e, pa, 9);
 	rtc_e2e_kick_empty(test, e);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 17);
 	rtc_e2e_cur = e2;
@@ -1802,18 +1815,18 @@ static void rtc_e2e_pool_grow_fail(struct kunit *test)
 {
 	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
 	struct svc_rtc_pool *pool;
-	struct svc_rqst *p[3];
+	struct svc_rqst *p[11];
 	unsigned int hits;
 
 	pool = rtc_pool_armed(test, e);
-	rtc_e2e_park(test, e, p, 2);
+	rtc_e2e_park(test, e, p, 10);
 	svc_rtc_kunit_no_grow_hits = 0;
 	WRITE_ONCE(svc_rtc_kunit_no_grow, true);
 	rtc_e2e_kick_empty(test, e);
 	hits = READ_ONCE(svc_rtc_kunit_no_grow_hits);
 	KUNIT_EXPECT_GT(test, hits, 0U);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
-	KUNIT_EXPECT_EQ(test, pool->want, 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
+	KUNIT_EXPECT_EQ(test, pool->want, 10);
 	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_POOL_NOGROW, &pool->flags));
 	rtc_e2e_kick_empty(test, e);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(svc_rtc_kunit_no_grow_hits), hits);
@@ -1822,41 +1835,41 @@ static void rtc_e2e_pool_grow_fail(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_NOGROW, &pool->flags));
 	rtc_e2e_kick_empty(test, e);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
-			2 + SVC_RTC_POOL_STEP);
-	rtc_e2e_park(test, e, &p[2], 1);
-	rtc_e2e_unpark(e, p, 3);
+			10 + SVC_RTC_POOL_STEP);
+	rtc_e2e_park(test, e, &p[10], 1);
+	rtc_e2e_unpark(e, p, 11);
 	e->serv->sv_nrthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
 /*
- * Decay: the period that saw two parked keeps the grown pool; a period
- * with none parked frees the idle rqsts back to the thread count.
+ * Decay: the period that saw the floor's ten parked keeps the grown pool;
+ * a period with none parked frees the idle rqsts back to the floor.
  */
 static void rtc_e2e_pool_grow_decay(struct kunit *test)
 {
 	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
 	struct svc_rtc_pool *pool;
-	struct svc_rqst *p[2];
+	struct svc_rqst *p[10];
 
 	pool = rtc_pool_armed(test, e);
-	rtc_e2e_park(test, e, p, 2);
+	rtc_e2e_park(test, e, p, 10);
 	rtc_e2e_kick_empty(test, e);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
-			2 + SVC_RTC_POOL_STEP);
-	rtc_e2e_unpark(e, p, 2);
+			10 + SVC_RTC_POOL_STEP);
+	rtc_e2e_unpark(e, p, 10);
 	rtc_pool_decay_pass(pool);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr),
-			2 + SVC_RTC_POOL_STEP);
+			10 + SVC_RTC_POOL_STEP);
 	rtc_pool_decay_pass(pool);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 10);
 	KUNIT_EXPECT_EQ(test, pool->want, 0);
 	e->serv->sv_nrthreads = 0;
 	rtc_e2e_done(test, e);
 }
 
 /*
- * The connection dies with a grown pool, two calls parked and one handed
+ * The connection dies with a grown pool, ten calls parked and one handed
  * to a thread that never runs it: the completions release theirs,
  * unregister releases the hand-off, and every rqst is freed once.
  */
@@ -1864,22 +1877,22 @@ static void rtc_e2e_pool_grow_teardown(struct kunit *test)
 {
 	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
 	struct svc_rtc_stats a, b;
-	struct svc_rqst *p[2];
+	struct svc_rqst *p[10];
 	unsigned int nr;
 
 	rtc_pool_armed(test, e);
-	rtc_e2e_park(test, e, p, 2);
+	rtc_e2e_park(test, e, p, 10);
 	rtc_e2e_kick_empty(test, e);
 	nr = READ_ONCE(e->serv->sv_rtc_nr);
-	KUNIT_EXPECT_EQ(test, nr, 2 + SVC_RTC_POOL_STEP);
+	KUNIT_EXPECT_EQ(test, nr, 10 + SVC_RTC_POOL_STEP);
 	e->mode = RTC_M_MISS;
 	rtc_e2e_kick(e, &a, &b);
 	e->mode = RTC_M_SYNC;
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_MISS), 1);
-	KUNIT_EXPECT_EQ(test, rtc_active(), 3);
+	KUNIT_EXPECT_EQ(test, rtc_active(), 11);
 	set_bit(XPT_DEAD, &e->xprt.xpt_flags);
 	svc_rtc_xprt_stop(&e->xprt);
-	rtc_e2e_unpark(e, p, 2);
+	rtc_e2e_unpark(e, p, 10);
 	KUNIT_EXPECT_EQ(test, rtc_active(), 1);
 	e->serv->sv_nrthreads = 0;
 	rtc_e2e_rqst_frees = 0;
