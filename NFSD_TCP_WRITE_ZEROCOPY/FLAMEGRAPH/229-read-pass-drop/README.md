@@ -126,3 +126,28 @@ the correlation of GB/s with that count is -0.07: no relation.  The
 total of the client's irq and soft correlates at 0.47, but a faster
 pass receives more bytes, so it follows the rate rather than setting
 it.
+
+**Why the pass before the drop read the most.**  Not the server's page
+cache.  The drives delivered every byte: in t2-r1997 each read 10.2 to
+10.4 GB/s, which adds up to the 82.37 that NFS carried.  The 17.5 GiB
+cache did not grow during the pass either, so nfsd's reads went around
+it.  Where the passes differ is port b's drives:
+
+| pass | GB/s | port a's drives | port b's drives |
+|---|---|---|---|
+| t2-r1735 | 82.99 | 10.3 to 10.4 | 10.4 to 10.5 |
+| t2-r1801 | 83.18 | 10.4 to 10.5 | 10.3 to 10.4 |
+| t2-r1867 | 82.41 | 10.2 to 10.3 | 10.4 to 10.5 |
+| t2-r1883 | 81.17 | 10.2 to 10.3 | 10.1 to 10.2 |
+| t2-r1910 | 78.83 | 9.8 to 9.9 | 9.9 to 10.0 |
+| t2-r1942 | 79.69 | 10.1 to 10.2 | 9.8 to 9.9 |
+| t2-r1950 | 80.09 | 10.1 to 10.3 | 9.8 to 9.9 |
+| t2-r1979 | 80.59 | 10.3 to 10.5 | 9.8 to 10.0 |
+| t2-r1997 | 82.37 | 10.2 to 10.4 | 10.2 to 10.4 |
+| t2-r1998 | 80.99 | 10.2 to 10.3 | 10.0 to 10.1 |
+| t2-r1999 | 80.93 | 10.2 to 10.3 | 10.0 to 10.1 |
+
+Since 29 November, port b's four drives read 9.8 to 10.1 in every pass
+but t2-r1997, while port a's mostly hold 10.1 to 10.5 (t2-r1910 is
+low on both).  The drives are 100% busy throughout, so it is not that
+they wait for commands: each command takes longer.
