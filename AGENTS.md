@@ -413,6 +413,34 @@ settled setting that day. Its first run was t2-r737, 73.47 GB/s
 without Mike's word. A round's README records its read pass beside
 its WRITE pass.
 
+## A round's README is written as the round runs (hard rule)
+
+**Mike, 30 November: "please let's not making updating READMEs be
+something I need to keep encouraging you to do.  That is something you
+just do as part of each round as it progresses".**  Rounds 219 to 225
+went without READMEs until he asked.
+
+- **When the round's script is committed, its README is too**, with
+  the plan: why the round, what it runs, what would decide it.
+- **Each run's result goes into the README as it comes in**, in a docs
+  commit of its own, and the conclusion when the round ends.  A round
+  whose README does not have its results is not finished.
+- Never leave READMEs for a later "write up rounds N to M".
+
+## Look up earlier rounds before proposing (hard rule)
+
+**Mike, 30 November: "didn't we already try comprehensive percpu stats
+for client but because they are per nfs operation it really
+bloated".**  Round 227 proposed the client's iostats per CPU (round
+138: no gain, 76 KiB an NFSv3 client) and its slot lock (round 162:
+nothing), and repeated round 211's lock table, none of it looked up.
+
+- **Before proposing a change or a measurement, search for it:** `grep
+  -rli '<function or idea>' NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/*/README.md`
+  and `git log --all --oneline -i --grep='<idea>'`.
+- **Every proposal says what was tried before and what it found**, or
+  that the search found nothing.
+
 ## Every READ figure is framed against fio and iperf3 (hard rule)
 
 **Mike, 17 November: "we need to keep framing our progress in contrast
