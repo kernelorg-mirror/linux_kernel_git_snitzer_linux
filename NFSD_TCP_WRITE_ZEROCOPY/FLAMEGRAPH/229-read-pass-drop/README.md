@@ -280,3 +280,8 @@ regression.  Without the trim seven passes read 81.51, 82.89, 82.64,
 81.92, 81.88, 81.46 and 79.98: six of seven at 81 or more, mean 81.75.
 The mark of 81 holds most passes but not every one; whether to keep it
 is Mike's.
+
+**RERUN from 80.0 (Mike, 30 November: "keep 81 and widen the rerun
+band to 80.0").**  A pass at 80.0 to 80.99 runs once more; below 80.0,
+or below 81.0 twice, is a regression.  t2-r2012's 79.98 would still
+have failed, by 0.02.
