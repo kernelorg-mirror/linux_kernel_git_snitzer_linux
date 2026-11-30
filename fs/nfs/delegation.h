@@ -97,6 +97,7 @@ void nfs_update_delegated_mtime(struct inode *inode);
 void nfs_update_delegated_mtime_locked(struct inode *inode);
 void nfs_delegated_ctime_raise(struct inode *inode,
 			       const struct nfs_fattr *fattr);
+bool nfs_delegated_mtime_needs_update(struct inode *inode);
 
 static inline int nfs_have_read_or_write_delegation(struct inode *inode)
 {
