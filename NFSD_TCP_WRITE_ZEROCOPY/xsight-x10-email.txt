@@ -16,9 +16,11 @@ questions:
 https://claude.ai/artifact/3qMcQTjcUh4uPXuHw9Tx2L
 
 1. Can a port's read data reach it by more than one column of the
-   mesh?  Today all of it goes down the port's own column, whose
-   links fill toward the port while the home nodes next to the
-   drives stall.
+   mesh?  Today the mesh routes the NIC's DMA read data along the
+   home node's row, then down the port's one column, and the drives'
+   DMA writes into the system cache share those southbound links.
+   Can the NIC's read data go column first instead, down each home
+   node's own column and along row 0's idle links to the port?
 
 2. Why does a device's write into the system cache take longer onto
    a line that was never written back to memory (overwritten while
