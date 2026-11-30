@@ -41,7 +41,10 @@ tasks_show(struct seq_file *f, void *v)
 /*
  * While the iterator points at a task, the lock of that task's shard is
  * held, so the task cannot be unlinked and freed.  Only one shard lock
- * is held at a time.
+ * is held at a time.  Every bound task is listed (not only those holding
+ * a slot, as upstream), so a read holds off binds and releases on a shard
+ * for as long as it walks it; accepted, as this file is a root-only
+ * diagnostic.
  */
 static void *
 tasks_start(struct seq_file *f, loff_t *ppos)

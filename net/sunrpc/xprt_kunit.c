@@ -41,6 +41,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/sunrpc/clnt.h>
+#include <linux/sunrpc/metrics.h>
 #include <linux/sunrpc/sched.h>
 #include <linux/sunrpc/xprt.h>
 #include <linux/sunrpc/xprtsock.h>
@@ -3124,6 +3125,389 @@ static void inl_k11_nontcp(struct kunit *test)
 	inl_expect_ended_on_worker(test, call, true);
 }
 
+/*
+ * L3: a task is listed on its clnt shard from its bind (rpc_task_set_client())
+ * to its release, with or without a request slot; one shard per CPU id up to
+ * 256, iostats at most RPC_CLNT_IOSTATS_SHARDS shards.
+ */
+
+/* Times @task is listed on its own shard of @clnt. */
+static unsigned int inl_on_shard(struct rpc_clnt *clnt,
+				 const struct rpc_task *task)
+{
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[task->tk_shard];
+	struct rpc_task *t;
+	unsigned int n = 0;
+
+	spin_lock(&shard->lock);
+	list_for_each_entry(t, &shard->tasks, tk_task)
+		n += t == task;
+	spin_unlock(&shard->lock);
+	return n;
+}
+
+/* Tasks listed on all shards of @clnt. */
+static unsigned int inl_nr_listed(struct rpc_clnt *clnt)
+{
+	unsigned int i, n = 0;
+	struct rpc_task *t;
+
+	for (i = 0; i < clnt->cl_task_nshards; i++) {
+		struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
+		spin_lock(&shard->lock);
+		list_for_each_entry(t, &shard->tasks, tk_task)
+			n++;
+		spin_unlock(&shard->lock);
+	}
+	return n;
+}
+
+/* Run @call on the fixture clnt (@ops if set); the caller owns the task ref. */
+static struct rpc_task *inl_run(struct kunit *test, struct inl_call *call,
+				const struct rpc_call_ops *ops)
+{
+	struct rpc_task_setup setup;
+	struct rpc_message msg;
+	struct rpc_task *task;
+
+	inl_setup(&setup, &msg, call);
+	if (ops)
+		setup.callback_ops = ops;
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	return task;
+}
+
+static void inl_wait_queued(struct kunit *test, struct rpc_task *task,
+			    struct rpc_wait_queue *q)
+{
+	unsigned long end = jiffies + INL_WAIT;
+
+	while (!RPC_IS_QUEUED(task) || READ_ONCE(task->tk_waitqueue) != q) {
+		KUNIT_ASSERT_TRUE_MSG(test, time_before(jiffies, end),
+				      "task not queued on %s", rpc_qname(q));
+		usleep_range(1000, 2000);
+	}
+}
+
+/*
+ * A holder takes the only slot and waits for its reply; a second task waits
+ * on the backlog with no slot.  Returns the second task (caller's ref).
+ */
+static struct rpc_task *inl_backlogged(struct kunit *test,
+				       struct inl_call *holder,
+				       struct inl_call *call)
+{
+	struct rpc_xprt *xprt = inl_fx->xprt;
+	struct rpc_task *task;
+
+	rpc_put_task_async(inl_run(test, holder, NULL));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&holder->sent,
+							  INL_WAIT), 0);
+	task = inl_run(test, call, NULL);
+	inl_wait_queued(test, task, &xprt->backlog);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPRT_CONGESTED, &xprt->state));
+	KUNIT_EXPECT_NULL(test, task->tk_rqstp);
+	return task;
+}
+
+/* L3-1/2: a backlogged task is listed, printable, and killall releases it. */
+static void inl_l3_backlog_killall(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	struct inl_call *holder = inl_new_call(test);
+	struct inl_call *call = inl_new_call(test);
+	struct rpc_task *task = inl_backlogged(test, holder, call);
+
+	KUNIT_EXPECT_LT(test, task->tk_shard, clnt->cl_task_nshards);
+	KUNIT_EXPECT_EQ(test, task->tk_pid & 0xff, task->tk_shard);
+	KUNIT_EXPECT_EQ(test, inl_on_shard(clnt, task), 1);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(clnt), 2);
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+	rpc_show_tasks(&init_net);	/* walks a listed task with no rqst */
+#endif
+	rpc_killall_tasks(clnt);
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_EQ(test, task->tk_status, -ERESTARTSYS);
+	inl_wait_released(test, holder);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(clnt), 0);
+	rpc_put_task(task);
+	inl_wait_released(test, call);
+}
+
+static bool inl_is_task(const struct rpc_task *task, const void *data)
+{
+	return task == data;
+}
+
+/* L3-5: rpc_cancel_tasks() (the sysfs shutdown shape) reaches the backlog. */
+static void inl_l3_backlog_cancel(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	struct inl_call *holder = inl_new_call(test);
+	struct inl_call *call = inl_new_call(test);
+	struct rpc_task *task = inl_backlogged(test, holder, call);
+
+	KUNIT_EXPECT_EQ(test, rpc_cancel_tasks(clnt, -ECONNABORTED,
+					       inl_is_task, task), 1);
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_EQ(test, task->tk_status, -ECONNABORTED);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(clnt), 1);	/* the holder */
+	rpc_put_task(task);
+	inl_wait_released(test, call);
+	inl_reply_sent_xid(test, holder);
+	inl_wait_released(test, holder);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(clnt), 0);
+}
+
+/* Samples, from rpc_call_done, how often the task is listed; restarts once. */
+struct inl_sample {
+	struct inl_call		call;	/* first: inl_release() takes it */
+	unsigned int		restarts, dones;
+	unsigned int		listed[2];
+	int			status[2];
+};
+
+static void inl_sample_done(struct rpc_task *task, void *data)
+{
+	struct inl_sample *s = data;
+
+	if (s->dones < ARRAY_SIZE(s->listed)) {
+		s->listed[s->dones] = inl_on_shard(task->tk_client, task);
+		s->status[s->dones] = task->tk_status;
+	}
+	if (s->dones++ < s->restarts)
+		rpc_restart_call(task);
+}
+
+static const struct rpc_call_ops inl_sample_ops = {
+	.rpc_call_prepare	= inl_prepare,
+	.rpc_call_done		= inl_sample_done,
+	.rpc_release		= inl_release,
+};
+
+static struct inl_sample *inl_new_sample(struct kunit *test,
+					 unsigned int restarts)
+{
+	struct inl_sample *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	init_completion(&s->call.sent);
+	init_completion(&s->call.released);
+	s->call.send_action = INL_SEND_REPLY;
+	s->restarts = restarts;
+	return s;
+}
+
+/* L3-3: a task started after cl_shutdown fails -EIO in call_start. */
+static void inl_l3_after_shutdown(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	struct inl_sample *s = inl_new_sample(test, 0);
+
+	clnt->cl_shutdown = 1;
+	rpc_put_task_async(inl_run(test, &s->call, &inl_sample_ops));
+	inl_wait_released(test, &s->call);
+	KUNIT_EXPECT_FALSE(test, completion_done(&s->call.sent));
+	KUNIT_EXPECT_EQ(test, s->dones, 1);
+	KUNIT_EXPECT_EQ(test, s->status[0], -EIO);
+	KUNIT_EXPECT_EQ(test, s->listed[0], 1);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(clnt), 0);
+}
+
+/* L3-6: a restarted task passes call_reserveresult() twice, listed once. */
+static void inl_l3_restart(struct kunit *test)
+{
+	struct inl_sample *s = inl_new_sample(test, 1);
+
+	rpc_put_task_async(inl_run(test, &s->call, &inl_sample_ops));
+	inl_wait_released(test, &s->call);
+	KUNIT_EXPECT_EQ(test, s->dones, 2);
+	KUNIT_EXPECT_EQ(test, s->status[0], 0);
+	KUNIT_EXPECT_EQ(test, s->status[1], 0);
+	KUNIT_EXPECT_EQ(test, s->listed[0], 1);
+	KUNIT_EXPECT_EQ(test, s->listed[1], 1);
+	KUNIT_EXPECT_EQ(test, inl_nr_listed(inl_fx->clnt), 0);
+}
+
+static struct rpc_wait_queue inl_park_q;
+
+static void inl_park_prepare(struct rpc_task *task, void *data)
+{
+	rpc_sleep_on(&inl_park_q, task, NULL);
+}
+
+static const struct rpc_call_ops inl_park_ops = {
+	.rpc_call_prepare	= inl_park_prepare,
+	.rpc_release		= inl_release,
+};
+
+/*
+ * L3-4: rpc_shutdown_client() signals a task parked in its prepare step (no
+ * slot, before call_start) and returns well inside its 1 s best-effort wait.
+ */
+static void inl_l3_shutdown_parked(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	struct inl_call *call = inl_new_call(test);
+	struct rpc_task *task;
+	unsigned long start;
+
+	rpc_init_wait_queue(&inl_park_q, "kunit-park");
+	task = inl_run(test, call, &inl_park_ops);
+	inl_wait_queued(test, task, &inl_park_q);
+	KUNIT_EXPECT_EQ(test, inl_on_shard(clnt, task), 1);
+	start = jiffies;
+	rpc_shutdown_client(clnt);
+	KUNIT_EXPECT_LT(test, jiffies - start, (unsigned long)HZ);
+	inl_fx->clnt = NULL;	/* shut down: inl_exit() has nothing to do */
+	rpc_wait_for_completion_task(task);
+	KUNIT_EXPECT_EQ(test, task->tk_status, -ERESTARTSYS);
+	KUNIT_EXPECT_NULL(test, task->tk_client);
+	rpc_put_task(task);
+	inl_wait_released(test, call);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&inl_destroyed,
+							  INL_WAIT), 0);
+	rpc_destroy_wait_queue(&inl_park_q);
+}
+
+/* L3-7: the shard index stays in the low 8 bits of tk_pid across the wrap. */
+static void inl_l3_pid(struct kunit *test)
+{
+	unsigned int seq, bad = 0;
+
+	for (seq = 1; seq <= 600; seq++) {
+		bad += (rpc_task_shard_pid(seq, 255) & 0xff) != 255;
+		bad += (rpc_task_shard_pid(seq, 0) & 0xff) != 0;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0);
+	KUNIT_EXPECT_EQ(test, rpc_task_shard_pid(1, 255), 0x1ff);
+	KUNIT_EXPECT_EQ(test, rpc_task_shard_pid(255, 255), 0xffff);
+	KUNIT_EXPECT_EQ(test, rpc_task_shard_pid(256, 255), 0xff);
+	KUNIT_EXPECT_EQ(test, rpc_task_shard_pid(257, 3), 0x103);
+}
+
+static long inl_l3_one_op(void *data)
+{
+	struct inl_call *call = data;
+	struct rpc_task_setup setup;
+	struct rpc_message msg;
+	struct rpc_task *task;
+
+	inl_setup(&setup, &msg, call);
+	task = rpc_run_task(&setup);
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	rpc_put_task_async(task);
+	return wait_for_completion_timeout(&call->released, INL_WAIT) ?
+	       0 : -ETIMEDOUT;
+}
+
+/*
+ * L3-8: one task shard per CPU id up to 256, iostats at most 16 shards; with
+ * more than 16 task shards, ops completed on every CPU sum to the ops issued.
+ */
+static void inl_l3_nshards(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	unsigned int n = min_t(unsigned int, roundup_pow_of_two(nr_cpu_ids),
+			       RPC_CLNT_MAX_TASK_SHARDS);
+	unsigned int i, cpu, ops = 0;
+	u64 sum = 0;
+
+	KUNIT_EXPECT_EQ(test, RPC_CLNT_MAX_TASK_SHARDS, 256);
+	KUNIT_EXPECT_EQ(test, clnt->cl_task_nshards, n);
+	KUNIT_EXPECT_EQ(test, rpc_clnt_iostats_nshards(clnt), min(n, 16U));
+	/* Not kunit_skip(): it would overwrite a failed expectation above. */
+	if (n <= RPC_CLNT_IOSTATS_SHARDS || !clnt->cl_metrics) {
+		kunit_info(test, "%u task shards: iostats sum not exercised", n);
+		return;
+	}
+	for_each_online_cpu(cpu) {
+		struct inl_call *call = inl_new_call(test);
+
+		call->send_action = INL_SEND_REPLY;
+		KUNIT_ASSERT_EQ(test, work_on_cpu(cpu, inl_l3_one_op, call), 0);
+		ops++;
+	}
+	for (i = 0; i < rpc_clnt_iostats_nshards(clnt); i++)
+		sum += clnt->cl_metrics[i * clnt->cl_maxproc].om_ops;
+	KUNIT_EXPECT_EQ(test, sum, ops);
+}
+
+static long inl_l3_shard_of(void *data)
+{
+	return rpc_clnt_shard_id(data);
+}
+
+/*
+ * L3-10: with cl_task_nshards >= nr_cpu_ids, each CPU binds the shard of its
+ * own id, so no two CPUs share a shard.  Runs on every online CPU; above 256
+ * CPU ids the count is capped and the map is not one-to-one.
+ */
+static void inl_l3_cpu_map(struct kunit *test)
+{
+	struct rpc_clnt *clnt = inl_fx->clnt;
+	unsigned int cpu;
+
+	if (clnt->cl_task_nshards < nr_cpu_ids) {
+		kunit_info(test, "%u task shards < %u CPU ids: map not checked",
+			   clnt->cl_task_nshards, nr_cpu_ids);
+		return;
+	}
+	for_each_online_cpu(cpu)
+		KUNIT_EXPECT_EQ(test, work_on_cpu(cpu, inl_l3_shard_of, clnt),
+				(long)cpu);
+	kunit_info(test, "%u CPU ids, %u online, %u task shards", nr_cpu_ids,
+		   num_online_cpus(), clnt->cl_task_nshards);
+}
+
+/* L3-9: one RPC takes its shard lock twice, at bind and at unlink. */
+static atomic_t inl_shard_locks;
+
+static int inl_shard_lock_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct inl_fixture *fx = READ_ONCE(inl_fx);
+	unsigned long lock = regs_get_kernel_argument(regs, 0);
+	unsigned long base;
+
+	if (!fx || !fx->clnt)
+		return 0;
+	base = (unsigned long)fx->clnt->cl_task_shards;
+	if (lock >= base && lock < base + fx->clnt->cl_task_nshards *
+				   sizeof(struct rpc_task_shard))
+		atomic_inc(&inl_shard_locks);
+	return 0;
+}
+
+static struct kprobe inl_shard_lock_probe = {
+	.symbol_name	= "_raw_spin_lock",
+	.pre_handler	= inl_shard_lock_pre,
+};
+
+static void inl_unregister_shard_probe(void *unused)
+{
+	unregister_kprobe(&inl_shard_lock_probe);
+}
+
+static void inl_l3_two_shard_locks(struct kunit *test)
+{
+	struct inl_call *call = inl_new_call(test);
+
+	atomic_set(&inl_shard_locks, 0);
+	KUNIT_ASSERT_EQ_MSG(test, register_kprobe(&inl_shard_lock_probe), 0,
+			    "kprobe _raw_spin_lock");
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				inl_unregister_shard_probe, NULL), 0);
+	call->send_action = INL_SEND_REPLY;
+	rpc_put_task_async(inl_run(test, call, NULL));
+	inl_wait_released(test, call);
+	kunit_release_action(test, inl_unregister_shard_probe, NULL);
+	KUNIT_EXPECT_EQ_MSG(test, atomic_read(&inl_shard_locks), 2,
+			    "shard lock takes in one RPC (0: spin_lock() inlined?)");
+}
+
 static int inl_suite_init(struct kunit_suite *suite)
 {
 	return xprt_register_transport(&inl_xprt_class);
@@ -3160,6 +3544,15 @@ static struct kunit_case inl_cases[] = {
 	KUNIT_CASE(inl_k4_prepare_signal),
 	KUNIT_CASE(inl_k4_memalloc_cleared),
 	KUNIT_CASE(inl_k11_nontcp),
+	KUNIT_CASE(inl_l3_backlog_killall),
+	KUNIT_CASE(inl_l3_backlog_cancel),
+	KUNIT_CASE(inl_l3_after_shutdown),
+	KUNIT_CASE(inl_l3_restart),
+	KUNIT_CASE(inl_l3_shutdown_parked),
+	KUNIT_CASE(inl_l3_pid),
+	KUNIT_CASE(inl_l3_nshards),
+	KUNIT_CASE(inl_l3_two_shard_locks),
+	KUNIT_CASE(inl_l3_cpu_map),
 	{}
 };
 

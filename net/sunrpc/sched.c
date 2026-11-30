@@ -317,6 +317,14 @@ static void rpc_set_active(struct rpc_task *task)
 {
 	rpc_task_set_debuginfo(task);
 	set_bit(RPC_TASK_ACTIVE, &task->tk_runstate);
+	/*
+	 * The task is listed on its clnt since its bind.  Store-buffering
+	 * pair with rpc_killall_tasks()/rpc_cancel_tasks(): we write
+	 * RPC_TASK_ACTIVE, then read cl_shutdown (call_start()); they write
+	 * cl_shutdown, smp_mb(), then read the lists and RPC_TASK_ACTIVE.
+	 * Either they see this task listed and active, or it sees cl_shutdown.
+	 */
+	smp_mb__after_atomic();
 	trace_rpc_task_begin(task, NULL);
 }
 

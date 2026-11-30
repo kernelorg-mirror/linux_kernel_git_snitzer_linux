@@ -40,13 +40,14 @@ struct rpc_sysfs_client {
 };
 
 /*
- * An rpc_task is linked on one shard of its rpc_clnt's task list once it
- * has obtained a transport request slot, and stays linked, also while it
- * waits for a new slot after a restart, until rpc_task_release_client().
- * rpc_killall_tasks(), rpc_cancel_tasks(), rpc_shutdown_client() and
- * debugfs find tasks there.  The shard is chosen by the CPU that binds
- * the task to the clnt, and its index is kept in task->tk_shard so that the task can
- * be unlinked from any CPU.  Splitting the list keeps concurrent RPCs on
+ * An rpc_task is linked on one shard of its rpc_clnt's task list when it
+ * is bound to the clnt (rpc_task_set_client(), in the same critical
+ * section that counts it), and stays linked, with or without a request
+ * slot, until rpc_task_release_client().  rpc_killall_tasks(),
+ * rpc_cancel_tasks(), rpc_shutdown_client() and debugfs find tasks there.
+ * The shard is chosen by the CPU that binds the task to the clnt, and its
+ * index is kept in task->tk_shard so that the task can be unlinked from
+ * any CPU.  Splitting the list keeps concurrent RPCs on
  * one rpc_clnt from serializing on a single lock.
  *
  * The shard also holds the rest of the per-task client state, so that tasks
@@ -58,11 +59,17 @@ struct rpc_sysfs_client {
  * once, under @lock, by rpc_clnt_set_dying(); from then on every bind and
  * release on this shard also counts in the clnt's cl_drain.
  *
- * RPC_CLNT_MAX_TASK_SHARDS must be a power of two that fits in tk_shard,
- * and 1 << RPC_CLNT_TASK_SHARD_SHIFT.
+ * A clnt has one shard per CPU id, rounded up to a power of two, up to
+ * RPC_CLNT_MAX_TASK_SHARDS.  That must be a power of two that fits in
+ * tk_shard, and 1 << RPC_CLNT_TASK_SHARD_SHIFT.
+ *
+ * Its iostats (cl_metrics) are sharded separately, at most
+ * RPC_CLNT_IOSTATS_SHARDS ways (a power of two): an iostats shard is
+ * cl_maxproc entries, so one per task shard would cost MiBs per clnt.
  */
-#define RPC_CLNT_TASK_SHARD_SHIFT	4
+#define RPC_CLNT_TASK_SHARD_SHIFT	8
 #define RPC_CLNT_MAX_TASK_SHARDS	(1U << RPC_CLNT_TASK_SHARD_SHIFT)
+#define RPC_CLNT_IOSTATS_SHARDS		16U
 
 struct rpc_task_shard {
 	spinlock_t		lock;		/* protects all below */
@@ -70,7 +77,7 @@ struct rpc_task_shard {
 	unsigned int		count;		/* tasks bound from this shard */
 	unsigned int		pins;		/* of @count, rpc_pin_client() */
 	unsigned int		pid;		/* task PID counter */
-	struct list_head	tasks;		/* tasks holding a request slot */
+	struct list_head	tasks;		/* tasks bound to the clnt */
 } ____cacheline_aligned_in_smp;
 
 /*
@@ -147,6 +154,36 @@ struct rpc_clnt {
 static inline unsigned int rpc_clnt_shard_id(const struct rpc_clnt *clnt)
 {
 	return raw_smp_processor_id() & (clnt->cl_task_nshards - 1);
+}
+
+/* Number of iostats shards of @clnt: min(cl_task_nshards, 16). */
+static inline unsigned int rpc_clnt_iostats_nshards(const struct rpc_clnt *clnt)
+{
+	return min(clnt->cl_task_nshards, RPC_CLNT_IOSTATS_SHARDS);
+}
+
+/*
+ * The iostats shard of the running CPU.  Masking the task shard id keeps
+ * it below rpc_clnt_iostats_nshards() for every cl_task_nshards: a clnt
+ * with fewer than RPC_CLNT_IOSTATS_SHARDS task shards has ids below that.
+ */
+static inline unsigned int rpc_clnt_iostats_shard_id(const struct rpc_clnt *clnt)
+{
+	BUILD_BUG_ON_NOT_POWER_OF_2(RPC_CLNT_IOSTATS_SHARDS);
+	return rpc_clnt_shard_id(clnt) & (RPC_CLNT_IOSTATS_SHARDS - 1);
+}
+
+/*
+ * The tk_pid of the @seq'th bind on task shard @shard.  The shard index
+ * is in the low RPC_CLNT_TASK_SHARD_SHIFT bits and the shard's bind
+ * counter above them, so with 256 shards a shard's pids repeat every
+ * 256 binds.  tk_pid is a debugging aid only (dprintk, debugfs,
+ * rpc_show_task(), tracepoints); nothing keys on it.
+ */
+static inline unsigned short rpc_task_shard_pid(unsigned int seq,
+						unsigned int shard)
+{
+	return (unsigned short)((seq << RPC_CLNT_TASK_SHARD_SHIFT) | shard);
 }
 
 /* For diagnostics only: a racy sum of the tasks bound to @clnt. */
