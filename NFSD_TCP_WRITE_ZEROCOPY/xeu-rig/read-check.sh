@@ -5,11 +5,14 @@
 # change to a path READs take (the kernel's network, TCP, SUNRPC, nfsd,
 # VFS, block or NVMe paths, xeu, or settled.sh) is checked with one
 # two-port read run on all eight drives at the settled setting.  It
-# passes at 81.0 GB/s or more with no new kernel warning; 80.5 to 80.99
-# is run once more (RERUN); below 80.5, or below 81.0 twice, is a
+# passes at 81.0 GB/s or more with no new kernel warning; 80.0 to 80.99
+# is run once more (RERUN); below 80.0, or below 81.0 twice, is a
 # regression.  The mark is 81.0 since 30 November (Mike: "yes, raise
 # the READ mark to 81"), after FLAMEGRAPH round 229's passes without
-# the trim read 81.51 to 82.89 (t2-r2006 to r2009).  It was 77.6 from
+# the trim read 81.51 to 82.89 (t2-r2006 to r2009), and RERUN starts at
+# 80.0 since the same evening (Mike: "keep 81 and widen the rerun band
+# to 80.0"), after t2-r2012 read 79.98 with nothing changed (six of
+# seven passes without the trim at 81 or more).  It was 77.6 from
 # 18 November, late (Mike: "raise the READ mark to the same" as the
 # WRITE mark), after FLAMEGRAPH round 136's READ passes read 79.27 to
 # 82.24 (t2-r1113, r1116, r1121); it was 71.5 before that, and 73.0 (RERUN from 72.5) until Mike relaxed it on
@@ -73,7 +76,7 @@ hung=$(diff $O/dmesg.0 $O/dmesg.1 | grep -v 'tracing to debugfs is deprecated' |
 gbs=$(grep '^total' $O/run.log | grep -oE '[0-9]+\.[0-9]+' | head -1)
 v=$(awk -v g="$gbs" -v h=$hung 'BEGIN {
 	if (g == "" || h) print "FAIL"; else if (g >= 81.0) print "PASS";
-	else if (g >= 80.5) print "RERUN"; else print "FAIL" }')
+	else if (g >= 80.0) print "RERUN"; else print "FAIL" }')
 say "t2-r$n read check: $v | $(grep '^total' $O/run.log) | new kernel warnings $hung"
 grep -E '^  read:|^port |drives of' $O/run.log | sed 's/^/    /'
 ./settled.sh apply > $O/apply-after.txt 2>&1; say "after: $(tail -1 $O/apply-after.txt)"
