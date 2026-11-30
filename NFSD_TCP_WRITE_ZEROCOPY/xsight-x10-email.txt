@@ -1,0 +1,30 @@
+To: <Xsight engineering contact>
+Subject: E1 mesh: two questions on the NFS READ path
+
+Hi <name>,
+
+With more work since my last note, NFS over the E1 has improved: it
+now writes 78.9 GB/s and reads 80 to 83 GB/s over the two ports, and
+serves 4.5 M random 4 KiB READs a second.
+
+WRITEs are at what the drives take.  READs are not: the drives read
+105 GB/s with local fio and the ports send 98 GB/s with iperf3.  What
+holds READs about 20 GB/s lower is in the E1's mesh, which only you
+can help with.  This page has the measurements and ends in two
+questions:
+
+https://claude.ai/artifact/3qMcQTjcUh4uPXuHw9Tx2L
+
+1. Can a port's read data reach it by more than one column of the
+   mesh?  Today all of it goes down the port's own column, whose
+   links fill toward the port while the home nodes next to the
+   drives stall.
+
+2. Why does a device's write into the system cache take longer onto
+   a line that was never written back to memory (overwritten while
+   still dirty, or dropped by ReadOnceMakeInvalid via
+   TX_BD_CTRL_RI)?  An answer would let RI keep READ data out of DRAM
+   without slowing the drives.
+
+Thanks,
+Mike
