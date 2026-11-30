@@ -235,3 +235,22 @@ rest.
 | t2-r2006 | 81.51 | 10.3 to 10.5 | 10.0 to 10.1 |
 | t2-r2007 | 82.89 | 10.3 to 10.3 | 10.4 to 10.5 |
 | t2-r2008 | 82.64 | 10.2 to 10.3 | 10.3 to 10.5 |
+| t2-r2009 | 81.92 | 10.0 to 10.1 | 10.3 to 10.5 |
+
+**Without the trim the pass does not fall.**  The four read 81.51,
+82.89, 82.64 and 81.92 (mean 82.24), every one at 81 or more, while
+step 2's six with the trim fell from 83.38 to 79.67 (mean 81.12), and
+step 1's two after the first read 80.99 and 80.93.  The first pass
+without the trim, after 30 minutes idle, was not the highest, so rest
+alone is not what lifts a pass: it is the trim the pass before it ran.
+Each drive is 14 TB with about 300 GB used, so each `fstrim` discards
+about 13.7 TB of free space on every drive (XFS does not remember
+what it has trimmed), and the next pass reads while the drives may
+still be working through it.
+
+Four passes against six is not yet a proof.  What would make it one,
+and what is Mike's to decide: whether the READ pass keeps its trim
+(the pass's shape is held by AGENTS.md), and whether the fast passes
+of 19 to 27 November had the same trim (`read-check.sh` has trimmed
+since 16 November, so a change in what the trim does, such as free
+space on the drives, is the next thing to check).
