@@ -1,3 +1,29 @@
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-17]
+- Rebase all branches on kernel-7.3.7-0
+- configs sets CONFIG_ARM64_ERRATUM_2738461 and CONFIG_DRM_AMD_DC_DCE,
+  new in v7.3.7
+- baseline-reverts also reverts 54 of v7.3.7's stable backports: 52
+  whose upstream commits the topics carry themselves (22 in
+  nfs-for-7.4-2, 17 in nfs-for-7.4-1, 13 in nfsd-7.4), and the ksmbd
+  backports of "ksmbd: look up stream size by exact xattr name" and
+  "ksmbd: return complete and aligned stream information", which build
+  on the ksmbd stream fixes it already reverts for
+  vfs-7.4-rc1.idmap-and-misc; fixes-from-stable-baseline carries those
+  two as their upstream commits
+- Add nfs-for-7.4-2: all of Anna Schumaker's nfs-for-7.4-2 pull, in its
+  order, each commit cherry-picked with -xs, after the v7.4-rc1 merge's
+  xprtrdma fix-up, on nfs-for-7.4-1; it replaces anna-nfs-next, which
+  carried the pull's first 16 commits, and snitzer-nfs-fixes-canary is
+  built on it.  Beyond what anna-nfs-next had, it adds the delegated
+  c/mtime and ctime-after-CLONE/truncate fixes, the CB_NOTIFY_LOCK and
+  blocking lock wakeup fixes, "xprtrdma: serialize unmap_sync with
+  xprt_disconnect", request-scoped transport disconnects for cancelled
+  I/O, cancelling each flexfiles stripe at most once per layout segment,
+  and "NFSv4: Prevent indefinite waits for out-of-order OPEN stateids"
+- nfs-testing-canary-reduce-ff-layout-contention keeps nfs-for-7.4-2's
+  cancelled_stripes in the read-mostly block of the flexfiles layout
+  segment, so five mirror slots share its cacheline rather than six
+
 * Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-0]
 - Linux v7.3.7
 
