@@ -106,3 +106,4 @@ drop, not faster.
 | pass | when | GB/s |
 |---|---|---|
 | t2-r1997 | control, before the drop (uptime 47 h 47 m) | 82.37 |
+| t2-r1998 | after the drop, first | 80.99 |
