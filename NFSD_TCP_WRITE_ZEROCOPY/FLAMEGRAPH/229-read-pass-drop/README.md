@@ -232,3 +232,4 @@ rest.
 
 | pass | GB/s | port a's drives | port b's drives |
 |---|---|---|---|
+| t2-r2006 | 81.51 | 10.3 to 10.5 | 10.0 to 10.1 |
