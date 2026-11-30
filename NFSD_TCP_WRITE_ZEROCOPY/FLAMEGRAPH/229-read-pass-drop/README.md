@@ -167,3 +167,4 @@ is still there, and port b's drives are the next place to look.
 |---|---|---|---|
 | t2-r2000 | 83.38 | 10.4 to 10.5 | 10.3 to 10.5 |
 | t2-r2001 | 81.95 | 10.1 to 10.3 | 10.3 to 10.4 |
+| t2-r2002 | 81.07 | 10.2 to 10.3 | 9.9 to 10.0 |
