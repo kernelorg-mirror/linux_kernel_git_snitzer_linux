@@ -66,3 +66,9 @@ WRITE pass after the round (Mike: "run a WRITE pass to confirm it
 still holds"): t2-r2015, 78.83 GB/s, PASS, every drive writing 9.8 to
 9.9 GB/s, none stepped down, no new kernel warning, the settled setting
 after.
+
+IOPS after the round (Mike: "run an IOPS pass to confirm it still
+holds"): t2-r2016 at settled-iops.sh, nfs4k.sh at iodepth 96, 4.57 M
+IOPS (ports 2.27 / 2.30 M), p99 2.74 ms, server busy 78%, client 90%,
+no new kernel warning, the settled setting after.  Round 225 read 4.48
+to 4.63 M on the same sunrpc.
