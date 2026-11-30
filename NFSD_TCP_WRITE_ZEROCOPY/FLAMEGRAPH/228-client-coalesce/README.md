@@ -61,3 +61,21 @@ READ the same (9.50 to 9.58 against 9.49 to 9.60).  B takes more
 interrupts, not fewer (0.36 to 0.37 a READ against 0.26 to 0.30):
 adaptive coalesces more than 32 us at this load, so 32 us was the
 wrong side of it; part 3 tries 64.
+
+### Part 2: registerfiles
+
+| run | arm | IOPS | server us a READ | client us a READ | client interrupts a READ (M/s) | completion ms mean / p99, a; b |
+|---|---|---|---|---|---|---|
+| `t2-r1989` | F0 | 4.59 M | 11.02 | 9.41 | 0.261 (1.20) | 1.16 / 2.70; 1.16 / 2.74 |
+| `t2-r1990` | F1, `registerfiles=1` | 4.57 M | 10.92 | 9.45 | 0.258 (1.18) | 1.16 / 2.74; 1.17 / 2.74 |
+| `t2-r1991` | F0 | 4.59 M | 11.02 | 9.52 | 0.285 (1.31) | 1.15 / 2.67; 1.17 / 2.83 |
+| `t2-r1992` | F1, `registerfiles=1` | 4.64 M | 10.90 | 9.41 | 0.283 (1.32) | 1.16 / 2.77; 1.14 / 2.67 |
+
+Each run's `geometry.txt` names its setting; no new kernel warning in
+any.  **No win**: F1 4.61 M on average against F0's 4.59 (+0.3%), the
+client's CPU a READ 9.43 against 9.47 (0.04 us less, of the 0.09 `fget`
+took; inside the runs' spread).  Not worth changing the benchmark for.
+
+All eight runs at the settled setting, A and F0 alike, read 4.55 to
+4.64 M: with the server's pool floor fixed (round 225) every IOPS run
+since is above 4.5 M but one (t2-r1975, 4.48).
