@@ -107,3 +107,22 @@ drop, not faster.
 |---|---|---|
 | t2-r1997 | control, before the drop (uptime 47 h 47 m) | 82.37 |
 | t2-r1998 | after the drop, first | 80.99 |
+| t2-r1999 | after the drop, second | 80.93 |
+
+The drop does not raise the pass: the control read the most, and the
+two after it read 81, so a state the server builds over its boot is
+ruled out.  After the drop the server held 120 GiB free, 1.2 GiB cached
+and 3407 blocks of order 9 or more, against 103, 17.5 and 2918 before.
+The three passes are the highest since 29 November (78.8 to 80.6 then),
+but they also differ by 1.4 GB/s within one session on one setting.
+The client was at adaptive coalescing (rx-usecs 8, rx-frames 128) on
+both ports when they ran, so round 228 left nothing set.
+
+**A lead that did not hold.**  In ten passes picked from the fast and
+slow groups, the fast ones carried the client's receive softirq on
+fewer CPUs (14 to 21 over 10% irq and soft in `cli-mpstat.txt`) and the
+slow ones on more (23 to 25).  Across all 198 passes with that file,
+the correlation of GB/s with that count is -0.07: no relation.  The
+total of the client's irq and soft correlates at 0.47, but a faster
+pass receives more bytes, so it follows the rate rather than setting
+it.
