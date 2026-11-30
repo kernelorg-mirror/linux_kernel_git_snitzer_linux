@@ -386,7 +386,7 @@ says why WRITEs cannot reach it.
   beside its read results, and a round's report gives it. A round
   with no pass is not finished.
 
-## READs are locked at 77.6 GB/s (hard rule)
+## READs are locked at 81.0 GB/s (hard rule)
 
 **From 16 November READs are held too (Mike: "lock it at 256K for
 73GB/s").** Every change to a path READs take (the same list as
@@ -400,11 +400,13 @@ from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
 FLAMEGRAPH round 229), **fio on io_uring with registered
 buffers since 17 November (Mike: "make io_uring with fixedbufs the
 READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
-on libaio.  The WRITE pass stays on libaio. It passes at **77.6 GB/s or
-more since 18 November, late (Mike: "raise the READ mark to the same"
-as the WRITE mark)** with no new kernel warning; 77.1 to 77.59 is run
-once more (`RERUN`); below 77.1, or below 77.6 twice, is a regression,
-and is not kept unless Mike decides.  FLAMEGRAPH round 136's passes
+on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
+more since 30 November (Mike: "yes, raise the READ mark to 81"; round
+229's passes without the trim read 81.51 to 82.89, t2-r2006 to r2009)**
+with no new kernel warning; 80.5 to 80.99 is run once more (`RERUN`);
+below 80.5, or below 81.0 twice, is a regression, and is not kept
+unless Mike decides.  The mark was 77.6 from 18 November, late (Mike:
+"raise the READ mark to the same" as the WRITE mark).  FLAMEGRAPH round 136's passes
 read 79.27 to 82.24 (t2-r1113, r1116, r1121; t2-r1119's 77.84 was one
 port's drives), with the client on a stack from the tip as above.  The
 mark was 71.5 from 16 November, and **73.0 until Mike relaxed it on 16
