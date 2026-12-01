@@ -219,5 +219,9 @@ before (t2-r2038 to r2040: WRITE 78.84, READ 80.53, IOPS 4.57 M).
 **558 holds 553's three.**  WRITE the same (78.82 against 78.84), READ
 in the same band (80.94 against 80.53, both RERUN, the drives in their
 slow state on either), IOPS a little higher (4.61 M against 4.57 M).
-The host at the settled setting after.  The READ pass's rerun is not
-yet run.
+The host at the settled setting after.
+
+The READ pass's rerun (Mike: "yes, run the READ pass again"):
+`read232.sh` once more on 558.  At 81.0 or more it passes; below 81.0
+again, as on 553, it is a regression under the rule, but the same as
+553's.
