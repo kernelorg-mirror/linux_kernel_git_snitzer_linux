@@ -334,73 +334,7 @@ static void rtc_send_refill_past_budget_rekicks(struct kunit *test)
 	rtc_fixture_done(test, f);
 }
 
-/* Work placement: svc_rtc_pick_cpu() and svc_rtc_place(). */
-static int rtc_place_keys[64];
-
-static struct cpumask *rtc_mask(struct kunit *test)
-{
-	struct cpumask *m = kunit_kzalloc(test, cpumask_size(), GFP_KERNEL);
-
-	KUNIT_ASSERT_NOT_NULL(test, m);
-	return m;
-}
-
-/* The pick is on the given node, online, never an RX CPU, per key stable. */
-static void rtc_place_pick_node_not_rx(struct kunit *test)
-{
-	struct cpumask *node, *rx, *online;
-	unsigned int i;
-	int cpu;
-
-	if (nr_cpu_ids < 4)
-		kunit_skip(test, "needs four CPU ids");
-	node = rtc_mask(test);
-	rx = rtc_mask(test);
-	online = rtc_mask(test);
-	/* Node {1..n-1}: CPU 1 takes receives, CPU 2 is offline. */
-	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
-		if (cpu)
-			cpumask_set_cpu(cpu, node);
-		if (cpu != 2)
-			cpumask_set_cpu(cpu, online);
-	}
-	cpumask_set_cpu(1, rx);
-	for (i = 0; i < ARRAY_SIZE(rtc_place_keys); i++) {
-		cpu = svc_rtc_pick_cpu(&rtc_place_keys[i], 1, node, rx, online);
-		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpu, node));
-		KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpu, online));
-		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(cpu, rx));
-		KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[i], 1,
-						       node, rx, online), cpu);
-	}
-}
-
-/* No online non-RX CPU on the node: the receive CPU, as before. */
-static void rtc_place_pick_empty_falls_back(struct kunit *test)
-{
-	struct cpumask *node, *rx, *online;
-	int cpu;
-
-	if (nr_cpu_ids < 4)
-		kunit_skip(test, "needs four CPU ids");
-	node = rtc_mask(test);
-	rx = rtc_mask(test);
-	online = rtc_mask(test);
-	for (cpu = 1; cpu < 4; cpu++)
-		cpumask_set_cpu(cpu, node);
-	cpumask_copy(rx, node);
-	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
-		cpumask_set_cpu(cpu, online);
-	KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[0], 3, node,
-					       rx, online), 3);
-	/* The only non-RX CPUs are offline. */
-	cpumask_clear(rx);
-	cpumask_set_cpu(1, rx);
-	cpumask_clear_cpu(2, online);
-	cpumask_clear_cpu(3, online);
-	KUNIT_EXPECT_EQ(test, svc_rtc_pick_cpu(&rtc_place_keys[0], 1, node,
-					       rx, online), 1);
-}
+/* Work placement: svc_rtc_place(). */
 
 /* First online CPU and the next two online CPUs on its node, or skip. */
 static int rtc_place_cpus(struct kunit *test, int cpus[3])
@@ -417,9 +351,9 @@ static int rtc_place_cpus(struct kunit *test, int cpus[3])
 }
 
 /*
- * On the real topology: placed on the receive node off the RX CPUs,
- * kept across receives, re-picked once its CPU takes a receive, and the
- * receive CPU when every CPU of the node takes receives.
+ * On the real topology: placed on the receive node, and kept across
+ * softirq receives from any CPU of that node, the home CPU's own
+ * included.  Receives mark nothing, so no receive moves it.
  */
 static void rtc_place_conn_stable(struct kunit *test)
 {
@@ -434,41 +368,60 @@ static void rtc_place_conn_stable(struct kunit *test)
 	}
 	target = svc_rtc_place(serv, conn, cpus[0], true);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
-	KUNIT_EXPECT_NE(test, target, cpus[0]);
 	KUNIT_EXPECT_EQ(test, cpu_to_node(target), cpu_to_node(cpus[0]));
-	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(cpus[0], serv->sv_rtc_rxcpus));
-	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(target, serv->sv_rtc_rxcpus));
-	/* A second RX CPU that is not the target leaves the choice alone. */
-	i = cpus[1] == target ? cpus[2] : cpus[1];
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, i, true), target);
 	for (i = 0; i < 8; i++)
-		KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true),
-				target);
-
-	/* The target takes a receive: kept there, re-picked from elsewhere. */
+		KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[i % 3],
+						    true), target);
 	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, target, true), target);
-	i = svc_rtc_place(serv, conn, cpus[0], true);
-	KUNIT_EXPECT_NE(test, i, target);
-	KUNIT_EXPECT_EQ(test, cpu_to_node(i), cpu_to_node(cpus[0]));
-	if (i != cpus[0])
-		KUNIT_EXPECT_FALSE(test,
-				   cpumask_test_cpu(i, serv->sv_rtc_rxcpus));
-
-	/* Every CPU of the node takes receives: the receive CPU. */
-	cpumask_or(serv->sv_rtc_rxcpus, serv->sv_rtc_rxcpus,
-		   cpumask_of_node(cpu_to_node(cpus[0])));
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], true), cpus[1]);
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[1], true), cpus[1]);
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true), cpus[0]);
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true), target);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
 	rtc_fixture_done(test, f);
 }
 
 /*
- * Enqueues from task context (recvfrom, backlog, write space) run on
- * the work CPUs: they mark no RX CPU, place a connection not yet
- * placed, and leave a placement alone.
+ * Placement by count: a second connection placed from the same receive
+ * CPU goes to another CPU of the node while one holds none, and stays
+ * there; freeing a connection drops its CPU's count.
  */
-static void rtc_place_task_no_mark(struct kunit *test)
+static void rtc_place_count_spreads(struct kunit *test)
+{
+	struct rtc_fixture *f = rtc_fixture_new(test, true);
+	struct rtc_fixture *g = rtc_fixture_new(test, true);
+	int cpus[3], a, b;
+
+	if (rtc_place_cpus(test, cpus) < 2) {
+		rtc_fixture_done(test, g);
+		rtc_fixture_done(test, f);
+		kunit_skip(test, "needs three online CPUs on one node");
+	}
+	a = svc_rtc_place(&f->serv, f->xprt.xpt_rtc, cpus[0], true);
+	b = svc_rtc_place(&g->serv, g->xprt.xpt_rtc, cpus[0], true);
+	KUNIT_EXPECT_NE(test, a, b);
+	KUNIT_EXPECT_EQ(test, cpu_to_node(a), cpu_to_node(cpus[0]));
+	KUNIT_EXPECT_EQ(test, cpu_to_node(b), cpu_to_node(cpus[0]));
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(&f->serv, f->xprt.xpt_rtc,
+					    cpus[1], true), a);
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(&g->serv, g->xprt.xpt_rtc,
+					    cpus[1], true), b);
+	rtc_fixture_done(test, g);
+	rtc_fixture_done(test, f);
+
+	/* With @b's connection gone, its CPU holds none again. */
+	f = rtc_fixture_new(test, true);
+	a = svc_rtc_place(&f->serv, f->xprt.xpt_rtc, cpus[0], true);
+	g = rtc_fixture_new(test, true);
+	KUNIT_EXPECT_NE(test, svc_rtc_place(&g->serv, g->xprt.xpt_rtc,
+					    cpus[0], true), a);
+	rtc_fixture_done(test, g);
+	rtc_fixture_done(test, f);
+}
+
+/*
+ * Enqueues from task context (recvfrom, backlog, write space) place a
+ * connection not yet placed, on their own node, and leave a placement
+ * alone.
+ */
+static void rtc_place_task_keeps(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
@@ -479,16 +432,12 @@ static void rtc_place_task_no_mark(struct kunit *test)
 		rtc_fixture_done(test, f);
 		kunit_skip(test, "needs three online CPUs on one node");
 	}
-	/*
-	 * Before any softirq receive: a task-context receive places the
-	 * connection, without marking its CPU as one that takes receives.
-	 */
+	/* Before any softirq receive: a task-context receive places it. */
 	target = svc_rtc_place(serv, conn, cpus[1], false);
 	KUNIT_EXPECT_GE(test, target, 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
-	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(cpus[1], serv->sv_rtc_rxcpus));
+	KUNIT_EXPECT_EQ(test, cpu_to_node(target), cpu_to_node(cpus[1]));
 	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[2], false), target);
-	KUNIT_EXPECT_TRUE(test, cpumask_empty(serv->sv_rtc_rxcpus));
 	rtc_fixture_done(test, f);
 
 	/* Placed by a softirq receive, then task-context receives. */
@@ -496,15 +445,12 @@ static void rtc_place_task_no_mark(struct kunit *test)
 	conn = f->xprt.xpt_rtc;
 	serv = &f->serv;
 	target = svc_rtc_place(serv, conn, cpus[0], true);
-	KUNIT_EXPECT_NE(test, target, cpus[0]);
-	/* On the work CPU itself and on another non-RX CPU. */
+	/* On the work CPU itself and on another CPU. */
 	i = cpus[1] == target ? cpus[2] : cpus[1];
 	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, target, false), target);
 	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, i, false), target);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(conn->cpu), target);
-	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(target, serv->sv_rtc_rxcpus));
-	KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(i, serv->sv_rtc_rxcpus));
-	/* The next receive from the RX CPU keeps the connection placed. */
+	/* The next softirq receive keeps the connection placed. */
 	KUNIT_EXPECT_EQ(test, svc_rtc_place(serv, conn, cpus[0], true), target);
 	rtc_fixture_done(test, f);
 }
@@ -3532,10 +3478,9 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_tcp_combine_fifo),
 	KUNIT_CASE(rtc_tcp_rtc_release_hands_off),
 	KUNIT_CASE(rtc_register_once),
-	KUNIT_CASE(rtc_place_pick_node_not_rx),
-	KUNIT_CASE(rtc_place_pick_empty_falls_back),
 	KUNIT_CASE(rtc_place_conn_stable),
-	KUNIT_CASE(rtc_place_task_no_mark),
+	KUNIT_CASE(rtc_place_count_spreads),
+	KUNIT_CASE(rtc_place_task_keeps),
 	KUNIT_CASE(rtc_place_fifo_rx_moves),
 	KUNIT_CASE(rtc_e2e_read_reply_identical),
 	KUNIT_CASE(rtc_e2e_other_call_to_thread),

@@ -384,10 +384,7 @@ struct svc_rtc_pool {
 	struct delayed_work	decay;	/* SVC_RTC_POOL_DECAY after growth */
 	/* parked high water this period, taken at growth and decay */
 	unsigned int		hw;
-	/* svc_rtc_rebalance(): each CPU's busy ns at its last pass */
-	struct delayed_work	rebalance;
-	u64			*rb_busy;
-	u64			rb_when;	/* ktime_get_ns() then */
+	struct delayed_work	rebalance;	/* svc_rtc_rebalance() */
 };
 
 /* svc_rtc_pool.flags */
@@ -450,10 +447,6 @@ enum svc_rtc_verdict svc_rtc_recv_step(struct svc_xprt *xprt,
 				       const struct svc_rtc_ops **opsp);
 bool	svc_rtc_thread_serve(struct svc_rqst *rqstp, struct svc_xprt *xprt);
 unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn, bool dead);
-int	svc_rtc_pick_cpu(const void *key, int rx_cpu,
-			 const struct cpumask *node,
-			 const struct cpumask *rxcpus,
-			 const struct cpumask *online);
 int	svc_rtc_place(struct svc_serv *serv, struct svc_rtc_conn *conn,
 		      int rx_cpu, bool softirq);
 int	svc_rtc_pool_set(struct svc_serv *serv, unsigned int nr);

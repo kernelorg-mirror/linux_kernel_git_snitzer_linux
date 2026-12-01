@@ -21,7 +21,6 @@
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/stats.h>
 #include <linux/sunrpc/svc_xprt.h>
-#include <linux/kernel_stat.h>
 #include <linux/sunrpc/svcsock.h>
 #include <linux/sunrpc/xprt.h>
 #include <linux/sunrpc/bc_xprt.h>
@@ -33,6 +32,12 @@
 #include <linux/seq_file.h>
 #include <linux/memcontrol.h>
 #include <linux/shrinker.h>
+#include <linux/irq.h>
+#include <linux/rtnetlink.h>
+#include <linux/topology.h>
+#include <net/net_namespace.h>
+#include <net/netdev_lock.h>
+#include <net/netdev_rx_queue.h>
 
 #include "sunrpc.h"
 #include "svc_reply_recycle.h"
@@ -1268,6 +1273,65 @@ static void svc_rtc_drain_count(struct svc_rtc_conn *conn, unsigned int n)
  * when its transport is freed.
  */
 static DEFINE_PER_CPU(atomic_t, svc_rtc_placed);
+
+/*
+ * The CPUs the receive queues' interrupts are delivered to, and their SMT
+ * siblings: they run the NAPI polls, so no connection's work is placed
+ * there.  Read from each running device's queue-to-NAPI map, once at pool
+ * set-up and once a second from the rebalance pass, so it follows an
+ * interrupt that is moved.  A device that does not publish the map adds
+ * nothing.  Readers take no lock: a torn read is one less ideal pick,
+ * which the next pass corrects.
+ */
+static struct cpumask svc_rtc_napi_mask;
+
+static void svc_rtc_napi_scan(void)
+{
+	static struct cpumask scan;	/* under rtnl */
+	static unsigned long next;
+	static bool scanned;
+	struct net_device *dev;
+	struct net *net;
+	unsigned int i;
+	int cpu;
+
+	if (scanned && time_before(jiffies, READ_ONCE(next)))
+		return;
+	if (!rtnl_trylock())
+		return;
+	cpumask_clear(&scan);
+	for_each_net(net) {
+		for_each_netdev(net, dev) {
+			if (!netif_running(dev))
+				continue;
+			netdev_lock_ops(dev);
+			for (i = 0; i < dev->real_num_rx_queues; i++) {
+				struct napi_struct *napi =
+					__netif_get_rx_queue(dev, i)->napi;
+				const struct cpumask *eff;
+				struct irq_data *d;
+
+				if (!napi || napi->irq <= 0)
+					continue;
+				d = irq_get_irq_data(napi->irq);
+				if (!d)
+					continue;
+				eff = irq_data_get_effective_affinity_mask(d);
+				if (cpumask_weight(eff) != 1)
+					continue;
+				cpu = cpumask_first(eff);
+				cpumask_or(&scan, &scan,
+					   topology_sibling_cpumask(cpu));
+			}
+			netdev_unlock_ops(dev);
+		}
+	}
+	cpumask_copy(&svc_rtc_napi_mask, &scan);
+	WRITE_ONCE(next, jiffies + HZ);
+	scanned = true;
+	rtnl_unlock();
+}
+
 /* connections svc_rtc_rebalance() moved */
 static atomic_long_t svc_rtc_rebalanced;
 /*
@@ -1406,6 +1470,8 @@ void svc_rtc_stats_show(struct seq_file *m)
 				seq_printf(m, " %d:%d", cpu, n);
 		}
 		seq_putc(m, '\n');
+		seq_printf(m, "napi_cpus %*pbl\n",
+			   cpumask_pr_args(&svc_rtc_napi_mask));
 	}
 	{
 		struct svc_rtc_conn_counted *cc;
@@ -1577,70 +1643,21 @@ VISIBLE_IF_KUNIT bool svc_rtc_should_divert(struct svc_xprt *xprt)
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_should_divert);
 
-/**
- * svc_rtc_pick_cpu - Choose the CPU a connection's work item runs on
- * @key: connection identity; the same key picks the same CPU
- * @rx_cpu: CPU that took the receive
- * @node: CPUs of @rx_cpu's node
- * @rxcpus: CPUs that have taken a run-to-completion receive
- * @online: online CPUs
- *
- * Two passes over @node, once per connection placement, with no
- * temporary mask.  @rxcpus may grow concurrently: a CPU it gains between
- * the passes can shift the choice, and a short second pass falls back.
- *
- * Return: a CPU of @node & @online & ~@rxcpus chosen by a hash of @key,
- * or @rx_cpu when that set is empty.
- */
-static bool svc_rtc_cpu_eligible(int cpu, const struct cpumask *rxcpus,
+/* @cpu is online, not in @ex, and in @allowed when that is not NULL. */
+static bool svc_rtc_cpu_eligible(int cpu, const struct cpumask *ex,
 				 const struct cpumask *online,
 				 const struct cpumask *allowed)
 {
-	return cpumask_test_cpu(cpu, online) && !cpumask_test_cpu(cpu, rxcpus) &&
+	return cpumask_test_cpu(cpu, online) && !cpumask_test_cpu(cpu, ex) &&
 	       (!allowed || cpumask_test_cpu(cpu, allowed));
 }
-
-/* svc_rtc_pick_cpu(), within @allowed when it is not NULL. */
-static int __svc_rtc_pick_cpu(const void *key, int rx_cpu,
-			      const struct cpumask *node,
-			      const struct cpumask *rxcpus,
-			      const struct cpumask *online,
-			      const struct cpumask *allowed)
-{
-	unsigned int n = 0, i;
-	int cpu;
-
-	/* rxcpus grows concurrently in svc_rtc_place(); a stale bit only gives a
-	 * less ideal pick, which is re-picked on a later receive, so it is benign.
-	 */
-	for_each_cpu(cpu, node)
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed))
-			n++;
-	if (!n)
-		return -1;
-	i = hash_ptr(key, 32) % n;
-	for_each_cpu(cpu, node)
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed) && !i--)
-			return cpu;
-	return -1;
-}
-
-VISIBLE_IF_KUNIT int svc_rtc_pick_cpu(const void *key, int rx_cpu,
-				      const struct cpumask *node,
-				      const struct cpumask *rxcpus,
-				      const struct cpumask *online)
-{
-	int cpu = __svc_rtc_pick_cpu(key, rx_cpu, node, rxcpus, online, NULL);
-
-	return cpu < 0 ? rx_cpu : cpu;
-}
-EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pick_cpu);
 
 /*
  * svc_rtc_cpus: the CPUs a connection's work item may be placed on, for
  * example the CPUs the service's threads are pinned to, so that the work
  * items stay off CPUs that run the network's interrupts and softirqs,
- * receive and transmit alike (the receive CPUs are left out in any case).
+ * receive and transmit alike (the NIC interrupt CPUs are left out in any
+ * case).
  * Empty, the default, places over every CPU of the receive's node.  A
  * placement that finds none of these CPUs eligible places as if it were
  * empty.  A connection already placed outside the set is placed again at
@@ -1681,24 +1698,12 @@ static const struct kernel_param_ops svc_rtc_cpus_ops = {
 };
 module_param_cb(svc_rtc_cpus, &svc_rtc_cpus_ops, NULL, 0644);
 MODULE_PARM_DESC(svc_rtc_cpus,
-		 "CPUs (a list) the run-to-completion work items may be placed on (empty: every CPU of the receive's node but those taking receives)");
+		 "CPUs (a list) the run-to-completion work items may be placed on (empty: every CPU of the receive's node but the NIC interrupt CPUs)");
 
 static const struct cpumask *svc_rtc_allowed(void)
 {
 	return READ_ONCE(svc_rtc_cpus_set) ? &svc_rtc_cpus_mask : NULL;
 }
-
-/*
- * svc_rtc_balance: place a connection on the eligible CPU that holds the
- * fewest connections' work items, rather than on one chosen by a hash of
- * the connection.  A hash puts two or three busy connections on one CPU
- * while others hold none; one connection that reads at full rate keeps
- * most of a CPU busy, so such a CPU saturates.  Defaults on.
- */
-static bool svc_rtc_balance __read_mostly = true;
-module_param(svc_rtc_balance, bool, 0644);
-MODULE_PARM_DESC(svc_rtc_balance,
-		 "Place each run-to-completion work item on the eligible CPU holding the fewest (default Y; N: by a hash of the connection)");
 
 /*
  * svc_rtc_send_more: send a FIFO reply that has another after it with
@@ -1865,7 +1870,7 @@ static void svc_rtc_set_cpu(struct svc_rtc_conn *conn, int cpu)
  * raised only by svc_rtc_set_cpu(), so the next one sees it.
  */
 static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
-			      const struct cpumask *rxcpus,
+			      const struct cpumask *ex,
 			      const struct cpumask *online,
 			      const struct cpumask *allowed)
 {
@@ -1886,7 +1891,7 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
 
 		if (cpu >= nr_cpu_ids)
 			cpu = cpumask_first(node);
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed)) {
+		if (svc_rtc_cpu_eligible(cpu, ex, online, allowed)) {
 			placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, cpu));
 			if (placed < least) {
 				least = placed;
@@ -1901,29 +1906,29 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
 }
 
 /**
- * svc_rtc_place - Record a receive CPU and place the connection's work
- * @serv: service of @conn; svc_rtc_serv_prepare() allocated its rx mask
+ * svc_rtc_place - Place the connection's work on its home CPU
+ * @serv: service of @conn
  * @conn: connection taking a receive kick
  * @rx_cpu: CPU of the receive
  * @softirq: the receive was taken in the RX softirq
  *
- * Only a receive taken in the RX softirq marks or moves.  Enqueues
- * from process context (svc_xprt_received() after a recvfrom, socket
- * backlog processing, svc_reserve(), write space) run on the work CPUs
- * themselves; they leave the rx mask alone and keep the connection's
- * CPU, placing only a connection not yet placed.
+ * Each connection has one home CPU, chosen by count: the CPU holding the
+ * fewest connections on the node of the connection's receives, outside
+ * svc_rtc_napi_mask.  Receives mark nothing, so receive steering (RPS,
+ * RFS) on or off makes no difference to it, and the softirq path writes
+ * no shared state while the home stands.
  *
- * Marks @rx_cpu in @serv's rx mask, testing first so that the steady
- * state stores nothing, unless svc_rtc_cpus names it: a receive on a work
- * CPU was steered there.  A connection keeps its CPU while that CPU is
- * online and takes no receives.  It is (re)picked by svc_rtc_pick_cpu(),
- * or with svc_rtc_balance by svc_rtc_pick_least(), on the first
- * receive, after its CPU went offline, and when its CPU has since taken
- * a receive itself and this receive came from another CPU.  That last
- * case covers a connection placed before every RX CPU had been seen.
- * A connection that fell back to its receive CPU keeps it until a
- * receive arrives on another CPU.  The rx mask never clears, so CPUs
- * that stop taking receives (IRQs moved) stay excluded.
+ * The connection keeps its CPU unless that CPU went offline, is not on
+ * the node of this softirq receive (it was first placed from process
+ * context, or its queue's interrupt or steering moved to another node),
+ * or is a CPU it may not use while the node has one it may.  The tiers:
+ * svc_rtc_cpus off the NAPI CPUs; any CPU off the NAPI CPUs; any CPU of
+ * the node; @rx_cpu.  A CPU that passes the first tier holding any CPU
+ * is kept, so a node with nothing better never re-picks.  Enqueues from
+ * process context (svc_xprt_received() after a recvfrom, socket backlog
+ * processing, svc_reserve(), write space) keep the connection's CPU,
+ * placing only a connection not yet placed, on the node of the CPU they
+ * run on; the first softirq receive corrects that node.
  *
  * Return: the connection's work CPU.
  */
@@ -1932,62 +1937,31 @@ VISIBLE_IF_KUNIT int svc_rtc_place(struct svc_serv *serv,
 				   bool softirq)
 {
 	const struct cpumask *allowed = svc_rtc_allowed();
-	int cpu = READ_ONCE(conn->cpu);
+	const struct cpumask *node;
+	int cpu = READ_ONCE(conn->cpu), pick, tier;
+	bool have = cpu >= 0 && cpu_online(cpu);
 
-	/*
-	 * Segments that arrive while the work item holds the socket are
-	 * processed when it releases it, in process context, so a busy
-	 * connection can go without a softirq receive for as long as it stays
-	 * busy.  Never placed, it would run wherever its work item last ran,
-	 * out of the balance's sight.  Place it on such a receive too, without
-	 * marking this CPU as one that takes receives: it is the work item's.
-	 */
-	if (!softirq) {
-		if (cpu >= 0)
-			return cpu;
-		goto place;
-	}
-	/*
-	 * A CPU named in svc_rtc_cpus is one the work items are meant to run
-	 * on.  A receive there was steered to it (RPS or RFS hands a flow's
-	 * frames to the CPU that last sent on it, the work item's), so it is
-	 * not marked: marking it would take it out of the placement for good.
-	 */
-	if (!cpumask_test_cpu(rx_cpu, serv->sv_rtc_rxcpus) &&
-	    !(allowed && cpumask_test_cpu(rx_cpu, allowed)))
-		cpumask_set_cpu(rx_cpu, serv->sv_rtc_rxcpus);
-	if (cpu >= 0 && cpu_online(cpu) &&
-	    (cpu == rx_cpu || !cpumask_test_cpu(cpu, serv->sv_rtc_rxcpus)) &&
-	    (!allowed || cpumask_test_cpu(cpu, allowed)))
+	if (have && !softirq)
 		return cpu;
-place:
-	cpu = -1;
-	if (READ_ONCE(svc_rtc_balance)) {
-		const struct cpumask *node = cpumask_of_node(cpu_to_node(rx_cpu));
+	node = cpumask_of_node(cpu_to_node(rx_cpu));
+	if (have && !cpumask_test_cpu(cpu, node))
+		have = false;
+	for (tier = allowed ? 0 : 1; tier < 3; tier++) {
+		const struct cpumask *al = tier ? NULL : allowed;
+		const struct cpumask *ex = tier < 2 ? &svc_rtc_napi_mask :
+						      cpu_none_mask;
 
-		if (allowed)
-			cpu = svc_rtc_pick_least(conn->xprt, node,
-						 serv->sv_rtc_rxcpus,
-						 cpu_online_mask, allowed);
-		if (cpu < 0)
-			cpu = svc_rtc_pick_least(conn->xprt, node,
-						 serv->sv_rtc_rxcpus,
-						 cpu_online_mask, NULL);
-		if (cpu < 0)
-			cpu = rx_cpu;
-	} else {
-		if (allowed)
-			cpu = __svc_rtc_pick_cpu(conn->xprt, rx_cpu,
-					cpumask_of_node(cpu_to_node(rx_cpu)),
-					serv->sv_rtc_rxcpus, cpu_online_mask,
-					allowed);
-		if (cpu < 0)
-			cpu = svc_rtc_pick_cpu(conn->xprt, rx_cpu,
-					cpumask_of_node(cpu_to_node(rx_cpu)),
-					serv->sv_rtc_rxcpus, cpu_online_mask);
+		if (have && svc_rtc_cpu_eligible(cpu, ex, cpu_online_mask, al))
+			return cpu;
+		pick = svc_rtc_pick_least(conn->xprt, node, ex,
+					  cpu_online_mask, al);
+		if (pick >= 0)
+			goto set;
 	}
-	svc_rtc_set_cpu(conn, cpu);
-	return cpu;
+	pick = rx_cpu;
+set:
+	svc_rtc_set_cpu(conn, pick);
+	return pick;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_place);
 
@@ -1999,7 +1973,7 @@ static bool svc_rtc_divert(struct svc_xprt *xprt)
 		return false;
 	conn = xprt->xpt_rtc;
 	svc_rtc_stat_inc(diverted);
-	/* Run on this receive's node, off the CPUs that take receives. */
+	/* Run on the home CPU, on this receive's node, off the NAPI CPUs. */
 	svc_rtc_place(xprt->xpt_server, conn, raw_smp_processor_id(),
 		      in_serving_softirq());
 	set_bit(SVC_RTC_RECV, &conn->flags);
@@ -2494,12 +2468,12 @@ EXPORT_SYMBOL_GPL(svc_rtc_queue_send);
 /*
  * Give @serv its work-item queue: per-CPU, so a connection's work stays on
  * the one CPU svc_rtc_place() chose for it, and WQ_MEM_RECLAIM, because
- * sending NFS replies can be what frees memory.  It and the rx mask that
- * svc_rtc_place() reads outlive svc_rtc_unregister() (work items of live
- * connections may still send) and are freed with the service, after
- * every transport is gone.  So does the in-use count sv_rtc_ref, which
- * every work pass of a connection takes: svc_rtc_unregister() kills it
- * and a later svc_rtc_register() revives it.
+ * sending NFS replies can be what frees memory.  It outlives
+ * svc_rtc_unregister() (work items of live connections may still send)
+ * and is freed with the service, after every transport is gone.  So does
+ * the in-use count sv_rtc_ref, which every work pass of a connection
+ * takes: svc_rtc_unregister() kills it and a later svc_rtc_register()
+ * revives it.
  *
  * PERCPU_REF_ALLOW_REINIT: without it the kill's RCU callback frees the
  * per-CPU counters (__percpu_ref_exit()), and percpu_ref_resurrect() in a
@@ -2511,11 +2485,9 @@ VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 {
 	if (serv->sv_rtc_wq)
 		return 0;
-	if (!zalloc_cpumask_var(&serv->sv_rtc_rxcpus, GFP_KERNEL))
-		return -ENOMEM;
 	if (percpu_ref_init(&serv->sv_rtc_ref, svc_rtc_ref_release,
 			    PERCPU_REF_ALLOW_REINIT, GFP_KERNEL))
-		goto out_mask;
+		return -ENOMEM;
 	serv->sv_rtc_ref_released = false;
 	serv->sv_rtc_wq = alloc_workqueue("svc_rtc", WQ_MEM_RECLAIM | WQ_PERCPU,
 					  0);
@@ -2525,8 +2497,6 @@ VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 
 out_ref:
 	percpu_ref_exit(&serv->sv_rtc_ref);
-out_mask:
-	free_cpumask_var(serv->sv_rtc_rxcpus);
 	return -ENOMEM;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_serv_prepare);
@@ -2543,7 +2513,6 @@ void svc_rtc_serv_destroy(struct svc_serv *serv)
 	if (serv->sv_rtc_wq) {
 		destroy_workqueue(serv->sv_rtc_wq);
 		serv->sv_rtc_wq = NULL;
-		free_cpumask_var(serv->sv_rtc_rxcpus);
 		/*
 		 * No transport is left, so no run or rqst holds a count, and
 		 * no putter may still be inside percpu_ref_put().  The kill's
@@ -2593,12 +2562,7 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	INIT_WORK(&pool->fill, svc_rtc_pool_fill);
 	INIT_DELAYED_WORK(&pool->decay, svc_rtc_pool_decay);
 	INIT_DELAYED_WORK(&pool->rebalance, svc_rtc_rebalance);
-	pool->rb_busy = kcalloc(nr_cpu_ids, sizeof(*pool->rb_busy), GFP_KERNEL);
-	if (!pool->rb_busy) {
-		kfree(pool->shard);
-		kfree(pool);
-		return -ENOMEM;
-	}
+	svc_rtc_napi_scan();
 
 	mutex_lock(&svc_rtc_mutex);
 	ret = svc_rtc_serv_prepare(serv);
@@ -2618,7 +2582,6 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	}
 	mutex_unlock(&svc_rtc_mutex);
 	if (ret) {
-		kfree(pool->rb_busy);
 		kfree(pool->shard);
 		kfree(pool);
 	} else {
@@ -4767,7 +4730,6 @@ static void svc_rtc_pool_free(struct svc_rtc_pool *pool)
 		list_del(&r->all);
 		svc_rtc_rqst_destroy(pool->ops, r);
 	}
-	kfree(pool->rb_busy);
 	kfree(pool->shard);
 	kfree(pool);
 }
@@ -5047,50 +5009,20 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 }
 
 /*
- * svc_rtc_rebalance_ms and svc_rtc_rebalance_gap: placement counts work
- * items, and a work item is a whole connection, so the CPUs it spreads
- * them over end up unevenly busy (one connection on one CPU, two on the
- * next).  Every svc_rtc_rebalance_ms (0, the default, is off) the pool
- * compares the CPUs the work items may run on (svc_rtc_cpus; every online
- * CPU when it is empty) by how busy each was since the last pass, and
- * moves one connection from the busiest that holds any to the least busy,
- * when the gap is more than a connection's share of the busiest (its busy
- * over its connections) plus svc_rtc_rebalance_gap points: a move that
- * would only trade which CPU is the busiest is not made.  The work item
+ * svc_rtc_rebalance_ms: placement counts work items, and connections that
+ * connect at once can race to one CPU.  Every svc_rtc_rebalance_ms
+ * (default 100; 0 is every second) the pool rereads the NAPI CPUs and, in
+ * each node, moves one connection off a CPU it may not use, else from
+ * the CPU holding the most to the CPU holding the fewest when they
+ * differ by two or more.  Counts only, never across nodes, never onto a
+ * NAPI CPU.  The counts cover every service; a CPU whose connections are
+ * all another service's is left to that service's pass.  The work item
  * runs where the connection's CPU says at its next queue.
  */
-static unsigned int svc_rtc_rebalance_ms __read_mostly;
+static unsigned int svc_rtc_rebalance_ms __read_mostly = 100;
 module_param(svc_rtc_rebalance_ms, uint, 0644);
 MODULE_PARM_DESC(svc_rtc_rebalance_ms,
-		 "Milliseconds between moves of a run-to-completion connection off the busiest CPU (0: off)");
-static unsigned int svc_rtc_rebalance_gap __read_mostly = 10;
-module_param(svc_rtc_rebalance_gap, uint, 0644);
-MODULE_PARM_DESC(svc_rtc_rebalance_gap,
-		 "Points of busy past a connection's share before a connection is moved (default 10)");
-/*
- * svc_rtc_rebalance_count: when every CPU holding two or more connections
- * reads fully busy, busy cannot tell a CPU with five from one with two.
- * With it set, each pass first compares the eligible CPUs by how many
- * connections they hold, and moves one from the CPU holding the most
- * (the busiest of those) to the CPU holding the fewest (the least busy of
- * those) when the two differ by two or more, so that the counts settle
- * within one of each other.  Only when they already do is the busy rule
- * above applied.
- */
-static bool svc_rtc_rebalance_count __read_mostly;
-module_param(svc_rtc_rebalance_count, bool, 0644);
-MODULE_PARM_DESC(svc_rtc_rebalance_count,
-		 "Rebalance run-to-completion connections by count first, to within one a CPU (default N)");
-
-static u64 svc_rtc_cpu_busy_ns(int cpu)
-{
-	struct kernel_cpustat kcs;
-
-	kcpustat_cpu_fetch(&kcs, cpu);
-	return kcs.cpustat[CPUTIME_USER] + kcs.cpustat[CPUTIME_NICE] +
-	       kcs.cpustat[CPUTIME_SYSTEM] + kcs.cpustat[CPUTIME_IRQ] +
-	       kcs.cpustat[CPUTIME_SOFTIRQ] + kcs.cpustat[CPUTIME_STEAL];
-}
+		 "Milliseconds between run-to-completion connection count rebalance passes (default 100; 0: every second)");
 
 static void svc_rtc_rebalance(struct work_struct *work)
 {
@@ -5100,78 +5032,57 @@ static void svc_rtc_rebalance(struct work_struct *work)
 	unsigned int ms = READ_ONCE(svc_rtc_rebalance_ms);
 	const struct cpumask *allowed = svc_rtc_allowed();
 	struct svc_serv *serv = pool->serv;
-	unsigned int hi_pct = 0, lo_pct = UINT_MAX, share;
-	unsigned int most_pct = 0, fewest_pct = UINT_MAX;
-	int cpu, hi = -1, lo = -1, placed;
-	int most = -1, fewest = -1, most_n = -1, fewest_n = INT_MAX;
-	bool by_count = READ_ONCE(svc_rtc_rebalance_count);
-	u64 now = ktime_get_ns(), wall = now - pool->rb_when;
 	struct svc_xprt *xprt;
-	bool first = !pool->rb_when;
+	int nid;
 
-	pool->rb_when = now;
-	for_each_online_cpu(cpu) {
-		u64 busy = svc_rtc_cpu_busy_ns(cpu);
-		u64 delta = busy - pool->rb_busy[cpu];
-		unsigned int pct;
+	svc_rtc_napi_scan();
+	for_each_online_node(nid) {
+		const struct cpumask *node = cpumask_of_node(nid);
+		int cpu, hi = -1, lo = -1, bad = -1, tier;
+		int hi_n = 0, lo_n = INT_MAX;
 
-		pool->rb_busy[cpu] = busy;
-		if (first || !ms || !wall)
-			continue;
-		if (allowed && !cpumask_test_cpu(cpu, allowed))
-			continue;
-		pct = min_t(u64, div64_u64(delta * 100, wall), 100);
-		placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, cpu));
-		if (placed > 0 && pct > hi_pct) {
-			hi_pct = pct;
-			hi = cpu;
-		}
-		if (pct < lo_pct) {
-			lo_pct = pct;
-			lo = cpu;
-		}
-		if (!by_count)
-			continue;
-		if (!svc_rtc_cpu_eligible(cpu, serv->sv_rtc_rxcpus,
-					  cpu_online_mask, allowed))
-			continue;
-		if (placed > most_n || (placed == most_n && pct > most_pct)) {
-			most_n = placed;
-			most_pct = pct;
-			most = cpu;
-		}
-		if (placed < fewest_n ||
-		    (placed == fewest_n && pct < fewest_pct)) {
-			fewest_n = placed;
-			fewest_pct = pct;
-			fewest = cpu;
-		}
-	}
-	if (most >= 0 && fewest >= 0 && most_n - fewest_n >= 2) {
-		hi = most;
-		lo = fewest;
-		goto move;
-	}
-	if (hi < 0 || lo < 0 || hi == lo)
-		goto out;
-	placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, hi));
-	share = hi_pct / max(placed, 1);
-	if (hi_pct - lo_pct <= share + READ_ONCE(svc_rtc_rebalance_gap))
-		goto out;
-move:
-	spin_lock_bh(&serv->sv_lock);
-	list_for_each_entry(xprt, &serv->sv_tempsocks, xpt_list) {
-		struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+		for (tier = allowed ? 0 : 1; tier < 2 && lo < 0; tier++) {
+			bad = -1;
+			for_each_cpu_and(cpu, node, cpu_online_mask) {
+				int n = atomic_read(per_cpu_ptr(&svc_rtc_placed,
+								cpu));
 
-		if (conn && READ_ONCE(conn->cpu) == hi &&
-		    !test_bit(XPT_DEAD, &xprt->xpt_flags)) {
-			svc_rtc_set_cpu(conn, lo);
-			atomic_long_inc(&svc_rtc_rebalanced);
-			break;
+				if (!svc_rtc_cpu_eligible(cpu, &svc_rtc_napi_mask,
+							  cpu_online_mask,
+							  tier ? NULL : allowed)) {
+					if (n > 0)
+						bad = cpu;
+					continue;
+				}
+				if (n > hi_n) {
+					hi_n = n;
+					hi = cpu;
+				}
+				if (n < lo_n) {
+					lo_n = n;
+					lo = cpu;
+				}
+			}
 		}
+		if (lo < 0)
+			continue;
+		if (bad >= 0)
+			hi = bad;
+		else if (hi_n - lo_n < 2)
+			continue;
+		spin_lock_bh(&serv->sv_lock);
+		list_for_each_entry(xprt, &serv->sv_tempsocks, xpt_list) {
+			struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+
+			if (conn && READ_ONCE(conn->cpu) == hi &&
+			    !test_bit(XPT_DEAD, &xprt->xpt_flags)) {
+				svc_rtc_set_cpu(conn, lo);
+				atomic_long_inc(&svc_rtc_rebalanced);
+				break;
+			}
+		}
+		spin_unlock_bh(&serv->sv_lock);
 	}
-	spin_unlock_bh(&serv->sv_lock);
-out:
 	queue_delayed_work(system_dfl_wq, &pool->rebalance,
 			   ms ? msecs_to_jiffies(ms) : HZ);
 }

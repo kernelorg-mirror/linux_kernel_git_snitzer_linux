@@ -217,7 +217,6 @@ struct svc_serv {
 	bool			sv_rtc_ref_released;	/* its release ran */
 	atomic_t		sv_rtc_active;	/* KUnit builds: sv_rtc_ref's count */
 	struct workqueue_struct	*sv_rtc_wq;	/* rtc work items; WQ_MEM_RECLAIM */
-	cpumask_var_t		sv_rtc_rxcpus;	/* CPUs that took an rtc receive */
 	struct svc_rtc_pool	*sv_rtc_pool;	/* preallocated rtc rqsts */
 	unsigned int		sv_rtc_nr;	/* rqsts in sv_rtc_pool */
 	/* Caller registers with rpcbind itself. Set before svc_bind(). */
