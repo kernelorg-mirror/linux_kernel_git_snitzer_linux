@@ -74,3 +74,15 @@ port's busiest 100% busy.  So the two passes on 559 are both below
 81.0, which the rule counts as a regression unless Mike decides;
 neither had a port's drives at 10.3 or more, and the drives were the
 limit in both.
+
+## The drives read locally
+
+Mike: "yes, run the local fio read on the eight drives".  Round 218 ran
+the same on 30 November, when the READ pass read about 79.6 with each
+drive at 9.7 to 10.2.  The drives alone read 104.71 GB/s, 13.07 to
+13.11 each, as on 17 November (contrast-c1, 104.58): in a READ pass
+they read about 10 GB/s each because the NFS path holds them there,
+not because they are slower.  So this run checks that the drives are
+still as they were; it cannot by itself clear or convict the client.
+[local232.sh](local232.sh) runs round 104's `contrast.sh fio` twice, as
+round 218 did.
