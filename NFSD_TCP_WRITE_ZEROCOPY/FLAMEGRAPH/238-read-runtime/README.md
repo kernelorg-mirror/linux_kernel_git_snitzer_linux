@@ -43,3 +43,27 @@ eight summed, whole loaded seconds; seconds 1 to 10 are the warm-up).
 | `t2-r2059` | 40 | 82.68, PASS | 10.4 to 10.5 / 10.2 to 10.3 | 82.64 / 82.81 / - |
 | `t2-r2060` | 55 | 81.29, PASS | 10.1 to 10.2 / 10.1 to 10.2 | 81.10 / 81.50 / 81.56 |
 | `t2-r2061` | 40 | 80.12, RERUN | 9.8 to 9.9 / 10.2 to 10.3 | 80.10 / 80.20 / - |
+| `t2-r2062`, profiled | 55 | 79.70, FAIL | 10.1 to 10.2 / 9.9 | 79.43 / 79.92 / 79.81 |
+
+t2-r2062's profile: server 113.58 us a READ (nfsd's CPUs 74.16, the
+rings 39.42); in perf's 8 s (about seconds 26 to 34) the drives read
+77.1 to 80.2 GB/s, no higher than the seconds around them.  The audit
+clean after; sunrpc A70F throughout.
+
+**Neither the profile nor the length lifts a pass.**  Plain passes at
+55 s read 81.72 and 81.29, at 40 s 82.68 and 80.12; the profiled one,
+79.70, the lowest of the five.  Every pass is flat by second, each
+within about 1 GB/s of its own mean from its first measured second to
+its last: a pass is fast or slow from its start, and its length only
+averages the same rate over more seconds.
+
+**What the earlier split was: the time of day.**  The plain passes on
+558 that read 78.76 to 80.94 (t2-r2042, r2044 to r2048) ran from 20:03
+to 20:44; every profiled pass on 558 ran after 20:47, when the drives
+were in their fast state more often, and from 20:47 to 22:21 seven of
+ten passes, profiled or not, 40 s or 55 s, read 81.0 or more.  Mike:
+"call out shitty runs and the hardware will elevate and make you a
+liar".  The drives' state drifts over tens of minutes, so a
+comparison holds only with its arms interleaved in time, as rounds 237
+and 238 were; a set of passes run at one time against a set run at
+another measures the drift.
