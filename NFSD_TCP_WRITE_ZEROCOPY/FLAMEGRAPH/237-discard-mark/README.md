@@ -53,3 +53,4 @@ theirs, not the CPU's) and IOPS at 4.5 M or so, as on 558 today.
 | arm | run | READ GB/s | drives a / b, GB/s each | server us a READ (nfsd, rings) | mark, us a READ |
 |---|---|---|---|---|---|
 | A (4CA9) | `t2-r2050` | 81.00, PASS | 10.2 to 10.4 / 10.0 to 10.1 | 110.81 (71.90, 38.91) | 0.903 |
+| B (A70F) | `t2-r2051` | 81.19, PASS | 9.9 to 10.0 / 10.3 to 10.5 | 110.01 (71.19, 38.83) | about 0.002 (6 samples on the stack, against 2233 in A) |
