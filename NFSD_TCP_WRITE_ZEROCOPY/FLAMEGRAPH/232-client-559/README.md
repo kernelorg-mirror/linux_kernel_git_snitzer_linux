@@ -259,3 +259,9 @@ on 553 (79.25).
 | run | READ GB/s | drives a / b, GB/s each | client busy |
 |---|---|---|---|
 | `t2-r2047`, TRIM=1 | 79.72, FAIL | 9.8 to 9.9 / 10.1 to 10.2 | 62.7% |
+| `t2-r2048` | 80.90, RERUN | 10.1 to 10.3 / 10.1 to 10.3 | 65.0% |
+
+The pair against 553's (t2-r2028, r2029: 79.16, 79.25): 79.72 and
+80.90 on 558.  558's six READ passes (t2-r2042, r2044 to r2048) read
+78.76 to 80.94, mean 79.94, none at 81.0; 553's nine with the client
+on 559, mean 79.91.
