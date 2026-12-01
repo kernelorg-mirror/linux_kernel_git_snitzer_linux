@@ -66,3 +66,9 @@ higher than A's for other stages, none of them sunrpc's: TCP/IP send
 the slowest drives (78.81 GB/s); spread from run to run, as the four
 totals (110.01 to 113.82) are.  The READ rate follows the drives in
 each pass (78.81 to 81.19), not the arm.
+
+The passes on B:
+
+| run | pass | result |
+|---|---|---|
+| `t2-r2054` | WRITE | PASS, 78.98 GB/s, no drive stepped down, no new warning (558's own: 78.82) |
