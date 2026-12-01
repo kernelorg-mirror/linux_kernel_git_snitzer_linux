@@ -164,3 +164,8 @@ Port a's drives in their slow state in this one.  On A70F, READ
 passes since its install read 79.70 to 82.68 (t2-r2057 to r2062,
 r2064, r2066), the same spread as 558's own; the change saves nfsd's
 CPU, not the drives' time.  The audit clean after.
+
+**Kept after the passes (Mike, 1 December, late: "yes, keep A70F")**,
+the READ pair below 81.0 notwithstanding: it reads as 558's own sunrpc
+did in the same pair, the drives the limit.  A70F stays in build 558's
+`updates/`.
