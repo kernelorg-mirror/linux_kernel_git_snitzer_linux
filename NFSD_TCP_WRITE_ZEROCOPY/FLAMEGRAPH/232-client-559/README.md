@@ -111,3 +111,12 @@ The client on 559 is no busier than on 554 (t2-r2012, at 79.98 on
 holds the passes.  Nothing here shows a client regression; nor does it
 rule out a change in how 559 keeps the drives fed.  The two passes sit
 inside 554's spread (79.67 to 83.38), at its low end.
+
+## Four READ passes on 559
+
+Mike: "yes, run the four READ passes, post each as it completes".  As
+round 229's four on 554 (t2-r2006 to r2009, 81.51 to 82.89, no trim):
+[read232.sh](read232.sh) four times back to back.  Near 81 to 82 over
+four, the two passes above were the spread; all four near 80, 559
+likely costs READs, and the A/B is the client booted back to 554
+(Mike's call).
