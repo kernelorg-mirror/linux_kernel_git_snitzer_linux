@@ -61,3 +61,27 @@ below its cutoff.  The rises are spread: `memcpy` +1.12,
 +0.30, `nfs_direct_read_completion` +0.24, `nfs_page_create_from_page`
 +0.21.  With the client 63% busy, 3% more of its CPU a READ does not
 by itself set the rate.
+
+**t2-r2031: PASS, 81.92 GB/s**, no new kernel warning, drives a 10.0 to
+10.1, b 10.3 to 10.5 GB/s each, the host at the settled setting after.
+2.50 M READs in the 8 s sampled, **106.77 us of client CPU a READ**,
+the same as t2-r2030's 106.93: TCP/IP receive 51.29, NFS client 22.02,
+mlx5 9.01, scheduler 5.68, sunrpc client 5.15.  Its top 60 leaves are
+all in t2-r1725's or t2-r2030's top 60; `memcpy` 37.22 us.
+
+## What the profile says
+
+- **No new outlier on 559.**  Every stage and leaf is one 545 had, in
+  the same order; 559 spends about 3% more of the client's CPU a READ
+  (106.8 to 106.9 us against 103.7), spread over `memcpy` (+1.1 to
+  1.4), mlx5 (+0.6 to 0.7) and small rises elsewhere.  How much of
+  that is 545 against 554, not 554 against 559, is not known: there is
+  no READ-pass profile of 554.
+- **The client's cost a READ does not follow the rate.**  t2-r2030
+  (80.52) and t2-r2031 (81.92) cost the same to the hundredth of a us;
+  what differs is the drives (port b's at 10.1 to 10.2 against 10.3 to
+  10.5).  The client, 63% busy, is not what sets the READ pass.
+- So the profile does not find the regression.  What would: the client
+  booted back to 554 and READ passes run there now, against the same
+  drive state (Mike's call); if 554 also reads about 80 now, the
+  drives' state moved, not the client.
