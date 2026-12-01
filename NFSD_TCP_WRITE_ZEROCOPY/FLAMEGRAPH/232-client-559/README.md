@@ -214,3 +214,10 @@ before (t2-r2038 to r2040: WRITE 78.84, READ 80.53, IOPS 4.57 M).
 |---|---|---|---|
 | `t2-r2041` | WRITE | PASS, 78.82 GB/s, no drive stepped down, no new warning | 78.84 |
 | `t2-r2042` | READ | RERUN, 80.94 GB/s, drives a 10.3 to 10.5, b 9.9 to 10.0, no new warning | 80.53 (RERUN) |
+| `t2-r2043` | IOPS | 4.61 M (ports 2.32 / 2.28 M), p99 2.67 / 2.74 ms | 4.57 M, p99 2.70 / 2.74 |
+
+**558 holds 553's three.**  WRITE the same (78.82 against 78.84), READ
+in the same band (80.94 against 80.53, both RERUN, the drives in their
+slow state on either), IOPS a little higher (4.61 M against 4.57 M).
+The host at the settled setting after.  The READ pass's rerun is not
+yet run.
