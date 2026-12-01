@@ -240,3 +240,7 @@ onto v7.3.7 adds nothing that shows here: READs are where the client's
 
 Two more (Mike: "run two more READ passes, post each as it
 completes"): `read232.sh` twice on 558.
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2045` | 79.16, FAIL | 9.9 to 10.0 / 9.8 to 9.9 | 61.8% |
