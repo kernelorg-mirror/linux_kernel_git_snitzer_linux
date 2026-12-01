@@ -10,6 +10,7 @@
 #include <linux/magic.h>
 #include <linux/namei.h>
 #include <linux/sunrpc/svc.h>
+#include <kunit/visibility.h>
 
 #include "auth.h"
 #include "nfsd.h"
@@ -2116,6 +2117,17 @@ union nfsd3_xdrstore {
 	struct nfsd3_commitres		commitres;
 	struct nfsd3_getaclres		getaclres;
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+const struct svc_procedure *
+nfsd3_procedure(unsigned int procedure)
+{
+	if (procedure >= ARRAY_SIZE(nfsd_procedures3))
+		return NULL;
+	return &nfsd_procedures3[procedure];
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd3_procedure);
+#endif
 
 const struct svc_version nfsd_version3 = {
 	.vs_vers	= 3,
