@@ -7025,6 +7025,22 @@ static int svc_tcp_sendmsg_rx_region(struct svc_sock *svsk,
 }
 
 /*
+ * A reply head up to this size is copied behind its record marker into
+ * one page fragment, so a reply reaches the device as two fragments
+ * (marker + head, data page), not three.  A driver that bounds the
+ * buffers of a TSO segment (idpf: every 6 fragments must hold gso_size)
+ * otherwise sends a jumbo-MSS skb of 4 KiB READ replies to software GSO.
+ */
+#define SVC_TCP_HEAD_COPY_MAX	512
+
+/* Can the head of @xdr go into the record marker's fragment? */
+static bool svc_tcp_head_copy_ok(const struct xdr_buf *xdr)
+{
+	return xdr->head[0].iov_len &&
+	       xdr->head[0].iov_len <= SVC_TCP_HEAD_COPY_MAX;
+}
+
+/*
  * Send one RPC record, @marker then @xdr, as a single sock_sendmsg().
  *
  * For a reply (@rqstp set), MSG_SPLICE_PAGES is used exclusively to
@@ -7039,29 +7055,46 @@ static int svc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
 	struct msghdr msg = {
 		.msg_flags	= rqstp ? MSG_SPLICE_PAGES : 0,
 	};
+	size_t hlen = 0;
 	int count;
 	void *buf;
 	int ret;
 
+	/*
+	 * A plain reply's head joins the marker (SVC_TCP_HEAD_COPY_MAX).
+	 * Not one with region pages (svc_rx_region_send_bvec() counts on
+	 * the marker and the head as separate entries), not under kTLS
+	 * and not a backchannel Call: those go as before.
+	 */
+	if (rqstp && svc_tcp_head_copy_ok(xdr) &&
+	    !svc_rqst_rx_region_used(rqstp) &&
+	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags))
+		hlen = xdr->head[0].iov_len;
+
 	/* The stream record marker is copied into a temporary page
 	 * fragment buffer so that it can be included in sk_bvec.
 	 */
-	buf = page_frag_alloc(&svsk->sk_frag_cache, sizeof(marker),
+	buf = page_frag_alloc(&svsk->sk_frag_cache, sizeof(marker) + hlen,
 			      GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	memcpy(buf, &marker, sizeof(marker));
-	bvec_set_virt(svsk->sk_bvec, buf, sizeof(marker));
 
 	if (rqstp)
 		svc_reply_tx_discard_mark(rqstp);
-	count = xdr_buf_to_bvec(svsk->sk_bvec + 1,
+	/* With the head copied, its entry (the first) becomes buf's. */
+	count = xdr_buf_to_bvec(svsk->sk_bvec + !hlen,
 				rqstp ? rqstp->rq_maxpages : svsk->sk_maxpages,
 				xdr);
 	if (count < 0) {
 		ret = count;
 		goto out;
 	}
+	if (hlen) {
+		memcpy(buf + sizeof(marker), xdr->head[0].iov_base, hlen);
+		count--;
+	}
+	bvec_set_virt(svsk->sk_bvec, buf, sizeof(marker) + hlen);
 
 	if (rqstp && svc_rqst_rx_region_used(rqstp)) {
 		ret = svc_tcp_sendmsg_rx_region(svsk, rqstp, 1 + count);
@@ -7541,20 +7574,17 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 	unsigned int cap = svsk->sk_maxpages + 1;
 	struct bio_vec *bv = svsk->sk_bvec;
 	unsigned int i, nb = 0, nvec = 0;
-	rpc_fraghdr *markers = NULL;
 	size_t total = 0, left;
 	int ret;
 
 	lockdep_assert_held(&xprt->xpt_mutex);
 	if (n < 2 || !bv || svc_xprt_is_dead(xprt))
 		goto one_by_one;
-	markers = page_frag_alloc_align(&svsk->sk_frag_cache,
-					n * sizeof(*markers), GFP_KERNEL,
-					sizeof(*markers));
-	if (!markers)
-		goto one_by_one;
 	for (; nb < n; nb++) {
 		struct svc_rqst *rqstp = rqstps[nb];
+		rpc_fraghdr marker;
+		size_t hlen = 0;
+		void *buf;
 		int count;
 
 		if (nvec + 1 >= cap || !svc_tcp_batch_ok(svsk, rqstp))
@@ -7568,16 +7598,37 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 		rqstp->rq_xprt_ctxt = NULL;
 		/* A reply that no longer fits ends the batch: no error. */
 		svc_reply_tx_discard_mark(rqstp);
-		count = xdr_buf_to_bvec_nowarn(bv + nvec + 1, cap - nvec - 1,
-					       &rqstp->rq_res);
+		if (svc_tcp_head_copy_ok(&rqstp->rq_res))
+			hlen = rqstp->rq_res.head[0].iov_len;
+		/* With the head copied, its entry (the first) becomes buf's. */
+		count = xdr_buf_to_bvec_nowarn(bv + nvec + !hlen,
+					       cap - nvec - 1, &rqstp->rq_res);
 		if (count < 0)
 			break;
-		markers[nb] = svc_tcp_reply_marker(rqstp);
-		bvec_set_virt(&bv[nvec], &markers[nb], sizeof(*markers));
+		/*
+		 * The record marker, and a small head behind it
+		 * (SVC_TCP_HEAD_COPY_MAX), in one fragment of the reply's
+		 * own; status[] keeps its entry until the send is done.
+		 */
+		buf = page_frag_alloc(&svsk->sk_frag_cache,
+				      sizeof(marker) + hlen, GFP_KERNEL);
+		if (!buf)
+			break;
+		marker = svc_tcp_reply_marker(rqstp);
+		memcpy(buf, &marker, sizeof(marker));
+		if (hlen) {
+			memcpy(buf + sizeof(marker),
+			       rqstp->rq_res.head[0].iov_base, hlen);
+			count--;
+		}
+		bvec_set_virt(&bv[nvec], buf, sizeof(marker) + hlen);
+		status[nb] = nvec;
 		nvec += 1 + count;
-		total += sizeof(*markers) + rqstp->rq_res.len;
+		total += sizeof(marker) + rqstp->rq_res.len;
 	}
 	if (nb < 2) {
+		for (i = 0; i < nb; i++)
+			page_frag_free(bvec_virt(&bv[status[i]]));
 		nb = 0;
 		goto one_by_one;
 	}
@@ -7591,8 +7642,10 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 
 	left = ret > 0 ? ret : 0;
 	for (i = 0; i < nb; i++) {
-		size_t len = sizeof(*markers) + rqstps[i]->rq_res.len;
+		size_t len = sizeof(rpc_fraghdr) + rqstps[i]->rq_res.len;
 
+		/* TCP holds its own references on what it took */
+		page_frag_free(bvec_virt(&bv[status[i]]));
 		if (left >= len) {
 			status[i] = len;
 			left -= len;
@@ -7612,8 +7665,6 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 	}
 
 one_by_one:
-	if (markers)
-		page_frag_free(markers);
 	for (i = nb; i < n; i++) {
 		struct svc_rqst *rqstp = rqstps[i];
 
