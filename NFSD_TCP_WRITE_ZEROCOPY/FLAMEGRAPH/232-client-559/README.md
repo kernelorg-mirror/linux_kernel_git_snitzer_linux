@@ -170,3 +170,9 @@ state, not the client, made the difference.
 | run | READ GB/s | drives a / b, GB/s each | client busy |
 |---|---|---|---|
 | `t2-r2028`, TRIM=1 | 79.16, FAIL | 9.9 to 10.0 / 10.0 to 10.1 | 63.7% |
+| `t2-r2029` | 79.25, FAIL | 9.5 to 9.6 / 10.2 to 10.4 | 62.8% |
+
+The other three untrimmed passes were not run (Mike: "is the next
+untrimmed READ pass is below 80 stop the rest and just focus on
+profile").  559's eight passes: mean 79.90, one at 81.0 or more.  The
+profile is round 233.
