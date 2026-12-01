@@ -86,9 +86,11 @@ M in one run each: a 4 KiB READ has one page to skip, so the change
 cannot move IOPS by 2%, and runs on one kernel have differed by more
 (round 225: 4.48 to 4.63 M).  The host is back on 558's own sunrpc
 (85BF), `updates/` empty, the audit clean; whether to keep
-`fbd95263895f8` is Mike's.  Both builds' `sunrpc.ko` are kept in
-`/var/tmp/zc-run-logs/sunrpc-237-base` and `sunrpc-237-mark`, their
-objects removed.
+`fbd95263895f8` is Mike's.  B's build is kept in
+`/var/tmp/zc-run-logs/sunrpc-237-mark`, its objects removed; A's,
+`sunrpc-237-base`, was removed with the other unreferenced module
+builds on 1 December, late (Mike: "yes, delete A and B, including
+sunrpc-237-base"): 558's own sunrpc is the way back.
 
 **Kept (Mike, 1 December: "yes, keep it, install B in updates/").**
 Build 558's `updates/` holds sunrpc A70F (`A70FBFDBDE45A913DC6BF25`,
