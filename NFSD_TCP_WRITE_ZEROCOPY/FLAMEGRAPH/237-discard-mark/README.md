@@ -74,3 +74,18 @@ The passes on B:
 | `t2-r2054` | WRITE | PASS, 78.98 GB/s, no drive stepped down, no new warning (558's own: 78.82) |
 | `t2-r2055` | READ | FAIL, 79.48 GB/s, drives a 10.1 to 10.2, b 9.7 to 9.8, no new warning (558's own six: 78.76 to 80.94, mean 79.94) |
 | `t2-r2056` | IOPS | 4.52 M (ports 2.24 / 2.28 M), p99 2.80 / 2.83 ms, no new warning (558's own: 4.61 M, p99 2.67 / 2.74) |
+
+**The change does what it is for and costs nothing measured.**  The
+mark's 0.90 us a READ is gone from both B profiles (4 to 6 samples
+against about 2230), and the sunrpc stage it lives in is about 0.8 us
+a READ lower in both pairs; the totals, 110.0 to 113.8 us, vary from
+run to run by more than that.  WRITE passes (78.98), the READ pass
+sits in 558's own spread with the drives the limit (79.48; the four
+profiled passes 78.81 to 81.19 whichever arm), IOPS 4.52 M against 4.61
+M in one run each: a 4 KiB READ has one page to skip, so the change
+cannot move IOPS by 2%, and runs on one kernel have differed by more
+(round 225: 4.48 to 4.63 M).  The host is back on 558's own sunrpc
+(85BF), `updates/` empty, the audit clean; whether to keep
+`fbd95263895f8` is Mike's.  Both builds' `sunrpc.ko` are kept in
+`/var/tmp/zc-run-logs/sunrpc-237-base` and `sunrpc-237-mark`, their
+objects removed.
