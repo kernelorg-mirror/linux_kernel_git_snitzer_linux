@@ -100,3 +100,43 @@ NFS client updates merged into 559: what changed in
 
 The client is still on 554 (a one-shot boot); its next boot returns to
 559, which `settled.sh` holds.
+
+## Why `nfs_direct_read_completion` costs twice as much on 559
+
+Mike, 1 December: "I updated the kernel branch's code to reflect the
+code used in the 559 client kernel, please compare against
+kernel-7.3/canary.7.3.3-16.hs.553.canary.el10.aarch64+16k branch".
+Compared: that branch (`28f39a34547f6`) against `kernel-7.3/canary`
+(`93cd6ac4e9e1e`), and the two client builds' installed modules.
+
+- **The function is the same.**  `fs/nfs/direct.c` does not differ.
+  `nfs.ko`'s `nfs_direct_read_completion` disassembles to the same
+  instructions on 554 and 559, the same calls and inlining
+  (`_raw_spin_lock`, `nfs_direct_count_bytes`,
+  `nfs_update_delegated_atime`, `set_page_dirty`, `__folio_put`,
+  `nfs_release_request`, two tracepoints), only the addresses moved.
+  The two kernels' configs differ only in `CONFIG_DRM_AMD_DC_DCE`.
+- **No NFS change reaches it.**  The NFS client changes are
+  `pagelist.c` (the pNFS mirror and `pg_init` error paths),
+  `read.c` (`nfs_read_folio`'s netfs fallback), `inode.c` (delegated
+  timestamps; an NFSv3 mount has no delegation) and pNFS, flexfiles,
+  NFSv4 and callback code.  `mm.h` and `mm_types.h` change VMA flags,
+  `mm/gup.c` the PUD walk and no-MMU path, `lib/iov_iter.c` an empty
+  iterator; none is on this path.
+- **So its cost is in what it touches, not what it runs.**  Its own
+  samples are the loop over a READ's pages: each page's flags
+  (`PageCompound`) and refcount (the decrement of `put_page`), the
+  `dreq` and the requests' list.  Twice the time on the same code
+  means more of those loads and atomics miss, most likely because the
+  completion now runs on a CPU further from the one that pinned the
+  pages and queued the request (fio's on io_uring with registered
+  buffers).
+- **The likely source: the scheduler's LLC-aware balancing in
+  `kernel/sched/fair.c`** (`can_migrate_llc_task`, `alb_break_llc`,
+  `llc_balance`, `record_sg_llc_stats`, `need_active_balance`; 71
+  lines), which changes where tasks and kworkers are moved relative to
+  the last-level cache.  The client has two sockets.  Not shown: it
+  needs the per-instruction profile (`perf annotate`) of the function
+  and where the completing kworkers ran against fio, on both kernels;
+  round 233's and this round's `perf.data` were deleted after
+  `cstages.awk`, and the flame graphs keep no CPU.
