@@ -91,3 +91,10 @@ host at the settled setting after.  Below 4.5 M and below round 225's
 against 2.27 M); port b read 2.15 against 2.30, with the longer tail.
 In t2-r2017 port b was low too (1.89 M, p99 5.47 ms), so the perf
 there was not the whole of its drop.
+
+**One more plain pass (Mike: "run one more plain IOPS pass"),
+t2-r2019:** 4.57 M IOPS (ports 2.32 / 2.24 M), completion ms mean /
+p99 1.15 / 2.70 and 1.19 / 2.80, server 77% busy (busiest 96%),
+client 90% (busiest 100%), no new kernel warning, the host at the
+settled setting after.  4.5 M holds: t2-r2018's 4.41 M was the spread
+from run to run, not a change in the host.
