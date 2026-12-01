@@ -213,3 +213,4 @@ before (t2-r2038 to r2040: WRITE 78.84, READ 80.53, IOPS 4.57 M).
 | run | pass | on 558 | on 553 (t2-r2038 to r2040) |
 |---|---|---|---|
 | `t2-r2041` | WRITE | PASS, 78.82 GB/s, no drive stepped down, no new warning | 78.84 |
+| `t2-r2042` | READ | RERUN, 80.94 GB/s, drives a 10.3 to 10.5, b 9.9 to 10.0, no new warning | 80.53 (RERUN) |
