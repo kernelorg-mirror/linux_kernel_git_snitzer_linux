@@ -518,7 +518,7 @@ nfsd3_fill_post_op_attr(struct svc_rqst *rqstp, struct post_op_attr *attr,
 	 */
 	if (fhp->fh_no_wcc || !dentry || !d_really_is_positive(dentry))
 		goto no_post_op_attrs;
-	if (fh_getattr(fhp, statp) != nfs_ok)
+	if (__fh_getattr(fhp, statp) != nfs_ok)
 		goto no_post_op_attrs;
 
 	attr->attributes_follow = true;
