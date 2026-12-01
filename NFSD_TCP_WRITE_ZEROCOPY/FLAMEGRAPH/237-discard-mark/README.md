@@ -150,3 +150,6 @@ about the hour than the sunrpc.
 against 80.94 (both RERUN), IOPS 4.56 M against 4.61 M (B's in the A/B
 4.52 M); the IOPS figures of 558's own and A70F lie within each
 other's spread from run to run.  The audit clean after, sunrpc A70F.
+
+The READ pass's rerun on A70F (Mike: "yes, run the READ pass again"):
+round 232's `read232.sh` once.
