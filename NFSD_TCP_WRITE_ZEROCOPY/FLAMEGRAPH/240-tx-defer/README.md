@@ -39,3 +39,11 @@ CPU a READ; the WRITE pass at 128; then `settled.sh apply` back to 0.
 What would decide it: at 128, server CPU a READ lower in both pairs,
 IOPS up in both, READ passes in the drives' spread, the WRITE pass at
 77.6 or more, no new warning.
+
+## Results
+
+READ passes, each with the server's profile (us a READ):
+
+| defer | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | `skb_release_data`, rings | `svc_reply_recycle_take`, nfsd |
+|---|---|---|---|---|---|---|
+| 0 | `t2-r2068` | 81.18, PASS | 10.3 to 10.5 / 9.9 to 10.0 | 110.39 (71.56, 38.83) | 3.873 | 3.451 |
