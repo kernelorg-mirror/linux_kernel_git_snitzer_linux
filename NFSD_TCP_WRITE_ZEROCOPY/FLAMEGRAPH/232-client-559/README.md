@@ -184,3 +184,7 @@ reboot the server into 558 (which is same as 559, just that I didn't
 build x86_64 in the 558 build so had to run the 559 build to build
 x86_64)".  `passes232.sh` with no dnf to wait for, after rounds 234
 and 235 (the client back on 559 since 19:21).
+
+| run | pass | result |
+|---|---|---|
+| `t2-r2038` | WRITE | PASS, 78.84 GB/s, no drive stepped down |
