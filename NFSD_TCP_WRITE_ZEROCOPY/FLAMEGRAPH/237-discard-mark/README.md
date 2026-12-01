@@ -105,3 +105,24 @@ Mike: "run a READ pass with profiling on A70F".  Round 236's
 on A70F from `updates/`: one READ pass, both hosts profiled at once,
 against round 236's t2-r2049 on 558's own sunrpc (82.24 GB/s, server
 109.22 us a READ, the mark 1.05; client 107.02).
+
+**t2-r2057: PASS, 81.85 GB/s**, no new kernel warning, drives a 10.0
+to 10.2, b 10.3 to 10.4 GB/s each.  Server 110.10 us a READ (nfsd's
+CPUs 71.47, the rings 38.62) against t2-r2049's 109.22; sunrpc's stage
+11.05 against 13.13, the mark 9 samples on the stack (about 0.004 us);
+client 107.15 against 107.02.  The rest within the spread from run to
+run (TCP/IP send 31.65 against 30.03).
+
+**The profiled passes read higher than the plain ones** (Mike:
+"profiling seems to enable much higher results for READ pass"): the
+eight at `RUNTIME=55` since 1 December (t2-r2030, r2031, r2049 to
+r2053, r2057) 78.81 to 82.24, mean 80.93, five at 81.0 or more; the
+plain passes at `read-check.sh`'s `RUNTIME=40`, 79.88 on 558 (seven)
+and 79.91 on 553 with client 559 (nine), one of sixteen at 81.0.
+Every profiled pass also ran 15 s longer, and the profile covers 8 s
+of the 55, so to lift a pass by 0.9 GB/s it would have to add about 6
+GB/s in its window; the server has no cpuidle driver and the client
+runs `idle=poll`, so perf's interrupts keep no CPU out of a deep idle.
+The run's length is the likelier cause; the runs keep no READ rate by
+second to show it (fio's JSON has totals only, `drives-sec.tsv`
+counts writes).
