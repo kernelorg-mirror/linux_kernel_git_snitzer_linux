@@ -176,3 +176,11 @@ The other three untrimmed passes were not run (Mike: "is the next
 untrimmed READ pass is below 80 stop the rest and just focus on
 profile").  559's eight passes: mean 79.90, one at 81.0 or more.  The
 profile is round 233.
+
+## The three passes again on 559 (1 December, evening)
+
+Mike: "run a WRITE, READ and IOPS pass on 559 again.. then I'm going to
+reboot the server into 558 (which is same as 559, just that I didn't
+build x86_64 in the 558 build so had to run the 559 build to build
+x86_64)".  `passes232.sh` with no dnf to wait for, after rounds 234
+and 235 (the client back on 559 since 19:21).
