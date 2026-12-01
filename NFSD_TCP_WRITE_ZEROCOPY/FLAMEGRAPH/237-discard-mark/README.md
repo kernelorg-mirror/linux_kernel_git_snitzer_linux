@@ -143,3 +143,4 @@ about the hour than the sunrpc.
 | run | pass | on A70F | 558's own (t2-r2041 to r2043) |
 |---|---|---|---|
 | `t2-r2063` | WRITE | PASS, 78.87 GB/s, no drive stepped down, no new warning | 78.82 |
+| `t2-r2064` | READ | RERUN, 80.97 GB/s, drives a 10.1 to 10.2, b 10.0 to 10.1, no new warning | 80.94 (RERUN) |
