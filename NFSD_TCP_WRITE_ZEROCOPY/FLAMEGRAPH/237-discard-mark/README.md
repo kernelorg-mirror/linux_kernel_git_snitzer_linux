@@ -47,3 +47,9 @@ What decides it: the mark gone from B's profile and nfsd's us a READ
 down by about 1 at A's level, with the WRITE pass at 77.6 or more, the
 READ pass at 81.0 (or its rerun band, as the drives allow; the rate is
 theirs, not the CPU's) and IOPS at 4.5 M or so, as on 558 today.
+
+## Results
+
+| arm | run | READ GB/s | drives a / b, GB/s each | server us a READ (nfsd, rings) | mark, us a READ |
+|---|---|---|---|---|---|
+| A (4CA9) | `t2-r2050` | 81.00, PASS | 10.2 to 10.4 / 10.0 to 10.1 | 110.81 (71.90, 38.91) | 0.903 |
