@@ -26,6 +26,7 @@
 #include <net/genetlink.h>
 
 #include "sunrpc.h"
+#include "svc_reply_pages.h"
 #include "sysfs.h"
 #include "netns.h"
 #include "netlink.h"
@@ -127,6 +128,10 @@ init_sunrpc(void)
 	if (err)
 		goto out7;
 
+	err = svc_reply_pages_init();
+	if (err)
+		goto out8;
+
 	sunrpc_debugfs_init();
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
 	rpc_register_sysctl();
@@ -135,6 +140,8 @@ init_sunrpc(void)
 	init_socket_xprt();	/* clnt sock transport */
 	return 0;
 
+out8:
+	rpc_pm_notifier_unregister();
 out7:
 	genl_unregister_family(&sunrpc_nl_family);
 out6:
@@ -154,6 +161,7 @@ out:
 static void __exit
 cleanup_sunrpc(void)
 {
+	svc_reply_pages_exit();
 	rpc_pm_notifier_unregister();
 	genl_unregister_family(&sunrpc_nl_family);
 	rpc_sysfs_exit();
