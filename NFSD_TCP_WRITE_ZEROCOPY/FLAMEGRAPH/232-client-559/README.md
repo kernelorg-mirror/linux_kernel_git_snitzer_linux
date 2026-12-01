@@ -252,4 +252,6 @@ completes"): `read232.sh` twice on 558.
 spread from run to run; the drives in their slow state in every pass.
 
 A trimmed pass on 558 (Mike: "run a READ pass with TRIM=1 on 558"):
-`TRIM=1 read232.sh` once, as t2-r2028 on 553 (79.16).
+`TRIM=1 read232.sh` once, as t2-r2028 on 553 (79.16); then (Mike: "and
+then another READ pass with TRIM=0") `read232.sh` once, as t2-r2029
+on 553 (79.25).
