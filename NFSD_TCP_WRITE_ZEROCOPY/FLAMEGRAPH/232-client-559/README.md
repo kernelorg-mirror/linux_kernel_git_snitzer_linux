@@ -250,3 +250,6 @@ completes"): `read232.sh` twice on 558.
 79.16, 80.17, mean 79.76, none at 81.0.  553's nine with the client on
 559 read a mean of 79.91, one at 81.0 or more.  The same, within the
 spread from run to run; the drives in their slow state in every pass.
+
+A trimmed pass on 558 (Mike: "run a READ pass with TRIM=1 on 558"):
+`TRIM=1 read232.sh` once, as t2-r2028 on 553 (79.16).
