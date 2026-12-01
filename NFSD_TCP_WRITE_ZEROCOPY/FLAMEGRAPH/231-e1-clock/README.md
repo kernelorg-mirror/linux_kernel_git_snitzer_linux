@@ -48,3 +48,36 @@ is the clock while busy.
   how to hold it.
 
 ## Results
+
+t2-r2017, 1 December (record in `/var/tmp/zc-run-logs/clock-231/`):
+
+| what | reads |
+|---|---|
+| busy loops at rest, before (CPUs 0, 16, 32, 48, 63) | 2.000 GHz on each |
+| CPUs 90% busy or more during the load | 2.009 to 2.012 GHz |
+| the 55 CPUs 50% busy or more | 2.009 to 2.42 GHz, median 2.09 |
+| CPUs under 15% busy (odd CPUs 1 to 63) | 5.7 to 9.7 GHz (not a clock, see below) |
+| busy loops at rest, after | 2.000 GHz on each |
+
+**The E1 cores run at a fixed 2.0 GHz, under load as at rest.**  The
+busiest CPUs, where the counting is cleanest, read 2.01 GHz, and no
+CPU read below 2.0.  The readings above 2.0 grow as a CPU gets less
+busy, so they are the method's error, not a faster clock: cycles
+spent going into and out of idle count as idle in mpstat, and the
+perf and mpstat windows are not exactly the same 10 s.  So the
+firmware does not scale the server's clock, and there is nothing to
+pin on the server.  With the client pinned too, David Flynn's gain
+from pinning has no counterpart on this rig.
+
+The nfsd threads' figure (1.6 GHz) is not usable.  They ran 35.7 ms
+in all over the 10 s, since at the settled setting the READs run in
+the rtc work items, not in nfsd threads, and with runs that short,
+perf's counting is dominated by switching the counters.
+
+The IOPS run itself read 4.11 M (ports 2.22 / 1.89 M; p99 2.93 and
+5.47 ms; server 71% busy, client 85%; no new kernel warning), below
+t2-r2016's 4.57 M the evening before.  It ran with perf counting on
+every CPU and on 512 nfsd threads, whose counters switch at each
+context switch, so it is not a measure of IOPS.  That perf caused the
+drop is likely but not shown.  The host audited at the settled
+setting after.
