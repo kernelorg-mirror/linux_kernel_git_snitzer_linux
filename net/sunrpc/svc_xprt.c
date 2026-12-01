@@ -11,6 +11,7 @@
 #include <kunit/visibility.h>
 #include <linux/errno.h>
 #include <linux/freezer.h>
+#include <linux/jump_label.h>
 #include <linux/hash.h>
 #include <linux/slab.h>
 #include <net/sock.h>
@@ -3060,7 +3061,30 @@ EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
  * pages are marked.
  */
 static bool svc_reply_tx_discard;
-module_param(svc_reply_tx_discard, bool, 0644);
+
+/*
+ * Enabled the first time svc_reply_tx_discard is set, and never
+ * disabled: until then no socket reads once, no page carries the mark,
+ * and a reply need not look at its pages to set or clear it.
+ */
+static DEFINE_STATIC_KEY_FALSE(svc_reply_tx_discard_used);
+
+static int svc_reply_tx_discard_set(const char *val,
+				    const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret && *(bool *)kp->arg)
+		static_branch_enable(&svc_reply_tx_discard_used);
+	return ret;
+}
+
+static const struct kernel_param_ops svc_reply_tx_discard_ops = {
+	.set	= svc_reply_tx_discard_set,
+	.get	= param_get_bool,
+};
+module_param_cb(svc_reply_tx_discard, &svc_reply_tx_discard_ops,
+		&svc_reply_tx_discard, 0644);
 MODULE_PARM_DESC(svc_reply_tx_discard,
 		 "DROP: mark reply data pages sent on a svc_reply_tx_volatile connection for the device to read and invalidate");
 
@@ -3076,6 +3100,8 @@ void svc_reply_tx_discard_mark(struct svc_rqst *rqstp)
 	struct page **pp, **end;
 	bool mark;
 
+	if (!static_branch_unlikely(&svc_reply_tx_discard_used))
+		return;
 	if (!xdr->page_len)
 		return;
 	conn = READ_ONCE(rqstp->rq_xprt->xpt_rtc);
