@@ -40,3 +40,4 @@ eight summed, whole loaded seconds; seconds 1 to 10 are the warm-up).
 | run | RUNTIME | READ GB/s | drives a / b, GB/s each | drives by second: s11-40 / s41-50 / s51+ |
 |---|---|---|---|---|
 | `t2-r2058` | 55 | 81.72, PASS | 9.9 to 10.0 / 10.4 to 10.5 | 81.71 / 81.66 / 81.76 |
+| `t2-r2059` | 40 | 82.68, PASS | 10.4 to 10.5 / 10.2 to 10.3 | 82.64 / 82.81 / - |
