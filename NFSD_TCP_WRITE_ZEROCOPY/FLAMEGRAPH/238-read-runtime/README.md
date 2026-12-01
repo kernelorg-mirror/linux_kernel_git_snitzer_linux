@@ -1,0 +1,33 @@
+# Round 238: a READ pass's length against its rate
+
+## Why
+
+Mike, 1 December: "profiling seems to enable much higher results for
+READ pass.. no profiling relegated to slower results of 80 or less",
+then "yes, run the RUNTIME=55 vs 40 A/B".  The eight profiled passes
+since 1 December (t2-r2030, r2031, r2049 to r2053, r2057) read 78.81 to
+82.24 GB/s, mean 80.93, five at 81.0 or more; the sixteen plain passes,
+`read-check.sh` at its `RUNTIME=40`, a mean of about 79.9, one at 81.0.
+Every profiled pass also ran at `RUNTIME=55`, and its profile covers
+only 8 s of the 55: to lift a pass by 0.9 GB/s it would have to add
+about 6 GB/s in its window.  Neither host idles deeply (the server has
+no cpuidle driver, the client `idle=poll`).  So the length is the
+likelier cause (round 237's README).
+
+Looked up first: no round has set passes of different lengths against
+each other.  Rounds 181, 186, 198 and 205 ran `RUNTIME=55` for their
+profiles, none against 40.  Round 181's sampler of each drive's reads
+by second is reused here.
+
+## What it runs
+
+[rt238.sh](rt238.sh), the server on sunrpc A70F (round 237), client
+559: plain `read-check.sh` passes at `RUNTIME=55`, 40, 55, 40, then one
+profiled at 55 (round 236's `prof236.sh`), each after an audit at rest
+and beside a sampler of each drive's sectors read every second
+(`/var/tmp/zc-run-logs/rt-238/samples-<n>.tsv`).
+
+What decides it: the plain 55 s passes reading as the profiled ones
+(about 81) and the 40 s ones about 80 says the length; both lengths
+alike, with the profiled one higher, says the profile.  The rate by
+second shows where in a run the difference sits.
