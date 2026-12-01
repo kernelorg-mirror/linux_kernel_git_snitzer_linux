@@ -50,3 +50,12 @@ regression to look into.
 
 **WRITE pass t2-r2020: PASS, 78.79 GB/s**, no drive stepped down, no
 new kernel warning.  Build 554's t2-r2015 read 78.83.
+
+**READ pass t2-r2021: FAIL, 79.01 GB/s**, no new kernel warning.  Every
+drive read 9.9 to 10.1 GB/s (port a 9.9 to 10.0, port b 10.0 to 10.1),
+each port's busiest drive 100% busy.  That is the slow drive state of
+round 229 on both ports at once, as build 554's t2-r2004 (79.67, a and
+b 9.9 to 10.0); its passes at 81.5 and above had a port's drives at
+10.3 to 10.5.  With the drives the limit, the figure does not point to
+the client.  Not yet a regression under the rule: a pass below 80.0
+fails, but the decision waits for another READ pass.
