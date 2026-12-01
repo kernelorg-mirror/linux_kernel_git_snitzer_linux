@@ -81,3 +81,13 @@ every CPU and on 512 nfsd threads, whose counters switch at each
 context switch, so it is not a measure of IOPS.  That perf caused the
 drop is likely but not shown.  The host audited at the settled
 setting after.
+
+**The plain IOPS pass after it (Mike: "run a plain IOPS pass to confirm
+4.5 M holds"), t2-r2018:** 4.41 M IOPS (ports 2.26 / 2.15 M),
+completion ms mean / p99 1.18 / 2.80 and 1.24 / 3.33, server 76% busy
+(busiest 95%), client 90% (busiest 100%), no new kernel warning, the
+host at the settled setting after.  Below 4.5 M and below round 225's
+4.48 to 4.63 M, with no perf running.  Port a read as t2-r2016 (2.26
+against 2.27 M); port b read 2.15 against 2.30, with the longer tail.
+In t2-r2017 port b was low too (1.89 M, p99 5.47 ms), so the perf
+there was not the whole of its drop.
