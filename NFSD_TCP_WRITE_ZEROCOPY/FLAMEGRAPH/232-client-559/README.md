@@ -237,3 +237,6 @@ one at 81.0 or more.  558's two are in that spread, with the drives in
 the same slow state (9.8 to 10.5 GB/s each), so the server's rebase
 onto v7.3.7 adds nothing that shows here: READs are where the client's
 559 put them.
+
+Two more (Mike: "run two more READ passes, post each as it
+completes"): `read232.sh` twice on 558.
