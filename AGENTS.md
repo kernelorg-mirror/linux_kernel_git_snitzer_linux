@@ -637,6 +637,18 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's boot into build 558 (1 December, evening; Mike: "ok,
+going to reboot tardis2 in new kernel now"), the gitlab build rebased
+onto upstream 7.3-stable v7.3.7, the same source as the client's 559:**
+run `xeu-rig/bringup.sh` (kdump armed with a real copy of 558 in
+`/var/lib/kdump/boot/`), ping both ports, then `settled.sh apply`.
+Build 553's `updates/` held sunrpc 7C99 (`c36fb6f294654`, the rtc
+pool's floor); 558's `updates/` is empty, so check whether 558's own
+sunrpc carries that commit before any run, and what `settled.sh`
+audits for it.  Where things stood before the boot: FLAMEGRAPH rounds
+232 to 235 (client 559 shows no regression; READ passes read about 80
+on either client since 1 December, the drives in their slow state).
+
 **After tardis2's boot into the kernel Mike builds from the tip with
 TCP's change for RI (`938e97d2f1c1d`, 28 November), start at "Next
 boot: RI's integrity with TCP's change" at the end of
