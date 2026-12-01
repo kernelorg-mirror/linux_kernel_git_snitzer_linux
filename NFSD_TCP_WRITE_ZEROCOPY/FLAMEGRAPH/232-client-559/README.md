@@ -126,3 +126,26 @@ likely costs READs, and the A/B is the client booted back to 554
 | `t2-r2024` | **82.23**, PASS | 10.3 to 10.5 / 10.1 to 10.2 | 64.9% |
 | `t2-r2025` | 80.05, RERUN | 9.8 to 9.9 / 10.2 to 10.3 | 63.9% |
 | `t2-r2026` | 79.43, FAIL | 9.7 to 9.8 / 10.0 to 10.2 | 63.6% |
+| `t2-r2027` | 79.43, FAIL | 9.9 to 10.0 / 9.9 to 10.1 | 64.3% |
+
+**559 reads READs about 1.7 GB/s lower than 554.**  Its six passes
+(t2-r2021, r2023 to r2027): 79.01, 80.10, 82.23, 80.05, 79.43, 79.43,
+mean 80.04, one of six at 81.0 or more.  554's seven without the trim
+(t2-r2006 to r2012): 81.51, 82.89, 82.64, 81.92, 81.88, 81.46, 79.98,
+mean 81.75, six of seven at 81.0 or more.  Under the rule this is a
+regression.  WRITE (78.79) and IOPS (4.52 M) held.
+
+The drives are the limit in every pass on both builds (100% busy), and
+read locally as they always have (104.7 GB/s), so 559 keeps them in
+the slow state (9.7 to 10.2 GB/s each) more often: what the client
+asks of them, or how fast, has changed.  The client's own CPU is not
+it (63.6 to 64.9% busy on 559, 64.3 to 66.5 on 554, a third idle).
+
+Not settled by this: the two sets ran a day apart, so a change on the
+server's side between them is not ruled out, though nothing on tardis2
+changed (build 553, sunrpc 7C99, the settled setting each time).  The
+A/B that settles it is the client booted back into 554 and passes run
+there the same afternoon (Mike's call), then the stable changes from
+v7.3.3 to v7.3.7 in the client's paths (`fs/nfs`, `net/sunrpc`, TCP,
+the ConnectX-7 driver) looked at; this tree has no v7.3.4 to v7.3.7
+tags.
