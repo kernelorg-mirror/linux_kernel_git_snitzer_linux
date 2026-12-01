@@ -120,3 +120,7 @@ round 229's four on 554 (t2-r2006 to r2009, 81.51 to 82.89, no trim):
 four, the two passes above were the spread; all four near 80, 559
 likely costs READs, and the A/B is the client booted back to 554
 (Mike's call).
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2024` | **82.23**, PASS | 10.3 to 10.5 / 10.1 to 10.2 | 64.9% |
