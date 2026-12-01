@@ -255,3 +255,7 @@ A trimmed pass on 558 (Mike: "run a READ pass with TRIM=1 on 558"):
 `TRIM=1 read232.sh` once, as t2-r2028 on 553 (79.16); then (Mike: "and
 then another READ pass with TRIM=0") `read232.sh` once, as t2-r2029
 on 553 (79.25).
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2047`, TRIM=1 | 79.72, FAIL | 9.8 to 9.9 / 10.1 to 10.2 | 62.7% |
