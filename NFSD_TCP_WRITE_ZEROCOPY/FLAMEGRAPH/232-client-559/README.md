@@ -189,3 +189,7 @@ and 235 (the client back on 559 since 19:21).
 |---|---|---|
 | `t2-r2038` | WRITE | PASS, 78.84 GB/s, no drive stepped down |
 | `t2-r2039` | READ | RERUN, 80.53 GB/s, drives a 10.1 to 10.2, b 9.9 to 10.0 |
+| `t2-r2040` | IOPS | 4.57 M (ports 2.28 / 2.29 M), p99 2.70 / 2.74 ms |
+
+The host at the settled setting after; tardis2 then left for Mike's
+reboot into build 558.
