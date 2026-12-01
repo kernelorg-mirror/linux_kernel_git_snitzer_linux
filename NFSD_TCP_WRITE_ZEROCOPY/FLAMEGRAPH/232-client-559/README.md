@@ -188,3 +188,4 @@ and 235 (the client back on 559 since 19:21).
 | run | pass | result |
 |---|---|---|
 | `t2-r2038` | WRITE | PASS, 78.84 GB/s, no drive stepped down |
+| `t2-r2039` | READ | RERUN, 80.53 GB/s, drives a 10.1 to 10.2, b 9.9 to 10.0 |
