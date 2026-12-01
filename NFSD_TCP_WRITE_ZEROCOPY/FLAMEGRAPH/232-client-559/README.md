@@ -166,3 +166,7 @@ passes".  `TRIM=1 read232.sh` once (the environment carries TRIM to
 t2-r2005 (trimmed, 80.12) and its four untrimmed after (t2-r2006 to
 r2009, 81.51 to 82.89).  If 559 then reads as 554 did, the drives'
 state, not the client, made the difference.
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2028`, TRIM=1 | 79.16, FAIL | 9.9 to 10.0 / 10.0 to 10.1 | 63.7% |
