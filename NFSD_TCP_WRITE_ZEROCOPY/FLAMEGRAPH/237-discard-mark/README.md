@@ -72,3 +72,4 @@ The passes on B:
 | run | pass | result |
 |---|---|---|
 | `t2-r2054` | WRITE | PASS, 78.98 GB/s, no drive stepped down, no new warning (558's own: 78.82) |
+| `t2-r2055` | READ | FAIL, 79.48 GB/s, drives a 10.1 to 10.2, b 9.7 to 9.8, no new warning (558's own six: 78.76 to 80.94, mean 79.94) |
