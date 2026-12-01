@@ -16,6 +16,7 @@
 #include <linux/hash.h>
 #include <linux/slab.h>
 #include <linux/prefetch.h>
+#include <linux/sizes.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <linux/sunrpc/addr.h>
@@ -2717,7 +2718,8 @@ EXPORT_SYMBOL_GPL(svc_reserve);
 
 /*
  * svc_reply_recycle: the reply pages each CPU keeps for its next calls
- * (0, the default, keeps none; at most SVC_REPLY_RECYCLE_MAX).
+ * (default 4 MiB of pages, 1024 with 4 KiB pages; 0 keeps none; at most
+ * SVC_REPLY_RECYCLE_MAX).
  *
  * A reply's pages are spliced into TCP, which holds them until the
  * client acknowledges them.  Released as usual, a page's last reference
@@ -2735,7 +2737,7 @@ EXPORT_SYMBOL_GPL(svc_reserve);
  * limit lets its oldest page go.  Under memory pressure a shrinker lets
  * the FIFOs' oldest pages go, and lowering the limit trims every FIFO.
  */
-static unsigned int svc_reply_recycle __read_mostly;
+static unsigned int svc_reply_recycle __read_mostly = SZ_4M >> PAGE_SHIFT;
 static struct svc_reply_recycle __percpu *svc_reply_recycle_pcp;
 
 /*
@@ -3057,7 +3059,7 @@ static const struct kernel_param_ops svc_reply_recycle_ops = {
 module_param_cb(svc_reply_recycle, &svc_reply_recycle_ops,
 		&svc_reply_recycle, 0644);
 MODULE_PARM_DESC(svc_reply_recycle,
-		 "Reply pages each CPU keeps for its next calls once TCP lets them go (0: none, the default)");
+		 "Reply pages each CPU keeps for its next calls once TCP lets them go (default 4 MiB of pages; 0: none)");
 
 static int svc_reply_recycle_stats_get(char *buf,
 				       const struct kernel_param *kp)
@@ -3424,6 +3426,19 @@ static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages,
 	all = svc_reply_recycle_take(rr, pages, npages);
 	spin_unlock(&rr->lock);
 	return all;
+}
+
+/*
+ * At module init: the FIFOs for the default limit, unless a parameter set
+ * them up already.  Without memory for them nothing is kept.
+ */
+void __init svc_reply_recycle_init(void)
+{
+	mutex_lock(&svc_reply_recycle_mutex);
+	if (READ_ONCE(svc_reply_recycle) && !svc_reply_recycle_pcp &&
+	    svc_reply_recycle_alloc())
+		WRITE_ONCE(svc_reply_recycle, 0);
+	mutex_unlock(&svc_reply_recycle_mutex);
 }
 
 /* At module exit: no rqst is left to release or fill. */
