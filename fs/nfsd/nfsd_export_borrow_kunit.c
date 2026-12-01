@@ -1824,17 +1824,22 @@ static void ebt_fh_sweep_unlinked_handed(struct kunit *test)
 	dput(dentry);
 }
 
-/* 42: with every entry kept, a new handle replaces the least recently used. */
+/*
+ * 42: with every entry of its set kept, a new handle replaces the set's
+ * least recently used.  The slot is cut to its first four entries, one
+ * set, so every handle maps to it.
+ */
 static void ebt_fh_evict(struct kunit *test)
 {
 	struct ebt *t = test->priv;
 	struct nfsd_exp_slot *s = EBT_SLOT(t);
 	struct ebt_delta d;
-	unsigned int i;
+	unsigned int i, nfh = s->nfh;
 
 	ebt_fh_inode(t, S_IFREG | 0644);
 	ebt_install(t);
-	KUNIT_ASSERT_GT(test, s->nfh, 1U);
+	KUNIT_ASSERT_GE(test, nfh, 4U);
+	s->nfh = 4;
 	for (i = 0; i < s->nfh; i++)
 		ebt_fh_verify(t, i, nfs_ok);
 	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), s->nfh);
@@ -1847,6 +1852,7 @@ static void ebt_fh_evict(struct kunit *test)
 	EBT_EXPECT_DELTA(test, &d, fh_hit, 1);
 	ebt_fh_verify(t, 0, nfs_ok);
 	EBT_EXPECT_DELTA(test, &d, fh_miss, 2);
+	s->nfh = nfh;
 }
 
 /* Verify a root handle on @r, as a request does, and put it. */
@@ -1936,14 +1942,14 @@ static void ebt_fh_cred_override(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ntli->ntli_fh_base, (const struct cred *)base);
 }
 
-/* 46: unset, fh_borrow_slots gives a new slot the 64 handles it can hold. */
+/* 46: unset, fh_borrow_slots gives a new slot the 1024 handles it can hold. */
 static void ebt_fh_slots_default(struct kunit *test)
 {
 	struct ebt *t = test->priv;
 	struct nfsd_exp_slot *s = EBT_SLOT(t);
 
 	KUNIT_ASSERT_TRUE(test, s->enabled);
-	KUNIT_EXPECT_EQ(test, s->nfh, 64U);
+	KUNIT_EXPECT_EQ(test, s->nfh, 1024U);
 	KUNIT_EXPECT_NOT_NULL(test, s->fh);
 }
 
