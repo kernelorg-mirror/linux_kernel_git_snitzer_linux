@@ -176,5 +176,7 @@ void nfsd3_read_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
 void nfsd3_write_reply(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		       unsigned long count);
 #endif
+u32 nfs3svc_rx_target(u32 vers, u32 proc, const __be32 *head,
+		      unsigned int len);
 
 #endif /* _LINUX_NFSD_XDR3_H */
