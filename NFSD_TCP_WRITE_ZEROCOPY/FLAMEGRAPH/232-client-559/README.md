@@ -225,3 +225,15 @@ The READ pass's rerun (Mike: "yes, run the READ pass again"):
 `read232.sh` once more on 558.  At 81.0 or more it passes; below 81.0
 again, as on 553, it is a regression under the rule, but the same as
 553's.
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2044` | 78.76, FAIL | 9.9 to 10.0 / 9.8 to 9.9 | 63.1% |
+
+Below 81.0 twice (80.94, 78.76), so a regression under the rule, as
+553 with the client on 559 read too: its nine passes since round 232
+began (t2-r2021, r2023 to r2029, r2039) 79.01 to 82.23, mean 79.91,
+one at 81.0 or more.  558's two are in that spread, with the drives in
+the same slow state (9.8 to 10.5 GB/s each), so the server's rebase
+onto v7.3.7 adds nothing that shows here: READs are where the client's
+559 put them.
