@@ -244,3 +244,9 @@ completes"): `read232.sh` twice on 558.
 | run | READ GB/s | drives a / b, GB/s each | client busy |
 |---|---|---|---|
 | `t2-r2045` | 79.16, FAIL | 9.9 to 10.0 / 9.8 to 9.9 | 61.8% |
+| `t2-r2046` | 80.17, RERUN | 9.6 to 9.7 / 10.2 to 10.4 | 63.5% |
+
+558's four READ passes (t2-r2042, r2044 to r2046): 80.94, 78.76,
+79.16, 80.17, mean 79.76, none at 81.0.  553's nine with the client on
+559 read a mean of 79.91, one at 81.0 or more.  The same, within the
+spread from run to run; the drives in their slow state in every pass.
