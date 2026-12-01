@@ -153,3 +153,14 @@ other's spread from run to run.  The audit clean after, sunrpc A70F.
 
 The READ pass's rerun on A70F (Mike: "yes, run the READ pass again"):
 round 232's `read232.sh` once.
+
+| run | READ GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|
+| `t2-r2066` | 80.64, RERUN | 9.7 to 9.8 / 10.4 to 10.5 | 64.0% |
+
+Below 81.0 twice (80.97, 80.64): under the rule a regression, as 558's
+own sunrpc read in the same pair (t2-r2042, r2044: 80.94, 78.76).
+Port a's drives in their slow state in this one.  On A70F, READ
+passes since its install read 79.70 to 82.68 (t2-r2057 to r2062,
+r2064, r2066), the same spread as 558's own; the change saves nfsd's
+CPU, not the drives' time.  The audit clean after.
