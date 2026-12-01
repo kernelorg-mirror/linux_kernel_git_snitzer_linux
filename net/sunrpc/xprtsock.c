@@ -740,11 +740,16 @@ xs_read_stream_call(struct sock_xprt *transport, struct msghdr *msg, int flags)
 #endif /* CONFIG_SUNRPC_BACKCHANNEL */
 
 /*
- * Replies of INLINE_OK tasks completed in one receive pass.  The pass runs
- * their next legs itself after it drops recv_mutex, instead of paying a
- * queue_work and a kworker wakeup on rpciod for each.  Eight bounds the
- * delay before the next receive pass (a leg may sleep, e.g. in a completion
- * callback) and costs one cacheline of stack; replies past it take rpciod.
+ * Replies of INLINE_OK tasks completed in one round of a receive pass.  The
+ * pass runs their next legs itself after it drops recv_mutex, instead of
+ * paying a queue_work and a kworker wakeup on rpciod for each.  A full run
+ * ends the round: the pass runs the legs, then reads again.  Eight bounds
+ * the delay before the next read (a leg may sleep, e.g. in a completion
+ * callback) and costs one cacheline of stack.  A pass makes at most eight
+ * full rounds, then re-polls and re-queues itself like any other pass, so
+ * INLINE_OK replies that never drain cannot hold the xprtiod worker.  A
+ * round of other replies never fills a run and reads until the socket is
+ * empty, as every pass did before rounds.
  */
 #define XS_RECV_RUN_MAX	8
 
@@ -777,16 +782,16 @@ xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags,
 	spin_lock(&xprt->recv_lock);
 	if (!(msg->msg_flags & (MSG_EOR|MSG_TRUNC)))
 		req->rq_private_buf.len = transport->recv.copied;
-	else if (run->n < XS_RECV_RUN_MAX) {
+	else {
 		struct rpc_task *def = NULL;
 
+		/* One record per read: the caller stops reading at a full run */
 		xprt_complete_rqst_deferred(req->rq_task, transport->recv.copied,
 					    &def);
 		/* We now hold the right to run def; it stays RUNNING until then */
 		if (def)
 			run->task[run->n++] = def;
-	} else
-		xprt_complete_rqst(req->rq_task, transport->recv.copied);
+	}
 	xprt_unpin_rqst(req);
 out:
 	spin_unlock(&xprt->recv_lock);
@@ -899,6 +904,10 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
  * re-polls under recv_mutex, and xs_data_ready() sets it and queues this
  * work again (it is not pending while it runs), so data arriving during a
  * leg starts another pass when this one returns.  The legs only delay it.
+ * A round that ends on a full run skips the re-poll and leaves the bit set,
+ * so xs_data_ready() queues nothing: the next round reads that data, and
+ * after the eighth such round the pass queues this work again, which a
+ * re-poll would refuse for data queued ahead of a FIN (EPOLLRDHUP).
  *
  * What a leg may do (call_status, call_decode, rpc_exit_task and the
  * rpc_call_done of a pgio or commit, a restart and its transmit): sleep in
@@ -927,36 +936,50 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
  */
 static void xs_stream_data_receive(struct sock_xprt *transport)
 {
-	struct xs_recv_run run = { };
-	unsigned int i;
+	struct xs_recv_run run;
+	unsigned int i, rounds = 0;
 	size_t read = 0;
 	ssize_t ret = 0;
+	bool more;
 
-	mutex_lock(&transport->recv_mutex);
-	if (transport->sock == NULL)
-		goto out;
-	for (;;) {
-		ret = xs_read_stream(transport, MSG_DONTWAIT, &run);
-		if (ret < 0)
-			break;
-		read += ret;
-		cond_resched();
-	}
-	if (ret == -ESHUTDOWN)
-		kernel_sock_shutdown(transport->sock, SHUT_RDWR);
-	else if (ret == -EACCES)
-		xprt_wake_pending_tasks(&transport->xprt, -EACCES);
-	else
-		xs_poll_check_readable(transport);
+	do {
+		run.n = 0;
+		more = false;
+		mutex_lock(&transport->recv_mutex);
+		if (transport->sock == NULL)
+			goto out;
+		for (;;) {
+			ret = xs_read_stream(transport, MSG_DONTWAIT, &run);
+			if (ret < 0)
+				break;
+			read += ret;
+			if (run.n == XS_RECV_RUN_MAX) {
+				more = ++rounds < XS_RECV_RUN_MAX;
+				if (!more)
+					xprt_queue_work(&transport->xprt,
+							xprtiod_workqueue,
+							&transport->recv_worker);
+				goto out;
+			}
+			cond_resched();
+		}
+		if (ret == -ESHUTDOWN)
+			kernel_sock_shutdown(transport->sock, SHUT_RDWR);
+		else if (ret == -EACCES)
+			xprt_wake_pending_tasks(&transport->xprt, -EACCES);
+		else
+			xs_poll_check_readable(transport);
 out:
-	mutex_unlock(&transport->recv_mutex);
-	trace_xs_stream_read_data(&transport->xprt, ret, read);
-	for (i = 0; i < run.n; i++)
-		if (!rpc_execute_deferred(run.task[i], true))
-			run.task[i] = NULL;
-	for (i = 0; i < run.n; i++)
-		if (run.task[i])
-			rpc_free_task(run.task[i]);
+		mutex_unlock(&transport->recv_mutex);
+		if (!more)
+			trace_xs_stream_read_data(&transport->xprt, ret, read);
+		for (i = 0; i < run.n; i++)
+			if (!rpc_execute_deferred(run.task[i], true))
+				run.task[i] = NULL;
+		for (i = 0; i < run.n; i++)
+			if (run.task[i])
+				rpc_free_task(run.task[i]);
+	} while (more);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)

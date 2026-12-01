@@ -53,6 +53,7 @@
 
 #define XK_MAX_TASKS	(XPRT_XMIT_BATCH_REQS + 4)
 #define XK_MAX_SENDS	32
+#define XK_RUN		8	/* XS_RECV_RUN_MAX, xprtsock.c */
 #define XK_MAX_SESS	8
 #define XK_WAIT_MS	5000
 
@@ -1084,6 +1085,8 @@ struct xk_rel {
 	work_func_t rel_fn;	/* the work running rpc_release */
 	int done_seq;
 	int rel_seq;
+	u32 xid;		/* the reply's xid, read in rpc_call_done */
+	bool done_in_recv;	/* the receive pass ran rpc_call_done */
 	bool rel_in_recv;	/* the receive pass freed it */
 	bool rel_in_own;	/* the task's own work item freed it */
 	struct rpc_clnt *clnt;	/* the task's clnt, if not the case's */
@@ -1099,6 +1102,8 @@ static void xk_rel_done(struct rpc_task *task, void *calldata)
 	const struct work_struct *cw = current_work();
 
 	r->done_fn = cw ? cw->func : NULL;
+	r->done_in_recv = cw == r->recv_worker;
+	r->xid = be32_to_cpu(task->tk_rqstp->rq_xid);
 	r->done_seq = atomic_inc_return(&xk_seq);
 }
 
@@ -1239,6 +1244,154 @@ static void xk_tcp_release_shutdown(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, r[i].releases, 1);
 		KUNIT_EXPECT_TRUE(test, r[i].rel_in_recv);
 	}
+}
+
+/*
+ * Lever A: more replies of INLINE_OK tasks wait in the socket than one run
+ * holds.  The pass runs eight legs per round and then reads again, so the
+ * leg and the release of every opted-in reply run in the receive work, and
+ * none takes rpc_async_schedule() or rpc_async_release().  A reply of a task
+ * that did not opt in (bit i of @optout, i < 64) keeps its own work item.
+ * Returns the replies' records, in start order, for the caller's checks.
+ */
+static bool xk_optout(u64 optout, unsigned int i)
+{
+	return i < 64 && (optout & BIT_ULL(i));
+}
+
+static struct xk_rel *xk_reply_run(struct kunit *test, unsigned int n,
+				   u64 optout)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	const struct tcp_sock *tp = tcp_sk(ctx->sk);
+	struct xk_rel *r = kunit_kcalloc(test, n, sizeof(*r), GFP_KERNEL);
+	struct rpc_task **task = kunit_kcalloc(test, n, sizeof(*task), GFP_KERNEL);
+	unsigned int i;
+	bool queued;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	KUNIT_ASSERT_NOT_NULL(test, task);
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	for (i = 0; i < n; i++)
+		task[i] = xk_start_rel(test, ctx, !xk_optout(optout, i), &r[i]);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(ctx->xprt->pending.qlen) == n));
+	for (i = 0; i < n; i++)
+		rpc_put_task(task[i]);
+	/* Every reply waits in the socket before the pass reads the first */
+	mutex_lock(&transport->recv_mutex);
+	xk_serve(test, ctx, n);
+	queued = xk_wait_for(READ_ONCE(tp->rcv_nxt) - READ_ONCE(tp->copied_seq) >=
+			     n * 7 * sizeof(__be32));
+	mutex_unlock(&transport->recv_mutex);
+	KUNIT_ASSERT_TRUE(test, queued);
+	for (i = 0; i < n; i++)
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&r[i].releases)));
+	for (i = 0; i < n; i++) {
+		bool in = !xk_optout(optout, i);
+
+		KUNIT_EXPECT_EQ(test, r[i].releases, 1);
+		KUNIT_EXPECT_EQ_MSG(test, r[i].done_in_recv, in, "reply %u leg", i);
+		KUNIT_EXPECT_EQ_MSG(test, r[i].rel_in_recv, in, "reply %u release", i);
+		KUNIT_EXPECT_EQ_MSG(test, r[i].rel_in_own, !in, "reply %u release", i);
+	}
+	return r;
+}
+
+/*
+ * 20 opted-in replies in one burst: rounds of 8, 8 and 4.  Legs run in
+ * reply order, and a round's releases end before the next round's first
+ * leg (the pass owns no task while a leg runs).
+ */
+static void xk_tcp_reply_run_overflow(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	const unsigned int n = 20;
+	struct xk_rel *r = xk_reply_run(test, n, 0), *ord[20] = {};
+	unsigned int i, j;
+
+	KUNIT_ASSERT_EQ(test, ctx->nrec, n);
+	for (i = 0; i < n; i++)
+		for (j = 0; j < n; j++)
+			if (r[j].xid == ctx->rec[i].xid)
+				ord[i] = &r[j];
+	for (i = 0; i < n; i++)
+		KUNIT_ASSERT_NOT_NULL_MSG(test, ord[i], "reply %u xid", i);
+	for (i = 1; i < n; i++)
+		KUNIT_EXPECT_GT_MSG(test, ord[i]->done_seq, ord[i - 1]->done_seq,
+				    "reply %u leg out of order", i);
+	for (i = XK_RUN; i < n; i++)
+		for (j = 0; j < i - i % XK_RUN; j++)
+			KUNIT_EXPECT_LT_MSG(test, ord[j]->rel_seq, ord[i]->done_seq,
+					    "release %u after leg %u", j, i);
+}
+
+/* Replies 3, 9, 10 and 17 did not opt in: they keep rpciod, the rest do not */
+static void xk_tcp_reply_run_mixed(struct kunit *test)
+{
+	xk_reply_run(test, 24, BIT_ULL(3) | BIT_ULL(9) | BIT_ULL(10) | BIT_ULL(17));
+}
+
+/*
+ * A pass makes at most eight full rounds, then queues the work again: 64
+ * replies take exactly two passes (the second finds the socket empty) and
+ * 56 exactly one, which pins the bound at eight; every reply still runs in
+ * the receive work.
+ */
+static const struct work_struct *xk_recv_work;
+static atomic_t xk_recv_passes;
+
+static int xk_recv_pass_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	if ((void *)regs_get_kernel_argument(regs, 0) == READ_ONCE(xk_recv_work))
+		atomic_inc(&xk_recv_passes);
+	return 0;
+}
+
+static struct kprobe xk_recv_pass_probe = {
+	.symbol_name	= "xs_stream_data_receive_workfn",
+	.pre_handler	= xk_recv_pass_pre,
+};
+
+static void xk_unregister_recv_pass_probe(void *unused)
+{
+	unregister_kprobe(&xk_recv_pass_probe);
+}
+
+static int xk_reply_run_passes(struct kunit *test, unsigned int n)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct work_struct *work =
+		&container_of(ctx->xprt, struct sock_xprt, xprt)->recv_worker;
+
+	WRITE_ONCE(xk_recv_work, work);
+	/* Both cases register it: a registration leaves .addr and .flags set */
+	xk_recv_pass_probe.addr = NULL;
+	xk_recv_pass_probe.flags = 0;
+	KUNIT_ASSERT_EQ_MSG(test, register_kprobe(&xk_recv_pass_probe), 0,
+			    "kprobe xs_stream_data_receive_workfn");
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				xk_unregister_recv_pass_probe, NULL), 0);
+	/* No pass left over from setup is counted */
+	flush_work(work);
+	atomic_set(&xk_recv_passes, 0);
+	xk_reply_run(test, n, 0);
+	flush_work(work);
+	return atomic_read(&xk_recv_passes);
+}
+
+static void xk_tcp_reply_run_bound(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, xk_reply_run_passes(test, 64), 2);
+}
+
+static void xk_tcp_reply_run_bound_one(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, xk_reply_run_passes(test, 56), 1);
 }
 
 /*
@@ -2268,6 +2421,10 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_inline_release),
 	KUNIT_CASE(xk_tcp_release_shutdown),
 	KUNIT_CASE(xk_tcp_held_release),
+	KUNIT_CASE(xk_tcp_reply_run_overflow),
+	KUNIT_CASE(xk_tcp_reply_run_mixed),
+	KUNIT_CASE(xk_tcp_reply_run_bound),
+	KUNIT_CASE(xk_tcp_reply_run_bound_one),
 	KUNIT_CASE(xk_fold_gate),
 	KUNIT_CASE(xk_tcp_reply_fold),
 	KUNIT_CASE(xk_tcp_nowait_free),
