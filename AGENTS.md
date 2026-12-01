@@ -753,7 +753,10 @@ so it goes into `updates/` alone.  FLAMEGRAPH round 237: the RI
 prototype's mark (0.90 us a READ with the switch off) gone, sunrpc's
 stage 0.8 us a READ lower; WRITE pass t2-r2054 78.98 GB/s, READ pass
 t2-r2055 79.48 (558's own six 78.76 to 80.94, the drives the limit),
-IOPS 4.52 M.  To go back: remove `updates/sunrpc.ko`, `depmod -a`,
+IOPS 4.52 M; on A70F alone t2-r2063 to r2066: WRITE 78.87, READ
+80.97 and 80.64 (558's own read 80.94 and 78.76 in the same pair),
+IOPS 4.56 M, kept by Mike after them ("yes, keep A70F").  To go back:
+remove `updates/sunrpc.ko`, `depmod -a`,
 `SUNRPC_KO=none ./swap-sunrpc.sh`, `settled.sh apply`.  Build 553's
 7C99, below, is not used on 558: 558's own sunrpc carries its commit.
 
