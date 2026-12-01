@@ -33,3 +33,19 @@ and the node split or the placement is the next thing to look at.  A
 different split by node on 559: the scheduler moved the work.
 
 ## Results
+
+**554, t2-r2036: RERUN, 80.71 GB/s**, no new kernel warning, drives a
+10.2 to 10.3, b 9.9 to 10.0, settled after.  384,095 samples;
+`nfs_direct_read_completion` 2,448 (0.637%, as round 234's 0.69%), on
+node 0 1,107 and node 1 1,341.  kworkers 97.9 k / 96.8 k samples on
+nodes 0 / 1, fio 2.25 k / 2.27 k.
+
+**89% of the function's samples are one load: the page's flags.**
+86.43% on `test $0x40,%al` and 2.82% on the `mov (%rdi),%rax` before
+it, which reads `req->wb_page->flags` for `PageCompound()` (bit 6,
+`PG_head`): the first touch of the user's page's `struct page` in the
+completion, a cache miss (the sample lands on the instruction after
+the load).  Its `_refcount` is on the same 64-byte line, last written
+by the `get_page()` that pinned the page when the READ was issued, on
+the submitting CPU.  Everything else in the function is 1.5% or less
+an instruction.
