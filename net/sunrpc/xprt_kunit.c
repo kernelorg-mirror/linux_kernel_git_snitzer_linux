@@ -2706,7 +2706,7 @@ static const struct rpc_call_ops inl_call_ops = {
 	.rpc_release		= inl_release,
 };
 
-static int inl_init(struct kunit *test)
+static struct rpc_clnt *inl_create(u32 nconnect)
 {
 	struct sockaddr_in sin = {
 		.sin_family = AF_INET,
@@ -2725,13 +2725,20 @@ static int inl_init(struct kunit *test)
 		.cred = current_cred(),
 		.flags = RPC_CLNT_CREATE_NOPING | RPC_CLNT_CREATE_NONPRIVPORT |
 			 RPC_CLNT_CREATE_NO_IDLE_TIMEOUT,
+		.nconnect = nconnect,
 	};
+
+	return rpc_create(&args);
+}
+
+static int inl_init(struct kunit *test)
+{
 	struct rpc_clnt *clnt;
 
 	inl_fx = kunit_kzalloc(test, sizeof(*inl_fx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, inl_fx);
 	reinit_completion(&inl_destroyed);
-	clnt = rpc_create(&args);
+	clnt = inl_create(0);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(clnt));
 	inl_fx->clnt = clnt;
 	return 0;
@@ -3285,7 +3292,8 @@ static void inl_k11_nontcp(struct kunit *test)
 /*
  * L3: a task is listed on its clnt shard from its bind (rpc_task_set_client())
  * to its release, with or without a request slot; one shard per CPU id up to
- * 256, iostats at most RPC_CLNT_IOSTATS_SHARDS shards.
+ * 256; iostats one shard per task shard on an nconnect > 1 clnt and its
+ * clones, else at most RPC_CLNT_IOSTATS_SHARDS.
  */
 
 /* Times @task is listed on its own shard of @clnt. */
@@ -3562,8 +3570,51 @@ static long inl_l3_one_op(void *data)
 }
 
 /*
- * L3-8: one task shard per CPU id up to 256, iostats at most 16 shards; with
- * more than 16 task shards, ops completed on every CPU sum to the ops issued.
+ * L3-8b: an nconnect > 1 clnt and its clone get one iostats shard per task
+ * shard (logs the bytes per clnt), and its last entry is writable; a clone
+ * of the fixture (nconnect 0) keeps the fixture's min(n, 16).
+ */
+static void inl_l3_iostats_nconnect(struct kunit *test)
+{
+	struct rpc_xprt *fx_xprt = inl_fx->xprt;
+	struct rpc_iostats *last;
+	struct rpc_clnt *mc, *clone;
+	unsigned int i;
+
+	mc = inl_create(2);		/* sets inl_fx->xprt to an mc xprt */
+	inl_fx->xprt = fx_xprt;
+	KUNIT_ASSERT_FALSE(test, IS_ERR(mc));
+	KUNIT_EXPECT_EQ(test, mc->cl_iostats_nshards, mc->cl_task_nshards);
+	kunit_info(test, "nconnect clnt iostats: %u shards, %zu B", mc->cl_iostats_nshards,
+		   mc->cl_iostats_nshards * mc->cl_maxproc * sizeof(*mc->cl_metrics));
+	/* KASAN: the array spans every shard */
+	last = &mc->cl_metrics[mc->cl_iostats_nshards * mc->cl_maxproc - 1];
+	spin_lock(&last->om_lock);
+	last->om_ops++;
+	spin_unlock(&last->om_lock);
+	clone = rpc_clone_client(mc);
+	if (!IS_ERR(clone)) {
+		KUNIT_EXPECT_EQ(test, clone->cl_iostats_nshards, mc->cl_iostats_nshards);
+		rpc_shutdown_client(clone);
+	}
+	KUNIT_EXPECT_FALSE(test, IS_ERR(clone));
+	rpc_shutdown_client(mc);
+	/* Both of mc's xprts, so none completes a later case's wait */
+	for (i = 0; i < 2; i++)
+		KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&inl_destroyed,
+								  INL_WAIT), 0);
+
+	clone = rpc_clone_client(inl_fx->clnt);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(clone));
+	KUNIT_EXPECT_EQ(test, clone->cl_iostats_nshards,
+			inl_fx->clnt->cl_iostats_nshards);
+	rpc_shutdown_client(clone);
+}
+
+/*
+ * L3-8: one task shard per CPU id up to 256, iostats at most 16 shards on an
+ * nconnect <= 1 clnt; with more than 16 task shards, ops completed on every
+ * CPU sum to the ops issued.
  */
 static void inl_l3_nshards(struct kunit *test)
 {
@@ -3575,7 +3626,7 @@ static void inl_l3_nshards(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, RPC_CLNT_MAX_TASK_SHARDS, 256);
 	KUNIT_EXPECT_EQ(test, clnt->cl_task_nshards, n);
-	KUNIT_EXPECT_EQ(test, rpc_clnt_iostats_nshards(clnt), min(n, 16U));
+	KUNIT_EXPECT_EQ(test, clnt->cl_iostats_nshards, min(n, 16U));
 	/* Not kunit_skip(): it would overwrite a failed expectation above. */
 	if (n <= RPC_CLNT_IOSTATS_SHARDS || !clnt->cl_metrics) {
 		kunit_info(test, "%u task shards: iostats sum not exercised", n);
@@ -3588,7 +3639,7 @@ static void inl_l3_nshards(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, work_on_cpu(cpu, inl_l3_one_op, call), 0);
 		ops++;
 	}
-	for (i = 0; i < rpc_clnt_iostats_nshards(clnt); i++)
+	for (i = 0; i < clnt->cl_iostats_nshards; i++)
 		sum += clnt->cl_metrics[i * clnt->cl_maxproc].om_ops;
 	KUNIT_EXPECT_EQ(test, sum, ops);
 }
@@ -3708,6 +3759,7 @@ static struct kunit_case inl_cases[] = {
 	KUNIT_CASE(inl_l3_shutdown_parked),
 	KUNIT_CASE(inl_l3_pid),
 	KUNIT_CASE(inl_l3_nshards),
+	KUNIT_CASE(inl_l3_iostats_nconnect),
 	KUNIT_CASE(inl_l3_two_shard_locks),
 	KUNIT_CASE(inl_l3_cpu_map),
 	{}

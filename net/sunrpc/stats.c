@@ -239,14 +239,13 @@ EXPORT_SYMBOL_GPL(svc_seq_show);
  * rpc_alloc_iostats - allocate an rpc_iostats structure
  * @clnt: RPC program, version, and xprt
  *
- * rpc_clnt_iostats_nshards() arrays of cl_maxproc entries (at most
- * RPC_CLNT_IOSTATS_SHARDS; cl_task_nshards must be set), shard-major: a
- * completion counts into its CPU's iostats shard
+ * cl_iostats_nshards (which must be set) arrays of cl_maxproc entries,
+ * shard-major: a completion counts into its CPU's iostats shard
  * (rpc_clnt_iostats_shard_id()), and readers sum the shards.
  */
 struct rpc_iostats *rpc_alloc_iostats(struct rpc_clnt *clnt)
 {
-	unsigned int i, n = rpc_clnt_iostats_nshards(clnt) * clnt->cl_maxproc;
+	unsigned int i, n = clnt->cl_iostats_nshards * clnt->cl_maxproc;
 	struct rpc_iostats *stats;
 
 	stats = kvzalloc_objs(*stats, n);
@@ -398,7 +397,7 @@ void rpc_clnt_show_stats(struct seq_file *seq, struct rpc_clnt *clnt)
 		do {
 			unsigned int i, n = next->cl_maxproc;
 
-			for (i = 0; op < n && i < rpc_clnt_iostats_nshards(next);
+			for (i = 0; op < n && i < next->cl_iostats_nshards;
 			     i++)
 				_add_rpc_iostats(&stats,
 						 &next->cl_metrics[i * n + op]);

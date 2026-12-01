@@ -386,8 +386,9 @@ static void rpc_free_clid(struct rpc_clnt *clnt)
  * one per call (from rpciod; an allocation failure only delays the getport
  * retry).  Each such clnt zeroes the array and inits its locks here, and
  * takes every shard lock once in rpc_clnt_set_dying().  The iostats are
- * not sharded with it: they stay at RPC_CLNT_IOSTATS_SHARDS (16) shards of
- * cl_maxproc entries, as one per task shard would cost MiBs per clnt.
+ * sharded with it only for a clnt created with nconnect > 1 and its
+ * clones; every other clnt keeps RPC_CLNT_IOSTATS_SHARDS (16) shards of
+ * cl_maxproc entries, as one per task shard costs MiBs per clnt.
  */
 static int rpc_clnt_alloc_task_shards(struct rpc_clnt *clnt)
 {
@@ -481,7 +482,21 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	err = rpc_clnt_alloc_task_shards(clnt);
 	if (err)
 		goto out_no_shards;
-	/* rpc_clnt_iostats_nshards() iostats arrays */
+	/*
+	 * One iostats shard per task shard for a clnt created with nconnect >
+	 * 1; a clone (no nconnect in its args) carries its parent's IO and
+	 * takes its parent's count, which is at most its own cl_task_nshards
+	 * (nr_cpu_ids is fixed).  Every other clnt keeps at most
+	 * RPC_CLNT_IOSTATS_SHARDS.
+	 */
+	BUILD_BUG_ON_NOT_POWER_OF_2(RPC_CLNT_IOSTATS_SHARDS);
+	if (parent)
+		clnt->cl_iostats_nshards = parent->cl_iostats_nshards;
+	else if (args->nconnect > 1)
+		clnt->cl_iostats_nshards = clnt->cl_task_nshards;
+	else
+		clnt->cl_iostats_nshards = min(clnt->cl_task_nshards,
+					       RPC_CLNT_IOSTATS_SHARDS);
 	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
 	err = -ENOMEM;
 	if (clnt->cl_metrics == NULL)

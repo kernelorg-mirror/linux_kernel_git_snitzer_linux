@@ -63,9 +63,11 @@ struct rpc_sysfs_client {
  * RPC_CLNT_MAX_TASK_SHARDS.  That must be a power of two that fits in
  * tk_shard, and 1 << RPC_CLNT_TASK_SHARD_SHIFT.
  *
- * Its iostats (cl_metrics) are sharded separately, at most
- * RPC_CLNT_IOSTATS_SHARDS ways (a power of two): an iostats shard is
- * cl_maxproc entries, so one per task shard would cost MiBs per clnt.
+ * Its iostats (cl_metrics) are sharded cl_iostats_nshards ways: one per
+ * task shard for a clnt created with nconnect > 1 and for its clones,
+ * else at most RPC_CLNT_IOSTATS_SHARDS (a power of two).  An iostats shard
+ * is cl_maxproc entries, so per-CPU iostats cost MiBs per clnt; only a clnt
+ * created with nconnect > 1 and its clones pay that.
  */
 #define RPC_CLNT_TASK_SHARD_SHIFT	8
 #define RPC_CLNT_MAX_TASK_SHARDS	(1U << RPC_CLNT_TASK_SHARD_SHIFT)
@@ -95,6 +97,7 @@ struct rpc_clnt {
 	u32			cl_prog,	/* RPC program number */
 				cl_vers,	/* RPC version number */
 				cl_maxproc;	/* max procedure number */
+	unsigned int		cl_iostats_nshards; /* cl_metrics shards (2^n) */
 
 	struct rpc_auth *	cl_auth;	/* authenticator */
 	struct rpc_stat *	cl_stats;	/* per-program statistics */
@@ -156,21 +159,14 @@ static inline unsigned int rpc_clnt_shard_id(const struct rpc_clnt *clnt)
 	return raw_smp_processor_id() & (clnt->cl_task_nshards - 1);
 }
 
-/* Number of iostats shards of @clnt: min(cl_task_nshards, 16). */
-static inline unsigned int rpc_clnt_iostats_nshards(const struct rpc_clnt *clnt)
-{
-	return min(clnt->cl_task_nshards, RPC_CLNT_IOSTATS_SHARDS);
-}
-
 /*
- * The iostats shard of the running CPU.  Masking the task shard id keeps
- * it below rpc_clnt_iostats_nshards() for every cl_task_nshards: a clnt
- * with fewer than RPC_CLNT_IOSTATS_SHARDS task shards has ids below that.
+ * The iostats shard of the running CPU.  cl_iostats_nshards is a power of
+ * two no larger than cl_task_nshards, so masking the task shard id keeps
+ * it in range.
  */
 static inline unsigned int rpc_clnt_iostats_shard_id(const struct rpc_clnt *clnt)
 {
-	BUILD_BUG_ON_NOT_POWER_OF_2(RPC_CLNT_IOSTATS_SHARDS);
-	return rpc_clnt_shard_id(clnt) & (RPC_CLNT_IOSTATS_SHARDS - 1);
+	return rpc_clnt_shard_id(clnt) & (clnt->cl_iostats_nshards - 1);
 }
 
 /*
