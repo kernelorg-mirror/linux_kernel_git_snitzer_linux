@@ -97,3 +97,11 @@ with `swap-sunrpc.sh` (21:45, no client connected): `modprobe` loads it,
 `svc_reply_tx_discard` N, `settled.sh apply` ending in "the settled
 setting".  To go back: remove `updates/sunrpc.ko`, `depmod -a`,
 `SUNRPC_KO=none ./swap-sunrpc.sh`, `settled.sh apply`.
+
+## A profiled READ pass on A70F
+
+Mike: "run a READ pass with profiling on A70F".  Round 236's
+[prof236.sh](../236-read-profile-558/prof236.sh) unchanged, the server
+on A70F from `updates/`: one READ pass, both hosts profiled at once,
+against round 236's t2-r2049 on 558's own sunrpc (82.24 GB/s, server
+109.22 us a READ, the mark 1.05; client 107.02).
