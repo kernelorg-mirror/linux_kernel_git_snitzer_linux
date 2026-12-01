@@ -72,6 +72,7 @@ enum {
 struct svc_serv {
 	struct svc_program *	sv_programs;	/* RPC programs */
 	struct svc_stat *	sv_stats;	/* RPC statistics */
+	struct net		*sv_net;	/* NULL unless per-net */
 	spinlock_t		sv_lock;
 	unsigned int		sv_nprogs;	/* Number of sv_programs */
 	unsigned int		sv_nrthreads;	/* # of running server threads */
@@ -468,6 +469,7 @@ void		   svc_exit_thread(struct svc_rqst *);
 struct svc_serv *  svc_create_pooled(struct svc_program *prog,
 				     unsigned int nprog,
 				     struct svc_stat *stats,
+				     struct net *net,
 				     unsigned int bufsize,
 				     int (*threadfn)(void *data));
 int		   svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
@@ -492,9 +494,6 @@ const char *	   svc_proc_name(const struct svc_rqst *rqstp);
 int		   svc_encode_result_payload(struct svc_rqst *rqstp,
 					     unsigned int offset,
 					     unsigned int length);
-char		  *svc_fill_symlink_pathname(struct svc_rqst *rqstp,
-					     struct kvec *first, void *p,
-					     size_t total);
 __be32		   svc_generic_init_request(struct svc_rqst *rqstp,
 					    const struct svc_program *progp,
 					    struct svc_process_info *procinfo);
@@ -560,6 +559,9 @@ static inline void svcxdr_init_decode(struct svc_rqst *rqstp)
  *
  * The stream records @rqstp, so a codec running on it reaches the
  * transaction with svcxdr_rqst().
+ *
+ * When @rqstp->rq_res has no page array, the caller sets rq_res.buflen
+ * to the size of the head kvec, and the stream ends there.
  */
 static inline void svcxdr_init_encode(struct svc_rqst *rqstp)
 {
@@ -572,10 +574,15 @@ static inline void svcxdr_init_encode(struct svc_rqst *rqstp)
 	xdr->buf = buf;
 	xdr->iov = resv;
 	xdr->p   = resv->iov_base + resv->iov_len;
-	xdr->end = resv->iov_base + PAGE_SIZE;
 	buf->len = resv->iov_len;
 	xdr->page_ptr = buf->pages - 1;
-	buf->buflen = PAGE_SIZE * (rqstp->rq_page_end - buf->pages);
+	if (buf->pages) {
+		xdr->end = resv->iov_base + PAGE_SIZE;
+		buf->buflen = PAGE_SIZE * (rqstp->rq_page_end - buf->pages);
+	} else {
+		/* svc_process_bc() passes the transport's send buffer */
+		xdr->end = resv->iov_base + buf->buflen;
+	}
 	xdr->rqst = NULL;
 	xdr->xdrgen_ctx = rqstp;
 }

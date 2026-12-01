@@ -5239,7 +5239,7 @@ static const struct file_operations shmem_file_operations = {
 };
 
 #ifdef CONFIG_TMPFS_POSIX_ACL
-static int shmem_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+static int shmem_set_acl(const struct mnt_idmap *idmap, struct dentry *dentry,
 		struct posix_acl *acl, int type)
 {
 	struct inode *inode = d_inode(dentry);

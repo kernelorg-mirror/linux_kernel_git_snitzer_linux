@@ -1,3 +1,40 @@
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18]
+- baseline-reverts also reverts v7.3.7's "mm/shmem: honour F_SEAL_EXEC when
+  an ACL is set", whose shmem_set_acl() takes the struct mnt_idmap that
+  vfs-7.4-rc1.idmap-and-misc makes const for ->set_acl, so mm/shmem.c did
+  not build with CONFIG_TMPFS_XATTR; fixes-from-stable-baseline carries its
+  upstream commit
+- Add trond-nfs-next: all of trond-nfs/testing after nfs-for-7.4-2, each
+  commit cherry-picked with -xs, on nfs-for-7.4-2: 57 NFS client and
+  SUNRPC commits new to this tree, among them pNFS layout recall and
+  blocklayout LAYOUTCOMMIT fixes, NFSv4.1 callback decoding and reply
+  bounds, SUNRPC record-fragment, XID and receive-lock changes, WQ_SYSFS
+  on nfsiod, and rpciod and xprtiod frozen across system sleep.
+  snitzer-nfs-fixes-canary is built on it, and it and the topics above
+  it leave what trond-nfs-next now carries: the four "don't run the
+  release ... in the submitter" fixes, the data server cache pair, the
+  flexfiles layoutstats series and the localio_O_DIRECT_semantics
+  documentation removal; "SUNRPC: Make rpciod and xprtiod visible in
+  sysfs" leaves too, for trond-nfs-next's "SUNRPC: Set WQ_SYSFS on rpciod
+  and xprtiod", the same change
+- Add trond-nfs-next-svc: trond-nfs/testing's "SUNRPC: Bound a backchannel
+  reply by its buffer length", on nfsd-next, since it changes
+  svcxdr_init_encode() beside nfsd-7.4
+- nfsd-next is all of cel/nfsd-next after its v7.4-rc5 base, after
+  "nfsd: unlock the locked parent after crossing a mount in CREATE":
+  93 commits new to this tree, among them xdrgen codecs for NFSv3 and
+  NFS_ACL v2 and v3, pNFS layout recall and fencing fixes, and COPY,
+  CLONE and PUTFH security checks; of the commits it had, two are as
+  Chuck Lever revised them: "nfsd: remove the nfsdcltrack usermodehelper
+  tracking backend" also drops linux/umh.h, and "SUNRPC: reset the svc
+  decode stream after unwrapping a privacy request" also resets
+  xdrgen_ctx.  It now carries the direct-mode commits and Jeff Layton's
+  NFSD_CMD_FILEHANDLE_GET and per-export I/O mode series that
+  nfsd-testing had; nfsd-testing keeps "NFSD: Refuse a direct READ whose
+  aligned range exceeds the reply pages", its -x trailer naming Chuck
+  Lever's rebased commit, and the topics built on nfsd-next are rebased
+  on it, code unchanged
+
 * Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-17]
 - Rebase all branches on kernel-7.3.7-0
 - configs sets CONFIG_ARM64_ERRATUM_2738461 and CONFIG_DRM_AMD_DC_DCE,
