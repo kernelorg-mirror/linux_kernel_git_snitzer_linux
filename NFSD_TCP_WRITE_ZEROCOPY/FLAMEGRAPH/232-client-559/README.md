@@ -86,3 +86,28 @@ not because they are slower.  So this run checks that the drives are
 still as they were; it cannot by itself clear or convict the client.
 [local232.sh](local232.sh) runs round 104's `contrast.sh fio` twice, as
 round 218 did.
+
+| run | drives GB/s | each drive GB/s | memory GB/s (a byte) | cache fills GB/s |
+|---|---|---|---|---|
+| `contrast-c1`, 17 November | 104.58 | 13.04 to 13.09 | 103.9 (0.99) | 106.3 |
+| `contrast-218b`, 30 November | 104.71 | 13.07 to 13.11 | 103.1 (0.98) | 106.1 |
+| `contrast-232a` | 104.71 | 13.07 to 13.11 | 103.4 (0.99) | 106.1 |
+| `contrast-232b` | 104.73 | 13.07 to 13.11 | 103.2 (0.99) | 106.2 |
+
+**The drives are as they were**, to the hundredth.
+
+From the passes' own records, the client's CPU (mpstat over the
+pass, all 48 CPUs, iowait not counted):
+
+| run | client | READ GB/s | client busy | sys / soft | server busy |
+|---|---|---|---|---|---|
+| `t2-r2006` to `r2009` | 554 | 81.51 to 82.89 | 66.2 to 66.5% | 53.2 to 53.5 / 11.5 | 22.4 to 23.5% |
+| `t2-r2010` to `r2012` | 554 | 81.88, 81.46, 79.98 | 64.3 to 66.4% | 51.8 to 53.3 / 11.1 to 11.6 | 22.1 to 22.5% |
+| `t2-r2021` | 559 | 79.01 | 63.9% | 51.1 / 11.2 | 21.5% |
+| `t2-r2023` | 559 | 80.10 | 64.1% | 51.2 / 11.2 | 21.5% |
+
+The client on 559 is no busier than on 554 (t2-r2012, at 79.98 on
+554, had 65.1%), and a third of it is idle, so its CPU is not what
+holds the passes.  Nothing here shows a client regression; nor does it
+rule out a change in how 559 keeps the drives fed.  The two passes sit
+inside 554's spread (79.67 to 83.38), at its low end.
