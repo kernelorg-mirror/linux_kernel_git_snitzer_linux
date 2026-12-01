@@ -139,3 +139,7 @@ and B's in the A/B above (t2-r2054 to r2056: 78.98, 79.48, 4.52 M).
 Round 238: a READ pass is fast or slow from its start with the drives'
 state, which drifts over tens of minutes, so one READ pass says more
 about the hour than the sunrpc.
+
+| run | pass | on A70F | 558's own (t2-r2041 to r2043) |
+|---|---|---|---|
+| `t2-r2063` | WRITE | PASS, 78.87 GB/s, no drive stepped down, no new warning | 78.82 |
