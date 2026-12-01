@@ -60,3 +60,43 @@ and 106.77 (t2-r2030, r2031): 559 costs about 1.7 us (1.6%) more.
 `nfs_page_create_from_page` 0.91 against 1.19 and `memcpy` 36.24
 against 37.06.  (`nfs_coalesce_size` and `gro_list_prepare`, which look
 new in 559's top 60, are in 554's samples at the same share.)
+
+**Profiled pass t2-r2035 on 554: RERUN, 80.90 GB/s**, no new kernel
+warning, drives a 9.7 to 9.8, b 10.3 to 10.5, the host at the settled
+setting after (with `EXP_CLI_KERNEL`).  2.45 M READs in the 8 s
+sampled, **103.43 us of client CPU a READ**; `nfs_direct_read_completion`
+0.687% of the samples, as t2-r2034's 0.689%.
+
+## What round 234 found
+
+**554 reads the same as 559 today:** 79.29, 79.85, 80.14 and 80.90
+(t2-r2032 to r2035), mean 80.05, none at 81.0, against 559's eight at
+a mean 79.90.  The drives sit in the same slow state on both, and the
+client is 62.5 to 64.9% busy on both.  So 554's 81.75 of 30 November
+was the drives' state that day, not the client: **559 does not cost
+the READ pass**, and the READ pass as it stands today reads about 80
+whichever client.  Why the drives' state moved between 30 November
+and today is not known; the local read (round 232, 104.7 GB/s) shows
+nothing wrong with them alone.
+
+**559 does cost the client's CPU a little more**, measured like for
+like:
+
+| stage, us a READ | 554 (t2-r2034, r2035) | 559 (t2-r2030, r2031) | change |
+|---|---|---|---|
+| all | 105.12, 103.43 (mean 104.28) | 106.93, 106.77 (mean 106.85) | +2.57 (+2.5%) |
+| TCP/IP receive | 49.89 | 51.11 | +1.22 |
+| NFS client | 21.05 | 22.13 | +1.08 |
+| sunrpc client | 5.09 | 5.20 | +0.10 |
+| NIC driver (mlx5) | 9.00 | 9.07 | +0.07 |
+
+Of the NFS client's rise, `nfs_direct_read_completion` doubles (0.69%
+of the client's samples on 554 in both passes, 1.34 to 1.38% on 559,
+about +0.7 us a READ), then `nfs_page_create_from_page` (+0.3).  It
+does not set the READ rate (the client is a third idle), and IOPS held
+on 559 (t2-r2022, 4.52 M), but it is the one change to look at in the
+NFS client updates merged into 559: what changed in
+`nfs_direct_read_completion` between the two builds.
+
+The client is still on 554 (a one-shot boot); its next boot returns to
+559, which `settled.sh` holds.
