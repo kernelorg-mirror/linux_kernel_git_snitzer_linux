@@ -382,6 +382,24 @@ nfsd3_nfstime3_to_timespec64(struct timespec64 *dst,
 	dst->tv_nsec = src->nseconds;
 }
 
+/*
+ * In the initial user namespace every valid ID maps to itself: skip the
+ * mapping's extent lookup, done twice for every attribute encoded.
+ */
+static u32 nfsd3_uid(struct user_namespace *userns, kuid_t uid)
+{
+	if (userns == &init_user_ns && uid_valid(uid))
+		return __kuid_val(uid);
+	return from_kuid_munged(userns, uid);
+}
+
+static u32 nfsd3_gid(struct user_namespace *userns, kgid_t gid)
+{
+	if (userns == &init_user_ns && gid_valid(gid))
+		return __kgid_val(gid);
+	return from_kgid_munged(userns, gid);
+}
+
 static void
 nfsd3_stat_to_fattr3(struct svc_rqst *rqstp, struct fattr3 *fattr,
 		     const struct kstat *stat, const struct svc_fh *fhp)
@@ -391,8 +409,8 @@ nfsd3_stat_to_fattr3(struct svc_rqst *rqstp, struct fattr3 *fattr,
 	fattr->type = nfsd3_mode_to_ftype3(stat->mode);
 	fattr->mode = stat->mode & S_IALLUGO;
 	fattr->nlink = stat->nlink;
-	fattr->uid = from_kuid_munged(userns, stat->uid);
-	fattr->gid = from_kgid_munged(userns, stat->gid);
+	fattr->uid = nfsd3_uid(userns, stat->uid);
+	fattr->gid = nfsd3_gid(userns, stat->gid);
 	if (S_ISLNK(stat->mode) && stat->size > NFS3_MAXPATHLEN)
 		fattr->size = NFS3_MAXPATHLEN;
 	else
