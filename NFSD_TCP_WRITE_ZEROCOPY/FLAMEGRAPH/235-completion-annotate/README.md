@@ -49,3 +49,27 @@ the load).  Its `_refcount` is on the same 64-byte line, last written
 by the `get_page()` that pinned the page when the READ was issued, on
 the submitting CPU.  Everything else in the function is 1.5% or less
 an instruction.
+
+**559, t2-r2037** (the client rebooted into 559 at 19:21, audited
+settled): **RERUN, 80.48 GB/s**, no new kernel warning, drives a 10.1
+to 10.2, b 10.0 to 10.1, settled after.  384,141 samples;
+`nfs_direct_read_completion` **949 (0.247%)**, node 0 496 and node 1
+453; kworkers 93.3 k / 94.4 k, fio 2.15 k / 2.17 k.  The same load is
+hot: 68.99% on `test $0x40,%al` and 5.17% on the `mov (%rdi),%rax`
+before it.
+
+## What round 235 found
+
+**The function's cost is not a property of 559.**  On this boot 559
+spends 0.247% of the client's samples in it, under 554's 0.637%
+(t2-r2036) and well under 559's 1.34 to 1.38% in round 233.  So it
+moves from boot to boot (or with how long the client has run), not
+with the build: round 233's 559 passes ran on a boot about 1.5 h old,
+round 234's 554 passes on one 15 to 20 minutes old, and here 554 at
+about 40 minutes and 559 at under 10.  On every run the cost is the
+same miss, the user page's `struct page` (its flags and refcount) at
+the completion's first touch, and both nodes share it evenly.  What
+makes that miss cheaper or dearer on a given boot (where fio's
+registered buffers and their `struct page`s land, likely) is not
+measured.  The 2.5% more client CPU a READ that round 234 set against
+559 rests largely on this function and should not be read as 559's.
