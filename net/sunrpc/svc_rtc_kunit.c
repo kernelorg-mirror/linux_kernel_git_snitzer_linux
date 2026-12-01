@@ -1673,6 +1673,42 @@ static void rtc_e2e_pool_grow_inflight(struct kunit *test)
 }
 
 /*
+ * A call missed (the GROW bit is set by hand here) and a rqst is still
+ * free when the fill runs, as under load, where a release on some CPU
+ * refills a free list between the miss and the fill (here the free rqst
+ * sits on the shared list).  Nine of the floor's twelve rqsts are parked,
+ * so the fill grows the pool to the parked calls' headroom; it must not
+ * wait for every free list to be empty at once.
+ */
+static void rtc_e2e_pool_grow_free_elsewhere(struct kunit *test)
+{
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_rtc_pool *pool;
+	struct svc_rqst *p[10];
+
+	BUILD_BUG_ON(SVC_RTC_POOL_STEP != 8 || SVC_RTC_CONN_PARKED < 10);
+	pool = rtc_pool_armed_n(test, e, 4);
+	/* floor 4 + max(4 / 2, 8) = 12; 9 parked is 3/4 of it */
+	rtc_e2e_park(test, e, p, 9);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 9);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), rtc_pool_floor(4));
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_NOGROW, &pool->flags));
+	set_bit(SVC_RTC_POOL_GROW, &pool->flags);
+	queue_work(system_dfl_wq, &pool->fill);
+	flush_work(&pool->fill);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_POOL_GROW, &pool->flags));
+	/* 9 + max(9 / 2, 8) */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(e->serv->sv_rtc_nr), 17);
+	KUNIT_EXPECT_EQ(test, pool->want, 17);
+	/* A free rqst still carries the next call on the fast path. */
+	rtc_e2e_park(test, e, &p[9], 1);
+	rtc_e2e_unpark(e, p, 10);
+	KUNIT_EXPECT_EQ(test, rtc_pool_parked(pool), 0);
+	e->serv->sv_maxthreads = 0;
+	rtc_e2e_done(test, e);
+}
+
+/*
  * A parked call whose completion returns -EAGAIN is handed to a thread:
  * it stops counting as parked (svc_rtc_handoff()) while its rqst waits
  * on sp_rtc_rqsts, so the hand-off never grows the pool.  Three of the
@@ -3507,6 +3543,7 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_pool_empty),
 	KUNIT_CASE(rtc_e2e_pool_lazy),
 	KUNIT_CASE(rtc_e2e_pool_grow_inflight),
+	KUNIT_CASE(rtc_e2e_pool_grow_free_elsewhere),
 	KUNIT_CASE(rtc_e2e_pool_handoff_no_grow),
 	KUNIT_CASE(rtc_e2e_pool_conn_ceiling),
 	KUNIT_CASE(rtc_e2e_pool_serv_ceiling),

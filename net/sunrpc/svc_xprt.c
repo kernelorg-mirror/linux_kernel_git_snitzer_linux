@@ -4391,18 +4391,6 @@ static void svc_rtc_pool_gather(struct svc_rtc_pool *pool)
 			lwq_enqueue(&r->qnode, &pool->free);
 }
 
-static bool svc_rtc_pool_empty(struct svc_rtc_pool *pool)
-{
-	unsigned int i;
-
-	if (!lwq_empty(&pool->free))
-		return false;
-	for (i = 0; i < pool->nshard; i++)
-		if (!lwq_empty(&pool->shard[i].free))
-			return false;
-	return true;
-}
-
 /*
  * svc_rtc_fast()'s get: a free rqst and its count.  A new pool rqst fails
  * once svc_rtc_unregister() has killed the count: it goes back on this
@@ -4993,11 +4981,13 @@ void svc_rtc_pool_resize(struct svc_serv *serv)
 EXPORT_SYMBOL_GPL(svc_rtc_pool_resize);
 
 /*
- * A call found no free rqst (SVC_RTC_POOL_GROW): if there is still none,
- * the pool holds its floor and at least 3/4 of it is parked
- * on async I/O, raise the target to the parked calls' headroom, capped
- * at svc_rtc_parked_max().  Calls handed to threads are not parked, so
- * they never grow the pool.
+ * A call found no free rqst (SVC_RTC_POOL_GROW): if the pool holds its
+ * floor (svc_rtc_pool_floor()) and at least 3/4 of it is parked on async I/O,
+ * raise the target to the parked calls' headroom, capped at
+ * svc_rtc_parked_max().  Calls handed to threads are not parked, so they
+ * never grow the pool.  The free lists are not consulted: a release on
+ * any CPU can refill one between the miss and this fill, which must
+ * still grow the pool for the parked calls.
  */
 static void svc_rtc_pool_fill(struct work_struct *work)
 {
@@ -5010,7 +5000,6 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	if (serv->sv_rtc_pool == pool &&
 	    test_and_clear_bit(SVC_RTC_POOL_GROW, &pool->flags) &&
 	    !test_bit(SVC_RTC_POOL_NOGROW, &pool->flags) &&
-	    svc_rtc_pool_empty(pool) &&
 	    pool->nr >= svc_rtc_pool_floor(serv)) {
 		parked = svc_rtc_pool_parked(pool);
 		/* The high water is taken here and at decay only. */
