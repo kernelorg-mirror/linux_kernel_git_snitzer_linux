@@ -89,3 +89,11 @@ cannot move IOPS by 2%, and runs on one kernel have differed by more
 `fbd95263895f8` is Mike's.  Both builds' `sunrpc.ko` are kept in
 `/var/tmp/zc-run-logs/sunrpc-237-base` and `sunrpc-237-mark`, their
 objects removed.
+
+**Kept (Mike, 1 December: "yes, keep it, install B in updates/").**
+Build 558's `updates/` holds sunrpc A70F (`A70FBFDBDE45A913DC6BF25`,
+`/var/tmp/zc-run-logs/sunrpc-237-mark`), its exports 558's own, put in
+with `swap-sunrpc.sh` (21:45, no client connected): `modprobe` loads it,
+`svc_reply_tx_discard` N, `settled.sh apply` ending in "the settled
+setting".  To go back: remove `updates/sunrpc.ko`, `depmod -a`,
+`SUNRPC_KO=none ./swap-sunrpc.sh`, `settled.sh apply`.
