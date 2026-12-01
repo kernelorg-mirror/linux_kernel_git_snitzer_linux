@@ -47,3 +47,6 @@ A pass under its mark, or IOPS under 4.5 M twice, would be a client
 regression to look into.
 
 ## Results
+
+**WRITE pass t2-r2020: PASS, 78.79 GB/s**, no drive stepped down, no
+new kernel warning.  Build 554's t2-r2015 read 78.83.
