@@ -149,3 +149,20 @@ there the same afternoon (Mike's call), then the stable changes from
 v7.3.3 to v7.3.7 in the client's paths (`fs/nfs`, `net/sunrpc`, TCP,
 the ConnectX-7 driver) looked at; this tree has no v7.3.4 to v7.3.7
 tags.
+
+**A difference between the two sets besides the client.**  Neither
+trimmed (`read-check.sh`'s TRIM=0 default since 30 November), but
+554's seven ran right after round 229's six trimmed passes, while
+559's six ran a day after the last trim, with two WRITE passes
+(t2-r2015, r2020) writing into the untrimmed space between.  The
+symptom is the drives' slow state, so their state may differ as much
+as the client.
+
+## A trimmed pass, then four more
+
+Mike: "run a READ pass with TRIM=1 on 559, then do 4 additional READ
+passes".  `TRIM=1 read232.sh` once (the environment carries TRIM to
+`read-check.sh`), then `read232.sh` four times without it, as 554's
+t2-r2005 (trimmed, 80.12) and its four untrimmed after (t2-r2006 to
+r2009, 81.51 to 82.89).  If 559 then reads as 554 did, the drives'
+state, not the client, made the difference.
