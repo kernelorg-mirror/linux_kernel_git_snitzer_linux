@@ -144,3 +144,9 @@ about the hour than the sunrpc.
 |---|---|---|---|
 | `t2-r2063` | WRITE | PASS, 78.87 GB/s, no drive stepped down, no new warning | 78.82 |
 | `t2-r2064` | READ | RERUN, 80.97 GB/s, drives a 10.1 to 10.2, b 10.0 to 10.1, no new warning | 80.94 (RERUN) |
+| `t2-r2065` | IOPS | 4.56 M (ports 2.26 / 2.29 M), p99 2.83 / 2.80 ms, no new warning | 4.61 M, p99 2.67 / 2.74 |
+
+**A70F holds 558's three**: WRITE 78.87 against 78.82, READ 80.97
+against 80.94 (both RERUN), IOPS 4.56 M against 4.61 M (B's in the A/B
+4.52 M); the IOPS figures of 558's own and A70F lie within each
+other's spread from run to run.  The audit clean after, sunrpc A70F.
