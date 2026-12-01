@@ -270,6 +270,34 @@ out_discard:
 	return ret;
 }
 
+/*
+ * Mapping lookup for an async single-block DIO read that does not hold the
+ * iolock.  iomap_dio_read_simple() has already raised i_dio_count.  Every
+ * IOLOCK_EXCL holder that removes or moves blocks inside EOF calls
+ * inode_dio_wait() after it has the lock, so either we see the writer here
+ * and fall back to the locked path, or the writer sees our i_dio_count and
+ * waits for the bio.  This needs a full barrier between each side's store
+ * and load: atomic_inc() here and down_write()'s locked cmpxchg provide it
+ * on x86 only, which is why the caller is gated on CONFIG_X86.
+ */
+#if defined(CONFIG_X86) && !defined(CONFIG_PREEMPT_RT)
+static int
+xfs_read_iomap_begin_nolock(
+	struct inode		*inode,
+	loff_t			offset,
+	loff_t			length,
+	unsigned		flags,
+	struct iomap		*iomap,
+	struct iomap		*srcmap)
+{
+	smp_mb__after_atomic();
+	if (atomic_long_read(&inode->i_rwsem.count) & RWSEM_WRITER_LOCKED)
+		return -ENOTBLK;
+	return xfs_read_iomap_begin(inode, offset, length, flags, iomap,
+			srcmap);
+}
+#endif
+
 STATIC ssize_t
 xfs_file_dio_read(
 	struct kiocb		*iocb,
@@ -293,6 +321,22 @@ xfs_file_dio_read(
 	} else {
 		file_accessed(iocb->ki_filp);
 	}
+
+	/*
+	 * An async read drops the shared iolock as soon as the bio is
+	 * submitted and relies on i_dio_count from then on.  For the
+	 * single-block case rely on it from the start and leave the iolock
+	 * cacheline alone.  -ENOTBLK leaves @to untouched: retry locked.
+	 */
+#if defined(CONFIG_X86) && !defined(CONFIG_PREEMPT_RT)
+	if (!user && !is_sync_kiocb(iocb) &&
+	    !mapping_stable_writes(iocb->ki_filp->f_mapping)) {
+		ret = iomap_dio_read_simple(iocb, to,
+				xfs_read_iomap_begin_nolock, 0);
+		if (ret != -ENOTBLK)
+			return ret;
+	}
+#endif
 
 	ret = xfs_ilock_iocb(iocb, XFS_IOLOCK_SHARED);
 	if (ret)
