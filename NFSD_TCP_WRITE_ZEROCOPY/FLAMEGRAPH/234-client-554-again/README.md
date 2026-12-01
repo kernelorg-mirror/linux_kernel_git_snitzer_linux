@@ -39,3 +39,4 @@ The client came back on 554 at 18:41 (sunrpc `4DC92C60011BA8F7805BA28`,
 | run | client | READ GB/s | drives a / b, GB/s each | client busy |
 |---|---|---|---|---|
 | `t2-r2032` | 554 | **79.29**, FAIL | 9.9 to 10.0 / 10.0 to 10.1 | 62.5% |
+| `t2-r2033` | 554 | **79.85**, FAIL | 9.9 to 10.0 / 10.0 to 10.2 | 62.9% |
