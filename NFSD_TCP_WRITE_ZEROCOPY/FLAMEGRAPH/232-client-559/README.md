@@ -65,3 +65,12 @@ mean / p99 1.18 / 2.77 on both, server 79% busy (busiest 95%), client
 90% (busiest 95%), no new kernel warning.  Build 554 read 4.57, 4.41
 and 4.57 M today and yesterday (t2-r2016, r2018, r2019): IOPS holds on
 559.
+
+**A second READ pass (Mike: "run a second READ pass"), t2-r2023:
+RERUN, 80.10 GB/s** (ports 40.52 / 39.58), no new kernel warning, the
+host at the settled setting after.  The drives again read below their
+fast state, port a's at 10.1 to 10.2 and port b's at 9.9 to 10.0, each
+port's busiest 100% busy.  So the two passes on 559 are both below
+81.0, which the rule counts as a regression unless Mike decides;
+neither had a port's drives at 10.3 or more, and the drives were the
+limit in both.
