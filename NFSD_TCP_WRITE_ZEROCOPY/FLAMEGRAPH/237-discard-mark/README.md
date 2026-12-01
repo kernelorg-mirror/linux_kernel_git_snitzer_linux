@@ -55,3 +55,14 @@ theirs, not the CPU's) and IOPS at 4.5 M or so, as on 558 today.
 | A (4CA9) | `t2-r2050` | 81.00, PASS | 10.2 to 10.4 / 10.0 to 10.1 | 110.81 (71.90, 38.91) | 0.903 |
 | B (A70F) | `t2-r2051` | 81.19, PASS | 9.9 to 10.0 / 10.3 to 10.5 | 110.01 (71.19, 38.83) | about 0.002 (6 samples on the stack, against 2233 in A) |
 | A (4CA9) | `t2-r2052` | 79.90, FAIL (A, the base) | 10.1 to 10.2 / 9.8 to 10.0 | 111.29 (72.15, 39.14) | 0.912 (2230 samples on the stack) |
+| B (A70F) | `t2-r2053` | 78.81, FAIL | 9.8 to 10.0 / 9.8 to 9.9 | 113.82 (74.18, 39.64) | about 0.002 (4 samples on the stack) |
+
+**The mark is gone in both B arms, and the stage it lives in falls by
+about 0.8 us a READ both times**: sunrpc (rtc, dispatch) 11.79 and
+12.14 at A, 11.13 and 11.27 at B.  B's second total (113.82) is
+higher than A's for other stages, none of them sunrpc's: TCP/IP send
+32.50 against 30.83 to 31.55, block and NVMe 9.34 against 8.65 to
+8.86, nfsd's READ and XDR 6.81 against 6.26 to 6.45, in the pass with
+the slowest drives (78.81 GB/s); spread from run to run, as the four
+totals (110.01 to 113.82) are.  The READ rate follows the drives in
+each pass (78.81 to 81.19), not the arm.
