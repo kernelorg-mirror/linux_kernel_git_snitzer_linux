@@ -742,6 +742,21 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**tardis2's build 558 runs sunrpc A70F from its `updates/` since 1
+December, 21:45 (Mike: "yes, keep it, install B in updates/"):**
+`A70FBFDBDE45A913DC6BF25`, 558's own sunrpc source (HEAD's `net/sunrpc`
+is `origin/kernel-7.3/hs-7.3.7-18.canary`'s, the rtc pool's floor
+included) with `fbd95263895f8` ("DROP: SUNRPC: skip the discard mark
+until svc_reply_tx_discard is set"), built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-237-mark`, its exports 558's own 85BF's,
+so it goes into `updates/` alone.  FLAMEGRAPH round 237: the RI
+prototype's mark (0.90 us a READ with the switch off) gone, sunrpc's
+stage 0.8 us a READ lower; WRITE pass t2-r2054 78.98 GB/s, READ pass
+t2-r2055 79.48 (558's own six 78.76 to 80.94, the drives the limit),
+IOPS 4.52 M.  To go back: remove `updates/sunrpc.ko`, `depmod -a`,
+`SUNRPC_KO=none ./swap-sunrpc.sh`, `settled.sh apply`.  Build 553's
+7C99, below, is not used on 558: 558's own sunrpc carries its commit.
+
 **tardis2's build 553 runs sunrpc 7C99 from its `updates/` since 30
 November (Mike: "yes, keep it"):** `7C993AE8AB6C048CA7827C0`, build
 553's source (`938e97d2f1c1d`) with `c36fb6f294654` ("SUNRPC: Keep
