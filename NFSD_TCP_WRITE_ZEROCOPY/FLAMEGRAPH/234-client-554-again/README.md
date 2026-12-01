@@ -40,3 +40,23 @@ The client came back on 554 at 18:41 (sunrpc `4DC92C60011BA8F7805BA28`,
 |---|---|---|---|---|
 | `t2-r2032` | 554 | **79.29**, FAIL | 9.9 to 10.0 / 10.0 to 10.1 | 62.5% |
 | `t2-r2033` | 554 | **79.85**, FAIL | 9.9 to 10.0 / 10.0 to 10.2 | 62.9% |
+
+**Profiled pass t2-r2034 on 554: RERUN, 80.14 GB/s**, no new kernel
+warning, drives a 9.9 to 10.0, b 10.0 to 10.1.  2.46 M READs in the
+8 s sampled, **105.12 us of client CPU a READ**, against 559's 106.93
+and 106.77 (t2-r2030, r2031): 559 costs about 1.7 us (1.6%) more.
+
+| stage | 554, t2-r2034 | 559, mean of t2-r2030 and r2031 | change |
+|---|---|---|---|
+| TCP/IP receive | 50.21 | 51.11 | +0.90 |
+| NFS client | 21.46 | 22.13 | +0.67 |
+| NIC driver (mlx5) | 9.20 | 9.07 | -0.12 |
+| scheduler, wakeups | 5.60 | 5.70 | +0.10 |
+| sunrpc client | 5.13 | 5.20 | +0.07 |
+
+**The one leaf 559 really changed: `nfs_direct_read_completion`**,
+0.69% of the client's samples on 554 against 1.38 and 1.34% on 559
+(0.73 against 1.45 us a READ), twice as costly.  Next,
+`nfs_page_create_from_page` 0.91 against 1.19 and `memcpy` 36.24
+against 37.06.  (`nfs_coalesce_size` and `gro_list_prepare`, which look
+new in 559's top 60, are in 554's samples at the same share.)
