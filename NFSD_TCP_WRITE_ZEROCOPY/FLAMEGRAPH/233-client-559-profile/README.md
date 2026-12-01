@@ -34,3 +34,30 @@ charged to stages by round 161's `cstages.awk`, leaves by command
 round 232's four untrimmed passes.
 
 ## Results
+
+**t2-r2030: RERUN, 80.52 GB/s**, no new kernel warning, drives a 10.0
+to 10.1, b 10.1 to 10.2 GB/s each.  2.45 M READs in the 8 s sampled,
+**106.93 us of client CPU a READ** against t2-r1725's 103.73 (+3.1%):
+
+| stage | t2-r1725 (545) | t2-r2030 (559) | change |
+|---|---|---|---|
+| TCP/IP receive | 49.40 | 50.94 | +1.54 |
+| NFS client | 21.83 | 22.24 | +0.41 |
+| NIC driver (mlx5) | 8.41 | 9.14 | +0.73 |
+| scheduler, wakeups | 5.71 | 5.71 | 0 |
+| sunrpc client | 5.08 | 5.24 | +0.16 |
+| skb and page free | 4.53 | 4.50 | -0.03 |
+| TCP/IP send | 2.48 | 2.25 | -0.23 |
+| IRQ, IPI, timer | 1.05 | 1.29 | +0.24 |
+| softirq (other) | 0.95 | 1.17 | +0.22 |
+
+**No new outlier.**  The top 60 leaves are the same functions in nearly
+the same order: `memcpy` 36.91 us (34.5%) against 35.79 (34.5%),
+`nfs_page_create` 3.48 against 3.45, and so on.  The three leaves that
+look new in the top 60 (`mlx5_eq_comp_int`, `mlx5e_consume_skb`,
+`__schedule`) are in t2-r1725's samples at 0.22 to 0.23% too, just
+below its cutoff.  The rises are spread: `memcpy` +1.12,
+`mlx5e_add_skb_shared_info_frag` +0.42 (1.37 to 1.80), `sock_rfree`
++0.30, `nfs_direct_read_completion` +0.24, `nfs_page_create_from_page`
++0.21.  With the client 63% busy, 3% more of its CPU a READ does not
+by itself set the rate.
