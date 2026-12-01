@@ -128,3 +128,14 @@ runs `idle=poll`, so perf's interrupts keep no CPU out of a deep idle.
 The run's length is the likelier cause; the runs keep no READ rate by
 second to show it (fio's JSON has totals only, `drives-sec.tsv`
 counts writes).
+
+## The three passes on A70F (1 December, late)
+
+Mike: "run a WRITE, READ and IOPS pass on A70F".  Round 232's
+[passes232.sh](../232-client-559/passes232.sh) unchanged, the server on
+A70F from `updates/`, client 559; against round 232's three on 558's
+own sunrpc (t2-r2041 to r2043: WRITE 78.82, READ 80.94, IOPS 4.61 M)
+and B's in the A/B above (t2-r2054 to r2056: 78.98, 79.48, 4.52 M).
+Round 238: a READ pass is fast or slow from its start with the drives'
+state, which drifts over tens of minutes, so one READ pass says more
+about the hour than the sunrpc.
