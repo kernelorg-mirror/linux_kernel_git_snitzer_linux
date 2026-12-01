@@ -59,3 +59,9 @@ b 9.9 to 10.0); its passes at 81.5 and above had a port's drives at
 10.3 to 10.5.  With the drives the limit, the figure does not point to
 the client.  Not yet a regression under the rule: a pass below 80.0
 fails, but the decision waits for another READ pass.
+
+**IOPS t2-r2022: 4.52 M IOPS** (ports 2.26 / 2.26 M), completion ms
+mean / p99 1.18 / 2.77 on both, server 79% busy (busiest 95%), client
+90% (busiest 95%), no new kernel warning.  Build 554 read 4.57, 4.41
+and 4.57 M today and yesterday (t2-r2016, r2018, r2019): IOPS holds on
+559.
