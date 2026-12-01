@@ -124,3 +124,4 @@ likely costs READs, and the A/B is the client booted back to 554
 | run | READ GB/s | drives a / b, GB/s each | client busy |
 |---|---|---|---|
 | `t2-r2024` | **82.23**, PASS | 10.3 to 10.5 / 10.1 to 10.2 | 64.9% |
+| `t2-r2025` | 80.05, RERUN | 9.8 to 9.9 / 10.2 to 10.3 | 63.9% |
