@@ -1300,6 +1300,7 @@ static void svc_rtc_napi_scan(void)
 		return;
 	if (!rtnl_trylock())
 		return;
+	down_read(&net_rwsem);
 	cpumask_clear(&scan);
 	for_each_net(net) {
 		for_each_netdev(net, dev) {
@@ -1314,19 +1315,27 @@ static void svc_rtc_napi_scan(void)
 
 				if (!napi || napi->irq <= 0)
 					continue;
+				/* the descriptor and its masks are freed by RCU */
+				rcu_read_lock();
 				d = irq_get_irq_data(napi->irq);
-				if (!d)
+				if (!d) {
+					rcu_read_unlock();
 					continue;
+				}
 				eff = irq_data_get_effective_affinity_mask(d);
-				if (cpumask_weight(eff) != 1)
+				if (cpumask_weight(eff) != 1) {
+					rcu_read_unlock();
 					continue;
+				}
 				cpu = cpumask_first(eff);
 				cpumask_or(&scan, &scan,
 					   topology_sibling_cpumask(cpu));
+				rcu_read_unlock();
 			}
 			netdev_unlock_ops(dev);
 		}
 	}
+	up_read(&net_rwsem);
 	cpumask_copy(&svc_rtc_napi_mask, &scan);
 	WRITE_ONCE(next, jiffies + HZ);
 	scanned = true;
