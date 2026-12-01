@@ -719,7 +719,10 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # 213): the tip after round 212 (ee74e02f9fee3), its NFS client stack its
 # own, nothing in its updates/; 4.53, 4.59 and 4.48 M IOPS
 # (t2-r1904..r1906).
-CLI_KERNEL=7.3.3-16.hs.554.canary.el9.x86_64
+# Build 559 since 1 December (Mike: "yes, update CLI_KERNEL to 559"):
+# the gitlab build rebased onto upstream 7.3-stable v7.3.7, its NFS
+# client stack its own (sunrpc 85BF), nothing in its updates/.
+CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
 declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N)
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
