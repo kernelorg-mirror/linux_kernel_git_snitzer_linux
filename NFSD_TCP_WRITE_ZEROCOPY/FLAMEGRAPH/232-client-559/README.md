@@ -193,3 +193,19 @@ and 235 (the client back on 559 since 19:21).
 
 The host at the settled setting after; tardis2 then left for Mike's
 reboot into build 558.
+
+## The three passes on the server's build 558 (1 December, evening)
+
+Mike: "back after reboot into 558, check ports and do bringup then run
+a WRITE, READ and IOPS pass to compare with the previous kernel's
+results that were just recorded".  tardis2 runs build 558
+(`7.3.7-18.hs.558.canary`, the gitlab build rebased onto 7.3-stable
+v7.3.7, the same source as the client's 559), its `updates/` empty:
+its own sunrpc (85BF) carries `SUNRPC: Keep spare run-to-completion
+rqsts above the thread count` (the rpm's changelog), so build 553's
+7C99 is not needed.  The boot's checks: both ports 3 of 3 each way
+before and after `bringup.sh 32768 256`, kdump armed, `settled.sh
+apply` ending in "the settled setting".  The client stays on 559.
+
+`passes232.sh` as above; the comparison is the three on 553 just
+before (t2-r2038 to r2040: WRITE 78.84, READ 80.53, IOPS 4.57 M).
