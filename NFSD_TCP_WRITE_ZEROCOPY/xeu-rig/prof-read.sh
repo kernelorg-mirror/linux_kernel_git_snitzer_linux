@@ -22,6 +22,8 @@
 # SPERIOD and CPERIOD override the periods (default 1 ms of cycles at
 # each host's clock: about as many samples as -F 999 took); GHZ and
 # CGHZ the clocks.  Both perf data files in /dev/shm, not on root.
+# KEEP_DATA=1 leaves the server's there, /dev/shm/zc-s-<n>.data, for a
+# round to read again (round 246); the round removes it.
 set -u
 n=${1:?prof-read.sh <run number> [title]}
 TITLE=${2:-READ pass}
@@ -59,7 +61,7 @@ R=$(awk '{print $2}' $O/prof-window.txt)
 perf report -i $D --stats 2>/dev/null | grep -iE 'LOST|THROTTLE' | sed 's/^ *//' > $O/perf-stats.txt
 perf script --kallsyms=/proc/kallsyms -i $D -F comm,cpu,ip,sym 2>/dev/null |
 	awk -v reads=$R -v period=$SPERIOD -v ghz=$GHZ -v out=$O -f $F/160-read-cost/stages.awk > $O/stages.txt
-rm -f $D
+[ -n "${KEEP_DATA:-}" ] || rm -f $D
 for g in nfsd rings; do
 	[ -s $O/$g.folded ] && $FG/flamegraph.pl --title "t2-r$n server $g CPUs, $TITLE" $O/$g.folded > $O/$g.svg 2>/dev/null
 done
