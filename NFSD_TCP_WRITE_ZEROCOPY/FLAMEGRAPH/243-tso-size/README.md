@@ -81,3 +81,4 @@ skbs in the same window:
 | GSO | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | TSO skbs a READ, bytes each |
 |---|---|---|---|---|---|
 | 64 KiB | `t2-r2088` | 81.47, PASS | 9.9 to 10.1 / 10.4 to 10.5 | 108.66 (69.93, 38.72) | 4.66, 56,744 |
+| 256 KiB | `t2-r2089` | 81.78, PASS | 10.2 to 10.3 / 10.1 to 10.2 | 102.13 (65.84, 36.29) | 1.68, 157,725 |
