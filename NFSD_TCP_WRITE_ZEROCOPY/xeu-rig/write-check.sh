@@ -65,7 +65,11 @@ down=$(grep -q 'no drive stepped down' $O/run.log && echo 0 || echo 1)
 v=$(awk -v g="$gbs" -v d=$down -v h=$hung 'BEGIN {
 	if (g == "" || d || h) print "FAIL"; else if (g >= 77.6) print "PASS";
 	else print "RERUN" }')
-say "t2-r$n write check: $v | $(grep '^total' $O/run.log) | $([ $down = 0 ] && echo 'no drive stepped down' || echo 'a drive stepped down') | new kernel warnings $hung"
+# A port whose placement saw fewer flows than it has connections
+# (twoport.sh's "short:" line, FLAMEGRAPH round 256) is named here: such
+# a port read about 1.5 GB/s slower before the placement was fixed.
+short=$(grep -h 'short:' $O/run/geometry.txt 2>/dev/null | paste -sd';')
+say "t2-r$n write check: $v | $(grep '^total' $O/run.log) | $([ $down = 0 ] && echo 'no drive stepped down' || echo 'a drive stepped down') | new kernel warnings $hung${short:+ | SHORT PLACEMENT: $short}"
 grep -E '^  write:|^port |drives of' $O/run.log | sed 's/^/    /'
 ./settled.sh apply > $O/apply-after.txt 2>&1; say "after: $(tail -1 $O/apply-after.txt)"
 [ $v = PASS ]
