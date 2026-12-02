@@ -372,6 +372,9 @@ RODATA=noalias
 # xeu without it is not held to it.
 declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_indir_size]=128 [irq_msix_mask]=Y [rx_prefetch]=Y [rx_gro_frags]=Y [rx_refill_mid]=0)
 [ $HOST = tardis2 ] && XEU[rx_refill_mid]=16
+# tso_max_size (kmod-xsight Release 18, FLAMEGRAPH round 243): the largest
+# TSO skb the port takes; 256 KiB on tardis2, where GSO_MAX uses it.
+[ $HOST = tardis2 ] && XEU[tso_max_size]=262144
 # num_rings, the ring pairs a port can have (the driver's own, read only at
 # load; /etc/modprobe.d/xeu.conf): 4 on tardis2 since 11 November (Mike),
 # the four a port the setting uses.  At the driver's default of eight, each
@@ -748,6 +751,10 @@ set_gro_max() { ip link set dev $1 gro_max_size $2 gro_ipv4_max_size $2; }
 # builds to send.  Above 64 KiB it needs an xeu with tso_max_size (FLAMEGRAPH
 # round 243); EXP_GSO_MAX holds a run, and apply, to another size.
 GSO_MAX=65536
+# tardis2 at 256 KiB since 2 December (FLAMEGRAPH round 243, Mike: "keep
+# it"): kmod-xsight Release 18's xeu (tso_max_size), installed from its
+# RPM, takes it.
+[ $HOST = tardis2 ] && GSO_MAX=262144
 GSO=${EXP_GSO_MAX:-$GSO_MAX}
 gso_max() { ip -d link show $1 | grep -oE 'gso_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
 set_gso_max() { ip link set dev $1 gso_max_size $2 gso_ipv4_max_size $2; }
