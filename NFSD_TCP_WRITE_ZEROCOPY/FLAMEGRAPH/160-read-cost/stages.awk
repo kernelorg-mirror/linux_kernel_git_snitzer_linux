@@ -1,4 +1,11 @@
-# stages.awk: perf script -F comm,cpu,ip,sym on stdin; -v reads= hz= out=.
+# stages.awk: perf script -F comm,cpu,ip,sym on stdin; -v reads= out= and
+# either period= (cycles a sample: perf record -e cycles -c <period>) with
+# ghz= (the clock, 2.0 on the E1, round 231), or hz= (perf record -F).
+# Since round 245, profile at a fixed period: each sample is then that
+# many cycles, so the "us a READ" are counted cycles at the clock, and
+# k cycles a READ are printed beside them.  At -F a sample's weight
+# follows how busy its CPU is, so arms that leave the CPUs more or less
+# busy do not compare (round 244), and hz= is kept only for old runs.
 # Each sample to one stage, the first frame from the leaf up that a rule
 # names; idle samples left out.  Prints us a READ by stage for nfsd's
 # CPUs and the rings', writes out/{nfsd,rings}.folded and leaf-*.txt.
@@ -50,8 +57,16 @@ function flush(   i, s, st, k) {
 /^$/ { flush() }
 END {
 	flush()
-	u = 1e6 / hz / reads
-	printf "READs in the window %d; us a READ from samples: nfsd CPUs %.2f, rings %.2f, all %.2f\n\n", reads, tot["nfsd"] * u, tot["rings"] * u, (tot["nfsd"] + tot["rings"]) * u
+	if (period) {
+		if (!ghz) ghz = 2.0
+		u = period / (ghz * 1e3) / reads
+		kc = period / 1e3 / reads
+		printf "READs in the window %d; us a READ from counted cycles at %.1f GHz: nfsd CPUs %.2f, rings %.2f, all %.2f\n", reads, ghz, tot["nfsd"] * u, tot["rings"] * u, (tot["nfsd"] + tot["rings"]) * u
+		printf "k cycles a READ: nfsd CPUs %.2f, rings %.2f, all %.2f (period %d)\n\n", tot["nfsd"] * kc, tot["rings"] * kc, (tot["nfsd"] + tot["rings"]) * kc, period
+	} else {
+		u = 1e6 / hz / reads
+		printf "READs in the window %d; us a READ from samples: nfsd CPUs %.2f, rings %.2f, all %.2f\n\n", reads, tot["nfsd"] * u, tot["rings"] * u, (tot["nfsd"] + tot["rings"]) * u
+	}
 	printf "%-28s %8s %8s %8s %6s\n", "stage", "nfsd us", "rings us", "all us", "share"
 	for (s in stg) order[s] = n[s, "nfsd"] + n[s, "rings"]
 	PROCINFO["sorted_in"] = "@val_num_desc"
