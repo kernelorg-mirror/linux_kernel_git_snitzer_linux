@@ -46,11 +46,12 @@ O=$L/t2-r$n; mkdir -p $O
 client_free || { say "client not free"; exit 1; }
 ./settled.sh apply > $O/apply.txt 2>&1 || { say "not settled: $(grep -E 'BAD|FAILED' $O/apply.txt | head -3)"; exit 1; }
 ping -c1 -W2 192.168.1.106 > /dev/null && ping -c1 -W2 192.168.0.106 > /dev/null || { say "a port does not answer"; exit 1; }
-# TRIM=0 skips both trims, this one and twoport.sh's as it exports each
-# drive (FLAMEGRAPH round 256, Mike: "yes, add the switch and run it"):
-# each fstrim discards the drive's whole free space again, and the READ
-# passes after a WRITE pass start slow.  1, both trims, by default.
-TRIM=${TRIM:-1}
+# No trim unless TRIM=1, which trims both, this one and twoport.sh's as
+# it exports each drive (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256: the READ passes after a WRITE pass that
+# trimmed read 78.9 to 80.1 for some 35 minutes, after one that did not
+# 81.2 to 83.1).
+TRIM=${TRIM:-0}
 sync; [ "$TRIM" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-30}
 dmesg > $O/dmesg.0
 env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \

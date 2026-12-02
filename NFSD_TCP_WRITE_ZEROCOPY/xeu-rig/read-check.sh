@@ -66,12 +66,12 @@ client_free || { say "client not free"; exit 1; }
 ping -c1 -W2 192.168.1.106 > /dev/null && ping -c1 -W2 192.168.0.106 > /dev/null || { say "a port does not answer"; exit 1; }
 # TRIM=1 trims the drives first, as the pass did until 30 November.
 # TWO_TRIM is twoport.sh's trim of each drive as it exports it, right
-# before the load, which every pass has had (FLAMEGRAPH round 250 found
-# it): 1 by default.  Without it three passes back to back read 78.30 to
-# 80.25 (t2-r2130 to r2132), so it was put back (Mike, 2 December: "put
-# twoport.sh's trim back as the default for READ passes, and run the
-# trim A/B first"); round 252 is the A/B.
-TRIM=${TRIM:-0} TWO_TRIM=${TWO_TRIM:-1}
+# before the load, which every pass had until 2 December (FLAMEGRAPH round
+# 250 found it).  0 by default since then (Mike: "we need to disable all
+# trims"): round 256 found the trims, wherever they run, leave the drives
+# slow for the passes after (the no-trim passes t2-r2130 to r2132 had
+# followed a trimming WRITE pass by 13 minutes).
+TRIM=${TRIM:-0} TWO_TRIM=${TWO_TRIM:-0}
 sync; [ "$TRIM" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-120}
 dmesg > $O/dmesg.0
 env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \

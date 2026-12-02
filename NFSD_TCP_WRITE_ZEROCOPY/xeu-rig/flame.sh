@@ -92,7 +92,14 @@ snap() { echo "$(date +%s.%N) $(awk '/^proc3/{print $10}' /proc/net/rpc/nfsd) $(
 writes() { awk '/^proc3/{print $10}' /proc/net/rpc/nfsd; }
 say "kernel $(uname -r), sunrpc $(cat /sys/module/sunrpc/srcversion)"
 ./settled.sh apply > $F/apply-start.txt 2>&1 || die "not settled: $(grep -E 'BAD|FAILED' $F/apply-start.txt | head -3)"
-if [ "$WHICH" = ab ]; then for n in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$n; done; else for n in 4 5 6 7; do fstrim /hs/nvme$n; done; fi; say "trimmed, rest 120 s"; sleep 120
+# No trim unless TRIM=1 (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256).
+if [ "${TRIM:-0}" = 1 ]; then
+	if [ "$WHICH" = ab ]; then for n in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$n; done; else for n in 4 5 6 7; do fstrim /hs/nvme$n; done; fi; say "trimmed, rest 120 s"
+else
+	say "rest 120 s"
+fi
+sleep 120
 client_free || die "client not free"
 snap > $O/$tag-snap0.txt
 rm -rf $O/$tag
