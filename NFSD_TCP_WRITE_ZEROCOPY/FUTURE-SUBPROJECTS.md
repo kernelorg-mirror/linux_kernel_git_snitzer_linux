@@ -1,0 +1,144 @@
+# Future subprojects
+
+Work that has been scoped but not started, each with what it would
+take.  When one is taken up it becomes a FLAMEGRAPH round (or a document
+of its own, like `NVME_SGL_SUPPORT_PROJECT.md` and
+`NVIDIA_DDP_RPC_NFS.md`), and its entry here points there.  Started on
+2 December (Mike: "add both \"WRITE batching over RPC\" and \"pNFS
+flexfiles batching\" to an appropriate project document that details
+\"next steps\"").
+
+## Background: batched direct I/O
+
+An O_DIRECT READ or WRITE is normally built as one `nfs_page` for each
+page of the user's buffer (`nfs_direct_extract_pages()`), and the
+`nfs_page`s are coalesced into READs and WRITEs of up to rsize or wsize
+(`nfs_pageio_add_request()`).  For a 256 KiB READ on 4 KiB pages that
+is 64 requests, each allocated, referenced, locked into its page group,
+coalesced, and unlinked, synced and freed again at completion: about
+13.7 us of the client's CPU a READ (FLAMEGRAPH round 248).
+
+A batch sends the buffer's pages instead as one header holding them
+directly, with a single request standing for the I/O:
+
+| path | switch | what is batched | rounds |
+|---|---|---|---|
+| LOCALIO | `nfs.localio_direct_request_batching` (David Flynn, `2810127f96c94`) | READs and WRITEs; WRITEs FILE_SYNC | 251: the bvec fix, `e53960baa3e8c`; a 1 MiB WRITE from io_uring's buffers 235 k cycles a MiB against 291 k unbatched |
+| RPC | `nfs.direct_read_batching` (`9acb465704eae`) | READs only | 250: the client's CPU a 256 KiB READ 89.5 us against 107.7; settled on the client |
+| both | (the same switches) | NOWAIT READs from a bvec (`e2b9c4b54b8be`); not an I/O of one page (`76583e7beed01`) | 255: LOCALIO reads 139 k cycles a MiB against 192 k |
+
+Two places still build every page as an `nfs_page`: WRITEs by RPC, and
+anything through a pNFS layout.
+
+## WRITE batching over RPC
+
+**Why.**  The client's direct WRITEs by RPC pay the same per-page
+request cost round 250 removed from READs.  LOCALIO's batched WRITEs
+cost 20% less CPU than unbatched (round 251).
+
+**What stands in the way: unstable WRITEs and their COMMIT.**  A direct
+WRITE is normally sent UNSTABLE and followed by a COMMIT.  Each
+`nfs_page` goes onto the dreq's commit list (`dreq->mds_cinfo`) with the
+write verifier from its reply.  If the COMMIT's verifier differs (the
+server restarted between WRITE and COMMIT), `nfs_direct_write_reschedule()`
+scans that list and re-adds each request through `nfs_pageio_add_request()`,
+resending each page's data.  A batched header has one request, covering
+only its first page.  Rescheduled as it is, it would resend one page
+and lose the rest.  LOCALIO's batching avoids this by sending its
+batched WRITEs FILE_SYNC: no COMMIT, nothing ever resent.
+
+**Options:**
+
+1. **FILE_SYNC, as LOCALIO does.**  Simplest: a batched WRITE is
+   stable, needs no COMMIT and is never rescheduled.  What it costs is
+   the server's: every batched WRITE is synced as it is written.  The
+   export is `sync` and the drives report write-through (AGENTS.md:
+   "enterprise storage" mode), so this may cost little on this rig, but
+   it must be measured: the WRITE pass's rate and the server's CPU a
+   WRITE, against unbatched UNSTABLE.
+2. **UNSTABLE, with a reschedule that knows batched headers.**  The
+   dreq keeps each batched header's page array (and its reference on
+   the pages) until its COMMIT is verified.  On a verifier mismatch it
+   resends the whole batch, as a FILE_SYNC header built from the kept
+   array, instead of re-adding requests.  The server does what it does
+   today; the client holds pages longer and carries more code.
+
+**Also:** a NOWAIT direct WRITE in this tree goes its own way
+(`nfs_direct_write_nowait_queue()`, `nfsiod_nowait_workqueue`) and
+would stay unbatched at first, as NOWAIT READs were until round 255.
+The switch would be `nfs.direct_write_batching`, so that each direction
+can be turned on, and A/B'd, alone (or both folded into one
+`nfs.direct_batching`; Mike's choice).
+
+**Testing:**
+
+- Integrity: `verify-rs.sh` (fio crc32c writes verified and read back)
+  on `libaio` and on io_uring with `fixedbufs`, and `odirect250.py`'s
+  odd offsets, lengths and alignments for writes.
+- **The reschedule, forced**, for option 2: restart nfsd between the
+  WRITEs and their COMMIT so its verifier changes, and check every byte
+  is rewritten.
+- The client's CPU a 1 MiB WRITE profiled, WRITE pass, IOPS, READ pass.
+
+**Expected:** about round 250's saving on a 256 KiB WRITE's request
+lifecycle, on the client's WRITE path.
+
+## pNFS flexfiles batching
+
+**Why.**  Mike, 2 December: "pNFS with flexfiles really needs to
+leverage this too, it is using NFS v3 client to DS after all".  A
+flexfiles layout's data servers take plain NFSv3 READs and WRITEs, with
+the same per-page request cost.  Both batch paths skip a layout's I/O
+today (`desc->pg_ops != &nfs_pgio_rw_ops`), because they send the
+header themselves and would bypass the layout's choice of data server.
+
+**Sending a batched header through the layout.**  Under flexfiles
+`desc->pg_ops` is the layout's (`ff_layout_pg_read_ops`):
+
+- `pg_init` takes the layout segment and chooses the mirror and data
+  server.
+- `pg_test` bounds a READ by the segment and the DS's rsize.
+- `pg_doio` (`pnfs_generic_pg_readpages()`) builds the header from the
+  coalesced requests, sets its `lseg`, and calls `pnfs_do_read()`
+  (static in `pnfs.c`), which hands it to `ff_layout_read_pagelist()`
+  for the data server's own client.
+
+A batched READ would take the same path through a new entry point in
+`pnfs.c`: run `pg_init` for the segment and the data server; clip the
+batch to the segment's range and the DS's rsize (giving back what does
+not fit); build the header from the pages with its `lseg`, mirror index
+and pNFS release (`pnfs_readhdr_free()`); and issue it through
+`pnfs_do_read()`.  `nfs_pgio_header_from_pages()` refuses a descriptor
+holding a segment today and would have to take one.
+
+**What stands in the way: the resends.**  When a data server fails, or
+the layout says to go elsewhere, the header is resent:
+
+- `pnfs_read_through_mds()` marks it REDO and splices its requests back
+  onto the descriptor to be coalesced again for the MDS.
+- `pnfs_read_resend_pnfs()` resends through `nfs_pageio_resend()`,
+  which re-adds the header's requests.
+
+Both assume a request a page.  A batched header has one, covering its
+first page, so a resend would re-read one page and drop the rest.  And
+the direct READ completion's page-array path returns early on REDO
+without putting the pages, so they would leak.  Batching needs a resend
+that re-issues the batched header itself: to another mirror, or to the
+MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
+
+**Testing:**
+
+- **A flexfiles server.**  Neither host's nfsd has
+  `CONFIG_NFSD_FLEXFILELAYOUT` (558 and 559).  tardis2 would need an
+  nfsd built with it (in its `updates/`, as its sunrpc is), and an
+  export with `pnfs`; knfsd's flexfiles layout makes the server its own
+  data server over NFSv3.  The client mounts NFSv4.1 or 4.2.
+- Integrity as for any batch (`verify-rs.sh`, `odirect250.py`), with
+  the layout in use checked (LAYOUTGET seen, READs at the DS).
+- **The resends, forced:** the data server made to fail in the middle
+  of a READ, so that it goes to another mirror or to the MDS, every byte
+  checked and no page leaked.
+
+**Then WRITEs through flexfiles**, once WRITE batching over RPC (above)
+is settled, with the layout's commit (to the DS or the MDS) to handle as
+well.

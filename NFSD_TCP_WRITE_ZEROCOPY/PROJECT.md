@@ -475,6 +475,14 @@ rings or, in a smaller buffer, leaves no room behind the window.
 
 ## Open questions / next steps
 
+- [ ] **Batched direct I/O, the rest** (`FUTURE-SUBPROJECTS.md`, scoped
+      2026-12-02): **WRITE batching over RPC** (unstable WRITEs and their
+      COMMIT's reschedule assume a request a page: FILE_SYNC batches as
+      LOCALIO's, or a reschedule that resends a whole batch) and **pNFS
+      flexfiles batching** (a batched header sent through the layout to
+      the data server, and the resends to another mirror or the MDS taught
+      to re-issue it).  READs by RPC and LOCALIO are batched since
+      FLAMEGRAPH rounds 250, 251 and 255.
 - [ ] **NVMe SGL support** (`NVME_SGL_SUPPORT_PROJECT.md`, scoped
       2026-09-26): expose the device's memory-segment boundary from NVMe
       through XFS and statx to `nfsd_file`, and relax the admission gate's
