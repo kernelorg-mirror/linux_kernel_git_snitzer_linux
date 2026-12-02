@@ -39,6 +39,8 @@
 # EXP_NETAVARK=present holds a run to podman's netavark table with no container
 # (FLAMEGRAPH round 37's replay of round 01, whose host had it).
 # EXP_GRO_MAX holds the server ports' GRO max sizes to a run's GRO_MAX=.
+# EXP_GSO_MAX holds the server ports' GSO max sizes (and apply sets them)
+# to another size than GSO_MAX (FLAMEGRAPH round 243).
 # EXP_RINGS holds the ports' ring count to a run's RINGS= (with EXP_LAYOUT).
 # EXP_REFILL holds xeu's rx_refill_thresh to a run's REFILL= instead of 8,
 # and EXP_XEU_<parameter> (exported) holds any xeu parameter to a value, for
@@ -742,6 +744,13 @@ SRV_QDISC=fq_codel	# under the mq of each server port; apply puts it back (round
 GRO_MAX=65536	# each server port's gro_max_size and gro_ipv4_max_size (round 09 tries BIG TCP)
 gro_max() { ip -d link show $1 | grep -oE 'gro_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
 set_gro_max() { ip link set dev $1 gro_max_size $2 gro_ipv4_max_size $2; }
+# each server port's gso_max_size and gso_ipv4_max_size: the largest skb TCP
+# builds to send.  Above 64 KiB it needs an xeu with tso_max_size (FLAMEGRAPH
+# round 243); EXP_GSO_MAX holds a run, and apply, to another size.
+GSO_MAX=65536
+GSO=${EXP_GSO_MAX:-$GSO_MAX}
+gso_max() { ip -d link show $1 | grep -oE 'gso_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
+set_gso_max() { ip link set dev $1 gso_max_size $2 gso_ipv4_max_size $2; }
 # NAPI's deferral of a port's receive interrupts, as napi_defer_hard_irqs
 # and gro_flush_timeout in ns: a poll that completes leaves the ring masked
 # and NAPI polls again from the timer, unmasking only after that many polls
@@ -872,6 +881,7 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ "${EXP_NOTRACK:-}" = absent ] && OFF="$OFF zc_notrack=absent"
 	[ "${EXP_NETAVARK:-}" = present ] && OFF="$OFF netavark=present"
 	[ -n "${EXP_GRO_MAX:-}" ] && [ "$EXP_GRO_MAX" != "$GRO_MAX" ] && OFF="$OFF gro_max=$EXP_GRO_MAX"
+	[ "$GSO" != "$GSO_MAX" ] && OFF="$OFF gso_max=$GSO"
 	for k in $PORTS; do [ -n "${EXP_DEFER:-}" ] && [ "$EXP_DEFER" != "${DEFER[$k]}" ] && OFF="$OFF defer_$k=$EXP_DEFER"; done
 	[ -n "${EXP_SRV_QDISC:-}" ] && [ "$EXP_SRV_QDISC" != "$SRV_QDISC" ] && OFF="$OFF srv_qdisc=$EXP_SRV_QDISC"
 	[ -n "${EXP_SKB_DEFER_MAX:-}" ] && [ "$EXP_SKB_DEFER_MAX" != "${SYSCTL[net.core.skb_defer_max]}" ] && OFF="$OFF skb_defer_max=$EXP_SKB_DEFER_MAX"
@@ -1111,6 +1121,7 @@ audit_port() {	# audit_port <a|b>
 	want "$d mtu" "$(cat /sys/class/net/$d/mtu)" $MTU
 	want "$d qdisc" "$(srv_qdisc $d)" "${EXP_SRV_QDISC:-$SRV_QDISC}"
 	want "$d GRO max size" "$(gro_max $d)" "${EXP_GRO_MAX:-$GRO_MAX}"
+	want "$d GSO max size" "$(gso_max $d)" "$GSO"
 	want "$d NAPI deferral" "$(defer $d)" "${EXP_DEFER:-${DEFER[$p]}}"
 	want "$d rings" "$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')" ${EXP_RINGS:-$RINGS}
 	want "$d ring depth" "$(ethtool -g $d | awk '/^RX:/ {v = $2} END {print v}')" "${ENTRIES[$p]}"
@@ -1388,6 +1399,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 	[ -n "$WQ_CPUS" ] && [ "$(cat $WQM)" != "$(wq_mask $WQ_CPUS)" ] && echo "$(wq_mask $WQ_CPUS)" > $WQM
 	for k in $PORTS; do [ "$(srv_qdisc ${PDEV[$k]})" = "$SRV_QDISC" ] || set_srv_qdisc ${PDEV[$k]} $SRV_QDISC; done
 	for k in $PORTS; do [ "$(gro_max ${PDEV[$k]})" = "$GRO_MAX" ] || set_gro_max ${PDEV[$k]} $GRO_MAX; done
+	for k in $PORTS; do [ "$(gso_max ${PDEV[$k]})" = "$GSO" ] || set_gso_max ${PDEV[$k]} $GSO; done
 	k=${EXP_XEU_rx_prefetch:-${XEU[rx_prefetch]}}
 	[ -w $XP ] && [ "$(cat $XP)" != "$k" ] && echo "$k" > $XP
 	k=${EXP_XEU_rx_gro_frags:-${XEU[rx_gro_frags]}}
