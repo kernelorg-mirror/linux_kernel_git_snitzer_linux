@@ -130,3 +130,9 @@ CPUs' idle loop too, a third of their cycles under load (t2-r2102:
 21.12 of 63.11 k cycles a READ), and the table of cycles by stage
 spreads it over the stages.  The direction stands; the sizes are to be
 measured again with `xeu-rig/prof-read.sh`'s method.
+
+**Measured again in round 247** (`../247-gso-counted/README.md`), with
+counted-cycle stages and the idle loop apart: 256 KiB saves 17.0 k
+cycles a READ on nfsd's CPUs (20%) and 12.5 k on the rings' (20%), and
+no stage on nfsd's CPUs rose (block, NVMe and iomap -0.43 us).  Those
+sizes replace this round's.
