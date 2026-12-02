@@ -136,3 +136,11 @@ rebuilt from kernel-rpmtree `b4f1a54` into
 with `rpm -ivh --oldpackage` (xeu 4FE2 for each, as before).  To go
 back on 558: `rpm -e` Release 18, `rpm -ivh` a Release 17 build for 558,
 reload xeu, and `GSO_MAX` 65536.
+
+**Corrected by round 244:** the 8 to 12% rise of every other stage on
+nfsd's CPUs was the frequency-mode profile's, not the CPU's.  Counted
+cycles (the E1 runs at a fixed 2.0 GHz) put nfsd's CPUs at about
+84,000 cycles a READ at 64 KiB and 72,200 at 256 KiB, 14% (6.0 us)
+less; block, NVMe, iomap, sunrpc, nfsd and XFS are flat within 2%, and
+TCP/IP send 39.5% lower.  `244-colder-calls/README.md` has the
+account.
