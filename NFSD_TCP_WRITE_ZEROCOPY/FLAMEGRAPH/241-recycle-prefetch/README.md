@@ -73,3 +73,6 @@ IOPS (`settled-iops.sh`), CPU a READ:
 | B | `t2-r2082` | 4.50 | 10.95 | 9.49 | 2.77 / 2.80 |
 | A | `t2-r2083` | 4.54 | 10.85 | 9.41 | 2.70 / 2.74 |
 | B | `t2-r2084` | 4.53 | 10.88 | 9.54 | 2.77 / 2.77 |
+
+WRITE pass on B: `t2-r2085`, 79.04 GB/s, PASS, no drive stepped down,
+no new kernel warning.
