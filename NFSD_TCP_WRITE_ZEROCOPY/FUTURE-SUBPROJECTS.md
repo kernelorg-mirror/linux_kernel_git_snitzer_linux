@@ -142,3 +142,48 @@ MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
 **Then WRITEs through flexfiles**, once WRITE batching over RPC (above)
 is settled, with the layout's commit (to the DS or the MDS) to handle as
 well.
+
+## Computing the E1's RSS hash: Toeplitz's linearity
+
+**Why.**  `twoport.sh` places each connection on a ring through the
+port's RSS table.  It has to learn each flow's hash from its traffic,
+under a placement load, because the hash cannot be computed (FLAMEGRAPH
+round 256).  A placement that missed flows left the port about 1.5 GB/s
+slower.  A computable hash would place every connection from `ss`
+alone, before any traffic, and would let a placement be checked against
+what it should be.
+
+**What is known:**
+
+- The E1 hashes with Spooky by default (`PP_RSS_DEFAULT_HASH`), which
+  ethtool cannot name (`XEU_CONVERGENCE.md`).
+- Toeplitz can be selected only with `ynl ... rss-set ... "hfunc": 1`
+  (`ethtool -X hfunc toeplitz` fails with `EINVAL`).  Only reloading
+  `xeu` goes back to Spooky.
+- Under Toeplitz, X1 on build 491 (`xeu-rig/XSIGHT-FOLLOWUP.md`,
+  `c29d1dc865d21`) matched no standard Toeplitz input for ten single
+  iperf3 flows from known ports: not Xsight's described 13-byte input
+  nor the 12-byte one, at any of the 68-byte seed's offsets, in either
+  byte order of any field.  The note to Xsight's item 3c (which seed
+  bytes) is unanswered.
+- X1 confirmed the table entry is `(hash >> 13) & 127`.  It also saw the
+  hashes repeat every 16 bits with a key that does, as Toeplitz would.
+
+**The idea.**  Toeplitz is linear in its input bits (XOR), whatever the
+key and however the fields are laid out.  Between a port's connections
+only the client's source port changes, and the addresses and the
+server's port are fixed.  So under Toeplitz:
+
+1. Measure the hash of single connections from a base client port and
+   from each of its 16 bits flipped: 17 hashes, from the ftrace
+   histogram `twoport.sh` now places with (or bpftrace).
+2. Any port's hash is then the base's hash XOR the contributions of the
+   bits in which it differs from the base.
+3. Check the prediction on a batch of random ports.  A match says the
+   E1's function is Toeplitz-like, and gives the table to compute with.
+   A mismatch says it is not linear, which is worth telling Xsight.
+
+**Then:** Toeplitz's own effect on the READ pass, IOPS and WRITE pass
+against Spooky (interleaved, reloading `xeu` to go back) before it
+could be the settled setting.  Then `rss-place.py` placing from `ss`.
+The measurement is about 15 minutes; the A/B is a round of its own.
