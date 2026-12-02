@@ -742,6 +742,24 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**The client's build 559 runs FLAMEGRAPH round 250's NFS client stack
+from its `updates/` since 2 December, 16:05 (Mike: "keep this code
+... and add using it to the settled.sh"):** the 17 modules built with
+`cbuild136.sh` in the client's `/root/zc-ckern/H250b` from 559's own
+source (`origin/kernel-7.3/hs-7.3.7-18.canary`) with `e0f10f9ef0261`
+("NFS: Batch an O_DIRECT READ's pages into one header over RPC"), nfs
+`44B7F4F94F0B08E40D59806`, sunrpc `4CA9C7895BFF9DC6689D3E9` (559's
+source, built from the devel headers), `COMMIT` and `README` beside
+them; `/etc/modprobe.d/zc-nfs.conf` sets `nfs.direct_read_batching=1`
+at every load, and `settled.sh` audits it at Y (a loaded nfs without
+the parameter audits BAD).  The client's CPU a 256 KiB READ 89.5 us
+against 107.7, its CPUs about 55% busy against 67%, the READ rate the
+same: the server's mesh is the limit, not the client.  IOPS 4.47 and
+4.61 M against 4.46 and 4.47, WRITE pass t2-r2129 78.81 GB/s.  To go
+back: remove the client's `/lib/modules/7.3.7-18.hs.559.canary.el9.x86_64/updates/`
+and `/etc/modprobe.d/zc-nfs.conf`, `depmod -a`, `cswap131.sh stock`,
+and drop the item from `settled.sh`'s `CLI_MOD`.
+
 **tardis2's build 558 runs kmod-xsight Release 18 from its RPM since 2
 December, 03:06 (Mike: "keep it", then "build the driver in terms of
 the update kmod-xsight rpm and install it in terms of that rather than
