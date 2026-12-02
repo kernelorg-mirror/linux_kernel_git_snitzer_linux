@@ -32,6 +32,7 @@ function flush(   i, s, st, k) {
 	if (st == "")
 		for (i = 1; i <= nf; i++) { s = stage(fr[i], ds[i]); if (s != "") { st = s; break } }
 	if (st == "") st = "other"
+	if (st == "idle") { idle[grp(comm)]++; idleall++ }
 	if (st != "idle") {
 		g = grp(comm); n[st, g]++; tot[g]++; all++; stg[st] = 1; G[g] = 1
 		leaf[fr[1], g]++; leaf[fr[1], "all"]++
@@ -48,7 +49,7 @@ END {
 	flush()
 	if (period) {
 		u = period / (ghz * 1e3) / reads
-		printf "READs in the window %d; us a READ from counted cycles at %.1f GHz: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f); k cycles a READ %.2f\n\n", reads, ghz, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u, all * period / 1e3 / reads
+		printf "READs in the window %d; us a READ from counted cycles at %.1f GHz: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f); k cycles a READ %.2f, in the idle loop, not staged %.2f\n\n", reads, ghz, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u, all * period / 1e3 / reads, idleall * period / 1e3 / reads
 	} else {
 		u = 1e6 / hz / reads
 		printf "READs in the window %d; us a READ from samples: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f)\n\n", reads, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u
