@@ -36,3 +36,22 @@ same, the trim is not what moves the pass.  Then it can go, as Mike
 first asked.
 
 ## Results
+
+Stopped after one pass (2 December, 16:25 to 16:36):
+
+| run | arm | READ pass | drives each, GB/s |
+|---|---|---|---|
+| t2-r2133 | T | FAIL, 79.80 | a 9.8 to 10.0, b 10.1 to 10.2 |
+| t2-r2134 | N | stopped in its load, kept as `t2-r2134.aborted` | |
+
+With the trim back, the first pass read as low as the three without
+it.  Mike then pointed to what had changed: "the runs from the past 2
+hours were very solid, 82-83+ so what has changed!?  was profiling
+used every READ pass?", the observation he made on 1 December, which
+round 238 dismissed on one profiled pass.  Every pass at 82 to 83 that
+day had `perf` or bpftrace running on a host; t2-r2130 to r2133, the
+first with nothing running, read 78.30 to 80.25.  Mike: "stop the trim
+A/B and run the profiling A/B": round 253.  The trim question waits on
+it, since every pass of this A/B was plain.  The interrupted pass was
+torn down by hand: the client's mounts, scope and irqbalance, the
+server's exports, `settled.sh place` and `apply`, the audit clean.
