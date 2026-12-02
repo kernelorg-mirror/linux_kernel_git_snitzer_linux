@@ -93,3 +93,6 @@ IOPS (`settled-iops.sh`), CPU a READ:
 | 256 KiB | `t2-r2093` | 4.66 | 10.71 | 9.27 | 2.74 / 2.64 |
 | 64 KiB | `t2-r2094` | 4.63 | 10.64 | 9.33 | 2.74 / 2.67 |
 | 256 KiB | `t2-r2095` | 4.62 | 10.67 | 9.35 | 2.77 / 2.64 |
+
+WRITE pass at 256 KiB: `t2-r2096`, 78.82 GB/s, PASS, no drive stepped
+down, no new kernel warning.
