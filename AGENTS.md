@@ -742,6 +742,20 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**tardis2's build 558 runs kmod-xsight Release 18 from its RPM since 2
+December, 03:06 (Mike: "keep it", then "build the driver in terms of
+the update kmod-xsight rpm and install it in terms of that rather than
+updates/"):** kernel-rpmtree `a330cfb` adds Patch16, xeu's
+`tso_max_size` (256 KiB), and `settled.sh` holds tardis2's ports at
+`GSO_MAX` 262144, so a READ reply goes out in 1.7 TSO skbs instead of
+4.7 (FLAMEGRAPH round 243: 6.5 to 6.7 us less server CPU a READ, READ,
+IOPS and WRITE passes held, fio verify clean).  xeu 472A; `updates/`
+holds no xeu.  Builds 552 and 553 keep Release 17 kmods (rebuilt and
+installed beside it with `rpm -ivh --oldpackage`, since `rpm -Uvh` of
+one kernel's kmod-xsight erases every other kernel's: install a new
+release for one kernel with `rpm -ivh`, after `rpm -e` of that
+kernel's old one).
+
 **tardis2's build 558 runs sunrpc FEAD from its `updates/` since 2
 December, 02:00 (Mike: "keep it"):** `FEAD08D980F59D4267F27C2`, A70F's
 source (below) with `eb86e77433932` ("SUNRPC: Prefetch the recycled
