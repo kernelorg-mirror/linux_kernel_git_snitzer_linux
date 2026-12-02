@@ -1319,7 +1319,8 @@ void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
 void nfs_direct_set_error(struct nfs_direct_req *dreq, int error, loff_t pos);
 ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
-			       struct page ***pagesp, size_t *pgbase);
+			       struct page ***pagesp, size_t *pgbase,
+			       gfp_t gfp);
 
 /* nfs4proc.c */
 extern struct nfs_client *nfs4_init_client(struct nfs_client *clp,

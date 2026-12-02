@@ -548,16 +548,19 @@ MODULE_PARM_DESC(direct_read_batching,
  * bvec iterator at a time (io_uring's registered buffers are a bvec of single
  * pages), so it is called until @size is reached or a segment would not
  * continue the array.  Returns the bytes taken, with the array in @pagesp
- * (to be kvfree()d) and the first page's offset in @pgbase, or an error.
+ * (to be kvfree()d, allocated with @gfp) and the first page's offset in
+ * @pgbase, or an error.  For a bvec iterator nothing here sleeps but the
+ * array's allocation.
  */
 ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
-			       struct page ***pagesp, size_t *pgbase)
+			       struct page ***pagesp, size_t *pgbase,
+			       gfp_t gfp)
 {
 	unsigned int max = DIV_ROUND_UP(size, PAGE_SIZE) + 1, n = 0, i;
 	struct page **pages;
 	size_t bytes = 0;
 
-	pages = kvmalloc_array(max, sizeof(*pages), nfs_io_gfp_mask());
+	pages = kvmalloc_array(max, sizeof(*pages), gfp);
 	if (!pages)
 		return -ENOMEM;
 	while (bytes < size && iov_iter_count(iter)) {
@@ -594,10 +597,22 @@ ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
 
 /*
  * Send up to @rsize bytes of @iter as one READ whose header holds the pages,
- * instead of an nfs_page for each page.  A zero return takes nothing from
- * the iterator, and the caller builds the READ the usual way, an nfs_page a
- * page.  Once a header owns the pages, its direct completion owns their
- * accounting.
+ * instead of an nfs_page for each page.  Returns the bytes sent, an error, or
+ * 0 having taken nothing from @iter, in which case the caller builds the READ
+ * the usual way, an nfs_page a page (nfs_direct_extract_pages()).
+ *
+ * A NOWAIT READ (desc->pg_nowait) must not sleep and is all or nothing.  It
+ * is batched only from a bvec iterator, whose pages are taken without
+ * faulting, and only if one batch takes every byte of it (admission holds it
+ * to one rsize, nfs_direct_nowait_multi_request()); otherwise the pages are
+ * given back and 0 returned.  Its allocations are GFP_NOWAIT, and a failure
+ * is -EAGAIN.
+ *
+ * Once the header holds the pages, its completion accounts for them.  A
+ * NOWAIT header refused when it is issued (LOCALIO's -EAGAIN) is completed
+ * with that error, so its bytes are reported as sent and the READ ends with
+ * -EAGAIN, as it does when a NOWAIT READ built an nfs_page a page is refused
+ * in nfs_pageio_complete().
  */
 static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 				     struct iov_iter *iter, loff_t pos,
@@ -606,6 +621,9 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	struct nfs_direct_req *dreq = desc->pg_dreq;
 	struct inode *inode = desc->pg_inode;
 	unsigned short task_flags = RPC_TASK_CRED_NOREF;
+	bool nowait = desc->pg_nowait;
+	gfp_t gfp = nowait ? GFP_NOWAIT : nfs_io_gfp_mask();
+	size_t count = iov_iter_count(iter);
 	struct nfs_pgio_header *hdr;
 	struct nfs_page *req;
 	struct page **pages;
@@ -614,17 +632,21 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	ssize_t bytes, ret;
 
 	/* A pNFS layout's READ goes through the layout, an nfs_page a page. */
-	if (desc->pg_ops != &nfs_pgio_rw_ops)
+	if (desc->pg_ops != &nfs_pgio_rw_ops ||
+	    (nowait && !iov_iter_is_bvec(iter)))
 		return 0;
 
-	bytes = nfs_direct_batch_pages(iter, rsize, &pages, &pgbase);
+	bytes = nfs_direct_batch_pages(iter, rsize, &pages, &pgbase, gfp);
 	if (bytes < 0)
-		return bytes;
+		return nowait && bytes == -ENOMEM ? -EAGAIN : bytes;
 	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
+	if (nowait && bytes < count) {
+		ret = 0;
+		goto out_pages;
+	}
 	req = nfs_page_create_from_page(dreq->l_ctx, pages[0], false, pgbase,
 					pos, min_t(size_t, bytes,
-						   PAGE_SIZE - pgbase),
-					nfs_io_gfp_mask());
+						   PAGE_SIZE - pgbase), gfp);
 	if (IS_ERR(req)) {
 		ret = PTR_ERR(req);
 		goto out_pages;
@@ -640,14 +662,14 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	ret = nfs_initiate_pgio(NFS_CLIENT(inode), hdr, hdr->cred,
 				NFS_PROTO(inode), desc->pg_rpc_callops,
 				desc->pg_ioflags, task_flags, NULL);
-	return ret < 0 ? ret : bytes;
+	return ret < 0 && !nowait ? ret : bytes;
 
 out_pages:
 	iov_iter_revert(iter, bytes);
 	for (i = 0; i < npages; i++)
 		put_page(pages[i]);
 	kvfree(pages);
-	return ret;
+	return nowait && ret == -ENOMEM ? -EAGAIN : ret;
 }
 
 static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
@@ -662,10 +684,12 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 	LIST_HEAD(nfs_page_list);
 	bool nowait = NFS_PROTO(inode)->version == 3 && dreq->iocb &&
 		(dreq->iocb->ki_flags & IOCB_NOWAIT);
-	bool local = !nowait && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
+	/* A NOWAIT read batches only from a bvec: nfs_direct_read_batch() */
+	bool batch_ok = !nowait || iov_iter_is_bvec(iter);
+	bool local = batch_ok && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
 		     localio_direct_request_batching &&
 		     nfs_server_is_local(NFS_SERVER(inode)->nfs_client);
-	bool batch = !nowait && READ_ONCE(direct_read_batching);
+	bool batch = batch_ok && READ_ONCE(direct_read_batching);
 
 	nfs_pageio_init_read(&desc, dreq->inode, false,
 			     &nfs_direct_read_completion_ops);
