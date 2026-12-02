@@ -116,3 +116,36 @@ with one offset into the first.  A segment that would not continue it
 is given back (`iov_iter_revert()`, `put_page()`), and the READ is sent
 with what it has.  Built as `/root/zc-ckern/H250b` (nfs 44B7) with no
 warning, and run again from integrity.
+
+### On the fixed build (H250b, 15:16 to 15:41)
+
+**Integrity:** all three checks passed, no new kernel warning on the
+client.  Batching on: `libaio` with `odirect250.py` (409 of 409
+matched), and `io_uring` with `fixedbufs` (4 GiB of 4 KiB and 8 GiB of
+256 KiB written and read back verified, then read again).  Batching
+off: `libaio` with `odirect250.py`, 409 of 409.
+
+**READ passes**, no new kernel warning in any, no drive stepped down:
+
+| run | arm | READ pass | drives each, GB/s | client us a READ | `memcpy` | `nfs_page_create` | `__list_del_entry_valid_or_report` | `__iov_iter_get_pages_alloc` |
+|---|---|---|---|---|---|---|---|---|
+| t2-r2121 | O | PASS, 83.63 | 10.3 to 10.5 | 108.42 | 37.86 | 3.55 | 2.67 | - |
+| t2-r2122 | B | PASS, 82.26 | a 9.9 to 10.0, b 10.6 to 10.7 | **89.52** | 36.57 | gone | 0.29 | 1.85 |
+| t2-r2123 | B | RERUN, 80.27 | 10.0 to 10.1 | **89.49** | 36.48 | gone | 0.27 | 1.82 |
+| t2-r2124 | O | PASS, 82.34 | a 10.1 to 10.2, b 10.4 to 10.5 | 107.07 | | | | |
+
+**Batching takes the client's CPU from 107.7 to 89.5 us a 256 KiB READ
+(-18.2 us, -17%)**, both pairs agreeing (O 108.42 and 107.07, B 89.52
+and 89.49).  The `nfs_page` leaves are gone: `nfs_page_create`,
+`nfs_clear_request`, `nfs_release_request`, the page group's lock and
+nearly all the list checks.  In their place are a page reference a
+page taken at submit (`__iov_iter_get_pages_alloc` 1.8 us) and put at
+completion (`nfs_direct_read_completion` 1.2).  The saving is more than
+the 13.7 us the lifecycle's leaves showed, which fits the coalescing,
+the header's page array built from the request list and the
+completion's walks going with them.  The profile agrees with perf stat
+(B 548.72 against 548.48 k cycles a READ); the client's total cycles
+hold, since `idle=poll`'s loop takes what the work no longer does (226
+k a READ on B against about 150 on O).  The two B passes' rates are
+the drives' state: t2-r2123's eight drives each read 10.0 to 10.1,
+80.6 GB/s in all.
