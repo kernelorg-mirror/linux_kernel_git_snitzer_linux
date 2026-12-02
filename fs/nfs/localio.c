@@ -717,9 +717,12 @@ nfs_local_open_fh(struct nfs_client *clp, const struct nfs_client *state_clp,
 EXPORT_SYMBOL_GPL(nfs_local_open_fh);
 
 /*
- * A zero return leaves the iterator untouched for the ordinary RPC scheduler.
- * Once a header owns the pages, its normal direct completion owns accounting,
- * including an immediate LOCALIO submission failure.
+ * Send up to rsize or wsize bytes of @iter by LOCALIO as one header holding
+ * the pages, instead of an nfs_page for each page.  A zero return takes
+ * nothing from the iterator, and the caller builds the I/O the usual way, an
+ * nfs_page a page.  Once a header owns the pages, its normal direct
+ * completion owns accounting, including an immediate LOCALIO submission
+ * failure.
  */
 ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 			      struct iov_iter *iter, loff_t pos)
@@ -746,7 +749,10 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	if (!localio)
 		return 0;
 
-	/* Preserve the ordinary scheduler's EOF and short-I/O boundaries. */
+	/*
+	 * A batch is at most rsize or wsize, as a READ or WRITE built an
+	 * nfs_page a page is, so EOF and a short I/O fall where they would.
+	 */
 	iosize = max_t(size_t, write ? NFS_SERVER(inode)->wsize :
 				     NFS_SERVER(inode)->rsize, PAGE_SIZE);
 	bytes = nfs_direct_batch_pages(iter, iosize, &pages, &pgbase);
