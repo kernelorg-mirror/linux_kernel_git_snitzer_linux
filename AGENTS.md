@@ -751,7 +751,7 @@ now").
 from its `updates/` since 2 December, 16:05 (Mike: "keep this code
 ... and add using it to the settled.sh"):** the 17 modules built with
 `cbuild136.sh` in the client's `/root/zc-ckern/H250b` from 559's own
-source (`origin/kernel-7.3/hs-7.3.7-18.canary`) with `e0f10f9ef0261`
+source (`origin/kernel-7.3/hs-7.3.7-18.canary`) with `9acb465704eae`
 ("NFS: Batch an O_DIRECT READ's pages into one header over RPC"), nfs
 `44B7F4F94F0B08E40D59806`, sunrpc `4CA9C7895BFF9DC6689D3E9` (559's
 source, built from the devel headers), `COMMIT` and `README` beside
