@@ -84,7 +84,11 @@ gbs=$(grep '^total' $O/run.log | grep -oE '[0-9]+\.[0-9]+' | head -1)
 v=$(awk -v g="$gbs" -v h=$hung 'BEGIN {
 	if (g == "" || h) print "FAIL"; else if (g >= 81.0) print "PASS";
 	else if (g >= 80.0) print "RERUN"; else print "FAIL" }')
-say "t2-r$n read check: $v | $(grep '^total' $O/run.log) | new kernel warnings $hung"
+# A port whose placement saw fewer flows than it has connections
+# (twoport.sh's "short:" line, FLAMEGRAPH round 256) is named here: such
+# a port read about 1.5 GB/s slower before the placement was fixed.
+short=$(grep -h 'short:' $O/run/geometry.txt 2>/dev/null | paste -sd';')
+say "t2-r$n read check: $v | $(grep '^total' $O/run.log) | new kernel warnings $hung${short:+ | SHORT PLACEMENT: $short}"
 grep -E '^  read:|^port |drives of' $O/run.log | sed 's/^/    /'
 ./settled.sh apply > $O/apply-after.txt 2>&1; say "after: $(tail -1 $O/apply-after.txt)"
 [ $v = PASS ]
