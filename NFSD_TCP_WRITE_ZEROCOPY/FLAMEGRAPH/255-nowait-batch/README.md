@@ -23,29 +23,44 @@ block.  No round has batched one.
 
 ## The change
 
-Two code commits:
+Three code commits (as rewritten on 2 December, below):
 
-- `3fa01a6626c11` "NFS: Batch a NOWAIT O_DIRECT READ from a bvec".
+- `d64b0ec946676` "NFS: Describe batched direct I/O without
+  \"scheduler\"", comments only, `Fixes: 2810127f96c94` and
+  `Fixes: e0f10f9ef0261`.  The comments called building a direct
+  READ or WRITE the usual way (an nfs_page for each page, coalesced
+  into READs and WRITEs of up to rsize or wsize) "the ordinary
+  scheduler" or "the direct scheduler".  They now say what happens.
+- `f18f492cb3b23` "NFS: Batch a NOWAIT O_DIRECT READ from a bvec".
   Both batch paths take a NOWAIT READ when its iterator is a bvec
   (io_uring's registered buffers), whose pages
   `iov_iter_get_pages2()` takes without faulting.  The page array and
-  the request are allocated with `GFP_NOWAIT` (the header already is
-  under `pg_nowait`), and a failure is `-EAGAIN`.  It is all or nothing:
-  a batch that cannot take every byte gives them back to the ordinary
-  scheduler.  By LOCALIO it does not open the local file; it uses the
-  file published for NOWAIT, as the ordinary NOWAIT header does.  A
-  NOWAIT header refused at issue is completed with the refusal, so its
-  bytes count as requested and the READ ends with `-EAGAIN`, as when the
-  ordinary scheduler's is refused in `nfs_pageio_complete()`.
-  `nfs_direct_batch_pages()` takes a gfp.
-- `3eefb4d63e104` "NFS: Leave a direct I/O of one page to the ordinary
-  scheduler".  With the first, the client's 4 KiB IOPS reads from
-  registered buffers would batch, one page each, paying the array and a
-  page reference for nothing.  Both batch paths now leave an I/O of no
-  more than a page to the ordinary scheduler.
+  the request are allocated with `GFP_NOWAIT`, as the header already is,
+  and a failure is `-EAGAIN`.  It is all or nothing: if one batch cannot
+  take every byte, the pages are given back and the READ is built an
+  nfs_page a page.  By LOCALIO the local file is not opened (that may
+  sleep); `nfs_local_doio()` uses the one published for NOWAIT I/O.  A
+  NOWAIT header refused when it is issued is completed with `-EAGAIN`,
+  and io_uring retries the READ without `IOCB_NOWAIT`.
+  `nfs_direct_batch_pages()` takes a gfp mask.
+- `c55c71782a3e0` "NFS: Do not batch a direct I/O of one page".  With
+  the commit before, the client's 4 KiB IOPS reads from registered
+  buffers would batch one page each, paying the page array and a page
+  reference for nothing; an I/O of no more than a page is built the
+  usual way in both batch paths.
 
-Built for 558 with `build251.sh` as `/var/tmp/zc-run-logs/nfs-255-N`
-(nfs 9092), no warning.
+Mike, 2 December: "\"scheduler\" and \"ordinary scheduler\" mean
+nothing to me", then "a preliminary pagelist.c patch ... to rectify
+David's ambiguous \"scheduler\" jargon ... marked with Fixes: ... And
+then rebase the 2 latest commits on it".  The two were first
+`3fa01a6626c11` and `3eefb4d63e104`, then reworded as `68e227717494e`
+and `8f7e130954bb5`, then put on `d64b0ec946676`.  The tips before are
+kept as `kernel-7.3/canary.pre-reword-255` and `.pre-jargon-255`.  The
+code is the same throughout, comments aside, and each commit builds for
+558 with no warning.  The modules' srcversions are the same as the
+first builds' (A09C, C67D, 9092), since they do not hash comments, so
+part 1 ran exactly what the commits build: `/var/tmp/zc-run-logs/nfs-255-N`
+(nfs 9092).
 
 ## What it runs
 
@@ -75,3 +90,39 @@ MiB below H's, the pairs agreeing, integrity clean including refusals;
 and on the client IOPS and WRITE held.
 
 ## Results
+
+### Part 1, tardis2 by LOCALIO (2 December, 19:24 to 19:29)
+
+**Integrity on N passed:** fio crc32c, 4 GiB of random writes verified
+and read back verified, then read again and checked, at each size, no
+error.  During the checked reads bpftrace counted:
+
+| engine | 4 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|
+| io_uring, `fixedbufs` (NOWAIT) | not batched (one page) | 16,384 headers of 256 KiB: 4 GiB | 4,096 of 1 MiB: 4 GiB |
+| `libaio` | not batched | 16,384 of 256 KiB | 4,096 of 1 MiB |
+
+Every multi-page read was batched whole on both engines, and the 4 KiB
+reads stayed an nfs_page a page.  `odirect250.py` matched 409 of 409.
+No new kernel warning.  **No read was refused at issue**, though: the
+caches dropped before each read did not make XFS refuse a NOWAIT
+direct read, so the refusal path has not run.
+[`refuse255.sh`](refuse255.sh) forces it: each file rewritten with its
+own bytes through tardis2's page cache before the checked read, so
+that XFS refuses NOWAIT reads over the dirty ranges.
+
+**H N N H** (1 MiB O_DIRECT from io_uring's registered buffers; LOCALIO
+batching on in both):
+
+| arm | read | read batches | write (control) |
+|---|---|---|---|
+| H | 13.00 GB/s, 195 k cycles a MiB | none | 10.20 GB/s, 240 k |
+| N | 12.96, **130 k** | 61,828 of 1 MiB in 5 s | 10.21, 256 k |
+| N | 12.94, **148 k** | 61,673 of 1 MiB | 10.21, 242 k |
+| H | 12.96, 189 k | none | 10.20, 236 k |
+
+**io_uring's reads by LOCALIO batch now, whole, at 139 k cycles a MiB
+against 192 k: 28% less**, both pairs agreeing, the rate the same.
+Writes, which are not NOWAIT, batch at 1 MiB in every arm: 236 to 256
+k cycles a MiB, unchanged.  The NFS client modules unloaded after, the
+audit at the settled setting.
