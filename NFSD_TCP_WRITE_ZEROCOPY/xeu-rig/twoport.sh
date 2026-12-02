@@ -428,10 +428,11 @@ for p in $PORTS; do
 	for fs in ${FS[$p]}; do
 		i=$((i + 1))
 		mountpoint -q $fs || { echo "$p: $fs is not mounted"; exit 1; }
-		# TRIM=0 skips it (read-check.sh's TWO_TRIM=0; FLAMEGRAPH round
-		# 252).  Each fstrim discards the drive's whole free space again
-		# (round 229).
-		[ "${TRIM:-1}" = 0 ] || fstrim $fs
+		# No trim unless TRIM=1 (Mike, 2 December: "we need to disable all
+		# trims"; FLAMEGRAPH round 256: each fstrim discards the drive's
+		# whole free space again, and the READ passes after trims read
+		# slow).
+		if [ "${TRIM:-0}" = 1 ]; then fstrim $fs; fi
 		mkdir -p $fs/zcbudget; chmod 777 $fs/zcbudget
 		exportfs -o rw,${EXPORT_SYNC:-sync},no_root_squash,insecure,no_subtree_check,fsid=${FSID[$p]}$i "${CLI[$p]}:$fs/zcbudget" || exit 1
 		srv=${SRV[$p]}
