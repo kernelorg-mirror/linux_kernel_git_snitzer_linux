@@ -93,3 +93,40 @@ wake, the switch in and out, idle's entry and exit, and the sleeper's
 own `clock_nanosleep` and `clock_gettime`.  The 21 k cycles a READ in
 round 245's idle loop are therefore work, not waiting: about three
 such sleeps' worth a READ.
+
+### 2. The idle loop split (t2-r2103, 2 December, 12:28 to 12:34)
+
+**t2-r2103: PASS, 82.11 GB/s**, drives a 10.0 to 10.1, b 10.4 to
+10.6 GB/s each, no new kernel warning.  The check holds again: nfsd's
+CPUs 47.74 staged + 23.43 idle loop = 71.17 against perf stat's 71.34
+k cycles a READ; rings 37.61 + 12.56 = 50.17 against 50.11; client
+549.38 against 549.25.  (nfsd's CPUs are 8 k higher a READ than
+t2-r2102's 63.11 at the same setting.)
+
+| part of the idle loop, k cycles a READ | nfsd CPUs | rings |
+|---|---|---|
+| `default_idle_call`, outside `arch_cpu_idle` | 19.33 | 12.50 |
+| `schedule_idle` | 3.61 | 0.01 |
+| nohz's tick stopped and restarted | 0.24 | 0.00 |
+| the rest of `do_idle` | 0.15 | 0.01 |
+| **all** | **23.32** | **12.52** |
+
+**Nearly all of it is on two instructions:** `default_idle_call+0x38`
+(19.27 k on nfsd's CPUs, 12.41 k on the rings') and
+`finish_task_switch+0xa8` (3.50 k, under `schedule_idle`).  Each is
+the instruction just after `msr daifclr, #0x3`, where interrupts are
+unmasked: after `arch_cpu_idle` returns from WFI, and at the end of a
+switch out of idle.  Without pseudo-NMI the PMU's overflow interrupt
+waits behind the mask, so a sample lands there for every cycle spent
+with interrupts masked before it.  The 19.3 k is that path: idle's way
+out of WFI and, above all, **the hard interrupt that woke the CPU,
+handled at the unmask** (the device's interrupt is taken first, and
+the PMU's after it returns).  The 3.5 k is the masked half of the
+switch out of idle (`__schedule`'s run-queue lock held with interrupts
+off).  nohz's tick and the rest of the idle loop proper are 0.4 k.
+
+So round 245's "idle loop" is not idle's cost: it is **hard
+interrupts on idle CPUs, about 19 k cycles a READ on nfsd's CPUs and
+12 k on the rings'**, as rounds 48 and 61 found for WRITEs (25 to 28
+k, 96 to 98% on idle CPUs).  Which interrupts, and how many a READ,
+is step 3.
