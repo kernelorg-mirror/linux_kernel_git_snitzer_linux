@@ -397,12 +397,8 @@ drives, fio reading 1 MiB at a time with the client's rsize at
 after 120 s of rest (**no trim since 30 November, Mike: "yes, make
 TRIM=0 the READ pass default"**: back-to-back passes after a trim fell
 from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
-FLAMEGRAPH round 229; `twoport.sh` still trims each drive as it
-exports it, right before the load, as on every pass: `read-check.sh`'s
-`TWO_TRIM`, 1 by default.  Without it, 2 December, three passes read
-78.30 to 80.25, so it was put back (Mike: "put twoport.sh's trim back
-as the default for READ passes, and run the trim A/B first"; round
-252)), **fio on io_uring with registered
+FLAMEGRAPH round 229; and since 2 December no trim at all: "No trims"
+below), **fio on io_uring with registered
 buffers since 17 November (Mike: "make io_uring with fixedbufs the
 READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
 on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
@@ -424,6 +420,26 @@ settled setting that day. Its first run was t2-r737, 73.47 GB/s
 (round 104's README). Do not move the mark, the rsize or the pass's shape
 without Mike's word. A round's README records its read pass beside
 its WRITE pass.
+
+## No trims (hard rule)
+
+**Mike, 2 December: "we need to disable all trims".**  Each `fstrim`
+of a data drive discards its whole free space again (about 13.7 TiB;
+XFS does not remember what it trimmed), and the passes after trims read
+slow.  FLAMEGRAPH round 256: the READ passes after a WRITE pass that
+trimmed read 78.9 to 80.1 GB/s for some 35 minutes, after one that did
+not 81.2 to 83.1, and back-to-back passes that each trimmed fell.
+
+- **The rig's scripts trim only with `TRIM=1`:** `twoport.sh` (each
+  drive as it exports it), `write-check.sh` (both its trims),
+  `read-check.sh` (`TRIM` and `TWO_TRIM`), `flame.sh`, `lat.sh`;
+  `sweep.sh` only when given `TRIM=<mount point>`.  Until 2 December
+  every READ and IOPS run trimmed once and every WRITE pass three times.
+- **systemd's weekly `fstrim.timer` is disabled on tardis2**, and
+  `settled.sh` audits it (`apply` disables it).
+- **The scripts of old FLAMEGRAPH rounds trim unconditionally** (188 of
+  them): run none again without taking its trim out.
+- The data drives are not mounted with `discard`; keep it so.
 
 ## A round's README is written as the round runs (hard rule)
 
