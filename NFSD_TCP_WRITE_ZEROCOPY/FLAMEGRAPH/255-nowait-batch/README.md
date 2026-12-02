@@ -202,3 +202,15 @@ LOCALIO and by RPC**:
   one-page I/O is not batched.
 
 Whether to keep it (the client's `updates/` to H255) is Mike's.
+
+## Kept
+
+Mike, 2 December: "yes, keep it and install H255 in the client's
+updates/".  The client's `updates/` holds H255's 17 modules (nfs 9092,
+sunrpc 4CA9), `COMMIT` and `README` beside them; H250b's are kept in
+the client's `/root/zc-ckern/updates-H250b/`.  `modprobe` resolves them,
+and a reload through `cswap131.sh stock` (as a boot loads) came up with
+nfs 9092 and `direct_read_batching` Y.  The audit reads the settled
+setting.  The client's `COMMIT` files name the SHAs after the rewrite.
+tardis2 runs no NFS client at rest; its round 255 builds stay in
+`/var/tmp/zc-run-logs/nfs-255-N`.
