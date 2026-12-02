@@ -111,3 +111,47 @@ measured only at 4 KiB IOPS, where a 4 KiB copy's stores were waited
 on by the lock right after (+0.3 us a READ).  At 256 KiB the same
 wait comes once after 64 times the copy, and the calibration puts a
 DRAM destination at about a quarter of a copy.
+
+## The non-temporal copy revived at 256 KiB
+
+Mike, 2 December: "yes, revive 212's NT copy at 256 KiB with a size
+threshold".  Four code commits at the tip:
+
+- `3f4fad39851d7` "SUNRPC: Receive a TCP stream's replies with
+  ->read_sock" (round 212's `b171560bd0e01`).  A `[snitzer: …]` note:
+  `xs_read_stream_rpchdr()`, added since by `d694e422972b4`, passes the
+  transport to `xs_read_kvec()` too.
+- `2fedbd1dfca44` "SUNRPC: Copy a TCP reply's pages with non-temporal
+  stores on x86-64" (`8fd042f80ad60`).
+- `50eace2fb506e` "SUNRPC: Clip a non-temporal reply copy to the bytes
+  requested" (`ef517c6196926`, the fix for the crash of 29 November).
+- `5c8076a33bd91` "SUNRPC: Copy only a large reply's pages with
+  non-temporal stores", new: `sunrpc.xs_tcp_nt_copy_min` (bytes,
+  writable, 64 KiB by default; 0 copies every reply through the cache).
+  The size is the iterator's over the reply's page data whole, taken
+  before the seek, so every part of a reply is copied the same way.
+
+The tip before them is `kernel-7.3/canary.pre-249`.  The client's
+stack, `/root/zc-ckern/H249` (sunrpc `B86B9534041D99204CDE6AA`), is
+559's own source (`origin/kernel-7.3/hs-7.3.7-18.canary`, which the
+client runs) with only `xprtsock.c` and `xprtsock.h` from the tip.  It
+was built with `cbuild136.sh` with no warning, and each of the four
+commits' sunrpc builds on its own.
+
+[`ab249.sh`](ab249.sh) `2111`:
+
+1. **Integrity first**: round 212's `verify-rs.sh` (fio crc32c, 4 KiB
+   and 256 KiB random writes and reads verified) on H at the default
+   threshold, then at 1, where every reply's pages, 4 KiB too, go
+   through the non-temporal copy and its clip.  Nothing else runs
+   unless both pass.
+2. **READ passes** through `prof-read.sh`, S N R R N S (t2-r2111 to
+   r2116): S is the client's own sunrpc (559, 85BF), N is H at 64 KiB,
+   R is H at 0 (`->read_sock` with the cached copy).
+3. **IOPS**, S N N S (t2-r2117 to r2120): 4 KiB replies are below the
+   threshold, so this is `->read_sock`'s cost at 4 KiB.
+4. **The WRITE pass** on N (t2-r2121).
+
+What would decide it: the client's counted cycles a READ, and its
+`memcpy` against N's `__memcpy_flushcache`, N against R and S.  Both
+pairs must agree, with READ, IOPS and WRITE passes held.
