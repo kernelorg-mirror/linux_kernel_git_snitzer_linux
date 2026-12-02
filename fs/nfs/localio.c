@@ -743,8 +743,12 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	gfp_t gfp = nowait ? GFP_NOWAIT : nfs_io_gfp_mask();
 	size_t count = iov_iter_count(iter);
 
-	/* A local MDS does not authorize bypassing a selected pNFS layout. */
-	if (desc->pg_ops != &nfs_pgio_rw_ops)
+	/*
+	 * A local MDS does not authorize bypassing a selected pNFS layout.  An
+	 * I/O of no more than a page is one request either way, and a batch
+	 * would add the array and a page reference to it.
+	 */
+	if (desc->pg_ops != &nfs_pgio_rw_ops || count <= PAGE_SIZE)
 		return 0;
 
 	if (nowait) {

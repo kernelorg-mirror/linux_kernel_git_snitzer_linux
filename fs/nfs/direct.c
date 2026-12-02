@@ -631,8 +631,12 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	size_t pgbase;
 	ssize_t bytes, ret;
 
-	/* A pNFS layout's READ goes through the layout, an nfs_page a page. */
-	if (desc->pg_ops != &nfs_pgio_rw_ops ||
+	/*
+	 * A pNFS layout's READ goes through the layout, an nfs_page a page.
+	 * A READ of no more than a page is a single nfs_page all the same,
+	 * and a batch would only add the page array and a page reference.
+	 */
+	if (desc->pg_ops != &nfs_pgio_rw_ops || count <= PAGE_SIZE ||
 	    (nowait && !iov_iter_is_bvec(iter)))
 		return 0;
 
