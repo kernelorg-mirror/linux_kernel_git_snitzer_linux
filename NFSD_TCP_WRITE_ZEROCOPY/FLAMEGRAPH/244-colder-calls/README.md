@@ -124,3 +124,9 @@ only when their CPUs are about as busy.  An A/B that changes how busy
 the CPUs are is to be read in cycles counted (`perf stat` on the CPU
 group, a READ), with the profile's shares to divide them, or profiled
 at a fixed period (`-c`) instead of `-F`.
+
+**Qualified by round 245:** the perf stat cycles above count nfsd's
+CPUs' idle loop too, a third of their cycles under load (t2-r2102:
+21.12 of 63.11 k cycles a READ), and the table of cycles by stage
+spreads it over the stages.  The direction stands; the sizes are to be
+measured again with `xeu-rig/prof-read.sh`'s method.
