@@ -163,3 +163,20 @@ rate, against a series after an hour with no writes.
 Computing the hash, the Toeplitz linearity test, is in
 `FUTURE-SUBPROJECTS.md` (Mike: "add the Toeplitz linearity test to the
 future subprojects, don't need to do that now").
+
+### The WRITE pass's trims
+
+Mike: "I thought you stopped issuing trim with TRIM=0 for WRITE _and_
+READ no?"  Only for READ passes: round 229 kept the WRITE pass's trim,
+and every WRITE pass trims all eight drives twice, `write-check.sh`'s
+own and `twoport.sh`'s as it exports each.  Each discards the drive's
+whole free space again (about 13.7 TiB).  So the trims are suspects for
+the slow READ passes after a WRITE pass, beside its 150 GB a drive of
+writes.  Mike: "yes, add the switch and run it".  `write-check.sh`
+takes `TRIM` (1 by default, both trims as before); 0 skips both.
+
+[`notrim256.sh`](notrim256.sh) `2165`: a READ pass for the state now
+(the last trimming WRITE pass ended over 45 minutes before), the WRITE
+pass with `TRIM=0`, then six READ passes back to back (t2-r2165 to
+r2172).  If they start fast, the trims slow the READ passes after a
+WRITE pass.  If they are slow, it is the writes.
