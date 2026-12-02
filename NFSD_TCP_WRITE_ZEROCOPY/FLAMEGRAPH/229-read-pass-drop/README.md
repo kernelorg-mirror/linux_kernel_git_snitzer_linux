@@ -291,3 +291,15 @@ have failed, by 0.02.
 subsystem names it "Enterprise NVMe SSD U.2 15.36TB (R6101)"), each on
 a PCIe link of its own at 32 GT/s (Gen5) x4, buses 01 to 71.  The root
 volume, `nvme8`, is a Micron `MTFDHBK064TDP` at 8 GT/s x4.
+
+## 2 December: the second trim, found in round 250
+
+`TRIM=0` removed `read-check.sh`'s own `fstrim`, but `twoport.sh`, which
+the pass runs, trimmed each drive again as it exported it (since 12
+October, `e06785e72c8b72`).  So every READ pass, before and after 30
+November, trimmed all eight drives at least once, right before its
+load: `TRIM=0` halved the trims; it did not remove them.  Mike, 2
+December: "make twoport.sh skip the trim for READ passes".
+`twoport.sh` takes `TRIM` (default 1, so every other caller still
+trims), and `read-check.sh` passes its own, default 0: a READ pass now
+trims nothing, and `TRIM=1` trims both as before.
