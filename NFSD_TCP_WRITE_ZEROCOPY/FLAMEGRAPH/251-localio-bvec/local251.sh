@@ -6,8 +6,8 @@
 # segment, a page, a batch.  All on tardis2: it mounts its own export
 # (/hs/nvme0/zc251) at 127.0.0.1, so its I/O goes by LOCALIO to its own
 # nfsd and drive.  NFS client modules built by build251.sh for 558:
-# H (/var/tmp/zc-run-logs/nfs-251-H, e7ddea05a6d5e: round 250's and the
-# fix) and A (nfs-251-A, e7ddea05a6d5e~1: without the fix).
+# H (/var/tmp/zc-run-logs/nfs-251-H, e53960baa3e8c: round 250's and the
+# fix) and A (nfs-251-A, e53960baa3e8c~1: without the fix).
 # nfs.localio_direct_request_batching is read-only, so each arm loads
 # nfs.ko with it (insmod):
 #   P  H, batching off (one request a page)

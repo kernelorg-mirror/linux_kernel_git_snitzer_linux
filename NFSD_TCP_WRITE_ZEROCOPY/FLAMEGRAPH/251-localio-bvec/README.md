@@ -21,7 +21,7 @@ looked at its batching from io_uring's buffers.
 
 ## The change
 
-`e7ddea05a6d5e` "NFS/localio: Gather a batched direct I/O's pages
+`e53960baa3e8c` "NFS/localio: Gather a batched direct I/O's pages
 across bvec segments" (code, `Fixes: 2810127f96c94`): round 250's
 helper, renamed `nfs_direct_batch_pages()` and shared through
 `internal.h`, in place of `iov_iter_get_pages_alloc2()` in
@@ -43,8 +43,8 @@ server's stack is replaced.  Both built with no warning:
 
 | build | from | nfs srcversion |
 |---|---|---|
-| H, `/var/tmp/zc-run-logs/nfs-251-H` | `e7ddea05a6d5e` (558's `fs/nfs` with round 250's commit and the fix) | A09C |
-| A, `/var/tmp/zc-run-logs/nfs-251-A` | `e7ddea05a6d5e~1` (without the fix) | 44B7, the client's H250b |
+| H, `/var/tmp/zc-run-logs/nfs-251-H` | `e53960baa3e8c` (558's `fs/nfs` with round 250's commit and the fix) | A09C |
+| A, `/var/tmp/zc-run-logs/nfs-251-A` | `e53960baa3e8c~1` (without the fix) | 44B7, the client's H250b |
 
 The parameter is read-only, so each arm loads `nfs.ko` with it:
 
@@ -113,7 +113,7 @@ io_uring never batch, with or without the fix.
 
 ## Conclusion
 
-**The fix (`e7ddea05a6d5e`) stays on the branch.**  Without it LOCALIO's
+**The fix (`e53960baa3e8c`) stays on the branch.**  Without it LOCALIO's
 batching from io_uring's registered buffers is a large loss on writes
 (8.3 times B's cycles); with it, a 20% saving against the per-page path.
 

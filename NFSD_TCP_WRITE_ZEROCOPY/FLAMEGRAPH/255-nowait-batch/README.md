@@ -25,13 +25,13 @@ block.  No round has batched one.
 
 Three code commits (as rewritten on 2 December, below):
 
-- `d64b0ec946676` "NFS: Describe batched direct I/O without
-  \"scheduler\"", comments only, `Fixes: 2810127f96c94` and
-  `Fixes: e0f10f9ef0261`.  The comments called building a direct
-  READ or WRITE the usual way (an nfs_page for each page, coalesced
-  into READs and WRITEs of up to rsize or wsize) "the ordinary
-  scheduler" or "the direct scheduler".  They now say what happens.
-- `f18f492cb3b23` "NFS: Batch a NOWAIT O_DIRECT READ from a bvec".
+- `2025e4fd3e502` "NFS/localio: Describe batched direct I/O without
+  \"scheduler\"", comments only, `Fixes: 2810127f96c94`.  David
+  Flynn's LOCALIO comments called building a direct READ or WRITE the
+  usual way (an nfs_page for each page, coalesced into READs and WRITEs
+  of up to rsize or wsize) "the ordinary RPC scheduler" and "the
+  ordinary scheduler".  They now say what happens.
+- `e2b9c4b54b8be` "NFS: Batch a NOWAIT O_DIRECT READ from a bvec".
   Both batch paths take a NOWAIT READ when its iterator is a bvec
   (io_uring's registered buffers), whose pages
   `iov_iter_get_pages2()` takes without faulting.  The page array and
@@ -43,7 +43,7 @@ Three code commits (as rewritten on 2 December, below):
   NOWAIT header refused when it is issued is completed with `-EAGAIN`,
   and io_uring retries the READ without `IOCB_NOWAIT`.
   `nfs_direct_batch_pages()` takes a gfp mask.
-- `c55c71782a3e0` "NFS: Do not batch a direct I/O of one page".  With
+- `76583e7beed01` "NFS: Do not batch a direct I/O of one page".  With
   the commit before, the client's 4 KiB IOPS reads from registered
   buffers would batch one page each, paying the page array and a page
   reference for nothing; an I/O of no more than a page is built the
@@ -52,12 +52,24 @@ Three code commits (as rewritten on 2 December, below):
 Mike, 2 December: "\"scheduler\" and \"ordinary scheduler\" mean
 nothing to me", then "a preliminary pagelist.c patch ... to rectify
 David's ambiguous \"scheduler\" jargon ... marked with Fixes: ... And
-then rebase the 2 latest commits on it".  The two were first
-`3fa01a6626c11` and `3eefb4d63e104`, then reworded as `68e227717494e`
-and `8f7e130954bb5`, then put on `d64b0ec946676`.  The tips before are
-kept as `kernel-7.3/canary.pre-reword-255` and `.pre-jargon-255`.  The
-code is the same throughout, comments aside, and each commit builds for
-558 with no warning.  The modules' srcversions are the same as the
+then rebase the 2 latest commits on it", then "I haven't pushed
+e0f10f9ef0261 yet, why not just go back and fix it now?".  So the
+jargon of round 250's commit, its comments and its message, was fixed
+in that commit itself (now `9acb465704eae`), with round 251's message
+(now `e53960baa3e8c`).  The preliminary commit keeps only David's
+`localio.c` comments, `Fixes: 2810127f96c94`, his commit being the one
+already out.  Every commit after was put back on them unchanged, and the
+tree at the tip is byte for byte what it was.  The two NOWAIT commits
+were first `3fa01a6626c11` and `3eefb4d63e104`, then reworded as
+`68e227717494e` and `8f7e130954bb5`, then put on the preliminary
+commit.  The tips before are kept as
+`kernel-7.3/canary.pre-reword-255`, `.pre-jargon-255` and
+`.pre-fold-e0f10f9`.  The old SHAs in this tree's documents were
+replaced: `e0f10f9ef0261` by `9acb465704eae`, `e7ddea05a6d5e` by
+`e53960baa3e8c`, `d64b0ec946676` by `2025e4fd3e502`, `f18f492cb3b23`
+by `e2b9c4b54b8be`, `c55c71782a3e0` by `76583e7beed01`.  The code is
+the same throughout, comments aside, and each commit builds for 558
+with no warning.  The modules' srcversions are the same as the
 first builds' (A09C, C67D, 9092), since they do not hash comments, so
 part 1 ran exactly what the commits build: `/var/tmp/zc-run-logs/nfs-255-N`
 (nfs 9092).
