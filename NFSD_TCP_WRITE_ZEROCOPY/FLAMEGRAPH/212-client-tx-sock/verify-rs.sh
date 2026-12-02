@@ -10,6 +10,9 @@
 # mount, the export and the files are removed and the client is put
 # back on its updates/ stack.  verify-rs.sh [<build> <sunrpc srcversion>]
 # checks another build the same way (P: /root/zc-ckern/HP, 8E28...).
+# NT_MIN, if set, is written to the build's sunrpc.xs_tcp_nt_copy_min
+# after the swap (FLAMEGRAPH round 249: 1 copies every reply's pages
+# with non-temporal stores).
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 say() { echo "$(date +%T) $*"; }
@@ -19,10 +22,14 @@ E=/hs/nvme0/zcverify; M=/mnt/zc-verify; srv=${SRVP[a]}; cli=${CLIP[a]}
 mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
 say "arm $H: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh $H/root/ 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
 [ "$($SSHC cat /sys/module/sunrpc/srcversion)" = $V ] || { say "the client is not on $H"; exit 1; }
+if [ -n "${NT_MIN:-}" ]; then
+	$SSHC "echo $NT_MIN > /sys/module/sunrpc/parameters/xs_tcp_nt_copy_min" || exit 1
+	say "xs_tcp_nt_copy_min $($SSHC cat /sys/module/sunrpc/parameters/xs_tcp_nt_copy_min)"
+fi
 mkdir -p $E && chmod 777 $E
 exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9212 "$cli:$E" || exit 1
 $SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12 $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
-G=/var/tmp/zc-run-logs/verify-rs-212-$(basename $H); mkdir -p $G; k=0
+G=/var/tmp/zc-run-logs/verify-rs-212-$(basename $H)${NT_MIN:+-nt$NT_MIN}; mkdir -p $G; k=0
 F="--directory=$M --ioengine=libaio --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=json"
 run() { local name=$1; shift; k=$((k + 1)); local j=$G/$k-$name.json
 	$SSHC "fio --name=$name $F $*" > $j 2> $j.err; local rc=$?
