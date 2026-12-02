@@ -397,7 +397,10 @@ drives, fio reading 1 MiB at a time with the client's rsize at
 after 120 s of rest (**no trim since 30 November, Mike: "yes, make
 TRIM=0 the READ pass default"**: back-to-back passes after a trim fell
 from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
-FLAMEGRAPH round 229), **fio on io_uring with registered
+FLAMEGRAPH round 229; **and since 2 December none in `twoport.sh`
+either**, which had trimmed each drive as it exported it on every pass,
+so `TRIM=0` had only halved the trims (Mike: "make twoport.sh skip the
+trim for READ passes")), **fio on io_uring with registered
 buffers since 17 November (Mike: "make io_uring with fixedbufs the
 READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
 on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
