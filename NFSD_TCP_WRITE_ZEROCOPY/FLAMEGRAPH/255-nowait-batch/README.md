@@ -158,3 +158,47 @@ refusal comes back through the header's completion, not
 `nfs_local_doio()`'s return, so the probe on that return counted none;
 the doubled batches are the measure.  No new kernel warning; modules
 unloaded and the audit clean after.
+
+### Part 2, the client by RPC (2 December, 19:40 to 20:03)
+
+[`client255.sh`](client255.sh) `2152`: N is `/root/zc-ckern/H255`
+(559's own with rounds 250, 251 and 255's commits, to `76583e7beed01`;
+nfs 9092), I the stack in the client's `updates/` (H250b, round 250's;
+nfs 44B7), both with `nfs.direct_read_batching=1`.
+
+**Integrity on N passed:** `verify-rs.sh` with fio on io_uring with
+`fixedbufs`, at the default rsize, so its 256 KiB NOWAIT reads took
+the new batch path by RPC and its 4 KiB ones stayed one page each: 4 GiB
+of 4 KiB and 8 GiB of 256 KiB random writes read back verified, then
+read again and checked, no error.  `odirect250.py` 409 of 409, no new
+kernel warning on the client.
+
+| run | stack | result | p99 ms, port a / b | server / client busy |
+|---|---|---|---|---|
+| t2-r2152 | I | IOPS 4.35 M | 2.80 / 3.33 | 74% / 89% |
+| t2-r2153 | N | IOPS 4.55 M | 2.80 / 2.83 | 77% / 91% |
+| t2-r2154 | N | IOPS 4.50 M | 2.80 / 2.83 | 77% / 91% |
+| t2-r2155 | I | IOPS 4.52 M | 2.83 / 2.80 | 76% / 91% |
+| t2-r2156 | N | READ pass, PASS, 81.83 GB/s | | |
+| t2-r2157 | N | WRITE pass, PASS, 78.72 GB/s, no drive stepped down | | |
+
+No new kernel warning in any.  **IOPS hold:** N 4.53 M on average, I
+4.44 (4.52 without its first run), within the spread; the 4 KiB NOWAIT
+reads are one page and are not batched.  The READ pass's 1 MiB reads
+at rsize 256 KiB are not admitted NOWAIT and take round 250's batch
+path, as on I.  The client back on I after, the audit clean.
+
+## Conclusion
+
+**NOWAIT reads from io_uring's registered buffers now batch, by
+LOCALIO and by RPC**:
+
+- **LOCALIO** (tardis2): 28% less CPU a MiB read (139 k cycles against
+  192 k), every read sent as one 1 MiB header.  The refusal path,
+  forced, kept every byte right: each refused read was retried by
+  io-wq and batched again.
+- **RPC** (the client): integrity clean on the new path.  The client's
+  IOPS, READ and WRITE passes hold, its 4 KiB reads unchanged since a
+  one-page I/O is not batched.
+
+Whether to keep it (the client's `updates/` to H255) is Mike's.
