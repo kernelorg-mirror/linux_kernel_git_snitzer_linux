@@ -55,3 +55,9 @@ drives' spread, IOPS no lower, the WRITE pass at 77.6 or more, no new
 warning.
 
 ## Results
+
+READ passes, each with the server's profile (us a READ):
+
+| arm | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | `svc_reply_recycle_take`, nfsd | `skb_release_data`, rings |
+|---|---|---|---|---|---|---|
+| A | `t2-r2077` | 82.95, PASS | 10.3 to 10.5 / 10.3 to 10.5 | 108.40 (70.42, 37.99) | 2.680 | 3.335 |
