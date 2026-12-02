@@ -4276,6 +4276,29 @@ static unsigned int svc_rtc_pool_parked(struct svc_rtc_pool *pool)
 	return max(n, 0);
 }
 
+/*
+ * The calls handed to threads whose rqsts are still held: queued on
+ * sp_rtc_rqsts or running.  They hold a pool rqst as a parked call does,
+ * so they count toward growth and decay.  Kept as @parked is: a call is
+ * counted on the CPU that hands it off and uncounted on the one whose
+ * thread releases it, so one shard's value can go below 0 and only the
+ * sum over the shards is meaningful.
+ */
+static atomic_t *svc_rtc_shard_handed(struct svc_rtc_pool *pool)
+{
+	return &pool->shard[raw_smp_processor_id() % pool->nshard].handed;
+}
+
+static unsigned int svc_rtc_pool_handed(struct svc_rtc_pool *pool)
+{
+	unsigned int i;
+	int n = 0;
+
+	for (i = 0; i < pool->nshard; i++)
+		n += atomic_read(&pool->shard[i].handed);
+	return max(n, 0);
+}
+
 static void svc_rtc_park(struct svc_rtc_rqst *r)
 {
 	if (r->parked)
@@ -4438,8 +4461,9 @@ static void svc_rtc_handoff(struct svc_rtc_rqst *r)
 	struct svc_serv *serv = rqstp->rq_server;
 	struct svc_pool *pool = svc_pool_for_cpu(serv);
 
-	/* A call on a thread never counts toward pool growth. */
+	/* Off the parked count, onto the handed one: both drive growth. */
 	svc_rtc_unpark(r);
+	atomic_inc(svc_rtc_shard_handed(serv->sv_rtc_pool));
 	svc_rtc_stat_inc(fallback[rqstp->rq_rtc_reason]);
 	/*
 	 * The rerun admits its READ payload pages afresh: return the region
@@ -4475,6 +4499,7 @@ static void svc_rtc_handoff_drain(struct svc_serv *serv)
 			clear_bit(RQ_RTC_MISS, &r->rqstp->rq_flags);
 			if (serv->sv_rtc_pool && serv->sv_rtc_pool->ops->rqst_done)
 				serv->sv_rtc_pool->ops->rqst_done(r->rqstp);
+			atomic_dec(svc_rtc_shard_handed(serv->sv_rtc_pool));
 			svc_rtc_rqst_release(r);
 		}
 }
@@ -4611,9 +4636,9 @@ EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_no_grow_hits);
  * fills.  Once armed the pool holds svc_rtc_pool_floor() rqsts until
  * unregistered.  A later call that finds no free rqst goes to a thread
  * too and asks the fill (SVC_RTC_POOL_GROW) to grow the pool if most of
- * it is parked on async I/O (see %SVC_RTC_POOL_STEP).  After a failed
- * growth (SVC_RTC_POOL_NOGROW) no call queues the fill until the decay
- * pass clears it.
+ * it is parked on async I/O or handed to threads (see
+ * %SVC_RTC_POOL_STEP).  After a failed growth (SVC_RTC_POOL_NOGROW) no
+ * call queues the fill until the decay pass clears it.
  */
 static void svc_rtc_pool_arm(struct svc_rtc_pool *pool)
 {
@@ -4647,8 +4672,12 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	/*
 	 * Other connections park concurrently: a ceiling, not a count.
 	 * Every parked call holds a pool rqst, so the ceiling can be
-	 * reached only while the pool holds at least that many, and only
-	 * then are the CPUs' counts summed.
+	 * reached only while the pool holds at least that many; the
+	 * CPUs' counts are summed only then.  That test does not bound the
+	 * cost: calls handed to threads also grow the pool to the cap with
+	 * few calls parked, and for as long as the pool sits at the cap
+	 * with parked below it every call here sums every CPU's shard
+	 * (one cache line per CPU, lines other CPUs write) and goes on.
 	 */
 	if (pool && READ_ONCE(pool->nr) >= svc_rtc_parked_max(serv) &&
 	    svc_rtc_pool_parked(pool) >= svc_rtc_parked_max(serv)) {
@@ -4880,6 +4909,13 @@ long svc_rtc_active_read(struct svc_serv *serv)
 	return atomic_read(&serv->sv_rtc_active);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_active_read);
+
+/* KUnit: the calls handed to threads whose rqsts @serv's pool still holds. */
+unsigned int svc_rtc_kunit_handed(struct svc_serv *serv)
+{
+	return svc_rtc_pool_handed(serv->sv_rtc_pool);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_handed);
 #endif
 
 /* The target for @parked calls in flight: half again, at least a step. */
@@ -4972,10 +5008,11 @@ EXPORT_SYMBOL_GPL(svc_rtc_pool_resize);
 
 /*
  * A call found no free rqst (SVC_RTC_POOL_GROW): if the pool holds its
- * floor (svc_rtc_pool_floor()) and at least 3/4 of it is parked on async I/O,
- * raise the target to the parked calls' headroom, capped at
- * svc_rtc_parked_max().  Calls handed to threads are not parked, so they
- * never grow the pool.  The free lists are not consulted: a release on
+ * floor (svc_rtc_pool_floor()) and at least 3/4 of it is held by calls in
+ * flight, parked on async I/O or handed to threads (stable WRITEs),
+ * raise the target to those calls' headroom, capped at
+ * svc_rtc_parked_max().  A handed call stays in the count until its
+ * thread releases the rqst.  The free lists are not consulted: a release on
  * any CPU can refill one between the miss and this fill, which must
  * still grow the pool for the parked calls.
  */
@@ -4991,7 +5028,7 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	    test_and_clear_bit(SVC_RTC_POOL_GROW, &pool->flags) &&
 	    !test_bit(SVC_RTC_POOL_NOGROW, &pool->flags) &&
 	    pool->nr >= svc_rtc_pool_floor(serv)) {
-		parked = svc_rtc_pool_parked(pool);
+		parked = svc_rtc_pool_parked(pool) + svc_rtc_pool_handed(pool);
 		/* The high water is taken here and at decay only. */
 		if (parked > READ_ONCE(pool->hw))
 			WRITE_ONCE(pool->hw, parked);
@@ -5024,7 +5061,7 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 		mutex_unlock(&svc_rtc_mutex);
 		return;
 	}
-	now = svc_rtc_pool_parked(pool);
+	now = svc_rtc_pool_parked(pool) + svc_rtc_pool_handed(pool);
 	recent = max(READ_ONCE(pool->hw), now);
 	WRITE_ONCE(pool->hw, now);
 	pool->want = min(pool->want, svc_rtc_pool_headroom(recent));
@@ -5178,6 +5215,8 @@ static bool svc_rtc_thread_run_from(struct svc_rqst *thr,
 	ops = rqstp->rq_server->sv_rtc_pool->ops;
 	if (ops->rqst_done)
 		ops->rqst_done(rqstp);
+	/* Before the release: the rqst's sv_rtc_ref keeps the pool alive. */
+	atomic_dec(svc_rtc_shard_handed(rqstp->rq_server->sv_rtc_pool));
 	svc_rtc_rqst_release(r);
 	return true;
 }

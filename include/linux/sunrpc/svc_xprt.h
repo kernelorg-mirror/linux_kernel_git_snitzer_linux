@@ -318,13 +318,15 @@ struct svc_rtc_conn {
  * Pool rqsts per service.  Once armed the pool holds half again as many
  * rqsts as nfsd threads (nfsd threads + max(nfsd threads / 2,
  * SVC_RTC_POOL_STEP)), so that each CPU keeps spare rqsts of its own.
- * It grows past that only for calls parked on async I/O: an
+ * It grows past that only for calls in flight: parked on async I/O (an
  * RQ_RTC_ASYNC call is parked from its submit until its rqst is
- * released or handed to a thread.  Calls handed to threads never count:
- * a call that finds no free rqst while at least 3/4 of the pool is
- * parked lets the fill raise the target to
- * parked + max(parked / 2, SVC_RTC_POOL_STEP).  Two ceilings send the
- * next call to a thread unreceived instead: a connection parks at most
+ * released or handed to a thread) or handed to a thread (counted in the
+ * shard's handed count from the hand-off until the thread releases the
+ * rqst).  A call that finds no free rqst while at least 3/4 of the pool
+ * is held by such calls lets the fill raise the target to
+ * (parked + handed) + max((parked + handed) / 2, SVC_RTC_POOL_STEP).
+ * Two ceilings send the next call to a thread unreceived instead: a
+ * connection parks at most
  * SVC_RTC_CONN_PARKED calls (conn_full), and the service at most
  *	svc_rtc_parked_max() = SVC_RTC_CONN_PARKED * max(nfsd threads, 1)
  * (serv_full), as many as the threads would hold if each carried one
@@ -362,11 +364,13 @@ struct svc_rtc_rqst {
  * @parked is the pool's parked count as this CPU moved it: a call parks
  * on the CPU that took its rqst and unparks on the one that puts it
  * back, so both write a line that CPU is about to write or just wrote.
- * One CPU's count can go below 0; the pool's is their sum.
+ * @handed is the same for calls handed to threads whose rqsts are still
+ * held.  One CPU's count can go below 0; the pool's is their sum.
  */
 struct svc_rtc_shard {
 	struct lwq		free;
 	atomic_t		parked;
+	atomic_t		handed;
 } ____cacheline_aligned_in_smp;
 
 struct svc_rtc_pool {
@@ -430,6 +434,7 @@ extern bool svc_rtc_kunit_no_slot;	/* KUnit: fail the request slot */
 extern bool svc_rtc_kunit_no_grow;	/* KUnit: fail pool growth */
 extern unsigned int svc_rtc_kunit_no_grow_hits;	/* growths it failed */
 long	svc_rtc_active_read(struct svc_serv *serv);	/* KUnit: in use, exact */
+unsigned int svc_rtc_kunit_handed(struct svc_serv *serv);	/* KUnit: handed */
 unsigned int svc_rtc_kunit_send_max(unsigned int bytes);
 u64 svc_rtc_kunit_send_full(void);	/* KUnit: receives held back */
 #endif
