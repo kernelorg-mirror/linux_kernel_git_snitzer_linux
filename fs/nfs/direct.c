@@ -528,6 +528,127 @@ static const struct nfs_pgio_completion_ops nfs_direct_read_completion_ops = {
  * no requests have been sent, just return an error.
  */
 
+/*
+ * Creating, coalescing and releasing an nfs_page for every page of a large
+ * O_DIRECT READ is most of the client's work on it besides the copy, as for
+ * LOCALIO (localio_direct_request_batching).  When set, a READ that goes by
+ * RPC takes up to rsize bytes of the buffer's pages into one header with a
+ * single context request instead.
+ */
+static bool direct_read_batching __read_mostly;
+module_param(direct_read_batching, bool, 0644);
+MODULE_PARM_DESC(direct_read_batching,
+		 "Send an O_DIRECT READ's pages by RPC in one header, not one request per page");
+
+/*
+ * Take up to @rsize bytes of @iter's pages for one READ.  An RPC's pages are
+ * an array with one offset into the first, so after the first page only
+ * whole pages are taken.  iov_iter_get_pages2() gives one segment of a bvec
+ * iterator at a time (io_uring's registered buffers are a bvec of single
+ * pages), so it is called until @rsize is reached or a segment would not
+ * continue the array.
+ */
+static ssize_t nfs_direct_read_batch_pages(struct iov_iter *iter, size_t rsize,
+					   struct page ***pagesp,
+					   size_t *pgbase)
+{
+	unsigned int max = DIV_ROUND_UP(rsize, PAGE_SIZE) + 1, n = 0, i;
+	struct page **pages;
+	size_t bytes = 0;
+
+	pages = kvmalloc_array(max, sizeof(*pages), nfs_io_gfp_mask());
+	if (!pages)
+		return -ENOMEM;
+	while (bytes < rsize && iov_iter_count(iter)) {
+		unsigned int got_pages;
+		size_t start;
+		ssize_t got;
+
+		if (n && (*pgbase + bytes) % PAGE_SIZE)
+			break;
+		got = iov_iter_get_pages2(iter, pages + n, rsize - bytes,
+					  max - n, &start);
+		if (got <= 0) {
+			if (n)
+				break;
+			kvfree(pages);
+			return got ?: -EIO;
+		}
+		got_pages = DIV_ROUND_UP(start + got, PAGE_SIZE);
+		if (n && start) {
+			/* It does not continue the array: give it back. */
+			iov_iter_revert(iter, got);
+			for (i = 0; i < got_pages; i++)
+				put_page(pages[n + i]);
+			break;
+		}
+		if (!n)
+			*pgbase = start;
+		n += got_pages;
+		bytes += got;
+	}
+	*pagesp = pages;
+	return bytes;
+}
+
+/*
+ * Send up to @rsize bytes of @iter as one READ whose header holds the pages,
+ * instead of an nfs_page for each page.  A zero return takes nothing from
+ * the iterator, and the caller builds the READ the usual way, an nfs_page a
+ * page.  Once a header owns the pages, its direct completion owns their
+ * accounting.
+ */
+static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
+				     struct iov_iter *iter, loff_t pos,
+				     size_t rsize)
+{
+	struct nfs_direct_req *dreq = desc->pg_dreq;
+	struct inode *inode = desc->pg_inode;
+	unsigned short task_flags = RPC_TASK_CRED_NOREF;
+	struct nfs_pgio_header *hdr;
+	struct nfs_page *req;
+	struct page **pages;
+	unsigned int npages, i;
+	size_t pgbase;
+	ssize_t bytes, ret;
+
+	/* A pNFS layout's READ goes through the layout, an nfs_page a page. */
+	if (desc->pg_ops != &nfs_pgio_rw_ops)
+		return 0;
+
+	bytes = nfs_direct_read_batch_pages(iter, rsize, &pages, &pgbase);
+	if (bytes < 0)
+		return bytes;
+	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
+	req = nfs_page_create_from_page(dreq->l_ctx, pages[0], false, pgbase,
+					pos, min_t(size_t, bytes,
+						   PAGE_SIZE - pgbase),
+					nfs_io_gfp_mask());
+	if (IS_ERR(req)) {
+		ret = PTR_ERR(req);
+		goto out_pages;
+	}
+	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes);
+	if (IS_ERR(hdr)) {
+		ret = PTR_ERR(hdr);
+		nfs_release_request(req);
+		goto out_pages;
+	}
+	if (NFS_SERVER(inode)->nfs_client->cl_minorversion)
+		task_flags |= RPC_TASK_MOVEABLE;
+	ret = nfs_initiate_pgio(NFS_CLIENT(inode), hdr, hdr->cred,
+				NFS_PROTO(inode), desc->pg_rpc_callops,
+				desc->pg_ioflags, task_flags, NULL);
+	return ret < 0 ? ret : bytes;
+
+out_pages:
+	iov_iter_revert(iter, bytes);
+	for (i = 0; i < npages; i++)
+		put_page(pages[i]);
+	kvfree(pages);
+	return ret;
+}
+
 static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 					      struct iov_iter *iter,
 					      loff_t pos, bool dio_ref_held)
@@ -543,6 +664,7 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 	bool local = !nowait && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
 		     localio_direct_request_batching &&
 		     nfs_server_is_local(NFS_SERVER(inode)->nfs_client);
+	bool batch = !nowait && READ_ONCE(direct_read_batching);
 
 	nfs_pageio_init_read(&desc, dreq->inode, false,
 			     &nfs_direct_read_completion_ops);
@@ -564,6 +686,17 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 				continue;
 			}
 			local = false;
+		}
+		if (batch) {
+			result = nfs_direct_read_batch(&desc, iter, pos, rsize);
+			if (result < 0)
+				break;
+			if (result > 0) {
+				requested_bytes += result;
+				pos += result;
+				continue;
+			}
+			batch = false;
 		}
 
 		result = nfs_direct_extract_pages(dreq, iter, rsize, &pos, &nfs_page_list,
