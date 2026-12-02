@@ -75,3 +75,52 @@ the fix stays on the branch; tardis2 runs no NFS client at rest, and
 the client's `updates/` would take an H251 build in place of H250b's.
 
 ## Results
+
+(2 December, 19:05 to 19:12, on tardis2; logs in
+`/var/tmp/zc-run-logs/local-251/`.)
+
+**Integrity on B passed:** fio crc32c, 4 GiB of random writes verified
+and read back verified at each of 4 KiB, 256 KiB and 1 MiB, on io_uring
+with `fixedbufs` (writes 0.13, 9.65 and 8.80 GB/s; reads verified at
+2.39, 12.60 and 12.78) and on `libaio` (0.10, 5.38, 6.35; 2.25, 13.09,
+12.86), no error; `odirect250.py` 409 of 409 matched; no new kernel
+warning, before the A/B or after it.
+
+**Writes** (1 MiB O_DIRECT from io_uring's registered buffers):
+
+| arm | first pair | second pair | batches in 5 s, size |
+|---|---|---|---|
+| P, batching off | 10.21 GB/s, 296 k cycles a MiB | 10.21, 291 k | none |
+| A, batching, without the fix | 10.00, **1,950 k** | 10.00, **1,948 k** | 3.05 M and 3.03 M, **16 KiB** each |
+| B, batching, the fix | 10.21, **236 k** | 10.21, **235 k** | 48,597 and 48,573, **1,024 KiB** each |
+
+**Without the fix, LOCALIO's batching makes an io_uring write 6.6
+times dearer than not batching**: every header is one 16 KiB page
+(tardis2's page size), as round 250 found for RPC reads.  **With it,
+each header is the whole 1 MiB, and a write costs 20% less than
+without batching** (235 k cycles a MiB against 291 to 296 k), at the
+same 10.0 to 10.2 GB/s, the drive's.
+
+**Reads** (1 MiB O_DIRECT from io_uring's registered buffers): 12.73
+to 13.17 GB/s in every arm, 197 to 207 k cycles a MiB (P's first,
+straight after the fill, 287 k), and **no batched header in any arm**:
+`nfs_local_direct_pgio()` was not entered.  LOCALIO's batching is
+skipped for a NOWAIT I/O (`local = !nowait && ...` in
+`nfs_direct_read_schedule_iovec()`).  io_uring tries a read with
+`IOCB_NOWAIT` first, and over LOCALIO that attempt completes inline,
+where over RPC it punts to io-wq (round 250).  So LOCALIO reads from
+io_uring never batch, with or without the fix.
+
+## Conclusion
+
+**The fix (`e7ddea05a6d5e`) stays on the branch.**  Without it LOCALIO's
+batching from io_uring's registered buffers is a large loss on writes
+(8.3 times B's cycles); with it, a 20% saving against the per-page path.
+
+**Next, for LOCALIO:** its reads from io_uring take the NOWAIT path and
+never batch.  Batching a NOWAIT LOCALIO read would take the page grab and
+the header's allocations without blocking (round 250 left NOWAIT on the
+ordinary scheduler for that reason), and a NOWAIT read's discard rules
+kept.  And the client's `updates/` holds H250b, without the fix; the
+client does not use LOCALIO on the rig, so it reads the same, but an H251
+build would carry it.
