@@ -130,3 +130,73 @@ interrupts on idle CPUs, about 19 k cycles a READ on nfsd's CPUs and
 12 k on the rings'**, as rounds 48 and 61 found for WRITEs (25 to 28
 k, 96 to 98% on idle CPUs).  Which interrupts, and how many a READ,
 is step 3.
+
+### 3. The counts (t2-r2104, 2 December, 12:34 to 12:39)
+
+**t2-r2104: PASS, 82.25 GB/s**, no new kernel warning.  Events a
+READ in the 8 s window (2,505,683 READs), from tracepoints
+(`power:cpu_idle` halved to give idle periods) and `/proc/interrupts`:
+
+| a READ | nfsd CPUs | rings |
+|---|---|---|
+| idle periods (entries) | 1.54 | 3.45 |
+| context switches | 3.10 | 0.00 |
+| wakeups | 1.55 | 0.00 |
+| hard interrupt handlers (`irq_handler_entry`) | 1.83 | 3.48 |
+| of them NVMe (`/proc/interrupts`) | 1.34 | 0 |
+| of them the NIC | 0 | 0.22 |
+| the arch timer (`/proc/interrupts`) | 0.02 | 4.48 |
+| hrtimers expired | 0.01 | 3.32 |
+| IPIs (`ipi_entry`; function call IPIs in `/proc/interrupts` 1.10) | 0.82 | 0.00 |
+| softirqs | 0.01 | 4.46 |
+
+bpftrace's idle periods on nfsd's CPUs (a 5 s window of their own,
+the counts stopped): mean 76 us, most 16 to 128 us (the mode 32 to 64),
+under 1% above 256 us.
+
+## Conclusion
+
+**Round 245's "idle loop" is the cost of waking idle CPUs, nearly all
+of it hard interrupts, charged where interrupts are unmasked.**  On
+nfsd's CPUs each READ brings 1.54 wakes from idle: an NVMe completion
+(1.34 a READ) or an IPI (about 1, the wake of an nfsd thread on
+another CPU).  The masked path is 19.3 k cycles a READ, **about 12.5 k
+a wake from idle**, and the masked half of the switch from idle to the
+woken thread another 2.3 k each.  That is nearly twice what a whole
+sleep and wake costs at rest (7.0 k, step 1), whose interrupt is a
+bare timer.  So the NVMe interrupt's completion work (round 61:
+`blk_mq_end_request_batch`, iomap's dio end, the wake) is most of it.
+On the rings, 3.45 wakes a READ cost 12.4 k, 3.6 k each: NAPI's
+deferral hrtimer (`napi_defer_hard_irqs` 2, `gro_flush_timeout` 10
+us, the settled setting since round 44), 4.48 timer interrupts a READ
+against 0.22 of the NIC's own.  WFI itself, nohz's tick and the rest
+of the idle loop cost nothing to speak of (0.4 k).
+
+**The levers there are, and what earlier rounds found:**
+
+- **Fewer NVMe interrupts:** the drives' coalescing, feature 0x08.
+  Round 47 (WRITEs) did not keep it: it held completions far past the
+  setting, at +137 us at 1 MiB.  Round 177's threshold 3 cost the READ
+  pass 1.4 GB/s (80.99) and the WRITE pass 1.1 (76.77), so it is held
+  for IOPS only, in `settled-iops.sh`.  Not for this setting.
+- **Polled completions** (`nvme.poll_queues`, `IOCB_HIPRI`): round 100
+  stopped before any code, because a WRITE's bios are split and so
+  cannot be polled.  A 256 KiB READ is one command at the drives'
+  MDTS, so READs could be polled.  But it needs a boot with poll
+  queues, and it turns the thread's sleep into spinning on CPUs mostly
+  idle; `nfsv3-max-iops-agent-instructions` found polling cost 65% CPU
+  for fewer IOPS.  Not tried for READs.
+- **Fewer wakes on another CPU** (the IPIs): rounds 40 and 49 worked
+  the wake path and fewer nfsd CPUs; interrupts moved but did not fall.
+- **Which interrupt costs what** needs a pseudo-NMI boot
+  (`irqchip.gicv3_pseudo_nmi=1`, as rounds 48 and 61): without it this
+  split cannot be made finer.
+
+READs are not limited here: the drives are, at 10.0 to 10.6 GB/s
+each.  This is CPU cost on CPUs mostly idle, and in these terms what
+it buys is IOPS.
+
+What the stage tables mean from here: on this boot, "IRQ, IPI, timer"
+reads 0 and the interrupts' cycles are in the idle loop line, which
+`prof-read.sh` now reports beside the stages.  The 1.34 NVMe
+interrupts a READ for one 256 KiB command each is not explained here.
