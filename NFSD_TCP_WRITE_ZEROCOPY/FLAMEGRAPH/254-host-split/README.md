@@ -42,3 +42,42 @@ What would decide it:
   something sampling leaves behind, or that runs with it.
 
 ## Results
+
+(2 December, 17:29 to 18:16; no new kernel warning in any pass, the
+audit at the settled setting after.)
+
+| run | arm | READ pass | drives each, GB/s | drives by second: before the window / in it / after |
+|---|---|---|---|---|
+| t2-r2143 | N | RERUN, 80.59 | a 9.8 to 9.9, b 10.4 to 10.6 | 80.62 / 79.08 / 80.96 |
+| t2-r2144 | S | RERUN, 80.41 | a 9.6, b 10.5 to 10.6 | 80.24 / 79.22 / 80.64 |
+| t2-r2145 | C | PASS, 82.00 | a 9.9 to 10.0, b 10.5 to 10.6 | 81.87 / 82.07 / 81.93 |
+| t2-r2146 | N | RERUN, 80.33 | a 10.1 to 10.2, b 10.0 to 10.1 | 80.21 / 80.20 / 80.29 |
+| t2-r2147 | C | FAIL, 78.28 | a 9.5, b 10.0 to 10.1 | 77.66 / 78.66 / 78.42 |
+| t2-r2148 | S | PASS, 81.59 | 10.2 to 10.3 | 81.45 / 82.13 / 81.39 |
+| t2-r2149 | N | PASS, 82.46 | a 10.6 to 10.7, b 10.1 to 10.2 | 82.61 / 82.28 / 82.41 |
+| t2-r2150 | S | FAIL, 79.02 | a 9.1 to 9.2, b 10.4 to 10.5 | 78.19 / 79.26 / 78.77 |
+| t2-r2151 | C | PASS, 83.05 | a 10.2, b 10.6 to 10.7 | 82.52 / 83.59 / 83.06 |
+
+**No arm stands apart: N 81.13, S 80.34, C 81.11 on average, each
+spread over 3 to 5 GB/s.  And no pass is lifted in its window:** each
+reads the same before the 8 s of sampling, in it and after, within
+about 1 GB/s, sampled or not.  t2-r2151 read 82.52 before the client's
+`perf` began.
+
+## Conclusion
+
+**Sampling does not lift a READ pass; round 253's four pairs were
+chance.**  Over rounds 253 and 254, passes with sampling on a host read
+80.94 on average (ten) and plain ones 80.36 (seven), each spread over 3
+to 5 GB/s.  Four of four pairs in one direction has a one in sixteen
+chance alone, and this round does not repeat it.  What the per-second
+record shows is that **a pass's rate is set by the state it starts
+in**, flat from its first loaded second to its last, and that state
+moves by about 1.5 GB/s either way from one pass to the next, back to
+back, on one setting: port a's drives at 9.1 to 10.7 GB/s each.
+
+So round 238's conclusion on profiling stands after all, and round
+253's README is corrected.  What the pass's state is, and what sets it
+at a pass's start, is the open question.  An A/B on the READ pass needs
+enough interleaved passes to see past ±1.5 GB/s: four of each is not
+enough for a difference under about 2 GB/s.
