@@ -90,3 +90,4 @@ IOPS (`settled-iops.sh`), CPU a READ:
 | GSO | run | M IOPS | server us | client us | p99 ms, ports a / b |
 |---|---|---|---|---|---|
 | 64 KiB | `t2-r2092` | 4.55 | 10.97 | 9.49 | 2.77 / 2.74 |
+| 256 KiB | `t2-r2093` | 4.66 | 10.71 | 9.27 | 2.74 / 2.64 |
