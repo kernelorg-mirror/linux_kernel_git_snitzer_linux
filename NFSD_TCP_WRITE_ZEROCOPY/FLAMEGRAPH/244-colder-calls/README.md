@@ -44,3 +44,9 @@ is colder calls, and the next round is fewer, busier nfsd CPUs (round
 flat but refills rise, it is what the larger skbs displace.
 
 ## Results
+
+Per READ, on nfsd's CPUs (8-55), in the 8 s window:
+
+| GSO | run | READ GB/s | drives a / b, GB/s each | L2 refills | switches | wakeups | migrations | cycles | IPC |
+|---|---|---|---|---|---|---|---|---|---|
+| 64 KiB | `t2-r2097` | 79.49, FAIL | 9.5 to 9.7 / 10.3 to 10.5 | 589.98 | 2.92 | 1.46 | 0.000 | 84,667 | 0.867 |
