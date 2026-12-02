@@ -233,3 +233,40 @@ rounds that trim are left as their records.
 
 The check: six READ passes back to back with no trim anywhere, from
 22:00, some 15 minutes after the last trim.
+
+**Six READ passes with no trim anywhere** (22:39 to 23:08, an hour
+after the last trim; no new kernel warning; every placement 16 + 16;
+the audit at the settled setting after):
+
+| run | READ pass | drives each, a / b |
+|---|---|---|
+| t2-r2173 | PASS, 81.76 | 9.8-9.9 / 10.5-10.6 |
+| t2-r2174 | PASS, 82.29 | 10.0-10.1 / 10.4-10.6 |
+| t2-r2175 | RERUN, 80.27 | 10.2-10.4 / **9.7-9.8** |
+| t2-r2176 | FAIL, 78.42 | **9.8-9.9 / 9.7-9.8** |
+| t2-r2177 | RERUN, 80.43 | **9.6-9.7** / 10.4-10.5 |
+| t2-r2178 | PASS, 81.59 | 10.1-10.2 / 10.3-10.5 |
+
+Mean 80.79, three of six at 81 or more.  **No sustained slow stretch
+and no steady slide, but no steady state either:** a port is slow or
+fast from pass to pass, its four drives together, the slow port
+changing.  So the trims were one cause (the stretch after a trimming
+WRITE pass, the slide of passes that each trimmed), and something per
+port, set at each pass's start, is another.
+
+**Not the drives' heat:** mid-series, 33 to 45 C, no warning or
+critical temperature time, no thermal-management transition on any
+drive.
+
+**Not the client:** across 122 port-passes, a port's rate goes with
+its client node's busiest CPU (correlation +0.85), but the wrong way
+round for a cause.  Fast ports' busiest client CPU averages 93.8% and
+slow ports' 72.8%; a client CPU that slowed its port would be pegged on
+the slow ones.  The client's load follows the bytes it is sent.
+
+**Next:** whether the slow state is in the drives or the server.  At
+the start of fast and slow passes alike, each drive's per-command
+latency and queue depth (from `/sys/block/*/stat`), the CPUs that
+complete each drive's queues, and the server's memory traffic.  And a
+local fio read of the drives straight after a slow pass: at 13 GB/s a
+drive, the drives are fine and the state is the server's.
