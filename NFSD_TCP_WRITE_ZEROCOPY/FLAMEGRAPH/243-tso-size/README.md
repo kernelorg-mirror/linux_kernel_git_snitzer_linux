@@ -66,3 +66,11 @@ warning.  READ GB/s stays the drives' (`HANDOFF-read-1126.md`).
 both ports set up again and answering, `tso_max_size` 262144 on both;
 the audit off the settled setting only in `xeu_release=17` (an xeu not
 installed from its RPM).
+
+**Integrity at 256 KiB, t2-r2087: it holds.**  Clean read: fio rc 0,
+0 verify errors, 68.5 GB/s, 4,570,269 TSO skbs at 151,757 bytes each
+on average (tx_bytes over TSO skbs, small skbs counted in the bytes;
+at most 65,536 before), so skbs above 64 KiB went out.  Read with
+0.05% loss for 5 s: rc 0, 0 verify errors, 31,335 segments
+retransmitted, 68.1 GB/s.  No new kernel warning.  (The rates are this
+job's, not a pass's.)
