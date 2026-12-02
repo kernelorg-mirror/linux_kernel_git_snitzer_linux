@@ -1104,6 +1104,16 @@ audit_netfilter() {
 	fi
 }
 
+# No trim of the data drives (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256): the rig's scripts trim only with TRIM=1,
+# and systemd's weekly fstrim.timer (fstrim -a, every mounted drive) is
+# held disabled.  Each fstrim discards a drive's whole free space again,
+# and the passes after trims read slow.
+audit_fstrim() {
+	want "fstrim.timer disabled" "$(systemctl is-enabled fstrim.timer 2>/dev/null)" disabled
+	want "fstrim.timer inactive" "$(systemctl is-active fstrim.timer 2>/dev/null)" inactive
+}
+
 audit_irqbalance() {
 	local p; p=$(pidof irqbalance)
 	want "irqbalance running" "${p:+yes}" yes
@@ -1194,6 +1204,7 @@ audit() {
 	fi
 	audit_nfsd
 	audit_irqbalance
+	audit_fstrim
 	audit_wq
 	audit_netfilter
 	audit_sysctl
@@ -1457,6 +1468,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		echo "NFS connections are up: the sunrpc settings are left as they are"
 	fi
 	set_lazytime
+	[ "$(systemctl is-enabled fstrim.timer 2>/dev/null)" = disabled ] || systemctl disable --now fstrim.timer > /dev/null 2>&1
 	set_nvme_coal
 	audit rest
 }
