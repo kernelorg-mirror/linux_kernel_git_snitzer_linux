@@ -303,3 +303,13 @@ December: "make twoport.sh skip the trim for READ passes".
 `twoport.sh` takes `TRIM` (default 1, so every other caller still
 trims), and `read-check.sh` passes its own, default 0: a READ pass now
 trims nothing, and `TRIM=1` trims both as before.
+
+**Then put back the same day.**  With no trim at all, three READ
+passes back to back read 80.25, 78.55 and 78.30 GB/s (t2-r2130 to
+r2132; port a's drives 9.4 to 9.8 GB/s each), against 80.27 to 83.63
+for today's passes with `twoport.sh`'s trim, ten of twelve at 81 or
+more.  Mike: "put twoport.sh's trim back as the default for READ
+passes, and run the trim A/B first".  `read-check.sh` passes
+`TWO_TRIM` (1 by default) to `twoport.sh` as its `TRIM`; its own `TRIM`
+(the pre-pass trim round 229 removed) stays 0.  Round 252 interleaves
+the two.
