@@ -35,7 +35,7 @@ lines, made on the submitting CPU, by the completing kworker.
 
 ## The change
 
-`e0f10f9ef0261` "NFS: Batch an O_DIRECT READ's pages into one header
+`9acb465704eae` "NFS: Batch an O_DIRECT READ's pages into one header
 over RPC" (code; first built as `bec6d1cfb40ed`, below):
 
 - `nfs.direct_read_batching`, off by default, writable.  When set, an
@@ -107,7 +107,7 @@ LOCALIO's `nfs_local_direct_pgio()` has the same limit.  The A/B was
 stopped during t2-r2120 (kept as `t2-r2120.aborted`), and the client
 put back on 559's own sunrpc.
 
-**The fix, folded into the commit** (now `e0f10f9ef0261`; the tip
+**The fix, folded into the commit** (now `9acb465704eae`; the tip
 before is `kernel-7.3/canary.pre-fix-250`):
 `nfs_direct_read_batch_pages()` calls `iov_iter_get_pages2()` until
 rsize is reached, taking after the first page only segments that start
@@ -202,7 +202,7 @@ and WRITE pass) and add using it to the settled.sh".  Both held:
   "module not loaded".  Nothing in `settled.sh` writes to the client,
   so the setting is the client's `modprobe.d`, which the audit checks.
   The audit reads "the settled setting".
-- **`e0f10f9ef0261`** stays on the branch, a code commit.
+- **`9acb465704eae`** stays on the branch, a code commit.
 
 ## Next
 

@@ -729,7 +729,7 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # client stack its own (sunrpc 85BF), nothing in its updates/.
 # Since 2 December its updates/ holds FLAMEGRAPH round 250's stack (Mike:
 # "keep this code ... and add using it to the settled.sh"): 559's own
-# source with e0f10f9ef0261, an O_DIRECT READ's pages in one header over
+# source with 9acb465704eae, an O_DIRECT READ's pages in one header over
 # RPC (nfs 44B7, sunrpc 4CA9), and /etc/modprobe.d/zc-nfs.conf sets
 # nfs.direct_read_batching=1 at every load: the client's CPU a 256 KiB
 # READ 89.5 us against 107.7.  Nothing here writes to the client, so the

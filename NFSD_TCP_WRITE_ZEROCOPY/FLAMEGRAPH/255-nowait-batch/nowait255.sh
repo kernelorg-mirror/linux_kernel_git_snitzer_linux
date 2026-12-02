@@ -7,7 +7,7 @@
 # batches a NOWAIT READ from a bvec, and 3eefb4d63e104 leaves an I/O of
 # one page to the ordinary scheduler.  On tardis2 as round 251, its own
 # export at 127.0.0.1, LOCALIO batching on in both arms:
-#   H  /var/tmp/zc-run-logs/nfs-251-H (e7ddea05a6d5e): NOWAIT never batches
+#   H  /var/tmp/zc-run-logs/nfs-251-H (e53960baa3e8c): NOWAIT never batches
 #   N  /var/tmp/zc-run-logs/nfs-255-N (3eefb4d63e104): it does
 # 1. Integrity on N: fio crc32c on io_uring with fixedbufs (the NOWAIT
 #    reads) and on libaio, 4 KiB, 256 KiB and 1 MiB, the page cache
