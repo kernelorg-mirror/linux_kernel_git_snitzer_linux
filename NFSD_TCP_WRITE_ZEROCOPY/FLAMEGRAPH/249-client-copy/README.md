@@ -223,3 +223,55 @@ as the server's does: N's profile had 18.3 us a READ in `[unknown]`
 from the swapped-in modules, and S's none.  If it wins, `->read_sock`
 comes back as its own commit (patch 0005), without the non-temporal
 patches.
+
+### Results (2 December, 14:31 to 14:51), stopped after three passes
+
+**Integrity:** `verify-rs.sh` passed at `xs_tcp_nt_copy_min` 0, no
+error, no new kernel warning on the client.  With `--kallsyms` the
+client's copy is named `__pi_memcpy` (an alias of `memcpy`), and no
+module's samples are `[unknown]`.
+
+| run | arm | READ pass | drives each, GB/s | client us a READ | `memcpy` | `_raw_spin_lock` | its slowpath | socket lock and `tcp_recvmsg` leaves |
+|---|---|---|---|---|---|---|---|---|
+| t2-r2114 | S, 559's own | PASS, 81.23 | a 10.5 to 10.6, b 9.7 | 107.23 | 37.67 | 2.59 | 1.36 | 1.03 |
+| t2-r2115 | R, `->read_sock` | PASS, 83.38 | 10.3 to 10.5 | **108.48** | 36.34 | **6.30** | 1.88 | gone |
+| t2-r2116 | R, `->read_sock` | PASS, 83.42 | 10.3 to 10.5 | **110.49** | 37.37 | **6.37** | 1.90 | gone |
+
+No new kernel warning in any.  perf stat's client cycles a READ (555.5
+k on S, 541.7 and 540.8 on R) include `idle=poll`'s loop, which follows
+the rate, so the profile's staged cycles are the measure.
+
+**`->read_sock` loses at 256 KiB too: the client 1.3 and 3.3 us a READ
+more on its two passes.**  It removes the socket's lock and release
+pairs and `tcp_recvmsg`'s own work, about 1.0 us.  But `_raw_spin_lock`
+rises 3.7 to 3.8 us in both passes, as round 212 found at 4 KiB: the
+copy's stores, waited on by the next locked instruction, are waited on
+now at the completion's `queue_lock` right after the copy, not spread
+over the socket lock's release.
+
+Mike, 2 December: "stop the A/B, read_sock loses too; drop it.. but
+save the refreshed 4 patches in patches/client/dropped/".  The four
+are saved already as 0005 to 0008, and none is on the branch.
+t2-r2117 (S) was stopped in its rest and is kept as
+`t2-r2117.aborted`; the IOPS runs and the WRITE pass did not run.  The
+client is on 559's own sunrpc (85BF), and the audit reads the settled
+setting.
+
+## Conclusion
+
+The client's receive copy (37.5 us a 256 KiB READ, 35% of its CPU)
+was attacked three ways, and none gains:
+
+- **Copying while the source is in the L3** (the softirq copy): no
+  prize.  The source is already in the L3 when the kworker copies it.
+- **Non-temporal stores** (round 212's copy, with a 64 KiB threshold):
+  the client 20% more CPU a READ, `__memcpy_flushcache` 53 us against
+  `memcpy`'s 37.5.
+- **`->read_sock`**: the client 1.3 to 3.3 us a READ more, the lock
+  after the copy paying for its stores.
+
+The copy's cost is its destination: fio's lines are read from DRAM to
+be overwritten, about 82 GB/s of the client's memory traffic.  Only a
+copy not made removes that: NIC placement (`NVIDIA_DDP_RPC_NFS.md`).
+The other client costs from round 248 stand: the `nfs_page` requests,
+about 13.7 us a READ, which no round has changed in code.
