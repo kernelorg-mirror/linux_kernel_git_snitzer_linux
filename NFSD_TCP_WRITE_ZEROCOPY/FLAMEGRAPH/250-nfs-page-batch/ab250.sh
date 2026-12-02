@@ -1,9 +1,9 @@
 #!/bin/bash
 # ab250.sh <first run>: FLAMEGRAPH round 250, an O_DIRECT READ's pages
 # in one header over RPC (Mike, 2 December: "start round 250 for the
-# nfs_page requests").  The client's stack H (/root/zc-ckern/H250:
-# 559's own source with bec6d1cfb40ed, "NFS: Batch an O_DIRECT READ's
-# pages into one header over RPC"; sunrpc 4CA9, nfs 99EC), its
+# nfs_page requests").  The client's stack H (/root/zc-ckern/H250b:
+# 559's own source with e0f10f9ef0261, "NFS: Batch an O_DIRECT READ's
+# pages into one header over RPC"; sunrpc 4CA9, nfs 44B7), its
 # nfs.direct_read_batching switched at run time: O off, B on.
 #
 # 1. Integrity, nothing else unless all pass: verify-rs.sh on H with
@@ -20,16 +20,17 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 . ./common.sh > /dev/null 2>&1
 F=$X/../FLAMEGRAPH G=$L/ab-250; mkdir -p $G
 say() { echo "$(date +%T) $*"; }
-H=/root/zc-ckern/H250 V=4CA9C7895BFF9DC6689D3E9
+H=/root/zc-ckern/H250b V=4CA9C7895BFF9DC6689D3E9 NV=44B7F4F94F0B08E40D59806
 NFSM='sunrpc nfsv3 nfsv4 nfs_layout_flexfiles rpcsec_gss_krb5 rpcrdma'
 n=${1:?ab250.sh <first run number>}
 for i in $(seq $n $((n + 8))); do [ -e $L/t2-r$i ] && { say "t2-r$i exists"; exit 1; }; done
-csrc() { $SSHC cat /sys/module/sunrpc/srcversion; }
+# sunrpc's source is 559's in every build of this round: tell H by nfs
+csrc() { $SSHC cat /sys/module/nfs/srcversion; }
 arm() {	# arm O|B
-	[ "$(csrc)" = $V ] || $SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh $H/root/ 2>&1 | tail -1" > $G/swap.txt
-	[ "$(csrc)" = $V ] || { say "the client is not on H"; return 1; }
+	[ "$(csrc)" = $NV ] || $SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh $H/root/ 2>&1 | tail -1" > $G/swap.txt
+	[ "$(csrc)" = $NV ] || { say "the client is not on H"; return 1; }
 	$SSHC "echo $([ $1 = B ] && echo 1 || echo 0) > /sys/module/nfs/parameters/direct_read_batching"
-	say "arm $1: client sunrpc $(csrc), nfs $($SSHC cat /sys/module/nfs/srcversion), direct_read_batching $($SSHC cat /sys/module/nfs/parameters/direct_read_batching)"
+	say "arm $1: client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion), nfs $(csrc), direct_read_batching $($SSHC cat /sys/module/nfs/parameters/direct_read_batching)"
 }
 VR=$F/212-client-tx-sock/verify-rs.sh CK=$F/250-nfs-page-batch/odirect250.py
 ok=1
@@ -50,6 +51,9 @@ for a in O B B O; do
 	say "  $a $(grep -E 'client:' $G/t2-r$n.out | sed 's/^[0-9:]* //')"
 	say "  $a leaves: $(grep -E ' (__pi_memcpy|nfs_page_create|nfs_clear_request|nfs_release_request|nfs_page_group_lock|__list_del_entry_valid_or_report|_raw_spin_lock|put_page|__folio_put|iov_iter_get_pages_alloc2|__iov_iter_get_pages_alloc)$' $L/t2-r$n/cleaf-all.txt | awk '{printf "%s %s; ", $4, $1}')"
 	n=$((n + 1))
+	# round 250's first B passes read 10.47 GB/s (4 KiB READs from a bvec)
+	gbs=$(grep -E '^[0-9:]+ t2-r' $G/t2-r$((n - 1)).out | grep -oE 'total [0-9.]+' | awk '{print int($2)}')
+	[ $a = B ] && [ "${gbs:-0}" -lt 60 ] && { say "B read ${gbs:-?} GB/s: stop"; exit 1; }
 done
 for a in O B B O; do
 	arm $a || break
