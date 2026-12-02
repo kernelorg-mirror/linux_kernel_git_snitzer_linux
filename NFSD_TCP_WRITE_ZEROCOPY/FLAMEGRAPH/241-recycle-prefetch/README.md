@@ -70,3 +70,4 @@ IOPS (`settled-iops.sh`), CPU a READ:
 | arm | run | M IOPS | server us | client us | p99 ms, ports a / b |
 |---|---|---|---|---|---|
 | A | `t2-r2081` | 4.54 | 10.85 | 9.52 | 2.80 / 2.80 |
+| B | `t2-r2082` | 4.50 | 10.95 | 9.49 | 2.77 / 2.80 |
