@@ -176,11 +176,12 @@ extern bool nfs_async_iocounter_wait(struct rpc_task *, struct nfs_lock_context 
 
 extern bool localio_direct_request_batching;
 
-#if IS_ENABLED(CONFIG_NFS_LOCALIO)
 struct nfs_pgio_header *
 nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 			   struct nfs_page *req, struct page **pages,
 			   unsigned int npages, unsigned int count);
+
+#if IS_ENABLED(CONFIG_NFS_LOCALIO)
 ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 			      struct iov_iter *iter, loff_t pos);
 #else
