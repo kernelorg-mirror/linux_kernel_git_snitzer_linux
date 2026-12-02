@@ -132,3 +132,34 @@ field order.  With only the client's source port changing between a
 port's connections, the hashes of 17 single connections (a base port
 and each of its 16 bits flipped) would predict any port's hash by XOR,
 with Xsight's layout unknown.
+
+### READ passes on the histogram placement (20:45 to 21:05)
+
+| run | time | READ pass | port a | port b | drives each, a / b | placed |
+|---|---|---|---|---|---|---|
+| t2-r2161 | 20:50 | FAIL, 78.93 | 39.68 | 39.25 | 9.9-10.0 / 9.8-9.9 | 16 + 16 |
+| t2-r2162 | 20:55 | RERUN, 80.10 | 40.40 | 39.70 | 10.1-10.2 / 9.7-9.8 | 16 + 16 |
+| t2-r2163 | 21:00 | FAIL, 78.99 | 39.44 | 39.54 | 9.9-10.0 / 9.9-10.0 | 16 + 16 |
+| t2-r2164 | 21:05 | PASS, 81.06 | 40.13 | 40.93 | 10.0-10.1 / 10.2-10.3 | 16 + 16 |
+
+No new kernel warning; no trigger left armed after; the audit at the
+settled setting.  **The histogram placed every flow in all eight
+placements**, each port's 16 four to a ring (t2-r2161's rings 25% each;
+its histograms held 35 and 29 entries, the small ones under 5% of the
+busiest dropped by `rss-place.py`).
+
+**So a second cause: the passes after a WRITE pass.**  Every READ pass
+after the WRITE pass of 20:29 (t2-r2158) started slow, with all eight
+drives slow together: t2-r2159 79.49, then 78.93, 80.10 and 78.99,
+until t2-r2164 read 81.06 about 35 minutes later.  The afternoon looked
+the same: after the WRITE pass of 15:59 (t2-r2129) the passes read 78.30
+to 80.25 until about 16:40, then 80.84 to 82.84.  A WRITE pass trims
+all eight drives and writes about 150 GB to each, so the drives' own
+work after it (garbage collection after the trim and the writes) would
+slow each read command for a while.  To test it: a WRITE pass, then
+READ passes back to back for about an hour with each pass's and drive's
+rate, against a series after an hour with no writes.
+
+Computing the hash, the Toeplitz linearity test, is in
+`FUTURE-SUBPROJECTS.md` (Mike: "add the Toeplitz linearity test to the
+future subprojects, don't need to do that now").
