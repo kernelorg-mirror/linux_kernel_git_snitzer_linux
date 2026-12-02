@@ -43,3 +43,33 @@ and round 246 found waking idle CPUs a large cost on the server.  If
 they read alike, the WRITE pass before the low passes is next.
 
 ## Results
+
+(2 December, 16:34 to 17:18; no new kernel warning in any pass, the
+audit at the settled setting after.)
+
+| run | arm | READ pass | drives each, GB/s |
+|---|---|---|---|
+| t2-r2135 | N | RERUN, 80.84 | a 10.3 to 10.5, b 9.9 to 10.0 |
+| t2-r2136 | P | PASS, 82.84 | a 10.4 to 10.5, b 10.3 to 10.4 |
+| t2-r2137 | N | FAIL, 77.54 | a 9.8 to 10.0, b 9.4 |
+| t2-r2138 | P | FAIL, 79.68 | a 9.7, b 10.2 to 10.3 |
+| t2-r2139 | P | RERUN, 80.73 | a 10.3 to 10.4, b 9.9 |
+| t2-r2140 | N | FAIL, 79.80 | a 10.1 to 10.2, b 9.9 |
+| t2-r2141 | P | PASS, 81.80 | a 10.3 to 10.4, b 10.2 to 10.3 |
+| t2-r2142 | N | RERUN, 80.96 | a 10.0 to 10.1, b 10.3 to 10.4 |
+
+**Profiling lifts the pass: P 81.26 GB/s on average against N 79.79,
++1.47, and every P above the N it is paired with** (+2.00, +2.14,
++0.93, +0.84, pairs in the order N P, N P, P N, P N).  The series also
+drifts as a whole, which is why both arms sit below the 82 to 83 of
+12:33 to 15:40.  Mike's observation of 1 December stands, and round
+238's conclusion ("neither the profile nor the length lifts a pass")
+does not.  Four pairs is modest; the direction is the same in each,
+and as large as the drift that round 238 blamed instead.
+
+What it means for every A/B since rounds 160 on: arms that were both
+profiled, or both plain, compare.  A profiled arm against a plain one
+does not.
+
+Next, as planned: which host's sampling does it (server only, client
+only), then why.
