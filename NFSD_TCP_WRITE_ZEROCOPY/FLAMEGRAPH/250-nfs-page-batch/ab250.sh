@@ -2,7 +2,7 @@
 # ab250.sh <first run>: FLAMEGRAPH round 250, an O_DIRECT READ's pages
 # in one header over RPC (Mike, 2 December: "start round 250 for the
 # nfs_page requests").  The client's stack H (/root/zc-ckern/H250b:
-# 559's own source with e0f10f9ef0261, "NFS: Batch an O_DIRECT READ's
+# 559's own source with 9acb465704eae, "NFS: Batch an O_DIRECT READ's
 # pages into one header over RPC"; sunrpc 4CA9, nfs 44B7), its
 # nfs.direct_read_batching switched at run time: O off, B on.
 #
