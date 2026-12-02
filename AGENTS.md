@@ -742,6 +742,18 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
+**tardis2's build 558 runs sunrpc FEAD from its `updates/` since 2
+December, 02:00 (Mike: "keep it"):** `FEAD08D980F59D4267F27C2`, A70F's
+source (below) with `eb86e77433932` ("SUNRPC: Prefetch the recycled
+reply pages before taking them"), built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-241-prefetch`, its 470 exports A70F's,
+so it goes into `updates/` alone.  FLAMEGRAPH round 241:
+`svc_reply_recycle_take` 1.13 to 1.15 us a READ against 2.68 to 2.83
+on A70F; READ passes t2-r2078 and r2080 81.12 and 81.09, IOPS 4.50
+and 4.53 M (A70F 4.54 twice), WRITE pass t2-r2085 79.04.  To go back
+to A70F: `SUNRPC_KO=/var/tmp/zc-run-logs/sunrpc-237-mark/sunrpc/sunrpc.ko
+./swap-sunrpc.sh`, `settled.sh apply`.
+
 **tardis2's build 558 runs sunrpc A70F from its `updates/` since 1
 December, 21:45 (Mike: "yes, keep it, install B in updates/"):**
 `A70FBFDBDE45A913DC6BF25`, 558's own sunrpc source (HEAD's `net/sunrpc`
