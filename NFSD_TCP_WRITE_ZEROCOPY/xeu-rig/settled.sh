@@ -727,9 +727,17 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # Build 559 since 1 December (Mike: "yes, update CLI_KERNEL to 559"):
 # the gitlab build rebased onto upstream 7.3-stable v7.3.7, its NFS
 # client stack its own (sunrpc 85BF), nothing in its updates/.
+# Since 2 December its updates/ holds FLAMEGRAPH round 250's stack (Mike:
+# "keep this code ... and add using it to the settled.sh"): 559's own
+# source with e0f10f9ef0261, an O_DIRECT READ's pages in one header over
+# RPC (nfs 44B7, sunrpc 4CA9), and /etc/modprobe.d/zc-nfs.conf sets
+# nfs.direct_read_batching=1 at every load: the client's CPU a 256 KiB
+# READ 89.5 us against 107.7.  Nothing here writes to the client, so the
+# audit reads it: a loaded module without the parameter (559's own nfs)
+# is BAD, not "not loaded".
 CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
-declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N)
+declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N [nfs/direct_read_batching]=Y)
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
 CLI_MTU=9000
 CLI_WQ_SCOPE_REST=cache_shard
@@ -1050,7 +1058,7 @@ audit_client() {	# read only: nothing on the client is changed from here
 	# the kernel, its command line, workqueues and modules (CLI_KERNEL above)
 	out=$($SSHC "echo kernel \$(uname -r); echo cmdline \$(cat /proc/cmdline); \
 		for k in ${!CLI_WQ[*]}; do echo wq_\$k \$(cat /sys/devices/virtual/workqueue/\$k 2>/dev/null || echo absent); done; \
-		for k in ${!CLI_MOD[*]}; do echo mod_\$k \$(cat /sys/module/\${k%%/*}/parameters/\${k#*/} 2>/dev/null || echo unloaded); done; \
+		for k in ${!CLI_MOD[*]}; do echo mod_\$k \$( [ -d /sys/module/\${k%%/*} ] && { cat /sys/module/\${k%%/*}/parameters/\${k#*/} 2>/dev/null || echo absent; } || echo unloaded); done; \
 		echo scope \$(cat /sys/module/workqueue/parameters/default_affinity_scope); echo irqbalance \$(systemctl is-active irqbalance); \
 		for d in ${CLI_DEV[*]}; do echo mtu_\$d \$(cat /sys/class/net/\$d/mtu); done" 2>/dev/null) ||
 		{ bad "client reachable at $CLIMGMT" no yes; return; }
