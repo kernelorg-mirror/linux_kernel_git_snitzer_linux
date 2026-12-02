@@ -180,3 +180,35 @@ takes `TRIM` (1 by default, both trims as before); 0 skips both.
 pass with `TRIM=0`, then six READ passes back to back (t2-r2165 to
 r2172).  If they start fast, the trims slow the READ passes after a
 WRITE pass.  If they are slow, it is the writes.
+
+**Results (21:15 to 21:52)**, no new kernel warning in any, no drive
+stepped down:
+
+| run | pass | GB/s | drives each, a / b | minutes after the WRITE pass |
+|---|---|---|---|---|
+| t2-r2165 | READ, baseline | PASS, 82.38 | 10.5-10.7 / 10.0-10.2 | (50 after the trimmed one) |
+| t2-r2166 | **WRITE, `TRIM=0`** | PASS, 78.88 | writing 9.9 / 9.8 | |
+| t2-r2167 | READ | PASS, **83.06** | 10.2-10.3 / 10.6-10.7 | 4 |
+| t2-r2168 | READ | PASS, **81.17** | 9.9-10.0 / 10.4-10.5 | 9 |
+| t2-r2169 | READ | PASS, **81.62** | 9.9-10.0 / 10.5-10.6 | 14 |
+| t2-r2170 | READ | PASS, **81.85** | 10.3-10.5 / 10.2-10.3 | 19 |
+| t2-r2171 | READ | RERUN, 80.06 | 10.0-10.1 / 9.9-10.0 | 24 |
+| t2-r2172 | READ | RERUN, 80.05 | 10.0-10.1 / 10.0 | 29 |
+
+**Without its trims the WRITE pass no longer slows the READ passes
+after it:** the four after the untrimmed WRITE pass read 81.17 to
+83.06, all PASS, against 78.93 to 80.10 (none passing) for the four
+after the trimmed one (t2-r2159, r2161 to r2163).  The WRITE pass
+itself reads the same without them (78.88 against 78.84, t2-r2158).
+
+**The series falls again in its last two passes**, and these READ
+passes each still ran `twoport.sh`'s trim (`TWO_TRIM=1`, restored that
+evening): back to back, those trims stack, the fall round 229 saw.  And
+the no-trim READ passes of the same evening (t2-r2130 to r2132, 78.30
+to 80.25) began 13 minutes after a trimmed WRITE pass (t2-r2129), so
+they measured that WRITE pass's trims, not their own lack of one.
+
+**So trims, wherever they run, are what leaves the drives slow for the
+passes after.**  The clean test: READ passes with no trim anywhere
+(`TWO_TRIM=0`), back to back, after this untrimmed series.  At 81 to 83
+with no fall, the default would be no trim in either pass.
