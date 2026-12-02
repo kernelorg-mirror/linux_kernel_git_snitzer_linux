@@ -44,3 +44,39 @@ starts sets it, per port.
    layout (which CPUs sit nearest which I/O bridge).
 
 ## Results
+
+### Step 2: the record kept already (2 December, while the passes ran)
+
+Every port of every READ pass of 2 December with a run record (86
+port-passes, t2-r2100 to r2156), its rate against what `place-a.txt`
+and `place-b.txt` hold.
+
+**How a pass's connections are placed.**  Before its load
+`twoport.sh` runs a short write load from each port's 16 connections.
+It has bpftrace record each flow's hash and bytes from
+`napi_gro_receive_entry` (`place-flows-*.txt`), then `rss-place.py`
+points each flow's entry in the port's RSS indirection table at a ring,
+four connections a ring.  bpftrace runs under `timeout -s INT 3`, its
+own start-up included, one port after the other.
+
+**A placement that misses flows leaves the port slow:**
+
+| port-passes | n | mean GB/s | under 39.5 |
+|---|---|---|---|
+| all 16 flows placed | 72 | 40.86 | 5 |
+| fewer placed (0 to 5) | 14 | **39.37** | **8** |
+
+In t2-r2106 port a's bpftrace recorded nothing in its 3 s, not even its
+"Attached 1 probe", and the table was not set ("flows as they fell"):
+37.88 GB/s, its drives at 9.5 each.  In t2-r2112 and r2150 port a
+placed 3 and 5 of 16 (37.60 and 37.63; drives 9.4 and 9.1 to 9.2),
+port b all 16 both times.  When bpftrace's start-up takes most of its
+3 s, it sees only the flows that send a frame in what is left, and the
+rest stay on whatever ring their hash falls to, some rings taking more
+connections than others for the whole pass.  **Port a is short twice as
+often as port b** (10 of 54 placements against 5): its bpftrace is the
+first started, the slowest to attach.
+
+That is a state set before the load starts, per port, and flat through
+the pass: what rounds 238 and 254 saw.  It is not all of it: 5 of the
+72 placed port-passes read under 39.5 too.
