@@ -52,3 +52,75 @@ Per READ, on nfsd's CPUs (8-55), in the 8 s window:
 | 64 KiB | `t2-r2097` | 79.49, FAIL | 9.5 to 9.7 / 10.3 to 10.5 | 589.98 | 2.92 | 1.46 | 0.000 | 84,667 | 0.867 |
 | 256 KiB | `t2-r2098` | 81.11, PASS | 10.2 to 10.3 / 10.0 to 10.1 | 461.80 | 3.16 | 1.58 | 0.000 | 72,221 | 0.873 |
 | 64 KiB | `t2-r2099` | 81.54, PASS | 10.0 to 10.1 / 10.4 to 10.5 | 582.74 | 2.85 | 1.43 | 0.000 | 83,661 | 0.862 |
+| 256 KiB | `t2-r2100` | 82.12, PASS | 10.3 to 10.5 / 10.2 to 10.3 | 459.48 | 3.13 | 1.57 | 0.000 | 72,193 | 0.862 |
+
+Back at the settled 256 KiB at 03:35, "the settled setting".
+
+L2 refills a READ by stage on nfsd's CPUs, in the stages that rose in
+round 243 (64 KiB: t2-r2097, r2099; 256 KiB: t2-r2098, r2100):
+
+| stage | 64 KiB | 256 KiB |
+|---|---|---|
+| TCP/IP send | 207.4, 205.9 | 121.4, 120.6 |
+| block, NVMe, iomap | 64.0, 64.8 | 57.1, 57.0 |
+| sunrpc (rtc, dispatch) | 62.2, 61.8 | 56.7, 56.0 |
+| nfsd READ and XDR | 45.2, 45.1 | 38.8, 38.3 |
+| XFS | 30.3, 31.2 | 27.9, 27.6 |
+
+## What it shows
+
+**The colder-calls reading is wrong.**  At 256 KiB the threads switch
+and wake about 8% more a READ (3.13 to 3.16 switches against 2.85 to
+2.92), but the stages that rose in round 243 take fewer L2 refills a
+READ, not more (block, NVMe, iomap 57 against 64; nfsd READ and XDR 38
+against 45), and IPC is the same (0.862 to 0.873).
+
+**The rise itself is the profile's, not the CPU's.**  The E1's cores
+run at a fixed 2.0 GHz (round 231), so cycles counted on nfsd's CPUs
+are their busy time: 84,667 and 83,661 cycles a READ at 64 KiB
+(42.3 and 41.8 us at 2.0 GHz), 72,221 and 72,193 at 256 KiB (36.1
+and 36.1 us), 14% less.  Round 243's profiles (`perf record -e cycles
+-F 999`) put nfsd's CPUs at 69.93 and 71.56 us a READ against 65.84
+and 67.10, only 6% less.  Each stage's share of a profile is sound,
+and each share times the counted cycles of its arm gives cycles a
+READ by stage (round 243's shares, mean of two, with this round's
+cycles):
+
+| stage, nfsd's CPUs | 64 KiB | 256 KiB | |
+|---|---|---|---|
+| TCP/IP send | 25,626 | 15,512 | -39.5% |
+| block, NVMe, iomap | 10,630 | 10,712 | +0.8% |
+| sunrpc (rtc, dispatch) | 9,708 | 9,598 | -1.1% |
+| nfsd READ and XDR | 7,584 | 7,538 | -0.6% |
+| XFS | 4,158 | 4,192 | +0.8% |
+| auth and creds | 2,806 | 2,836 | +1.0% |
+| fh_verify, export, DRC | 2,237 | 2,281 | +2.0% |
+| scheduler, wakeups | 2,428 | 2,700 | +11.2% |
+| workqueue | 1,374 | 1,461 | +6.3% |
+| skb and page free | 1,368 | 923 | -32.5% |
+| TCP/IP receive | 1,154 | 755 | -34.6% |
+| TCP ACK processing | 1,184 | 826 | -30.2% |
+
+Block, sunrpc, nfsd, XFS, auth and fh_verify are flat within 2%.
+What remains is the scheduler, about 270 cycles (0.14 us) a READ more,
+with the 8% more switches.  A frequency-mode profile weighs a sample
+by how busy its CPU is, so when an arm leaves the CPUs less busy, its
+"us a READ" by stage come out inflated against the other arm's, and
+by about the same proportion in every stage: the uniform 8 to 12%
+round 243 saw.  Its absolute scale is off too: 70 us a READ on nfsd's
+CPUs by the profile against 42 by the counted cycles.
+
+## Conclusion
+
+Nothing to fix in block, NVMe or iomap: the 256 KiB TSO skbs cost no
+more there, and the saving on nfsd's CPUs is larger than round 243
+gave, about 12,000 cycles (6.0 us at 2.0 GHz) a READ, 14%, nearly all
+of it TCP/IP send.  The extra switches cost 0.14 us a READ; fewer,
+busier nfsd CPUs (round 49) or more calls a pass (round 184) would
+have that, and no more, to win here.
+
+For later rounds: "us a READ" from the stages profile compares arms
+only when their CPUs are about as busy.  An A/B that changes how busy
+the CPUs are is to be read in cycles counted (`perf stat` on the CPU
+group, a READ), with the profile's shares to divide them, or profiled
+at a fixed period (`-c`) instead of `-F`.
