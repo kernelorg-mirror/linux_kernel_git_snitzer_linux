@@ -61,3 +61,4 @@ READ passes, each with the server's profile (us a READ):
 | arm | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | `svc_reply_recycle_take`, nfsd | `skb_release_data`, rings |
 |---|---|---|---|---|---|---|
 | A | `t2-r2077` | 82.95, PASS | 10.3 to 10.5 / 10.3 to 10.5 | 108.40 (70.42, 37.99) | 2.680 | 3.335 |
+| B | `t2-r2078` | 81.12, PASS | 9.9 to 10.0 / 10.3 to 10.4 | 109.93 (70.84, 39.09) | 1.147 | 3.551 |
