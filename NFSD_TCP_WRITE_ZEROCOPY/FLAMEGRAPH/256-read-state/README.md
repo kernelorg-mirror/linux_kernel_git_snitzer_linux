@@ -270,3 +270,35 @@ latency and queue depth (from `/sys/block/*/stat`), the CPUs that
 complete each drive's queues, and the server's memory traffic.  And a
 local fio read of the drives straight after a slow pass: at 13 GB/s a
 drive, the drives are fine and the state is the server's.
+
+## Conclusion
+
+Mike, 2 December: "I honestly think the variability comes down to luck
+as all the traffic crosses the cpu mesh that is highly congested, and
+the source of outstanding questions asked of Xsight engineering".  The
+drive-against-server passes are not run.
+
+**What this round found sets a READ pass's state, and what was done:**
+
+1. **Trims.**  A trimming WRITE pass left the READ passes after it slow
+   for about 35 minutes (78.9 to 80.1), and passes that each trimmed
+   slid.  **No trims anywhere since 2 December** (AGENTS.md, "No
+   trims"; `fstrim.timer` disabled and audited).
+2. **Short flow placement.**  bpftrace's 3 s lost flows, and a port so
+   placed read about 1.5 GB/s slower (14 of 86 port-passes).  **An
+   ftrace histogram places them now**: 36 of 36 placements complete
+   since.  A short one is named on the pass's result line.
+3. **What is left is per port, per pass:** a port fast or slow for its
+   whole pass, its four drives together, the slow port changing at
+   random (six passes with no trim: 78.42 to 82.29, mean 80.79).  Not
+   the drives' heat (33 to 45 C, never throttled), not the client (its
+   load follows the bytes it is sent).  Mike's reading: the luck of how
+   a pass's traffic falls across a congested CPU mesh, which carries
+   both ports and all four I/O bridges at once.  That is the E1's
+   domain, with the questions already put to Xsight
+   (`xsight-email-checklist.md`, `xeu-rig/XSIGHT-FOLLOWUP.md`).
+
+**For every A/B on the READ pass:** arms interleaved and enough of each
+to see past about ±1.5 GB/s from pass to pass; four a side resolves
+only a difference above about 2 GB/s.  Decide by CPU per READ where a
+change is about CPU, which the pass's state does not move.
