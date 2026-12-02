@@ -64,3 +64,9 @@ READ passes, each with the server's profile (us a READ):
 | B | `t2-r2078` | 81.12, PASS | 9.9 to 10.0 / 10.3 to 10.4 | 109.93 (70.84, 39.09) | 1.147 | 3.551 |
 | A | `t2-r2079` | 78.47, FAIL | 10.0 to 10.1 / 9.8 to 9.9 | 114.11 (74.15, 39.96) | 2.831 | 3.622 |
 | B | `t2-r2080` | 81.09, PASS | 10.0 to 10.1 / 10.2 to 10.4 | 110.67 (71.49, 39.17) | 1.126 | 3.623 |
+
+IOPS (`settled-iops.sh`), CPU a READ:
+
+| arm | run | M IOPS | server us | client us | p99 ms, ports a / b |
+|---|---|---|---|---|---|
+| A | `t2-r2081` | 4.54 | 10.85 | 9.52 | 2.80 / 2.80 |
