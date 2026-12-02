@@ -66,7 +66,7 @@ for g in nfsd rings; do
 	[ -s $O/$g.folded ] && $FG/flamegraph.pl --title "t2-r$n server $g CPUs, $TITLE" $O/$g.folded > $O/$g.svg 2>/dev/null
 done
 CR=$(awk '{print $2}' $O/cprof-window.txt)
-$SSHC "perf script --no-inline -i $CD -F comm,cpu,ip,sym,dso 2>/dev/null" |
+$SSHC "perf script --no-inline --kallsyms=/proc/kallsyms -i $CD -F comm,cpu,ip,sym,dso 2>/dev/null" |
 	awk -v reads=$CR -v period=$CPERIOD -v ghz=$CGHZ -v out=$O -f $F/161-client-cost/cstages.awk > $O/cstages.txt
 $SSHC "cat $CD.stat; rm -f $CD $CD.stat" > $O/stat-client.txt
 [ -s $O/client.folded ] && $FG/flamegraph.pl --title "t2-r$n client, $TITLE" $O/client.folded > $O/client.svg 2>/dev/null
