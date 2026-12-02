@@ -1328,6 +1328,10 @@ static void svc_rtc_napi_scan(void)
 					continue;
 				}
 				cpu = cpumask_first(eff);
+				if (cpu >= nr_cpu_ids) {
+					rcu_read_unlock();
+					continue;
+				}
 				cpumask_or(&scan, &scan,
 					   topology_sibling_cpumask(cpu));
 				rcu_read_unlock();
