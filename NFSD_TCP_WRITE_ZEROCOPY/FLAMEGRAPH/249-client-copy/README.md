@@ -193,3 +193,33 @@ before the round.  They are saved as `patches/client/dropped/` 0005
 0007 (the non-temporal copy and its clip), and 0008 (the threshold).
 The SHAs named above are these dropped commits.  The client's build
 stays in `/root/zc-ckern/H249`.
+
+## `->read_sock` alone at 256 KiB
+
+Mike, 2 December: "could it be that the read_sock change alone is
+worthwhile though?", then "yes, run the read_sock-alone A/B".  Round
+212 measured it only at 4 KiB: about 0.1 to 0.2 us a READ, inside the
+spread, so it was dropped as a second receive path with no gain shown.
+At 256 KiB it copies with the same `skb_copy_datagram_iter()`, so
+`memcpy`'s 37.5 us stays.  What it saves is the socket's lock and
+release pairs: four or five a reply through `recvmsg()` (marker and
+XID, head, pages, tail and the last `-EAGAIN`), one hold each 64 KiB
+through `->read_sock`.  Expected well under 1 us a READ.  The client's
+CPU a READ is steady from pass to pass (106.38 and 106.53, t2-r2109
+and r2111), so 0.5 us would show.
+
+[`ab249b.sh`](ab249b.sh) `2114`: H249 at `xs_tcp_nt_copy_min` 0 is
+`->read_sock` with the cached copy, the dropped non-temporal code never
+reached.
+
+1. `verify-rs.sh` at 0, the one path of H249 not yet checked at 256
+   KiB.
+2. READ passes through `prof-read.sh`, S R R S (t2-r2114 to r2117).
+3. IOPS S R R S (t2-r2118 to r2121).
+4. The WRITE pass on R (t2-r2122), then the client back on S.
+
+`prof-read.sh` now passes `--kallsyms` to the client's `perf script`,
+as the server's does: N's profile had 18.3 us a READ in `[unknown]`
+from the swapped-in modules, and S's none.  If it wins, `->read_sock`
+comes back as its own commit (patch 0005), without the non-temporal
+patches.
