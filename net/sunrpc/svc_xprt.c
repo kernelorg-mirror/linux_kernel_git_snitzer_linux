@@ -14,6 +14,7 @@
 #include <linux/jump_label.h>
 #include <linux/hash.h>
 #include <linux/slab.h>
+#include <linux/prefetch.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <linux/sunrpc/addr.h>
@@ -2774,7 +2775,18 @@ VISIBLE_IF_KUNIT bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
 					     struct page **pages,
 					     unsigned long npages)
 {
-	unsigned long i;
+	unsigned long i, ahead = min_t(unsigned long, rr->count, npages);
+
+	/*
+	 * Each page's reference count was last written by the CPU that
+	 * took the client's ACK.  Fetch every line the fill will look at
+	 * before testing the first, so that their misses overlap rather
+	 * than follow one another.  The lines are fetched to be written,
+	 * since the reply's send takes references on the pages taken.
+	 */
+	for (i = 0; i < ahead; i++)
+		prefetchw(rr->pages[(rr->head + i) &
+				    (SVC_REPLY_RECYCLE_MAX - 1)]);
 
 	for (i = 0; i < npages; i++) {
 		if (pages[i])
