@@ -56,6 +56,7 @@ reads() { awk '/^proc3 /{print $9}' /proc/net/rpc/nfsd; }
 RUNTIME=${RUNTIME:-55} ./read-check.sh $n > $O.log 2>&1
 wait $sp
 R=$(awk '{print $2}' $O/prof-window.txt)
+perf report -i $D --stats 2>/dev/null | grep -iE 'LOST|THROTTLE' | sed 's/^ *//' > $O/perf-stats.txt
 perf script --kallsyms=/proc/kallsyms -i $D -F comm,cpu,ip,sym 2>/dev/null |
 	awk -v reads=$R -v period=$SPERIOD -v ghz=$GHZ -v out=$O -f $F/160-read-cost/stages.awk > $O/stages.txt
 rm -f $D
@@ -67,14 +68,16 @@ $SSHC "perf script --no-inline -i $CD -F comm,cpu,ip,sym,dso 2>/dev/null" |
 	awk -v reads=$CR -v period=$CPERIOD -v ghz=$CGHZ -v out=$O -f $F/161-client-cost/cstages.awk > $O/cstages.txt
 $SSHC "cat $CD.stat; rm -f $CD $CD.stat" > $O/stat-client.txt
 [ -s $O/client.folded ] && $FG/flamegraph.pl --title "t2-r$n client, $TITLE" $O/client.folded > $O/client.svg 2>/dev/null
-# The profile's cycles (samples x period) against perf stat's, a READ.
+# The profile's cycles (samples x period, staged and in the idle loop)
+# against perf stat's, a READ, and what perf itself lost or throttled.
 cyc() { awk -F, '$3 == "cycles" {print $1}' $1; }
 awk -v R=$R -v CR=$CR -v sn=$(cyc $O/stat-nfsd.txt) -v sr=$(cyc $O/stat-rings.txt) -v sc=$(cyc $O/stat-client.txt) \
-    -v pn="$(sed -n 's/^k cycles a READ: nfsd CPUs \([0-9.]*\), rings \([0-9.]*\),.*/\1 \2/p' $O/stages.txt)" \
-    -v pc="$(sed -n 's/.*k cycles a READ \([0-9.]*\).*/\1/p' $O/cstages.txt)" 'BEGIN {
-	split(pn, p, " ")
-	printf "k cycles a READ, profile / perf stat: server nfsd CPUs %.2f / %.2f, rings %.2f / %.2f; client %.2f / %.2f\n",
-		p[1], sn / R / 1e3, p[2], sr / R / 1e3, pc, sc / CR / 1e3 }' > $O/cycles-check.txt
+    -v pn="$(sed -n 's/^k cycles a READ: nfsd CPUs \([0-9.]*\), rings \([0-9.]*\),.*not staged: nfsd CPUs \([0-9.]*\), rings \([0-9.]*\)$/\1 \2 \3 \4/p' $O/stages.txt)" \
+    -v pc="$(sed -n 's/.*k cycles a READ \([0-9.]*\), in the idle loop, not staged \([0-9.]*\).*/\1 \2/p' $O/cstages.txt)" 'BEGIN {
+	split(pn, p, " "); split(pc, c, " ")
+	printf "k cycles a READ, profile staged + idle loop = all / perf stat: server nfsd CPUs %.2f + %.2f = %.2f / %.2f, rings %.2f + %.2f = %.2f / %.2f; client %.2f + %.2f = %.2f / %.2f\n",
+		p[1], p[3], p[1] + p[3], sn / R / 1e3, p[2], p[4], p[2] + p[4], sr / R / 1e3, c[1], c[2], c[1] + c[2], sc / CR / 1e3 }' > $O/cycles-check.txt
+echo "server perf: $(cat $O/perf-stats.txt | tr '\n' ' ')" >> $O/cycles-check.txt
 dr=$(grep -h 'drives of' $O/run/drives.txt 2>/dev/null | sed 's/drives of \(.\) .*reading \([0-9.]* to [0-9.]*\).*/\1 \2/' | paste -sd',')
 say "t2-r$n: $(grep 'read check' $O.log | tail -1 | sed 's/.*read check: //') | drives $dr"
 say "server: $(head -1 $O/stages.txt | sed 's/^READs in the window [0-9]*; //')"
