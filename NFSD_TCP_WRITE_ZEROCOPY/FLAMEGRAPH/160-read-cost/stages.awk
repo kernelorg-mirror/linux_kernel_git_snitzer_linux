@@ -43,6 +43,7 @@ function flush(   i, s, st, k) {
 	if (st == "")
 		for (i = 1; i <= nf; i++) { s = stage(fr[i]); if (s != "") { st = s; break } }
 	if (st == "") st = "other"
+	if (st == "idle") { idle[grp(cpu)]++; idleall++ }
 	if (st != "idle") {
 		g = grp(cpu); n[st, g]++; tot[g]++; stg[st] = 1
 		leaf[fr[1], g]++
@@ -62,7 +63,7 @@ END {
 		u = period / (ghz * 1e3) / reads
 		kc = period / 1e3 / reads
 		printf "READs in the window %d; us a READ from counted cycles at %.1f GHz: nfsd CPUs %.2f, rings %.2f, all %.2f\n", reads, ghz, tot["nfsd"] * u, tot["rings"] * u, (tot["nfsd"] + tot["rings"]) * u
-		printf "k cycles a READ: nfsd CPUs %.2f, rings %.2f, all %.2f (period %d)\n\n", tot["nfsd"] * kc, tot["rings"] * kc, (tot["nfsd"] + tot["rings"]) * kc, period
+		printf "k cycles a READ: nfsd CPUs %.2f, rings %.2f, all %.2f (period %d); in the idle loop, not staged: nfsd CPUs %.2f, rings %.2f\n\n", tot["nfsd"] * kc, tot["rings"] * kc, (tot["nfsd"] + tot["rings"]) * kc, period, idle["nfsd"] * kc, idle["rings"] * kc
 	} else {
 		u = 1e6 / hz / reads
 		printf "READs in the window %d; us a READ from samples: nfsd CPUs %.2f, rings %.2f, all %.2f\n\n", reads, tot["nfsd"] * u, tot["rings"] * u, (tot["nfsd"] + tot["rings"]) * u
