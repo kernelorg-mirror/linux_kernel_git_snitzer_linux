@@ -280,6 +280,10 @@ setq() {	# setq <client dev> <codel|fq|fqNN>
 }
 declare -A ALIASES
 cleanup() {
+	# the placement's histograms, if a run stopped while they were armed
+	for p in a b; do
+		echo "!hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]:-}\"" >> /sys/kernel/tracing/events/net/napi_gro_receive_entry/trigger 2>/dev/null
+	done
 	for k in rcvbuf linger_us copy_threads lowat keep want_eighths; do [ -e $SP/svc_tcp_rx_$k ] && echo ${SAVE[$k]} > $SP/svc_tcp_rx_$k; done
 	[ -n "${SAVE[spare]}" ] && echo ${SAVE[spare]} > $SP/svc_tcp_spare_bytes_max
 	echo ${SAVE[refill]} > /sys/module/xeu/parameters/rx_refill_thresh
@@ -516,14 +520,51 @@ if [ "${PLACE:-1}" != 0 ]; then
 	# (FLAMEGRAPH round 175, "Why the runs spread").
 	# BAL_RM=1 deletes them after the placement load as before, for a run
 	# that is to show where their inodegc goes (round 175's trace).
+	# Each port's flows are counted in the kernel by an ftrace histogram on
+	# net:napi_gro_receive_entry, armed before the load starts (FLAMEGRAPH
+	# round 256): bpftrace's 3 s took its own start-up out of the window,
+	# and a port that placed only the flows it saw in what was left (0 to 5
+	# of 16, 14 of 86 port-passes on 2 December) read about 1.5 GB/s slower.
+	# The histograms are read until each port has a flow carrying data for
+	# each of its connections, or 10 s; a port still short is named in
+	# geometry.txt.  place-flows-<p>.txt keeps bpftrace's format for
+	# rss-place.py.
+	TRH=/sys/kernel/tracing/events/net/napi_gro_receive_entry
+	for p in $PORTS; do
+		echo "hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]}\"" >> $TRH/trigger
+	done
 	for p in $PORTS; do
 		brm=; [ "${BAL_RM:-0}" = 1 ] && brm="; rm -f /mnt/rxr-$p[0-9]*/bal-*"
 		cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1$brm" &
 	done
+	place_hist() {	# place_hist <p>: the port's histogram as bpftrace printed it
+		awk -v want="name=place_$1:" '/^# trigger info:/ {on = index($0, want) > 0} on && /hash:/ {
+			h = $0; sub(/.*hash: */, "", h); sub(/[ ,].*/, "", h)
+			n = $0; sub(/.*napi_id: */, "", n); sub(/[ }].*/, "", n)
+			v = $0; sub(/.*len: */, "", v); sub(/ .*/, "", v)
+			printf "@flow[%s, %s]: %s\n", h, n, v }' $TRH/hist
+	}
+	place_flows() {	# place_flows <p>: flows carrying 5% or more of the busiest's bytes
+		place_hist $1 | awk -F': ' '{b[NR] = $2; if ($2 + 0 > t) t = $2 + 0} END {for (i in b) if (b[i] * 20 >= t) n++; print n + 0}'
+	}
+	declare -A PCONN
+	for p in $PORTS; do PCONN[$p]=$(ss -tnH state established "( sport = :2049 )" dst ${CLI[$p]} | wc -l); done
 	sleep 3
+	for i in $(seq 1 14); do
+		short=; for p in $PORTS; do [ "$(place_flows $p)" -ge "${PCONN[$p]}" ] || short=1; done
+		[ -z "$short" ] && break
+		sleep 0.5
+	done
+	for p in $PORTS; do
+		place_hist $p > place-flows-$p.txt
+		[ "$(place_flows $p)" -ge "${PCONN[$p]}" ] ||
+			echo "$p: short: $(place_flows $p) flows seen of ${PCONN[$p]} connections" | tee -a geometry.txt
+	done
+	for p in $PORTS; do
+		echo "!hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]}\"" >> $TRH/trigger
+	done
 	for p in $PORTS; do
 		d=${DEV[$p]}
-		timeout -s INT 3 bpftrace -e "tracepoint:net:napi_gro_receive_entry /str(args.name) == \"$d\"/ { @flow[args.hash, args.napi_id] = sum(args.len); }" > place-flows-$p.txt 2>&1 < /dev/null
 		nr=$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')
 		n=$($YNL --do rss-get --json "{\"header\": {\"dev-name\": \"$d\"}}" --output-json 2>/dev/null | python3 -c 'import json, sys; print(len(json.load(sys.stdin).get("indir", [])))')
 		if tbl=$("$RIG/rss-place.py" place-flows-$p.txt "${RX_RINGS:-$nr}" "$n" 13 2> place-$p.txt) &&
