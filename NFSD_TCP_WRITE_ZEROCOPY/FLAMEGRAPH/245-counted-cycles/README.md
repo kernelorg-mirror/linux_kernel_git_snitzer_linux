@@ -34,3 +34,19 @@ decide it: the profile's k cycles a READ within a few percent of perf
 stat's on each CPU group, on both hosts.
 
 ## Results
+
+**t2-r2101 (2 December, 03:45 to 03:51): 81.19 GB/s, PASS**, drives a
+10.2 to 10.3, b 9.9 to 10.0 GB/s each, no new kernel warning.  Server
+24.09 us a READ on nfsd's CPUs and 18.78 on the rings at 2.0 GHz
+(48.17 and 37.56 k cycles), client 106.29 at 3.6 GHz (382.65 k).
+
+The check failed: the profile's k cycles a READ came to 67% of perf
+stat's on nfsd's CPUs (48.17 / 71.81), 75% on the rings' (37.56 /
+50.23) and 69% on the client (382.65 / 554.82).  Not lost samples: at
+rest, a busy loop on CPU 20 sampled at `-c 2000000` on CPUs 20 to 23
+gave 3,018 samples, 6.04 G cycles, against perf stat's 6.00 G (1.005).
+What the awk scripts leave out is the idle loop's samples, which perf
+stat counts: on the client, whose idle is `idle=poll`, every idle
+cycle.  Both scripts now report those cycles, `prof-read.sh` sets
+staged plus idle loop against perf stat, and records perf's own LOST
+and THROTTLE counts; a second pass checks it.
