@@ -73,3 +73,10 @@ does not.
 
 Next, as planned: which host's sampling does it (server only, client
 only), then why.
+
+**Corrected by round 254:** sampling on either host alone did not lift
+a pass (N 81.13, S 80.34, C 81.11 over three each), and no pass read
+higher inside its 8 s of sampling than before it.  Over rounds 253 and
+254 sampled passes read 80.94 and plain 80.36, each spread over 3 to 5
+GB/s, so this round's four pairs in one direction were chance (one in
+sixteen).  The comparisons rule above does not follow.
