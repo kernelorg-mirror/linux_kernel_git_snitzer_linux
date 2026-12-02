@@ -1,0 +1,31 @@
+--- xeu-esdk-v2.0.1/xeu_drv.c
++++ xeu-esdk-v2.0.1/xeu_drv.c
+@@ -242,6 +242,19 @@
+ #define XEU_RX_REFILL_RETRY_USECS 1000
+ #define XEU_MAX_TSO_SEGS 256
+ 
++/*
++ * The largest TSO skb, in bytes.  The card computes each segment's IP
++ * length itself (TX_SR_MD_H0_L3_LEN_CALC), so an IPv4 skb above 64 KiB,
++ * whose IP total length is 0 (BIG TCP), needs nothing else.  256 KiB at a
++ * 7740-byte MSS is 34 segments, (XEU_TSO_MIN_TX_SR_DESCS + 1) descriptors
++ * each with the frags', within XEU_TX_STOP_THRESH.  0 leaves the kernel's
++ * legacy 64 KiB.
++ */
++static unsigned int tso_max_size = 262144;
++module_param(tso_max_size, uint, 0444);
++MODULE_PARM_DESC(tso_max_size,
++		 "largest TSO skb in bytes, at most 262144; 0 leaves 64 KiB (default 262144)");
++
+ struct xeu_tso_template {
+ 	struct tx_pp_sr_desc desc[XEU_TSO_MIN_TX_SR_DESCS];
+ 	u32 tcp_seq;
+@@ -3607,6 +3620,8 @@
+ 	dev->vlan_features |= dev->features;
+ 
+ 	netif_set_tso_max_segs(dev, XEU_MAX_TSO_SEGS);
++	if (tso_max_size)
++		netif_set_tso_max_size(dev, min(tso_max_size, 262144U));
+ 
+ 	return 0;
+ }
