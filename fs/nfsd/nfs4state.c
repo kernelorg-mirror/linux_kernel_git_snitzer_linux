@@ -2656,7 +2656,15 @@ nfsd_slot_shrinker_count(struct shrinker *s, struct shrink_control *sc)
 	count = atomic_read(&nfsd_total_target_slots) -
 		atomic_read(&nfsd_total_sessions);
 
-	return count > 0 ? count : SHRINK_EMPTY;
+	/*
+	 * Slots are reclaimable only through sessions on
+	 * nfsd_session_list.  A session that is unhashed but not yet
+	 * freed still holds its target slots in the total, and scan
+	 * cannot reach it, so report nothing when the list is empty.
+	 */
+	if (count <= 0 || list_empty_careful(&nfsd_session_list))
+		return SHRINK_EMPTY;
+	return count;
 }
 
 /**
@@ -2665,7 +2673,8 @@ nfsd_slot_shrinker_count(struct shrinker *s, struct shrink_control *sc)
  * @sc: shrink control; @sc->nr_to_scan bounds the sessions visited,
  *      @sc->nr_scanned reports how many were visited
  *
- * Return: the number of session slots NFSD will release.
+ * Return: the number of session slots NFSD will release, or SHRINK_STOP
+ * when this pass released none.
  */
 static unsigned long
 nfsd_slot_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
@@ -2692,7 +2701,13 @@ nfsd_slot_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 	}
 	spin_unlock(&nfsd_session_list_lock);
 	sc->nr_scanned = scanned;
-	return freed;
+	/*
+	 * A pass that freed nothing (empty list, every session at one
+	 * slot, or client_lock contended) must stop the caller:
+	 * do_shrink_slab() subtracts only nr_scanned from its budget,
+	 * so a zero-progress return would be retried without end.
+	 */
+	return freed ? freed : SHRINK_STOP;
 }
 
 static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
