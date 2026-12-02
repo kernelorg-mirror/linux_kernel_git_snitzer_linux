@@ -47,3 +47,30 @@ READ passes, each with the server's profile (us a READ):
 | defer | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | `skb_release_data`, rings | `svc_reply_recycle_take`, nfsd |
 |---|---|---|---|---|---|---|
 | 0 | `t2-r2068` | 81.18, PASS | 10.3 to 10.5 / 9.9 to 10.0 | 110.39 (71.56, 38.83) | 3.873 | 3.451 |
+| 128 | `t2-r2069` | 72.87, FAIL | 9.1 / 9.1 | 132.17 (85.90, 46.27) | 0.602 | 0.775 |
+| 0 | `t2-r2070` | 81.73, PASS | 10.4 to 10.5 / 10.0 | 110.59 (71.69, 38.90) | 4.031 | 3.401 |
+| 128 | `t2-r2071` | 72.64, FAIL | 9.1 / 9.1 | 132.62 (86.26, 46.35) | 0.589 | 0.803 |
+
+At 128 the two targets fall as meant, but the stage "skb and page
+free" doubles (8.34 and 8.56 us a READ at 0, 15.88 and 16.21 at 128)
+and moves onto nfsd's CPUs (1.15 to 12.61 and 12.88): nfsd's top
+leaves at 128 are `skb_release_data` (5.87, 6.01),
+`__list_del_entry_valid_or_report` (3.77, 3.80) and
+`svc_reply_recycle_shrink` (3.46, 3.52).  The skb freed on the CPU
+that built it gives its page back there, so each nfsd CPU's recycle
+stack fills faster than the CPU takes from it and is shrunk.  All
+eight drives read an even 9.1 GB/s in both: the server, not the
+drives, sets the rate.
+
+IOPS (`settled-iops.sh`), CPU a READ:
+
+| defer | run | M IOPS | server us | client us |
+|---|---|---|---|---|
+| 0 | `t2-r2072` | 4.41 | 11.03 | 9.69 |
+| 128 | `t2-r2073` | 4.50 | 11.09 | 9.49 |
+| 0 | `t2-r2074` | 4.57 | 10.92 | 9.45 |
+| 128 | `t2-r2075` | 4.55 | 10.97 | 9.49 |
+
+WRITE pass at 128: `t2-r2076`, 78.93 GB/s, PASS, no drive stepped
+down.  No new kernel warning in any run.  `skb_tx_defer_max` back at
+0 and `settled.sh audit rest` "the settled setting" at 00:19:32.
