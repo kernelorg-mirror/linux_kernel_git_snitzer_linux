@@ -541,32 +541,33 @@ MODULE_PARM_DESC(direct_read_batching,
 		 "Send an O_DIRECT READ's pages by RPC in one header, not one request per page");
 
 /*
- * Take up to @rsize bytes of @iter's pages for one READ.  An RPC's pages are
- * an array with one offset into the first, so after the first page only
- * whole pages are taken.  iov_iter_get_pages2() gives one segment of a bvec
- * iterator at a time (io_uring's registered buffers are a bvec of single
- * pages), so it is called until @rsize is reached or a segment would not
- * continue the array.
+ * Take up to @size bytes of @iter's pages, with a reference on each, for one
+ * batched header (a direct READ by RPC, or LOCALIO's direct I/O).  A header's
+ * pages are an array with one offset into the first, so after the first page
+ * only whole pages are taken.  iov_iter_get_pages2() gives one segment of a
+ * bvec iterator at a time (io_uring's registered buffers are a bvec of single
+ * pages), so it is called until @size is reached or a segment would not
+ * continue the array.  Returns the bytes taken, with the array in @pagesp
+ * (to be kvfree()d) and the first page's offset in @pgbase, or an error.
  */
-static ssize_t nfs_direct_read_batch_pages(struct iov_iter *iter, size_t rsize,
-					   struct page ***pagesp,
-					   size_t *pgbase)
+ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
+			       struct page ***pagesp, size_t *pgbase)
 {
-	unsigned int max = DIV_ROUND_UP(rsize, PAGE_SIZE) + 1, n = 0, i;
+	unsigned int max = DIV_ROUND_UP(size, PAGE_SIZE) + 1, n = 0, i;
 	struct page **pages;
 	size_t bytes = 0;
 
 	pages = kvmalloc_array(max, sizeof(*pages), nfs_io_gfp_mask());
 	if (!pages)
 		return -ENOMEM;
-	while (bytes < rsize && iov_iter_count(iter)) {
+	while (bytes < size && iov_iter_count(iter)) {
 		unsigned int got_pages;
 		size_t start;
 		ssize_t got;
 
 		if (n && (*pgbase + bytes) % PAGE_SIZE)
 			break;
-		got = iov_iter_get_pages2(iter, pages + n, rsize - bytes,
+		got = iov_iter_get_pages2(iter, pages + n, size - bytes,
 					  max - n, &start);
 		if (got <= 0) {
 			if (n)
@@ -616,7 +617,7 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	if (desc->pg_ops != &nfs_pgio_rw_ops)
 		return 0;
 
-	bytes = nfs_direct_read_batch_pages(iter, rsize, &pages, &pgbase);
+	bytes = nfs_direct_batch_pages(iter, rsize, &pages, &pgbase);
 	if (bytes < 0)
 		return bytes;
 	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);

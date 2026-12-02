@@ -749,9 +749,9 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	/* Preserve the ordinary scheduler's EOF and short-I/O boundaries. */
 	iosize = max_t(size_t, write ? NFS_SERVER(inode)->wsize :
 				     NFS_SERVER(inode)->rsize, PAGE_SIZE);
-	bytes = iov_iter_get_pages_alloc2(iter, &pages, iosize, &pgbase);
-	if (bytes <= 0) {
-		ret = bytes ?: -EIO;
+	bytes = nfs_direct_batch_pages(iter, iosize, &pages, &pgbase);
+	if (bytes < 0) {
+		ret = bytes;
 		goto out_file;
 	}
 	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
