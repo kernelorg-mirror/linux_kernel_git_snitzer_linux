@@ -20,7 +20,9 @@ FS="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7"
 say() { echo "$(date +%T) $*"; }
 die() { say "STOPPED: $*"; exit 1; }
 run() {	# run TAG
-	for n in 4 5 6 7; do fstrim /hs/nvme$n; done; sleep 60
+	# No trim unless TRIM=1 (Mike, 2 December: "we need to disable all
+	# trims"; FLAMEGRAPH round 256).
+	if [ "${TRIM:-0}" = 1 ]; then for n in 4 5 6 7; do fstrim /hs/nvme$n; done; fi; sleep 60
 	client_free || die "client not free"
 	env FS_A="$FS" FS_B= WARM=10 RUNTIME=30 JOBS=4 IODEPTH=1 BS=1M TSV=$O/results.tsv RWTSV=$O/lat.tsv TAG=$1 WRITES=$WR ./twoport.sh $O/$1 a > $O/$1.log 2>&1
 }
