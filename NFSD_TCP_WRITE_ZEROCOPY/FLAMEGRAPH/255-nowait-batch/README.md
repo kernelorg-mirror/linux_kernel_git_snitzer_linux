@@ -126,3 +126,23 @@ against 192 k: 28% less**, both pairs agreeing, the rate the same.
 Writes, which are not NOWAIT, batch at 1 MiB in every arm: 236 to 256
 k cycles a MiB, unchanged.  The NFS client modules unloaded after, the
 audit at the settled setting.
+
+**The refusal path, forced** ([`refuse255.sh`](refuse255.sh), 19:32):
+each file written and verified by LOCALIO, then rewritten with its own
+bytes through tardis2's page cache (about 4.2 GB dirty), then read back
+and checked by io_uring with `fixedbufs`:
+
+| size | read verify | batched headers during the read |
+|---|---|---|
+| 256 KiB | 4 GiB, no error | **32,768: twice 16,384** |
+| 1 MiB | 4 GiB, no error | **8,192: twice 4,096** |
+
+**Every read was batched twice, and every byte read back right.**  The
+NOWAIT attempt was batched and issued, XFS refused it over the dirty
+range (`-EAGAIN`, completed through the header), and io_uring retried
+the READ from io-wq without `IOCB_NOWAIT`.  The retry was batched
+again, waited for the write-back, and returned the file's bytes.  The
+refusal comes back through the header's completion, not
+`nfs_local_doio()`'s return, so the probe on that return counted none;
+the doubled batches are the measure.  No new kernel warning; modules
+unloaded and the audit clean after.
