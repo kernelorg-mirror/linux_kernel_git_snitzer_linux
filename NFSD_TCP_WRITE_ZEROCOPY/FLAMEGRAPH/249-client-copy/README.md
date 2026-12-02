@@ -155,3 +155,41 @@ commits' sunrpc builds on its own.
 What would decide it: the client's counted cycles a READ, and its
 `memcpy` against N's `__memcpy_flushcache`, N against R and S.  Both
 pairs must agree, with READ, IOPS and WRITE passes held.
+
+## Results of the A/B (2 December, 14:13 to 14:27), stopped after two passes
+
+**Integrity:** `verify-rs.sh` passed at `xs_tcp_nt_copy_min` 65536
+and at 1, every reply's pages through the non-temporal copy: 4 GiB
+of 4 KiB and 8 GiB of 256 KiB random writes verified and read back
+verified (crc32c), no error, no new kernel warning on the client.
+
+| run | arm | READ pass | drives each, GB/s | client us a READ | the copy, us a READ | `_raw_spin_lock` |
+|---|---|---|---|---|---|---|
+| t2-r2111 | S, 559's own | PASS, 83.84 | 10.4 to 10.5 | 106.53 | `memcpy` 37.51 | 2.61 |
+| t2-r2112 | N, at 64 KiB | FAIL, 77.65 | a 9.4, b 10.0 | **127.90 (+20%)** | `__memcpy_flushcache` **53.17**, `memcpy` 10.45 | 4.47 |
+
+perf stat agrees: the client 583.5 k cycles a READ on N against about
+542 k (round 248).  The FAIL is partly port a's drives at 9.4 GB/s
+each.  18.3 us of N's profile is `[unknown]`, since the swapped-in
+modules are not resolved, so N's stage table is not to be read; the
+kernel's own leaves above are.
+
+**The non-temporal copy loses at 256 KiB too:** `__memcpy_flushcache`
+copies 256 KiB at about 4.9 GB/s against the cached copy's 7.  It is
+the 8-byte `movnti` loop that round 212's `ntstore.c` found costlier
+to issue than `rep movsb`.  The 4,096 destination lines it does not
+fetch do not pay for that, and the lock after it waits longer on the
+stores than on the cached copy's (4.47 against 2.61 us).  Mike, 2
+December: "stop the A/B, NT loses; drop it like 212".  t2-r2113 (R)
+was stopped in its rest, before its load, and is kept as
+`t2-r2113.aborted`.  The client is back on 559's own sunrpc (85BF),
+and the audit reads the settled setting.
+
+**Dropped.**  The four code commits are off the branch.  The tip
+before is `kernel-7.3/canary.pre-drop-249`, and the docs commits after
+them are rebased onto `98e7393da3bb1`, so the kernel source is as
+before the round.  They are saved as `patches/client/dropped/` 0005
+(`->read_sock`, with its `[snitzer: …]` note for this base), 0006 and
+0007 (the non-temporal copy and its clip), and 0008 (the threshold).
+The SHAs named above are these dropped commits.  The client's build
+stays in `/root/zc-ckern/H249`.
