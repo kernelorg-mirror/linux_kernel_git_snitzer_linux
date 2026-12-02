@@ -76,3 +76,21 @@ IOPS (`settled-iops.sh`), CPU a READ:
 
 WRITE pass on B: `t2-r2085`, 79.04 GB/s, PASS, no drive stepped down,
 no new kernel warning.
+A70F put back at 01:53:36, `settled.sh audit rest` "the settled
+setting".
+
+## Conclusion
+
+The prefetch does what it is for: `svc_reply_recycle_take` falls from
+2.68 and 2.83 us a READ to 1.15 and 1.13, and sunrpc's stage on
+nfsd's CPUs from 9.83 and 9.54 to 8.15 and 7.72, in both pairs.  Its
+saving, about 1.6 us of nfsd's 70 to 74, is smaller than the spread
+of nfsd's whole a READ from pass to pass (70.42 to 74.15 here), which
+follows the drives' state: B's whole is 0.42 higher in the first pair
+and 2.66 lower in the second.  READ passes on B 81.12 and 81.09, both
+PASS; A's 82.95 and 78.47 are the drives' drift on the kept module.
+IOPS do not move (4.50 and 4.53 M on B against 4.54 twice on A,
+server CPU a READ within 0.1 us): one page a READ there.  WRITE pass
+79.04.  The ring CPU's half (`skb_release_data`, 3.34 to 3.62) is as
+it was.  Keeping FEAD in `updates/` is Mike's to decide; tardis2 runs
+A70F until then.
