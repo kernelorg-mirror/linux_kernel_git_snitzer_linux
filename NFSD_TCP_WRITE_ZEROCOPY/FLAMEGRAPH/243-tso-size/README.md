@@ -74,3 +74,10 @@ at most 65,536 before), so skbs above 64 KiB went out.  Read with
 0.05% loss for 5 s: rc 0, 0 verify errors, 31,335 segments
 retransmitted, 68.1 GB/s.  No new kernel warning.  (The rates are this
 job's, not a pass's.)
+
+READ passes, each with the server's profile (us a READ) and the TSO
+skbs in the same window:
+
+| GSO | run | READ GB/s | drives a / b, GB/s each | server (nfsd, rings) | TSO skbs a READ, bytes each |
+|---|---|---|---|---|---|
+| 64 KiB | `t2-r2088` | 81.47, PASS | 9.9 to 10.1 / 10.4 to 10.5 | 108.66 (69.93, 38.72) | 4.66, 56,744 |
