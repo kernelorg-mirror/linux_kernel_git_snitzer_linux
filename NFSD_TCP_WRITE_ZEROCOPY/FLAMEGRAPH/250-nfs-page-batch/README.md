@@ -146,6 +146,78 @@ the header's page array built from the request list and the
 completion's walks going with them.  The profile agrees with perf stat
 (B 548.72 against 548.48 k cycles a READ); the client's total cycles
 hold, since `idle=poll`'s loop takes what the work no longer does (226
-k a READ on B against about 150 on O).  The two B passes' rates are
-the drives' state: t2-r2123's eight drives each read 10.0 to 10.1,
-80.6 GB/s in all.
+k a READ on B against about 150 on O).
+
+**The READ rate is the server's mesh, not the client or the drives.**
+(Corrected: an earlier line here said the B passes' rates were "the
+drives' state".  Mike: "the drives aren't the limit on the server.
+The cpu mesh is, when both network and all 4 IO bridges are being
+pushed to their utmost".  The drives read 104.7 GB/s locally, round
+218.  In a pass each is 100% busy because each command takes longer.)
+The client's CPUs, user, system, irq and soft over all 48
+(`cli-mpstat.txt`, iowait not counted):
+
+| run | arm | READ GB/s | client busy | CPUs over 90% |
+|---|---|---|---|---|
+| t2-r2121 | O | 83.63 | 68.3% | 4 |
+| t2-r2122 | B | 82.26 | 55.9% | 7 |
+| t2-r2123 | B | 80.27 | 54.7% | 0 |
+| t2-r2124 | O | 82.34 | 66.8% | 5 |
+
+Batching frees about 12 points of the client and the rate does not
+move: the client was not the limit, even after GSO 256 KiB cut the
+server's CPU (round 247).  The mesh is.
+
+**IOPS** (`settled-iops.sh`, 4 KiB at iodepth 96), no new kernel
+warning in any:
+
+| run | arm | IOPS | p99 ms, port a / b | server busy | client busy |
+|---|---|---|---|---|---|
+| t2-r2125 | O | 4.46 M | 2.80 / 2.90 | 77% | 90% |
+| t2-r2126 | B | 4.47 M | 2.74 / 2.83 | 76% | 91% |
+| t2-r2127 | B | 4.61 M | 2.80 / 2.67 | 78% | 91% |
+| t2-r2128 | O | 4.47 M | 2.90 / 2.87 | 76% | 91% |
+
+B 4.54 M against O 4.47 M on average, within the spread: a 4 KiB READ
+is one page either way.
+
+**WRITE pass** on B, t2-r2129: **PASS, 78.81 GB/s**, no drive stepped
+down, no new kernel warning.
+
+## Kept
+
+Mike, 2 December: "I think we need to keep this code (provided IOPS
+and WRITE pass) and add using it to the settled.sh".  Both held:
+
+- **The client's build 559** has the H250b stack in its `updates/`
+  (`/lib/modules/7.3.7-18.hs.559.canary.el9.x86_64/updates/`, 17
+  modules, `COMMIT` and `README` beside them), and
+  `/etc/modprobe.d/zc-nfs.conf` sets `nfs.direct_read_batching=1` at
+  every load.  A reload through `cswap131.sh stock` (what `modprobe`
+  resolves, as a boot does) loaded nfs 44B7 and sunrpc 4CA9 with
+  batching Y.
+- **`settled.sh`** audits `nfs.direct_read_batching` at Y in
+  `CLI_MOD`.  A client module that is loaded but has no such parameter,
+  as 559's own nfs, now audits BAD ("absent") instead of passing as
+  "module not loaded".  Nothing in `settled.sh` writes to the client,
+  so the setting is the client's `modprobe.d`, which the audit checks.
+  The audit reads "the settled setting".
+- **`e0f10f9ef0261`** stays on the branch, a code commit.
+
+## Next
+
+- **pNFS flexfiles** (Mike: "pNFS with flexfiles really needs to
+  leverage this too, it is using NFS v3 client to DS after all").  The
+  batch path skips the layout's pageio ops (`desc->pg_ops !=
+  &nfs_pgio_rw_ops`), so a flexfiles READ is not batched.  It would
+  take the layout's segment (`pg_init`), clip the batch to it and to
+  the DS's rsize, set the header's `lseg` and mirror index, and hand the
+  header to the layout's read path, so it goes to the DS's client with
+  the flexfiles callbacks.
+- **LOCALIO's `nfs_local_direct_pgio()`** has the bvec limit that the
+  first build hit (one segment from `iov_iter_get_pages_alloc2()`), so a
+  LOCALIO O_DIRECT read from io_uring's registered buffers is batched
+  one page at a time.  `nfs_direct_read_batch_pages()` could serve it.
+- **WRITEs** keep one request a page.  LOCALIO batches them, with
+  FILE_SYNC; over RPC the verifier and COMMIT handling would need the
+  same thought.
