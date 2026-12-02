@@ -424,9 +424,9 @@ for p in $PORTS; do
 	for fs in ${FS[$p]}; do
 		i=$((i + 1))
 		mountpoint -q $fs || { echo "$p: $fs is not mounted"; exit 1; }
-		# TRIM=0 skips it: read-check.sh's READ passes since 2 December
-		# (Mike: "make twoport.sh skip the trim for READ passes").  Each
-		# fstrim discards the drive's whole free space again (round 229).
+		# TRIM=0 skips it (read-check.sh's TWO_TRIM=0; FLAMEGRAPH round
+		# 252).  Each fstrim discards the drive's whole free space again
+		# (round 229).
 		[ "${TRIM:-1}" = 0 ] || fstrim $fs
 		mkdir -p $fs/zcbudget; chmod 777 $fs/zcbudget
 		exportfs -o rw,${EXPORT_SYNC:-sync},no_root_squash,insecure,no_subtree_check,fsid=${FSID[$p]}$i "${CLI[$p]}:$fs/zcbudget" || exit 1
