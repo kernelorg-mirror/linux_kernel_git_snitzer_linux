@@ -66,3 +66,30 @@ changes, so there is no WRITE pass.  Both runs are READ passes of the
 settled setting.
 
 ## Results
+
+### 1. The calibration at rest (`t2-r2103-cal.txt`, 2 December, 12:27)
+
+| sleep D, us | wall ns a wake | counted cycles a wake | instructions a wake | idle entries a wake |
+|---|---|---|---|---|
+| 2 | 4,388 | 7,111 | 13,536 | 0.98 |
+| 5 | 7,369 | 7,026 | 13,445 | 1.00 |
+| 10 | 12,351 | 6,988 | 13,447 | 1.00 |
+| 20 | 22,362 | 7,067 | 13,596 | 1.00 |
+| 40 | 42,373 | 7,113 | 13,604 | 1.00 |
+| 80 | 82,383 | 7,206 | 13,684 | 1.01 |
+| 160 | 162,397 | 7,306 | 13,903 | 1.02 |
+| 320 | 322,429 | 7,561 | 14,186 | 1.03 |
+| 1000 | 1,002,557 | 8,840 | 15,528 | 1.10 |
+| 4000 | 4,002,883 | 13,573 | 19,464 | 1.40 |
+
+**The counter does not run in WFI:** from 2 to 160 us of sleep,
+cycles a wake stay at 7.0 to 7.3 k, where a counter running in WFI
+would have added 2,000 a us (320 k at 160 us).  The small rise from
+320 us on is other wakes of the same CPU (idle entries a wake 1.03 to
+1.40), not the wait.  So **one sleep and wake of a thread on an
+otherwise idle E1 core costs about 7.0 k cycles (3.5 us) and 13.5 k
+instructions**, everything in it counted: the timer interrupt, the
+wake, the switch in and out, idle's entry and exit, and the sleeper's
+own `clock_nanosleep` and `clock_gettime`.  The 21 k cycles a READ in
+round 245's idle loop are therefore work, not waiting: about three
+such sleeps' worth a READ.
