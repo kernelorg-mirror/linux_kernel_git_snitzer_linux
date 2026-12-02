@@ -31,35 +31,47 @@ continue the header's page array.
 
 ## What it runs
 
-[`local251.sh`](local251.sh), all on the client.  It runs nfsd (559's)
-and mounts its own export (`/mnt/nvme0n1/zc251`, a ScaleFlux drive) at
-127.0.0.1, so its I/O goes by LOCALIO.  Stacks: H251 (559's own source
-with `e0f10f9ef0261` and `e7ddea05a6d5e`) and round 250's H250b (without
-the fix).  The parameter is read-only, so each arm reloads the stack
-with its option in `/etc/modprobe.d/zc-nfs-251.conf`:
+On tardis2 (Mike, 2 December: "use this tardis2 as the client rather
+than 106"): it mounts its own export (`/hs/nvme0/zc251`, one of its
+data drives) at 127.0.0.1, so its I/O goes by LOCALIO to its own nfsd.
+No NFS client modules are loaded on tardis2 at rest.
+[`build251.sh`](build251.sh) builds `fs/nfs` for 558 as external
+modules against its -devel package, from `git archive` of a commit,
+its NFS headers laid over the kernel's.  They load against the running
+sunrpc (FEAD), lockd, `nfs_localio` and `nfs_dio`; nothing of the
+server's stack is replaced.  Both built with no warning:
 
-| arm | stack | `localio_direct_request_batching` |
+| build | from | nfs srcversion |
 |---|---|---|
-| P | H251 | off: one request a page |
-| A | H250b | on: one page a batch from a bvec |
-| B | H251 | on: the fix |
+| H, `/var/tmp/zc-run-logs/nfs-251-H` | `e7ddea05a6d5e` (558's `fs/nfs` with round 250's commit and the fix) | A09C |
+| A, `/var/tmp/zc-run-logs/nfs-251-A` | `e7ddea05a6d5e~1` (without the fix) | 44B7, the client's H250b |
+
+The parameter is read-only, so each arm loads `nfs.ko` with it:
+
+| arm | build | `localio_direct_request_batching` |
+|---|---|---|
+| P | H | off: one request a page |
+| A | A | on: one page a batch from a bvec |
+| B | H | on: the fix |
+
+[`local251.sh`](local251.sh):
 
 1. **Integrity on B first**, nothing else unless it passes: fio crc32c,
    random writes verified and read back verified, on io_uring with
    `fixedbufs` and on `libaio`, at 4 KiB, 256 KiB and 1 MiB, then
-   `odirect250.py`.
+   `odirect250.py`, and no new kernel warning.
 2. **P A B B A P**: 1 MiB O_DIRECT reads, then writes, on io_uring with
    `fixedbufs`, 8 jobs 16 deep, 20 s each on 8 files of 4 GiB.  For
-   each: `perf stat`'s cycles over the client's CPUs for 10 s (k cycles
-   a MiB moved), and bpftrace's count of LOCALIO's batched headers and
+   each: `perf stat`'s cycles over tardis2's CPUs for 10 s (k cycles a
+   MiB moved), and bpftrace's count of LOCALIO's batched headers and
    their bytes (`nfs_local_direct_pgio()`'s return), which shows the
    size of a batch.
 
 What would decide it: B's batches at rsize or wsize where A's are 4
 KiB, and B's cycles a MiB below both A's and P's, both pairs agreeing.
-The client's NFS mounts to tardis2 take no part (LOCALIO is local), so
-nothing of the READ, IOPS or WRITE passes is reached, and the client is
-put back on its installed stack after.  If it is kept, the client's
-`updates/` gets the H251 stack in place of H250b's.
+After: unmounted, the NFS client modules unloaded, the export and files
+removed, the audit.  The client (106) takes no part.  If it is kept,
+the fix stays on the branch; tardis2 runs no NFS client at rest, and
+the client's `updates/` would take an H251 build in place of H250b's.
 
 ## Results
