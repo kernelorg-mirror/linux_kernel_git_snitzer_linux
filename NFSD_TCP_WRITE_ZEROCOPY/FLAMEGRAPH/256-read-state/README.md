@@ -212,3 +212,24 @@ they measured that WRITE pass's trims, not their own lack of one.
 passes after.**  The clean test: READ passes with no trim anywhere
 (`TWO_TRIM=0`), back to back, after this untrimmed series.  At 81 to 83
 with no fall, the default would be no trim in either pass.
+
+### No trims anywhere
+
+Mike: "you've got multiple layers of trims.. when was the last trim
+issued? ... the scripts you constructed seem too quick to trim", then
+"we need to disable all trims, so yes.. turn it around!".  Until then,
+every run through `twoport.sh` (READ passes, IOPS runs, profiled
+passes) trimmed every drive once, every WRITE pass three times
+(`write-check.sh`'s own and `twoport.sh`'s), and systemd's weekly
+`fstrim.timer` ran `fstrim -a`.  The last trim was t2-r2172's, about
+21:47.  The data drives are not mounted with `discard`.
+
+Now nothing trims unless asked: `twoport.sh`'s, `write-check.sh`'s and
+`read-check.sh`'s (`TRIM`, `TWO_TRIM`) default to 0, and `flame.sh` and
+`lat.sh` trim only with `TRIM=1`.  `fstrim.timer` is disabled and
+stopped on tardis2; `settled.sh` audits it, and `apply` disables it.
+AGENTS.md has the rule ("No trims").  The 188 scripts of old FLAMEGRAPH
+rounds that trim are left as their records.
+
+The check: six READ passes back to back with no trim anywhere, from
+22:00, some 15 minutes after the last trim.
