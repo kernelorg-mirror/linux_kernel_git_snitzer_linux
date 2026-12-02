@@ -57,3 +57,57 @@ in the client's sunrpc, built into its `updates/`, integrity checked
 and IOPS passes.  If they come from the L3 already, there is no such
 prize, and the round says what makes the copy slow instead (the
 destination's RFOs, the other socket).
+
+## Results (2 December, 13:56 to 14:02)
+
+### The calibration at rest (`t2-r2110/cal.txt`)
+
+| source | destination | us a 256 KiB copy | GB/s |
+|---|---|---|---|
+| DRAM | DRAM | 27.90 | 9.40 |
+| L3 | DRAM | 21.12 | 12.41 |
+| DRAM | L3 | 20.07 | 13.06 |
+| L3 | L3 | 15.14 | 17.31 |
+
+The pass's 37.2 us is slower than the idle client's DRAM-to-DRAM copy,
+with 82 GB/s through its memory.  Each end out of DRAM is worth about a
+quarter of the copy at rest.  Even with both in the L3 a 256 KiB copy
+is 15 us, so no change to where the copy runs saves more than about 22
+us of the 37.
+
+### Where the copy's lines come from (t2-r2110)
+
+**t2-r2110: PASS, 82.08 GB/s**, no new kernel warning.  Lines a READ
+(2.31 to 2.33 M READs a window, sampled every 50,000):
+
+| event | in `memcpy` | rest of the copy | elsewhere |
+|---|---|---|---|
+| `ocr.reads_to_core.l3_hit` | 3,888 | 124 | 2,802 |
+| `ocr.reads_to_core.l3_miss` | 4,224 | 328 | 1,270 |
+| of the misses, local DRAM (`l3_miss_local`) | 4,254 | 324 | 1,220 |
+| of the misses, the other socket (`remote`) | 2 | 0 | 58 |
+| `ocr.demand_rfo.l3_hit` | 13 | 1 | 456 |
+| `ocr.demand_rfo.l3_miss` | 1,808 | 137 | 317 |
+
+`memcpy` brings about 8,100 lines a READ to the core, two for each of
+the payload's 4,096: the source's and the destination's.  (Counted by
+`reads_to_core`, the RFOs included, prefetches with them.)  The
+destination's demand RFOs miss the L3 99% of the time (1,808 against
+13), and fio's 256 MiB of registered buffers are cold.  So the
+destination's ~4,100 lines come from DRAM (4,224 misses, all local),
+and the source's ~3,900 from the L3 (3,888 hits).
+
+**So the source is already in the L3 when the kworker copies it:
+DDIO's lines have not been evicted, and the other socket plays no
+part.**  A copy in the receive softirq would read the same lines from
+the same place.  The prize this round set out to measure is not there.
+
+**The copy's cost is its destination:** each of fio's lines read from
+DRAM only to be overwritten, 256 KiB of DRAM reads a READ, about 82
+GB/s of the client's memory traffic at this rate.  This is the side
+round 212's non-temporal copy went after (`patches/client/dropped/`
+0002 and 0003, which passed `verify-rs.sh` with the clip fix).  It was
+measured only at 4 KiB IOPS, where a 4 KiB copy's stores were waited
+on by the lock right after (+0.3 us a READ).  At 256 KiB the same
+wait comes once after 64 times the copy, and the calibration puts a
+DRAM destination at about a quarter of a copy.
