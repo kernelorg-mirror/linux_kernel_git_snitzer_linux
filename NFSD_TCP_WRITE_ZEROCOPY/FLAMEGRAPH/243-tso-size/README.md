@@ -61,3 +61,8 @@ no lower, the WRITE pass at 77.6 or more, no verify error and no new
 warning.  READ GB/s stays the drives' (`HANDOFF-read-1126.md`).
 
 ## Results
+
+**The reload (2 December, 02:22):** xeu 472A loaded from `updates/`,
+both ports set up again and answering, `tso_max_size` 262144 on both;
+the audit off the settled setting only in `xeu_release=17` (an xeu not
+installed from its RPM).
