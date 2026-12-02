@@ -96,3 +96,43 @@ IOPS (`settled-iops.sh`), CPU a READ:
 
 WRITE pass at 256 KiB: `t2-r2096`, 78.82 GB/s, PASS, no drive stepped
 down, no new kernel warning.
+
+The script then put the kernel's own xeu back (03:04, both ports
+answering, the settled setting, no new kernel warning), which the keep
+below undid with a second reload; a script for a change likely to be
+kept now leaves it loaded and goes back only on a failure or a drop.
+
+## Conclusion
+
+At 256 KiB a READ reply goes out in 1.7 TSO skbs of about 156 KB
+instead of 4.7 of about 57 KB, and the server takes 6.53 and 6.71 us
+less CPU a READ in the two pairs (102.13 and 104.25 against 108.66 and
+110.96; nfsd's CPUs 4.1 and 4.5 us, the rings 2.4 and 2.3): TCP/IP
+send 11.2 and 11.5 us lower, the free on the rings 2.3 lower, the
+driver's completion 1.4 higher.  READ passes 81.78 and 80.62 against
+81.47 and 80.34, the drives' state deciding them; IOPS 4.66 and 4.62 M
+against 4.55 and 4.63 (a 4 KiB reply is one small skb either way);
+WRITE pass 78.82; fio verify clean with and without loss; no new
+kernel warning.
+
+Every other stage on nfsd's CPUs rose 8 to 12% at 256 KiB (block,
+NVMe, iomap +0.93 us, sunrpc +0.68, nfsd READ +0.56, XFS +0.37), the
+scheduler 22% and the workqueue 16%; round 244 measures why.
+
+**Kept (Mike, 2 December: "ok, assuming IOPS and WRITE pass, keep it",
+then "build the driver in terms of the update kmod-xsight rpm and
+install it in terms of that rather than updates/"):** kernel-rpmtree
+`a330cfb` ("xsight: raise xeu's TSO size to 256 KiB", Release 18 with
+this round's patch as Patch16); its RPM
+`kmod-16k-xsight-2.0.1_7.3.7_18.hs.558.canary-18`, built with
+`build-kmod.sh` into `/var/tmp/zc-run-logs/kmod-xsight-16k-r18`, is
+installed for build 558 (xeu 472A, the same srcversion as the module
+tested, so loaded since the second reload at 03:06), and `updates/`
+holds no xeu.  `settled.sh` holds tardis2's ports at `GSO_MAX` 262144
+and xeu's `tso_max_size` at 262144.  `rpm -Uvh` also erased the
+Release 17 kmods of builds 552 and 553 (one package name); they were
+rebuilt from kernel-rpmtree `b4f1a54` into
+`/var/tmp/zc-run-logs/kmod-xsight-r17-restore` and installed beside it
+with `rpm -ivh --oldpackage` (xeu 4FE2 for each, as before).  To go
+back on 558: `rpm -e` Release 18, `rpm -ivh` a Release 17 build for 558,
+reload xeu, and `GSO_MAX` 65536.
