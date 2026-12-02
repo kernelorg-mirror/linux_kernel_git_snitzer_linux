@@ -80,3 +80,55 @@ first started, the slowest to attach.
 That is a state set before the load starts, per port, and flat through
 the pass: what rounds 238 and 254 saw.  It is not all of it: 5 of the
 72 placed port-passes read under 39.5 too.
+
+### Step 1: the passes (2 December, 20:29 to 20:42)
+
+At the settled setting, the client on H255; no new kernel warning in
+any, the audit at the settled setting after.
+
+| run | pass | result |
+|---|---|---|
+| t2-r2158 | WRITE | **PASS, 78.84 GB/s**, no drive stepped down |
+| t2-r2159 | READ | **FAIL, 79.49 GB/s**: ports a 39.52 (drives 9.7 to 9.8 each), b 39.97 (10.0 to 10.1); **all 16 flows placed on both ports**, so another cause; it ran straight after the WRITE pass |
+| t2-r2160 | IOPS | **4.44 M** (ports 2.22 / 2.22 M), p99 2.83 / 2.90 ms |
+
+### Placing flows with an ftrace histogram, not bpftrace
+
+Mike: "can't we use something faster to place flows? not bpftrace?",
+then "yes, use the hist trigger once the passes finish".
+`twoport.sh` now counts each port's flows in the kernel, with an ftrace
+histogram trigger on `net:napi_gro_receive_entry`.  The trigger is
+keyed by hash and NAPI id, sums the bytes, and is filtered to the
+port's device.  Arming one is a write to tracefs: nothing compiles and
+nothing attaches, and both ports' are armed before the placement load
+starts.  From the load's third second the histograms are read every
+0.5 s, until each port has a flow carrying data (5% or more of the
+busiest's bytes, as `rss-place.py` counts them) for each of its
+established connections (`ss`), or for 10 s.  Each port's histogram is
+then written in bpftrace's format for `rss-place.py`, and the triggers
+removed (`cleanup()` removes them too if a run stops while they are
+armed).  A port still short is named in `geometry.txt` ("short: N flows
+seen of M connections").  Tested at idle on the management port: armed,
+counted, parsed into `@flow[hash, napi_id]: bytes`, removed, no trigger
+left.
+
+**Computing the hash instead** (Mike: "worthwhile to see if we can just
+simply use the standard toeplitz ... please review all earlier
+rounds"):
+
+- The E1 hashes with Spooky by default (`PP_RSS_DEFAULT_HASH`, which
+  ethtool cannot name: `XEU_CONVERGENCE.md`).
+- Toeplitz can be selected only with `ynl ... rss-set ... "hfunc": 1`
+  (`ethtool -X hfunc toeplitz` fails with `EINVAL`), and only reloading
+  `xeu` goes back.
+- X1 on build 491 (`xeu-rig/XSIGHT-FOLLOWUP.md`, `c29d1dc865d21`): under
+  Toeplitz, ten single iperf3 flows from known ports matched no standard
+  Toeplitz input, at any key offset or byte order, nor Xsight's
+  described 13-byte input.  The checklist's item 3c is still partial.
+- X1 confirmed the table entry is `(hash >> 13) & 127`.
+
+Untried: Toeplitz is linear in its input bits, whatever the key and the
+field order.  With only the client's source port changing between a
+port's connections, the hashes of 17 single connections (a base port
+and each of its 16 bits flipped) would predict any port's hash by XOR,
+with Xsight's layout unknown.
