@@ -74,3 +74,16 @@ IOPS (`settled-iops.sh`), CPU a READ:
 WRITE pass at 128: `t2-r2076`, 78.93 GB/s, PASS, no drive stepped
 down.  No new kernel warning in any run.  `skb_tx_defer_max` back at
 0 and `settled.sh audit rest` "the settled setting" at 00:19:32.
+
+## Conclusion
+
+Not kept; `settled.sh` holds `skb_tx_defer_max` at 0 as before.  At
+128 READs fail by 8.6 GB/s in both pairs (server 132.4 us a READ
+against 110.5), IOPS do not move (4.50 and 4.55 M against 4.41 and
+4.57, server CPU a READ within 0.06 us), and WRITEs hold.  The same
+verdict as round 104, now for a new reason: with the reply recycle,
+the free on the building CPU hands nfsd's CPU the page it must then
+shrink off its stack.  The reply page's 7.2 us is not reached by
+moving the free; what would reach it is the page never crossing CPUs
+(the recycle stack fed by the CPU that frees, without the shrink), a
+change to the recycle, not to this setting.
