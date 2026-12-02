@@ -776,8 +776,10 @@ static void nfs_pgio_rpcsetup(struct nfs_pgio_header *hdr, unsigned int pgbase,
 	nfs_fattr_init(&hdr->fattr);
 }
 
-#if IS_ENABLED(CONFIG_NFS_LOCALIO)
-/* Transfer the pinned payload and one context request to a LOCALIO header. */
+/*
+ * Transfer a direct I/O's pages and one context request to a header of its
+ * own, bound for LOCALIO or for an RPC.
+ */
 struct nfs_pgio_header *
 nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 			   struct nfs_page *req, struct page **pages,
@@ -786,7 +788,11 @@ nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
 	struct nfs_pgio_header *hdr;
 
-	/* The direct scheduler can switch from LOCALIO to RPC only once. */
+	/*
+	 * A batched header is sent before any nfs_page of the same O_DIRECT
+	 * I/O is coalesced: once the I/O falls back to an nfs_page a page, it
+	 * is not batched again.
+	 */
 	if (WARN_ON_ONCE(!list_empty(&mirror->pg_list) || desc->pg_lseg ||
 			 desc->pg_mirror_count != 1))
 		return ERR_PTR(-EINVAL);
@@ -806,7 +812,6 @@ nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 	desc->pg_rpc_callops = &nfs_pgio_common_ops;
 	return hdr;
 }
-#endif
 
 /**
  * nfs_pgio_prepare - Prepare pageio hdr to go over the wire
