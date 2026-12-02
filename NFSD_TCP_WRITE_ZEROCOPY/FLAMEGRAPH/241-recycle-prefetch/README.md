@@ -94,3 +94,7 @@ server CPU a READ within 0.1 us): one page a READ there.  WRITE pass
 79.04.  The ring CPU's half (`skb_release_data`, 3.34 to 3.62) is as
 it was.  Keeping FEAD in `updates/` is Mike's to decide; tardis2 runs
 A70F until then.
+
+**Kept (Mike, 2 December: "keep it"):** FEAD is in build 558's
+`updates/` in place of A70F, loaded with `swap-sunrpc.sh` (no client
+connected), `settled.sh audit rest` "the settled setting".
