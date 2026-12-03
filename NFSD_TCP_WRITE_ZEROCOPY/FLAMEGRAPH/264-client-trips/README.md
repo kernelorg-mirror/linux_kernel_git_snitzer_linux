@@ -519,3 +519,58 @@ diff`), and the commit's change is exactly the two's.  The tip before
 it is kept as `kernel-7.3/canary.pre-fold-264`.  The build tested
 (`nfs-264-R2`, nfs C961) is this commit's source: everything above
 measured on C961 stands for it.
+
+### NFSv4.2 (19:00 to 19:04): PASS
+
+Mike: "yes, enable NFSv4.2 for one loopback run and put it back".
+[`v42-264.sh`](v42-264.sh), log `/var/tmp/zc-run-logs/v42-264.log`:
+the v3-only drop-in moved aside and nfs-server restarted (nfsd +4.1
++4.2, 512 threads, nfsdcld still masked), `settled.sh apply` with
+`EXP_NFSD_V4=on` to place nfsd's threads again, 95 s for the grace
+period, `ONLY=v42 check264.sh`, then `settled.sh apply` with the drop-in
+back: nfsd NFSv3 alone and the audit the settled setting at 19:03:57.
+Four attempts before it stopped on the harness, each putting the
+setting back: `nfsv4.ko` needs `nfsidmap.ko` first; the check's own
+audit refused v4 (now `EXP_NFSD_V4`); the restart left nfsd's threads
+on every CPU (now placed again by `apply`); and nfs-utils 3.1.1's
+`exportfs` exits 1 with v4 on though the export is made (reproduced by
+hand; the export now counts when `exportfs -v` lists it).
+
+On nfs C961, NFSv4.2, LOCALIO off: 256 KiB and 1 MiB written and read
+back verified on io_uring with registered buffers, io_uring, libaio
+and psync, 24,576 READs, every one released in place (all on an RPC
+worker but 7 in the submitter), none on nfsiod, never asleep.  Readers
+killed with RPCs in flight, 80 times: 298,224 READs released in place,
+never asleep; no last put of an open context under an RPC worker, and
+the 140 that were last went to nfsiod, each doing its NFSv4 CLOSE
+there (the 140 `rpc_async_release` counted are those CLOSEs' own
+tasks, released on nfsiod as before).  No new kernel warning; the
+umount 0.1 s.
+
+## Where round 264 stands
+
+**The commit, `588beb43ebe51` ("NFS: Complete an O_DIRECT READ without
+a trip to nfsiod"), is done as far as tardis2 alone can take it:**
+
+- Audited by 36 workers (Fable and Opus), the hazards found (the last
+  open-context put, pNFS resends, the WRITE's `commit_mutex`) designed
+  out, the exclusion Mike questioned dropped, folded and reworded.
+- Checked on loopback, NFSv3 with LOCALIO off and on (request batching
+  N and Y) and NFSv4.2: every read verified on four engines, the
+  release never asleep, no last context put on an RPC worker while the
+  control showed 131, no new kernel warning, the routes counted so that
+  LOCALIO's passes are not passes of nothing.
+- Measured on loopback against H259's build: the nfsiod trip gone, 8.0%
+  fewer cycles a READ over the whole host, IOPS level with fio's CPUs
+  full.
+
+**Owed, all on 106 (lent out today):** the change in a client stack
+(`cbuild136.sh` from H259's tree with the commit), IOPS against H259 on
+the real geometry, and the WRITE (77.6) and READ (81.0) passes with the
+client on it, as every round that changes the client's path owes;
+installing it in the client's `updates/` is Mike's to say after those.
+Open, outside the commit: flexfiles' data server READs
+(FUTURE-SUBPROJECTS.md, "A flexfiles data server READ's release,
+split"), the in-kernel iocb completions on rpciod, `exit_nfs_fs()`'s
+`synchronize_rcu_tasks()` only under LOCALIO, swap-in's
+`RPC_TASK_INLINE_OK`.
