@@ -32,6 +32,7 @@
 
 static struct kmem_cache *nfs_page_cachep;
 static const struct rpc_call_ops nfs_pgio_common_ops;
+static const struct rpc_call_ops nfs_pgio_direct_read_ops;
 
 struct nfs_page_iter_page {
 	const struct nfs_page *req;
@@ -847,6 +848,33 @@ static bool nfs_pgio_goes_local(const struct nfs_client *clp,
 				       rcu_access_pointer(ctx->nfl.nfs_uuid))));
 }
 
+/*
+ * Whether a header's RPC task is released where its last reference is
+ * dropped, rather than from nfsiod: an O_DIRECT READ sent to the MDS by
+ * the generic code, and not swap.
+ *
+ * That is normally the rpciod or xprtiod worker that handled the reply.
+ * It is the submitter if the task ended first.  The submitter of such a
+ * header is nfs_direct_read_schedule_iovec(), which holds an I/O
+ * reference on the request, or a layout driver sending a failed READ
+ * again through the MDS, whose failed header holds one until its own
+ * release: nothing is completed under either's locks.
+ * Everything nfs_direct_read_completion() does is then safe on those
+ * workers but for dropping the last reference to the open context, and
+ * nfs_pgio_direct_read_release() leaves that to nfsiod.
+ *
+ * A WRITE's release takes the inode's commit_mutex.  A layout driver's
+ * READ to a data server has call_ops of its own, whose release may send
+ * a LAYOUTGET and wait for it.  Both keep nfsiod.
+ */
+static bool nfs_pgio_release_in_place(const struct nfs_pgio_header *hdr,
+				      const struct rpc_call_ops *call_ops)
+{
+	return hdr->dreq && hdr->rw_mode == FMODE_READ &&
+	       call_ops == &nfs_pgio_common_ops &&
+	       !IS_SWAPFILE(hdr->inode);
+}
+
 int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 		      const struct cred *cred, const struct nfs_rpc_ops *rpc_ops,
 		      const struct rpc_call_ops *call_ops, int how, int flags,
@@ -911,6 +939,10 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 	 */
 	if (hdr->dreq && !test_bit(NFS_IOHDR_NOWAIT, &hdr->flags))
 		task_setup_data.flags |= RPC_TASK_INLINE_OK;
+	if (nfs_pgio_release_in_place(hdr, call_ops)) {
+		task_setup_data.callback_ops = &nfs_pgio_direct_read_ops;
+		task_setup_data.workqueue = NULL;
+	}
 	task = rpc_run_task(&task_setup_data);
 	if (IS_ERR(task)) {
 		if (test_bit(NFS_IOHDR_NOWAIT, &hdr->flags)) {
@@ -919,7 +951,12 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 		}
 		return PTR_ERR(task);
 	}
-	/* The caller may be writeback: don't run rpc_release() here */
+	/*
+	 * The caller may be writeback: don't run rpc_release() here.  Only
+	 * a task of nfs_pgio_release_in_place() has no workqueue, and its
+	 * submitter is never writeback: if this is the last reference, the
+	 * release runs here.
+	 */
 	rpc_put_task_async(task);
 	return 0;
 }
@@ -943,6 +980,31 @@ static void nfs_pgio_release(void *calldata)
 {
 	struct nfs_pgio_header *hdr = calldata;
 	hdr->completion_ops->completion(hdr);
+}
+
+/*
+ * nfs_pgio_direct_read_release - Release an O_DIRECT READ in place
+ * @calldata: The pageio header to release
+ *
+ * This runs on rpciod or xprtiod, which must not release an open context:
+ * that closes NFSv4 state and may drop the last reference to the dentry,
+ * the inode and the superblock, each of which can wait for an RPC.  The
+ * completion tells the application its I/O is done before the header and
+ * the request drop their references, so the file may be closed by then.
+ * Hold the header's reference across the completion, so that no reference
+ * dropped in it is the last, and hand a last one to nfsiod.
+ *
+ * The completion frees @hdr, which holds the work item this may be
+ * running from: nothing after it may wait.
+ */
+static void nfs_pgio_direct_read_release(void *calldata)
+{
+	struct nfs_pgio_header *hdr = calldata;
+	struct nfs_open_context *ctx = hdr->args.context;
+
+	hdr->args.context = NULL;
+	hdr->completion_ops->completion(hdr);
+	put_nfs_open_context_async(ctx);
 }
 
 static void nfs_pageio_mirror_init(struct nfs_pgio_mirror *mirror,
@@ -1780,6 +1842,12 @@ static const struct rpc_call_ops nfs_pgio_common_ops = {
 	.rpc_call_prepare = nfs_pgio_prepare,
 	.rpc_call_done = nfs_pgio_result,
 	.rpc_release = nfs_pgio_release,
+};
+
+static const struct rpc_call_ops nfs_pgio_direct_read_ops = {
+	.rpc_call_prepare = nfs_pgio_prepare,
+	.rpc_call_done = nfs_pgio_result,
+	.rpc_release = nfs_pgio_direct_read_release,
 };
 
 const struct nfs_pageio_ops nfs_pgio_rw_ops = {
