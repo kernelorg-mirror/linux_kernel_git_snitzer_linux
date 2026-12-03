@@ -2030,6 +2030,37 @@ static void ff_layout_read_prepare_v4(struct rpc_task *task, void *data)
 	ff_layout_read_prepare_common(task, hdr);
 }
 
+/*
+ * Where a READ from a data server is released.  ff_layout_read_release()
+ * may send it again, through another mirror or the MDS, and wait for a
+ * LAYOUTGET to do so, which must not be done on rpciod (commit
+ * 42f86b44a4d35 ("pNFS/flexfiles: Don't tie up all the rpciod threads in
+ * resends")), so the release is on nfsiod.  An O_DIRECT READ that has
+ * succeeded is sent nowhere again, and its release is otherwise what
+ * nfs_initiate_pgio() lets an O_DIRECT READ to the MDS do where its last
+ * reference is dropped: release it there too
+ * (ff_layout_read_release_in_place()).
+ *
+ * The task's workqueue is read only once its last reference is dropped,
+ * so it may be chosen here, on the worker that handled the reply, once
+ * the READ is done: a READ retried (tk_action set again) keeps nfsiod
+ * until it is.  A READ that LOCALIO took has no RPC client and is not
+ * changed.
+ */
+static void ff_layout_read_choose_release(struct rpc_task *task,
+					  struct nfs_pgio_header *hdr)
+{
+	if (task->tk_client && hdr->dreq && !IS_SWAPFILE(hdr->inode) &&
+	    task->tk_action == NULL && task->tk_status >= 0 &&
+	    !test_bit(NFS_IOHDR_REDO, &hdr->flags) &&
+	    !test_bit(NFS_IOHDR_RESEND_PNFS, &hdr->flags) &&
+	    !test_bit(NFS_IOHDR_RESEND_MDS, &hdr->flags)) {
+		set_bit(NFS_IOHDR_RELEASE_IN_PLACE, &hdr->flags);
+		/* The submitter's rpc_put_task_async() may read it now */
+		WRITE_ONCE(task->tk_workqueue, NULL);
+	}
+}
+
 static void ff_layout_read_call_done(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
@@ -2037,11 +2068,11 @@ static void ff_layout_read_call_done(struct rpc_task *task, void *data)
 	if (test_bit(NFS_IOHDR_REDO, &hdr->flags) &&
 	    task->tk_status == 0) {
 		nfs4_sequence_done(task, &hdr->res.seq_res);
-		return;
+	} else {
+		/* Note this may cause RPC to be resent */
+		hdr->mds_ops->rpc_call_done(task, hdr);
 	}
-
-	/* Note this may cause RPC to be resent */
-	hdr->mds_ops->rpc_call_done(task, hdr);
+	ff_layout_read_choose_release(task, hdr);
 }
 
 static void ff_layout_read_count_stats(struct rpc_task *task, void *data)
@@ -2053,10 +2084,65 @@ static void ff_layout_read_count_stats(struct rpc_task *task, void *data)
 	    &NFS_CLIENT(hdr->inode)->cl_metrics[NFSPROC4_CLNT_READ]);
 }
 
+static void ff_layout_read_release_work(struct work_struct *work)
+{
+	struct nfs_pgio_header *hdr =
+		container_of(work, struct nfs_pgio_header, task.u.tk_work);
+	unsigned int pflags = memalloc_nofs_save();
+
+	pnfs_generic_rw_release(hdr);
+	memalloc_nofs_restore(pflags);
+}
+
+/*
+ * Release a READ of ff_layout_read_choose_release() on the rpciod or
+ * xprtiod worker that handled its reply, or in its submitter if the task
+ * ended first, neither of which may drop the last reference to the data
+ * server's client (whose free waits for that client's tasks), the device
+ * node, the layout segment or the open context.  Drop each of the first
+ * three only if it is not the last; if one would be, leave it and what
+ * follows to nfsiod.  The open context is held across the completion and
+ * a last reference left to nfsiod, as nfs_pgio_direct_read_release() does.
+ * The task is embedded in the header and done with, so its work item
+ * carries the rest of the release to nfsiod, as rpc_final_put_task() does.
+ */
+static void ff_layout_read_release_in_place(struct nfs_pgio_header *hdr)
+{
+	struct nfs_open_context *ctx;
+
+	ff_layout_read_record_layoutstats_done(&hdr->task, hdr);
+
+	if (hdr->ds_clp) {
+		if (!refcount_dec_not_one(&hdr->ds_clp->cl_count))
+			goto out_nfsiod;
+		hdr->ds_clp = NULL;
+	}
+	if (!pnfs_put_ds_dev_not_last(hdr->ds_dev))
+		goto out_nfsiod;
+	hdr->ds_dev = NULL;
+	if (!pnfs_put_lseg_not_last(hdr->lseg))
+		goto out_nfsiod;
+	hdr->lseg = NULL;
+
+	ctx = hdr->args.context;
+	hdr->args.context = NULL;
+	hdr->mds_ops->rpc_release(hdr);
+	put_nfs_open_context_async(ctx);
+	return;
+
+out_nfsiod:
+	INIT_WORK(&hdr->task.u.tk_work, ff_layout_read_release_work);
+	queue_work(nfsiod_workqueue, &hdr->task.u.tk_work);
+}
+
 static void ff_layout_read_release(void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
+	if (test_and_clear_bit(NFS_IOHDR_RELEASE_IN_PLACE, &hdr->flags)) {
+		ff_layout_read_release_in_place(hdr);
+		return;
+	}
 	ff_layout_read_record_layoutstats_done(&hdr->task, hdr);
 	if (test_bit(NFS_IOHDR_RESEND_PNFS, &hdr->flags))
 		ff_layout_resend_pnfs_read(hdr);

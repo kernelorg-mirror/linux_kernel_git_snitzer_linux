@@ -1658,6 +1658,7 @@ enum {
 	NFS_IOHDR_NOWAIT_RPC,	/* NOWAIT I/O its submitter routed to RPC */
 	NFS_IOHDR_PINNED_PAGES,	/* LOCAL_PAGES pinned, else not referenced */
 	NFS_IOHDR_KEPT_PAGES,	/* LOCAL_PAGES kept by the dreq, not the header */
+	NFS_IOHDR_RELEASE_IN_PLACE, /* layout driver's task released in place */
 };
 
 struct nfs_io_completion;
