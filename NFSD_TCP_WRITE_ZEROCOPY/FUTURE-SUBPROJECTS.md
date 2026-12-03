@@ -47,8 +47,12 @@ says where that applies.
 
 ## WRITE batching over RPC
 
-**Taken up in FLAMEGRAPH round 259** (Mike, 3 December), option 2:
-`FLAMEGRAPH/259-write-batch/README.md`.
+**Done in FLAMEGRAPH round 259** (Mike, 3 December), option 2, the
+resend FILE_SYNC as the per-page resend is (Mike: "keep FILE_SYNC"):
+`313782f85c03b`, `nfs.direct_write_batching`, settled on the client.
+The client's CPU a 256 KiB WRITE 49.0 us against 90.1;
+`FLAMEGRAPH/259-write-batch/README.md`.  What follows is the scope as
+it was written before.
 
 **Why.**  The client's direct WRITEs by RPC pay the same per-page
 request cost round 250 removed from READs.  LOCALIO's batched WRITEs

@@ -736,13 +736,16 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # 9092, H255: NOWAIT READs from io_uring's registered buffers batched too,
 # an I/O of one page not; IOPS, READ and WRITE passes held).  Since 3
 # December, round 258's (nfs A21E, H258: a batch's pages extracted
-# without a reference; the client 3.7 us less a READ).  The parameter is
-# the same.  Nothing here writes to the client, so the
+# without a reference; the client 3.7 us less a READ).  Since 3
+# December, late, round 259's (nfs 1CE3, H259: O_DIRECT WRITEs batched
+# into one header by RPC; the client 49.0 us a 256 KiB WRITE against
+# 90.1), and zc-nfs.conf also sets nfs.direct_write_batching=1, audited
+# at Y.  Nothing here writes to the client, so the
 # audit reads it: a loaded module without the parameter (559's own nfs)
 # is BAD, not "not loaded".
 CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
-declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N [nfs/direct_read_batching]=Y)
+declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N [nfs/direct_read_batching]=Y [nfs/direct_write_batching]=Y)
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
 CLI_MTU=9000
 CLI_WQ_SCOPE_REST=cache_shard
