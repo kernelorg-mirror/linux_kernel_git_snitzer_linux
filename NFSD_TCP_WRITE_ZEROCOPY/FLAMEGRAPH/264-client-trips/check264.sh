@@ -23,6 +23,8 @@
 #    reads, the headers counted by route (nfs_local_doio against
 #    rpc_run_task), so that a pass is not a pass of nothing.
 # 3. R, NFSv4.2, LOCALIO off: 256 KiB on the four engines.
+#    Only when nfsd serves 4.2: tardis2's serves NFSv3 alone, so it is
+#    reported as not run, and does not fail the rest.
 # 4. Lifetime: readers killed with RPCs in flight (dd O_DIRECT and fio on
 #    io_uring at iodepth 64, SIGKILL after 0.2 s, 40 times each), then
 #    the umount timed.  On R no last put of an open context may run under
@@ -185,7 +187,9 @@ for lb in N Y; do
 done
 [ $ok = 1 ] || { say "step 2 failed: nothing more"; cleanup; exit 1; }
 # 3. R, NFSv4.2, LOCALIO off
-if arm R N 4.2; then
+if ! grep -q -w -e '+4.2' /proc/fs/nfsd/versions; then
+	say "NFSv4.2 NOT RUN: nfsd serves $(cat /proc/fs/nfsd/versions); serving 4.2 means restarting nfsd off the settled setting, which is Mike's to say"
+elif arm R N 4.2; then
 	wr 256k 256m && rd R-v42 1 256k 256m || ok=0
 	rm -f $M/v256k.*
 	kill_readers R-v42 1 || ok=0
