@@ -5,7 +5,8 @@
 # since t2-r2215's WRITE pass (and t2-r2219's trim).
 # 1. 2 hours with nothing run.
 # 2. <n>: a READ pass on H259 (read-check.sh): is the baseline back?
-# 3. <n+1> to <n+4>: READ passes B N N B (H259, H265) with both hosts
+# 3. <n+1> to <n+4>: READ passes N B B N (H265 first, Mike: "switch A/B
+#    so it starts with H265"; H259, H265) with both hosts
 #    profiled (prof-read.sh, as round 258's client A/B): the rate and the
 #    client's CPU a READ by stage.
 # The client is left on H259.
@@ -29,12 +30,13 @@ arm() {
 }
 drives() { local f=$L/t2-r$1/run/summary.txt; echo "drives $(grep -h 'drives of a' $f | grep -o 'reading [0-9.]* to [0-9.]*'), $(grep -h 'drives of b' $f | grep -o 'reading [0-9.]* to [0-9.]*') | $(grep -h 'client CPUs busy' $f)"; }
 arm B || exit 1
-say "the drives rest 2 hours"
-sleep 7200
+# REST: seconds of rest left (the 2 hours counted from the first start).
+say "the drives rest $((${REST:-7200} / 60)) min more"
+sleep ${REST:-7200}
 ./read-check.sh $n > $G/read-$n.log 2>&1
 say "B (1CE3) $(grep -E 'PASS|RERUN|FAIL' $G/read-$n.log | tail -1 | sed 's/^[0-9:]* //' | cut -c1-110) | $(drives $n)"
 n=$((n + 1))
-for a in B N N B; do
+for a in N B B N; do
 	arm $a || break
 	./prof-read.sh $n "round 264 $a" > $G/t2-r$n.prof 2>&1
 	say "$a ($(csrc | cut -c1-4)) $(grep "t2-r$n:" $G/t2-r$n.prof | sed 's/^[0-9:]* //' | cut -c1-110) | $(drives $n)"
