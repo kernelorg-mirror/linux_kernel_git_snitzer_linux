@@ -2,7 +2,9 @@
 # check264.sh: FLAMEGRAPH round 264, step 3, on tardis2 by loopback: the
 # real change, 36cec58f5e8ea ("NFS: Release an O_DIRECT READ's RPC task
 # where its reply is handled"), checked before any rate is measured.
-#   R  /var/tmp/zc-run-logs/nfs-264-R (nfs 2920, the commit)
+#   R  /var/tmp/zc-run-logs/nfs-264-R2 (nfs C961: the commit and
+#      44253fd35898c, the pNFS server's MDS READs too; the runs before
+#      18:30 were on nfs-264-R, nfs 2920, the first commit alone)
 #   T  /var/tmp/zc-run-logs/nfs-264-T (nfs DDBA, step 2's test build) with
 #      direct_trip_test=2: every direct header released in place and the
 #      open context put there too, the negative control of step 3
@@ -35,14 +37,15 @@ R=$X/../FLAMEGRAPH/264-client-trips G=$L/check264; mkdir -p $G
 say() { echo "$(date +%T) $*"; }
 E=/hs/nvme0/zc264 M=/mnt/zc264
 umnt() { mountpoint -q $M || return 0; local t0=$(date +%s.%N); timeout 120 umount $M; local rc=$?; say "umount: exit $rc in $(awk -v a=$t0 -v b=$(date +%s.%N) 'BEGIN {printf "%.1f", b - a}') s"; return $rc; }
-unload() { for m in nfsv4 nfsv3 nfs; do lsmod | grep -q "^$m " && rmmod $m; done; true; }
+unload() { for m in nfsv4 nfsidmap nfsv3 nfs; do lsmod | grep -q "^$m " && rmmod $m; done; true; }
 arm() {	# arm R|T <localio Y|N> <vers> [nfs parameters]
 	local d=$L/nfs-264-$1 lio=$2 v=$3; shift 3
+	[ ${d##*-} = R ] && d=${d}2
 	umnt || return 1; unload
 	modprobe -a nfs_dio nfs_acl || return 1
 	insmod $d/fs/nfs/nfs.ko localio_enabled=$lio direct_read_batching=1 direct_write_batching=1 "$@" || return 1
 	insmod $d/fs/nfs/nfsv3.ko || return 1
-	if [ $v != 3 ]; then modprobe -a dns_resolver 2>/dev/null; insmod $d/fs/nfs/nfsv4.ko || { say "nfsv4.ko did not load"; return 1; }; fi
+	if [ $v != 3 ]; then modprobe -a dns_resolver 2>/dev/null; insmod $d/fs/nfs/nfsidmap.ko && insmod $d/fs/nfs/nfsv4.ko || { say "nfsv4.ko did not load"; return 1; }; fi
 	local o=vers=3,nolock; [ $v != 3 ] && o=vers=$v
 	mkdir -p $M && mount -t nfs -o $o,proto=tcp,sec=sys,rsize=262144,wsize=262144 127.0.0.1:$E $M || { say "mount failed"; return 1; }
 	say "arm: nfs $(cat /sys/module/nfs/srcversion), NFSv$v, localio_enabled $(cat /sys/module/nfs/parameters/localio_enabled), localio_direct_request_batching $(cat /sys/module/nfs/parameters/localio_direct_request_batching), direct_trip_test $(cat /sys/module/nfs/parameters/direct_trip_test 2>/dev/null || echo -)"
