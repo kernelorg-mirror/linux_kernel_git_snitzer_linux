@@ -190,6 +190,57 @@ static struct kunit_suite localio_cpu_test_suite = {
 };
 
 /*
+ * The stable_how of a LOCALIO write and the sync it gets: DATA_SYNC (O_DSYNC,
+ * also an O_DIRECT write promoted by the DSYNC policy) is IOCB_DSYNC alone and
+ * its once-after-segments sync an fdatasync; FILE_SYNC (O_SYNC) is
+ * IOCB_DSYNC|IOCB_SYNC and a full fsync; UNSTABLE gets neither flag.
+ */
+static void localio_stable_data_sync_test(struct kunit *test)
+{
+	int flags = nfs_local_stable_iocb_flags(NFS_DATA_SYNC);
+
+	KUNIT_EXPECT_EQ(test, flags, IOCB_DSYNC);
+	KUNIT_EXPECT_TRUE(test, nfs_local_stable_datasync(flags));
+}
+
+static void localio_stable_file_sync_test(struct kunit *test)
+{
+	int flags = nfs_local_stable_iocb_flags(NFS_FILE_SYNC);
+
+	KUNIT_EXPECT_EQ(test, flags, IOCB_DSYNC | IOCB_SYNC);
+	KUNIT_EXPECT_FALSE(test, nfs_local_stable_datasync(flags));
+}
+
+static void localio_stable_unstable_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, nfs_local_stable_iocb_flags(NFS_UNSTABLE), 0);
+	/* Only an O_DIRECT write under the DSYNC policy is promoted. */
+	KUNIT_EXPECT_EQ(test, nfs_local_write_stable(NFS_UNSTABLE, true),
+			NFS_DATA_SYNC);
+	KUNIT_EXPECT_EQ(test, nfs_local_write_stable(NFS_UNSTABLE, false),
+			NFS_UNSTABLE);
+	KUNIT_EXPECT_EQ(test, nfs_local_write_stable(NFS_DATA_SYNC, true),
+			NFS_DATA_SYNC);
+	KUNIT_EXPECT_EQ(test, nfs_local_write_stable(NFS_FILE_SYNC, true),
+			NFS_FILE_SYNC);
+	KUNIT_EXPECT_EQ(test,
+			nfs_local_stable_iocb_flags(nfs_local_write_stable(NFS_UNSTABLE, true)),
+			IOCB_DSYNC);
+}
+
+static struct kunit_case localio_stable_test_cases[] = {
+	KUNIT_CASE(localio_stable_data_sync_test),
+	KUNIT_CASE(localio_stable_file_sync_test),
+	KUNIT_CASE(localio_stable_unstable_test),
+	{}
+};
+
+static struct kunit_suite localio_stable_test_suite = {
+	.name = "nfs-localio-write-stable",
+	.test_cases = localio_stable_test_cases,
+};
+
+/*
  * Copy classification.  Each case splits a payload with nfs_dio_split(),
  * as nfs_local_iters_init() does, and accounts every segment as fully
  * transferred, the way nfs_local_count_seg() does at its completion.
@@ -4427,11 +4478,13 @@ static struct kunit_suite nfs4_slot_table_stress_suite = {
 	.test_cases = nfs4_slot_table_stress_cases,
 };
 
-kunit_test_suites(&localio_cpu_test_suite, &localio_copy_test_suite,
+kunit_test_suites(&localio_cpu_test_suite, &localio_stable_test_suite,
+		  &localio_copy_test_suite,
 		  &nfs_grow_test_suite, &nfs4_slot_table_test_suite,
 		  &nfs4_slot_table_stress_suite);
 #else
-kunit_test_suites(&localio_cpu_test_suite, &localio_copy_test_suite,
+kunit_test_suites(&localio_cpu_test_suite, &localio_stable_test_suite,
+		  &localio_copy_test_suite,
 		  &nfs_grow_test_suite);
 #endif
 

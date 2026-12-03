@@ -268,3 +268,15 @@ config NFS_V4_TRUNK_KUNIT_TEST
 	  server: the probe is a stub.
 
 	  If unsure, say N.
+
+config NFS_DIRECT_DSYNC_KUNIT_TEST
+	tristate "KUnit tests for the stable_how of an NFS O_DIRECT write" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an O_DIRECT write opened O_DSYNC without O_SYNC
+	  asks the server for NFS_DATA_SYNC, an O_SYNC one for NFS_FILE_SYNC,
+	  and a multi-request write stays unstable.  These tests need no
+	  server.
+
+	  If unsure, say N.
