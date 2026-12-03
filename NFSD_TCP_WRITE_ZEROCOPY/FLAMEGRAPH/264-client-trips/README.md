@@ -669,3 +669,36 @@ slowly together as the drives recover from t2-r2215's writes.
 
 The client stack is left on H259 (its `updates/`), the audit the
 settled setting.
+
+### The READ A/B after 30 minutes' rest (22:42 to 23:01)
+
+Mike: "let the drives rest 30 min then run the READ A/B".  Nothing ran
+22:11 to 22:42; then readab264.sh, B N N B (log
+`/var/tmp/zc-run-logs/readab264.log`):
+
+| run | client | GB/s | port a drives | port b drives | completion ms a / b |
+|---|---|---|---|---|---|
+| t2-r2220 | H259 | 80.26 RERUN | 9.9 to 10.0 | 10.2 to 10.3 | 6.79 / 6.59 |
+| t2-r2221 | H265 | 77.27 FAIL | 9.5 | 10.2 to 10.3 | 7.14 / 6.76 |
+| t2-r2222 | H265 | 78.06 FAIL | 9.9 | 9.8 to 9.9 | 6.81 / 6.94 |
+| t2-r2223 | H259 | 79.81 FAIL | 10.4 to 10.5 | 9.6 | |
+
+H259 80.04 on average, H265 77.67: **H265 about 3% lower**, and over
+every pass since t2-r2215 (the trimmed one aside) H259 79.35 (three)
+and H265 77.44 (three).  No new kernel warning.
+
+**This undoes what was said above, that the READ passes are the
+drives' and not the stack's.**  The drives read near 100% busy in every
+pass, but an NVMe drive reads near 100% busy with any I/O outstanding,
+so that does not show they set the rate: fewer READs in flight from the
+client would read the same way.  Not yet measured, but what would fit:
+the worker that handles a reply now runs its READ's completion before
+it takes the next reply on that connection, where nfsiod took it on
+another CPU; at 4 KiB, the client CPU-bound, the trip saved wins
+(IOPS +2.1%), and at 256 KiB on 32 connections the time added to each
+reply's handling may cost more.  The flexfiles run on loopback (round
+265: one connection, bound by latency, IOPS 4% lower) points the same
+way.
+
+**H265 is not installed; 106 stays on H259.**  The READ pass is a
+regression until shown otherwise.
