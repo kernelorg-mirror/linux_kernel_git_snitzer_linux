@@ -130,3 +130,17 @@ batched headers' count runs about 15% over the WRITEs' in these 5 s
 windows, against exactly equal in the integrity runs: bpftrace was
 started inside the load, and its kprobe counts before its tracepoint is
 attached.)
+
+### Plan added: the resend forced on the client
+
+Mike, 3 December: "yes, build the forced-resend variant for 106 and run
+it".  local259.sh forced the resend on tardis2 only (arm64, 16 KiB
+pages, loopback).  [`force259.sh`](force259.sh) runs once
+client259.sh's chain has ended (a build on the client would disturb its
+profiled passes): `/root/zc-ckern/H259F` (H259 with
+`force-resend.patch`), batching on and every COMMIT's verifier taken as
+changed, by port a at the rig's wsize of 256 KiB: fio crc32c writes on
+libaio and io_uring with fixedbufs at 1 MiB and 8 MiB, read back
+verified, the bytes sent again FILE_SYNC equal to those sent UNSTABLE
+(bpftrace on the client); `odirect259.py` and `odirect250.py`; the
+client back on H258.
