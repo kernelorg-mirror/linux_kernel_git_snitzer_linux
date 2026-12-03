@@ -145,3 +145,13 @@ KiB READ by RPC 3.7 us (4%) less, LOCALIO's READ 22% fewer cycles a
 MiB and its WRITE 5%; READ passes on X 83.00 and 82.44, WRITE pass
 78.83.  Whether to keep it (H258 into the client's `updates/`) is
 Mike's.
+
+## Kept
+
+Mike, 3 December: "yes, keep it and install H258 in the client's
+updates/".  The client's `updates/` holds H258's 17 modules (nfs A21E,
+sunrpc 4CA9), `COMMIT` and `README` beside them; H255's are kept in the
+client's `/root/zc-ckern/updates-H255/`.  A reload through
+`cswap131.sh stock` came up with nfs A21E and `direct_read_batching` Y,
+and the audit reads the settled setting.  tardis2's builds stay in
+`/var/tmp/zc-run-logs/nfs-258-A` and `nfs-258-X`.
