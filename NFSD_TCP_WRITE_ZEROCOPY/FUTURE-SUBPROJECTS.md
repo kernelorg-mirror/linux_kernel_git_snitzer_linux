@@ -26,9 +26,24 @@ directly, with a single request standing for the I/O:
 | LOCALIO | `nfs.localio_direct_request_batching` (David Flynn, `2810127f96c94`) | READs and WRITEs; WRITEs FILE_SYNC | 251: the bvec fix, `e53960baa3e8c`; a 1 MiB WRITE from io_uring's buffers 235 k cycles a MiB against 291 k unbatched |
 | RPC | `nfs.direct_read_batching` (`9acb465704eae`) | READs only | 250: the client's CPU a 256 KiB READ 89.5 us against 107.7; settled on the client |
 | both | (the same switches) | NOWAIT READs from a bvec (`e2b9c4b54b8be`); not an I/O of one page (`76583e7beed01`) | 255: LOCALIO reads 139 k cycles a MiB against 192 k |
+| both | (the same switches) | the pages extracted without a reference (`2caed5af57fce`) | 258: the client 85.7 us a READ by RPC against 89.4; LOCALIO reads 22% fewer cycles a MiB, writes 5% |
 
 Two places still build every page as an `nfs_page`: WRITEs by RPC, and
 anything through a pNFS layout.
+
+**A batch's pages carry no reference (round 258).**
+`nfs_direct_batch_pages()` takes them with `iov_iter_extract_pages()`:
+a bvec's (io_uring's registered buffers) with nothing, their issuer
+holding them until the iocb completes, and user memory pinned.  The
+header says which (`NFS_IOHDR_PINNED_PAGES`), and
+`nfs_direct_release_batch()` gives them back: unpins pinned pages, does
+nothing otherwise.  Any new batch path that builds its header with
+`nfs_pgio_header_from_pages()` and releases through that helper gets
+this for free.  What is not free is wherever a design kept pages past
+their header's completion, or let several headers share one array,
+leaning on each holding a reference of its own: with a bvec there is
+no reference to hold, and a pin is given back once.  Each section below
+says where that applies.
 
 ## WRITE batching over RPC
 
@@ -57,11 +72,25 @@ batched WRITEs FILE_SYNC: no COMMIT, nothing ever resent.
    it must be measured: the WRITE pass's rate and the server's CPU a
    WRITE, against unbatched UNSTABLE.
 2. **UNSTABLE, with a reschedule that knows batched headers.**  The
-   dreq keeps each batched header's page array (and its reference on
-   the pages) until its COMMIT is verified.  On a verifier mismatch it
-   resends the whole batch, as a FILE_SYNC header built from the kept
-   array, instead of re-adding requests.  The server does what it does
-   today; the client holds pages longer and carries more code.
+   dreq keeps each batched header's page array until its COMMIT is
+   verified.  On a verifier mismatch it resends the whole batch, as a
+   FILE_SYNC header built from the kept array, instead of re-adding
+   requests.  The server does what it does today; the client holds
+   pages longer and carries more code.
+
+**Page references (round 258).**  Option 1 is free: a FILE_SYNC
+header releases its pages at its completion, as LOCALIO's batched WRITE
+already does through `nfs_direct_release_batch()`.  Option 2 is not:
+the kept array must outlive the WRITE's completion until the COMMIT is
+verified, and there is no reference to keep it by.  A bvec's pages are
+safe anyway, since the iocb completes only after the COMMIT (and any
+resend), and io_uring holds its buffers until then.  User memory's pins
+must be kept that long too: the WRITE completion's release moves to
+where the dreq lets go of the array (after the COMMIT is verified or
+the resend completes), with the header's `NFS_IOHDR_PINNED_PAGES`
+kept beside the array so that the release knows to unpin.  A resent
+header built from the kept array carries the same flag and must not
+release the pages itself, or they would be unpinned twice.
 
 **Also:** a NOWAIT direct WRITE in this tree goes its own way
 (`nfs_direct_write_nowait_queue()`, `nfsiod_nowait_workqueue`) and
@@ -121,10 +150,21 @@ the layout says to go elsewhere, the header is resent:
 
 Both assume a request a page.  A batched header has one, covering its
 first page, so a resend would re-read one page and drop the rest.  And
-the direct READ completion's page-array path returns early on REDO
-without putting the pages, so they would leak.  Batching needs a resend
-that re-issues the batched header itself: to another mirror, or to the
-MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
+the direct READ and WRITE completions return early on REDO without
+releasing the page array.  Before round 258 every page's reference
+leaked there; now a bvec's pages leak nothing (they carry no
+reference), but pinned user memory's pins would leak.  Batching needs
+a resend that re-issues the batched header itself: to another mirror,
+or to the MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
+The page array, and its `NFS_IOHDR_PINNED_PAGES`, pass to the resent
+header, and only the final completion calls
+`nfs_direct_release_batch()`.  The pNFS header release
+(`pnfs_readhdr_free()`, `pnfs_writehdr_free()`) frees the header and
+its layout segment only, never the pages.
+
+**Page references, READs (round 258): free.**  A READ goes to one
+mirror, so one header holds the array and its completion releases it,
+as by RPC.
 
 **Testing:**
 
@@ -142,6 +182,20 @@ MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
 **Then WRITEs through flexfiles**, once WRITE batching over RPC (above)
 is settled, with the layout's commit (to the DS or the MDS) to handle as
 well.
+
+**Page references, WRITEs: not free.**  Everything WRITE batching over
+RPC says about them applies (an UNSTABLE WRITE's pages kept until its
+COMMIT, to the DS or the MDS, is verified).  And a mirrored layout
+writes the same data to every mirror: one batch becomes a header for
+each mirror, all on the same page array.  With a reference each, every
+header could have let go of its own.  With none (a bvec) or one pin a
+page, the array must be released exactly once, when the last mirror's
+WRITE (and COMMIT, if UNSTABLE) completes: a count on the shared array,
+taken for each mirror's header and dropped at each completion, the last
+calling `nfs_direct_release_batch()`.  A mirror's WRITE resent
+elsewhere keeps its count.  `nfs_pgio_header_from_pages()` refuses
+`pg_mirror_count != 1` today, so this is new code wherever mirrors
+are batched.
 
 ## Computing the E1's RSS hash: Toeplitz's linearity
 
