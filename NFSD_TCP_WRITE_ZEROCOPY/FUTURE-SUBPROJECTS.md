@@ -264,7 +264,10 @@ a READ before and 0.00 after; 12.5% fewer cycles a READ, but on that
 one-connection, latency-bound load IOPS 4% lower and the p99 11%
 longer.
 
-**Still to do:**
+**Kept** (Mike, 3 December: "ok, keep this flexfiles change and
+further testing will need to be done using a proper MDS").
+
+**Still to do, on a proper MDS** (not knfsd on loopback):
 
 - **The A/B on a product geometry**, the data servers reached with the
   connections a flexfiles mount has there, to say whether the 4% is the
