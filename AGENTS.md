@@ -763,31 +763,38 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
-**The client's build 559 runs FLAMEGRAPH round 258's NFS client stack
-from its `updates/` since 3 December, 01:30 (Mike: "yes, keep it and
-install H258 in the client's updates/"):** the 17 modules built with
-`cbuild136.sh` in the client's `/root/zc-ckern/H258` from 559's own
+**The client's build 559 runs FLAMEGRAPH round 259's NFS client stack
+from its `updates/` since 3 December, 02:30 (Mike: "keep FILE_SYNC;
+keep it and install H259 in the client's updates/"):** the 17 modules
+built with `cbuild136.sh` in the client's `/root/zc-ckern/H259` from 559's own
 source (`origin/kernel-7.3/hs-7.3.7-18.canary`) with round 250's
 `9acb465704eae` (an O_DIRECT READ's pages in one header over RPC),
 round 251's `e53960baa3e8c` (LOCALIO's batch across bvec segments),
 round 255's `2025e4fd3e502`, `e2b9c4b54b8be` (a NOWAIT READ from a bvec
 batched too) and `76583e7beed01` (an I/O of one page not batched), and
 round 258's `2caed5af57fce` (a batch's pages extracted without a
-reference, pinned if user memory).  nfs
-`A21E5CA7A2D588FEF129559`, sunrpc `4CA9C7895BFF9DC6689D3E9` (559's
+reference, pinned if user memory), and round 259's `313782f85c03b`
+(an O_DIRECT WRITE's pages in one header over RPC, UNSTABLE, a batch
+sent again whole FILE_SYNC when its COMMIT's verifier changed).  nfs
+`1CE3BFC4266B80C46CF1190`, sunrpc `4CA9C7895BFF9DC6689D3E9` (559's
 source, built from the devel headers), `COMMIT` and `README` beside
 them.  `/etc/modprobe.d/zc-nfs.conf` sets `nfs.direct_read_batching=1`
-at every load, and `settled.sh` audits it at Y (a loaded nfs without
-the parameter audits BAD).  Round 250, on its stack H250b (nfs 44B7,
+and `nfs.direct_write_batching=1` at every load, and `settled.sh`
+audits both at Y (a loaded nfs without a parameter audits BAD).  Round 250, on its stack H250b (nfs 44B7,
 kept in the client's `/root/zc-ckern/updates-H250b/`): the client's CPU
 a 256 KiB READ 89.5 us against 107.7, the READ rate the same, since
 the server's mesh is the limit.  Round 255 on H255: IOPS 4.55 and 4.50
 M against 4.35 and 4.52 on H250b, READ pass t2-r2156 81.83 GB/s, WRITE
 pass t2-r2157 78.72.  Round 258 on H258: the client 85.7 us a READ
 against 89.4 on H255, READ passes t2-r2181 and r2182 83.00 and 82.44,
-WRITE pass t2-r2184 78.83.  To go back to H255 (nfs 9092, kept in the
-client's `/root/zc-ckern/updates-H255/`) or H250b: its modules into
-`updates/`, `depmod -a`, `cswap131.sh stock`.  To 559's own: remove the client's
+WRITE pass t2-r2184 78.83.  Round 259 on H259: the client 49.0 us a
+256 KiB WRITE against 90.1 with batching off, WRITE passes t2-r2186 and
+r2187 78.98 and 78.75, the resend forced and checked on both hosts.  To
+go back to H258 (nfs A21E, kept in the client's
+`/root/zc-ckern/updates-H258/`), H255 (`updates-H255/`) or H250b: its
+modules into `updates/`, `depmod -a`, `cswap131.sh stock`, and to H258
+or before also `direct_write_batching=1` out of `zc-nfs.conf` and
+`settled.sh`'s `CLI_MOD`.  To 559's own: remove the client's
 `/lib/modules/7.3.7-18.hs.559.canary.el9.x86_64/updates/` and
 `/etc/modprobe.d/zc-nfs.conf`, `depmod -a`, `cswap131.sh stock`, and
 drop the item from `settled.sh`'s `CLI_MOD`.
