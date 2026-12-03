@@ -47,6 +47,9 @@ says where that applies.
 
 ## WRITE batching over RPC
 
+**Taken up in FLAMEGRAPH round 259** (Mike, 3 December), option 2:
+`FLAMEGRAPH/259-write-batch/README.md`.
+
 **Why.**  The client's direct WRITEs by RPC pay the same per-page
 request cost round 250 removed from READs.  LOCALIO's batched WRITEs
 cost 20% less CPU than unbatched (round 251).
