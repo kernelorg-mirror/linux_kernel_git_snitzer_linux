@@ -64,6 +64,8 @@ dmesg > $G/dmesg.0
 mkdir -p $E && chmod 777 $E && exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9264 127.0.0.1:$E || exit 1
 F="--directory=$M --direct=1 --group_reporting --output-format=json --numjobs=4"
 # The probes.  $1: 1 when the build has nfs_pgio_direct_read_release.
+# fentry and fexit for it: the first run's kprobe counted each call twice and
+# its kretprobe left the mark set, so every later sleep of the worker counted.
 bt() {
 	cat <<'EOF'
 kprobe:nfs_direct_read_completion { @where[kstack(18)] = count(); @reads = count(); }
@@ -74,8 +76,8 @@ kprobe:rpc_run_task { @rpc_tasks = count(); }
 kprobe:nfs_local_doio { @local_headers = count(); }
 EOF
 	[ "$1" = 1 ] && cat <<'EOF'
-kprobe:nfs_pgio_direct_read_release { @in[tid] = 1; @in_place = count(); }
-kretprobe:nfs_pgio_direct_read_release { delete(@in[tid]); }
+fentry:nfs:nfs_pgio_direct_read_release { @in[tid] = 1; @in_place = count(); }
+fexit:nfs:nfs_pgio_direct_read_release { delete(@in[tid]); }
 tracepoint:sched:sched_switch /@in[tid] && args.prev_state != 0/ { @slept[kstack(12)] = count(); }
 EOF
 }
