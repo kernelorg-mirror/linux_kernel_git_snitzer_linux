@@ -158,7 +158,13 @@ a resend that re-issues the batched header itself: to another mirror,
 or to the MDS with `nfs_initiate_pgio()`, as the RPC batch sends one.
 The page array, and its `NFS_IOHDR_PINNED_PAGES`, pass to the resent
 header, and only the final completion calls
-`nfs_direct_release_batch()`.  The pNFS header release
+`nfs_direct_release_batch()`.  REDO is pNFS's alone: a batch
+sent by RPC never meets it (it is set by `pnfs.c` and the layout
+drivers, by `nfs_direct_write_reschedule_io()`, which only flexfiles
+calls, and by `nfs_pgio_error()` in `nfs_generic_pgio()`, which a batch
+does not go through), and an RPC's own retries restart the same
+header, which keeps its pages until its one completion.  WRITE batching
+by RPC has its resend in the COMMIT's verifier (above).  The pNFS header release
 (`pnfs_readhdr_free()`, `pnfs_writehdr_free()`) frees the header and
 its layout segment only, never the pages.
 
