@@ -165,3 +165,11 @@ showed IOPS level.  So before this goes to a product mount: the same
 A/B with the connections a flexfiles mount has there (nconnect to the
 data servers), which says whether the 4% is this geometry's or the
 change's.
+
+## Kept (20:10)
+
+Mike: "ok, keep this flexfiles change and further testing will need to
+be done using a proper MDS".  `016ddafa7e7eb` stays on the branch.
+What is left (the IOPS question on a real geometry, the fallback and
+the resends exercised) waits for a proper MDS with its data servers,
+not knfsd on loopback; FUTURE-SUBPROJECTS.md says so.
