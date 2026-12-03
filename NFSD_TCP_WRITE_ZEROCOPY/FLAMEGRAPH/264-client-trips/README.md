@@ -414,3 +414,40 @@ with `localio_direct_request_batching=N` 4 KiB reads all go local, 256
 KiB and 1 MiB reads go by RPC but for io_uring's NOWAIT ones from a
 registered buffer (and 64 of 4096 on plain io_uring); with Y everything
 goes local.
+
+### `pnfs_enabled_sb()` dropped (18:25)
+
+Mike: "pnfs_enabled_sb() is just a stub to return 0.. not clear what
+the intent there is", then "yes, go with option 1: drop
+pnfs_enabled_sb() and the stub".  The test kept every READ on a mount
+with a layout driver on nfsiod, and needed a stub for kernels without
+NFSv4.  It was wider than safety needs: a layout driver's READs to a
+data server have the driver's own call_ops, which the test on
+`nfs_pgio_common_ops` already leaves alone.  Read before dropping it:
+what a layout driver changes for a READ sent to the MDS by the generic
+code is `release_ds_info()` on the request (no commit array for a READ:
+flexfiles returns at once, the files layout takes `i_lock` around an
+empty list) and a second submitter, the driver sending a failed READ
+again through the MDS, whose failed header holds its own I/O reference
+until its release.  `44253fd35898c` ("NFS: Release an O_DIRECT READ to
+a pNFS server's MDS in place too"), a follow-up at the tip, to fold
+into `36cec58f5e8ea` at the next regroup; the two together change
+`fs/nfs/pagelist.c` alone.  Build `/var/tmp/zc-run-logs/nfs-264-R2`,
+nfs `C9614F673C2A73294AAFD15`, `W=1`, no warning.
+
+**Flexfiles gains almost nothing from this** (Mike: "so wait, this
+change doesn't benefit flexfiles?"): its READs to the data servers,
+nearly all of its I/O, keep nfsiod, since `ff_layout_read_release()`
+may resend through the layout and wait.  Only its READs through the MDS
+are released in place.  The same saving there needs flexfiles' release
+split (the good case in place, a resend or a last put to nfsiod), which
+is not designed, and there is no pNFS server on this rig.
+
+### The checks: the third run (18:20 to 18:27), on nfs 2920
+
+Log `/var/tmp/zc-run-logs/check264-run3.log`.  Steps 1, 4a and 2 all
+passed (every read verified, no sleep in the release, no last context
+put under an RPC worker, no new kernel warning); step 3 did not start,
+since `nfsv4.ko` needs `nfsidmap.ko` loaded first, and the control did
+not run.  The script loads it now and runs the final build; the table
+is the fourth run's.
