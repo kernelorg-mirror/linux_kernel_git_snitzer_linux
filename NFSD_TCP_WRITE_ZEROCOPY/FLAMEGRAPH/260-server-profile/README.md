@@ -27,6 +27,13 @@ READ.
 perf stat: nfsd CPUs 47.33 + 22.15 = 69.48 / 69.62 k cycles a READ,
 rings 39.58 + 12.15 = 51.73 / 51.71; client 535.32 / 535.18.
 
+**The best READ pass on record**, above t2-r2111's 83.84 and
+t2-r2179's 83.83 (every `read check` line in `/var/tmp/zc-run-logs`).
+Nothing a READ takes changed since round 257 (the client's new stack,
+round 259, batches WRITEs; the server is the same, 43.46 us a READ
+against 43.15), and 0.48 GB/s is inside a pass's luck on the mesh
+(round 256): every drive read 10.5 to 10.6 GB/s.
+
 | CPU a READ, staged | round 257 (t2-r2179) | round 260 (t2-r2189) |
 |---|---|---|
 | server, nfsd CPUs + rings | 43.15 us (23.77 + 19.37) | 43.46 us (23.67 + 19.79) |
