@@ -186,8 +186,8 @@ ok=1
 arm F || { cleanup; exit 1; }
 timeout 60 bpftrace -q $G/p.bt -c /bin/true > $G/p-check.txt 2>&1 || { say "the probes do not attach: $(grep -i -m2 error $G/p-check.txt)"; cleanup; exit 1; }
 wr 256k 256m || { cleanup; exit 1; }
-pn=$(awk -v m=" $M " 'index($0, m) {f=1} f && /pnfs:/ {print; exit}' /proc/self/mountstats)
-say "mountstats: ${pn:-no pnfs line}"
+pn=$(awk -v m=" $M " 'index($0, m) {f=1} f && /pnfs=/ {print; exit}' /proc/self/mountstats | grep -o 'pnfs=[^,]*')
+say "mountstats: ${pn:-no pnfs= option}"
 [[ "$pn" == *FLEX* ]] || { say "the flexfiles layout is not in use: nothing more"; cleanup; exit 1; }
 rd 256k 256m || ok=0
 wr 4k 32m && rd 4k 32m || ok=0
