@@ -9,6 +9,7 @@
 
 #include <linux/namei.h>
 #include <linux/sunrpc/svc_xprt.h>
+#include <kunit/visibility.h>
 
 #include "nfsd.h"
 #include "xdr3.h"
@@ -19,6 +20,8 @@
 #include "trace.h"
 
 #include "nfs3xdr_gen.h"
+
+EXPORT_SYMBOL_IF_KUNIT(nfs_svc_decode_WRITE3args);
 
 /*
  * XDR encode functions
