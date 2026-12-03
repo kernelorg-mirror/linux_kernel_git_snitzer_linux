@@ -213,9 +213,10 @@ are batched.
 ## A flexfiles data server READ's release, split
 
 **Why.**  FLAMEGRAPH round 264 releases an O_DIRECT READ's RPC task
-where its reply is handled instead of on nfsiod (`36cec58f5e8ea`,
-`44253fd35898c`): on loopback 8.9% fewer cycles a 4 KiB READ over the
-whole host and 1.9% more IOPS (step 2, `ab264l.sh`).  It leaves out a
+where its reply is handled instead of on nfsiod (`588beb43ebe51`, "NFS:
+Complete an O_DIRECT READ without a trip to nfsiod"): on loopback 8.0%
+fewer cycles a 4 KiB READ over the whole host, the host 6 points less
+busy (`ab264r.sh`).  It leaves out a
 layout driver's READs to a data server, so under flexfiles, nearly all
 of the I/O, every READ still takes the trip to nfsiod.  Mike, 3
 December: "so wait, this change doesn't benefit flexfiles?", then
@@ -243,7 +244,7 @@ nfsiod today:
      lingers on nfsiod or tears the data server down);
    - `pnfs_put_lseg()`: a last put frees the segment and may put the
      layout header, whose last put can return the layout;
-   - the open context, as for any direct READ (what `36cec58f5e8ea`
+   - the open context, as for any direct READ (what `588beb43ebe51`
      already hands to nfsiod when last).
 
 On a READ that succeeds only 1 and 4's completion are work; 2 does not
@@ -275,7 +276,7 @@ might wait goes to nfsiod.**
   is running).  Or, simpler, the same decision moved into
   `rpc_call_done`: a reference count that is 1 there sends the whole
   release to nfsiod.
-- **The open context** as `36cec58f5e8ea` does it.
+- **The open context** as `588beb43ebe51` does it.
 - **flexfiles' LOCALIO to a data server** (`ff_local_open_fh()`) goes
   local in `nfs_initiate_pgio()` and is not changed.
 - **Mirrors** (a READ from one mirror at a time) need nothing more; the

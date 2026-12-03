@@ -33,6 +33,11 @@ mv $C $C.round264 && systemctl restart nfs-server || { say "nfs-server did not r
 sleep 2
 say "nfsd serves $(cat /proc/fs/nfsd/versions), $(cat /proc/fs/nfsd/threads) threads; nfsdcld $(pgrep -x nfsdcld > /dev/null && echo RUNNING || echo not running)"
 grep -q -w -e '+4.2' /proc/fs/nfsd/versions || { say "4.2 is not served"; back; exit 1; }
+# A restart leaves nfsd's threads on every CPU: apply places them again
+# (and the rest of the setting) with NFSv4 held on.
+EXP_NFSD_V4=on AUDIT_CLIENT=0 ./settled.sh apply > /var/tmp/zc-run-logs/v42-264-apply-v4.txt 2>&1
+say "applied with NFSv4 held on: $(tail -1 /var/tmp/zc-run-logs/v42-264-apply-v4.txt); nfsd serves $(cat /proc/fs/nfsd/versions)"
+grep -q 'the settled setting' <(tail -1 /var/tmp/zc-run-logs/v42-264-apply-v4.txt) && grep -q -w -e '+4.2' /proc/fs/nfsd/versions || { say "not the setting with 4.2"; back; exit 1; }
 say "waiting 95 s for the grace period"
 sleep 95
 ONLY=v42 bash $R/check264.sh; rc=$?
