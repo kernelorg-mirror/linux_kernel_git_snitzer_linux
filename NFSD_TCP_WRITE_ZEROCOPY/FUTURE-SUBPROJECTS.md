@@ -212,96 +212,64 @@ are batched.
 
 ## A flexfiles data server READ's release, split
 
+**Implemented, not yet run: `016ddafa7e7eb` ("pNFS/flexfiles: Complete
+an O_DIRECT READ from a DS without nfsiod"), FLAMEGRAPH round 265
+([`FLAMEGRAPH/265-flexfiles-release/`](FLAMEGRAPH/265-flexfiles-release/README.md)).**
+Mike, 3 December: "so wait, this change doesn't benefit flexfiles?",
+"scope the flexfiles split release as a follow-up", then "implement
+the \"flexfiles data-server READs\"".
+
 **Why.**  FLAMEGRAPH round 264 releases an O_DIRECT READ's RPC task
 where its reply is handled instead of on nfsiod (`588beb43ebe51`, "NFS:
 Complete an O_DIRECT READ without a trip to nfsiod"): on loopback 8.0%
 fewer cycles a 4 KiB READ over the whole host, the host 6 points less
-busy (`ab264r.sh`).  It leaves out a
-layout driver's READs to a data server, so under flexfiles, nearly all
-of the I/O, every READ still takes the trip to nfsiod.  Mike, 3
-December: "so wait, this change doesn't benefit flexfiles?", then
-"scope the flexfiles split release as a follow-up".
+busy (`ab264r.sh`).  It left out a layout driver's READs to a data
+server, so under flexfiles, nearly all of the I/O, every READ still
+took the trip to nfsiod, because `ff_layout_read_release()` may resend
+the READ through another mirror or the MDS and wait for a LAYOUTGET
+(`42f86b44a4d35`), and drops the data server's client, the device node
+and the layout segment, whose last puts must not run on rpciod.
 
-**Why they were left out.**  `ff_layout_read_release()` does, on
-nfsiod today:
+**What was done, as scoped:**
 
-1. `ff_layout_read_record_layoutstats_done()`: the layout statistics'
-   spinlock and a bit on the layout segment.  Never waits.
-2. On a failed READ (`NFS_IOHDR_RESEND_PNFS`, `RESEND_MDS`, set in
-   `ff_layout_read_done_cb()`): `ff_layout_resend_pnfs_read()` (another
-   mirror, a LAYOUTERROR, the layout marked for return, the READ sent
-   again through `pnfs_read_resend_pnfs()`, which can wait for a
-   LAYOUTGET) or `ff_layout_reset_read()` (through the MDS).  Must stay
-   off rpciod: `42f86b44a4d35` ("pNFS/flexfiles: Don't tie up all the
-   rpciod threads in resends") put it on nfsiod for that.
-3. `pnfs_generic_rw_release()`: `nfs_put_client(hdr->ds_clp)`, whose
-   last put frees the data server's client (`rpc_shutdown_client()`,
-   which waits for that client's tasks: not on rpciod).
-4. The generic release (`hdr->mds_ops->rpc_release`, `nfs_pgio_release()`)
-   and through the header's `pnfs_readhdr_free()`:
-   - `pnfs_put_ds_dev()`: a last put frees the device
-     (`nfs4_ff_layout_free_deviceid()` → `nfs4_pnfs_ds_put()`, which
-     lingers on nfsiod or tears the data server down);
-   - `pnfs_put_lseg()`: a last put frees the segment and may put the
-     layout header, whose last put can return the layout;
-   - the open context, as for any direct READ (what `588beb43ebe51`
-     already hands to nfsiod when last).
+- **Decided after the reply.**  `ff_layout_read_call_done()` calls
+  `ff_layout_read_choose_release()` once the generic `rpc_call_done`
+  has run (and with it `ff_layout_read_done_cb()`, which sets the
+  resend bits): an O_DIRECT READ that is done (`tk_action` NULL), has
+  succeeded, has no resend or REDO bit, is not swap and is a real RPC
+  task (`tk_client`, which a header LOCALIO took has not) gets
+  `NFS_IOHDR_RELEASE_IN_PLACE` and no workqueue; everything else keeps
+  `nfs_initiate_pgio()`'s nfsiod.
+- **The puts made safe in place.**  `ff_layout_read_release_in_place()`
+  drops the data server's client (`refcount_dec_not_one()`), the device
+  node (`pnfs_put_ds_dev_not_last()`, new in `pnfs.h`, which leaves a
+  node that may not be cached at 2, the put that would unhash it) and
+  the layout segment (`pnfs_put_lseg_not_last()`) only when not the
+  last; if one would be, it and the rest of the release go to nfsiod
+  through the task's own work item, as `rpc_final_put_task()` does.
+- **The open context** as the MDS path: held across the completion,
+  dropped with `put_nfs_open_context_async()` (now exported).
+- **Reviewed** by an independent Opus reader before the commit: no
+  correctness bug; its four points taken (the NOCACHE device nodes, a
+  stale comment, a branch that cannot run, `WRITE_ONCE`).
 
-On a READ that succeeds only 1 and 4's completion are work; 2 does not
-run, and 3 and 4's puts are almost never the last (the device cache,
-the layout and the open file hold their own references).  So the split
-is: **a READ that succeeded is released in place, and anything that
-might wait goes to nfsiod.**
+**Still to do:**
 
-**The shape (to be designed, not yet audited):**
-
-- **Decide after the reply, not before.**  `tk_workqueue` is read only
-  when the task is released (`rpc_release_task()`, and the submitter's
-  `rpc_put_task_async()`), so flexfiles' `rpc_call_done`, which runs on
-  the same worker before the release, can choose: left NULL when the
-  READ succeeded and no resend flag is set, set back to
-  `nfsiod_workqueue` otherwise.  The resend path then runs exactly as
-  today.  This needs `nfs_initiate_pgio()` to start such a task with no
-  workqueue, on the layout driver's word (a header flag the driver sets
-  before calling it, so that the generic test on
-  `nfs_pgio_common_ops` stays as it is), and the submitter's put to be
-  safe with either value.
-- **The puts that can wait, made safe in place.**  Each of the data
-  server's client, the device and the layout segment dropped with "not
-  the last" (`refcount_dec_not_one()`, and `atomic_add_unless(&ref, -1,
-  1)` for the device, whose `NFS_DEVICEID_NOCACHE` case is a last put
-  in all but name), and when any would be the last, the remaining puts
-  and the header's free queued to nfsiod together.  That needs a work
-  item in the header (the task's own `u.tk_work` is the item the worker
-  is running).  Or, simpler, the same decision moved into
-  `rpc_call_done`: a reference count that is 1 there sends the whole
-  release to nfsiod.
-- **The open context** as `588beb43ebe51` does it.
-- **flexfiles' LOCALIO to a data server** (`ff_local_open_fh()`) goes
-  local in `nfs_initiate_pgio()` and is not changed.
-- **Mirrors** (a READ from one mirror at a time) need nothing more; the
-  release is the header's.
-
-**What to read first, before any code:** the same audit as round 264's
-over the in-place set: the layout statistics' lock against what holds
-it elsewhere (`ff_layout_stats` in a LAYOUTRETURN's encode), whether
-`NFS_LSEG_LAYOUTRETURN` set on rpciod changes when a return is sent,
-whether a successful READ can still carry `NFS_IOHDR_REDO` or a stale
-resend bit from a reused header, and the NFSv4.1 sequence slot freed in
-`rpc_call_done` for a v4 data server.
-
-**Testing:** a flexfiles server, as "pNFS flexfiles batching" above
-says (neither host's nfsd has `CONFIG_NFSD_FLEXFILELAYOUT`: an nfsd
-built with it, an export with `pnfs`, knfsd as its own NFSv3 data
-server, the client on NFSv4.1 or 4.2), then round 264's `check264.sh`
-over it, with the resends forced (a data server failing mid-READ, so
-that the READ goes to another mirror or the MDS) and their release seen
-on nfsiod, and the trips counted (`trips264.bt`): the nfsiod release
-gone for READs that succeeded only.
-
-**Then WRITEs**, for flexfiles and the MDS alike, only after their own
-release is looked at: a WRITE's completion takes the inode's
-`commit_mutex` (round 264's audit), which the READ's does not.
+- **Run it.**  Neither host's nfsd has `CONFIG_NFSD_FLEXFILELAYOUT`, so
+  there is no flexfiles server: an nfsd built with it (into tardis2's
+  `updates/`, as its sunrpc is), an export with `pnfs` (knfsd as its own
+  NFSv3 data server), the client on NFSv4.1 or 4.2.  Then round 264's
+  checks over it (every read verified, the release never asleep, no
+  last put of the context, the DS client, the device or the segment on
+  an RPC worker, the trips counted), and the resends forced (a data
+  server failing mid-READ) with their release seen on nfsiod.
+- **Whether a product MDS's device nodes are cached.**  A node the
+  server would not have the client cache stops the in-place release at
+  a reference count of 2 rather than 1; the trip counts on a real
+  flexfiles mount show how often it falls back.
+- **The files layout** (`filelayout_read_release`) is not changed.
+- **WRITEs**, flexfiles and MDS alike, only after their own release is
+  looked at: a WRITE's completion takes the inode's `commit_mutex`.
 
 ## Computing the E1's RSS hash: Toeplitz's linearity
 
