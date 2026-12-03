@@ -212,8 +212,9 @@ are batched.
 
 ## A flexfiles data server READ's release, split
 
-**Implemented, not yet run: `016ddafa7e7eb` ("pNFS/flexfiles: Complete
-an O_DIRECT READ from a DS without nfsiod"), FLAMEGRAPH round 265
+**Implemented and run on loopback: `016ddafa7e7eb` ("pNFS/flexfiles:
+Complete an O_DIRECT READ from a DS without nfsiod"), FLAMEGRAPH round
+265
 ([`FLAMEGRAPH/265-flexfiles-release/`](FLAMEGRAPH/265-flexfiles-release/README.md)).**
 Mike, 3 December: "so wait, this change doesn't benefit flexfiles?",
 "scope the flexfiles split release as a follow-up", then "implement
@@ -253,16 +254,25 @@ and the layout segment, whose last puts must not run on rpciod.
   correctness bug; its four points taken (the NOCACHE device nodes, a
   stale comment, a branch that cannot run, `WRITE_ONCE`).
 
+**Run (round 265, `ff265.sh`):** 558's own nfsd built with
+`CONFIG_NFSD_FLEXFILELAYOUT` and swapped in for the run, knfsd its own
+NFSv3 data server, the client on NFSv4.2: every read verified on four
+engines at 4 KiB and 256 KiB, every DS READ released in place and
+never asleep, no last put of a context, DS client, device or segment
+on an RPC worker, readers killed mid-READ clean, nfsiod's release 0.91
+a READ before and 0.00 after; 12.5% fewer cycles a READ, but on that
+one-connection, latency-bound load IOPS 4% lower and the p99 11%
+longer.
+
 **Still to do:**
 
-- **Run it.**  Neither host's nfsd has `CONFIG_NFSD_FLEXFILELAYOUT`, so
-  there is no flexfiles server: an nfsd built with it (into tardis2's
-  `updates/`, as its sunrpc is), an export with `pnfs` (knfsd as its own
-  NFSv3 data server), the client on NFSv4.1 or 4.2.  Then round 264's
-  checks over it (every read verified, the release never asleep, no
-  last put of the context, the DS client, the device or the segment on
-  an RPC worker, the trips counted), and the resends forced (a data
-  server failing mid-READ) with their release seen on nfsiod.
+- **The A/B on a product geometry**, the data servers reached with the
+  connections a flexfiles mount has there, to say whether the 4% is the
+  loopback load's or the change's.
+- **The fallback and the resends exercised:** a release finding a last
+  put (never happened on loopback: the layout and device stayed
+  cached), and a data server failing mid-READ, with their release seen
+  on nfsiod.
 - **Whether a product MDS's device nodes are cached.**  A node the
   server would not have the client cache stops the in-place release at
   a reference count of 2 rather than 1; the trip counts on a real
