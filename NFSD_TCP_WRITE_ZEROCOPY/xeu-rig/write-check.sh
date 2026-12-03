@@ -46,11 +46,17 @@ O=$L/t2-r$n; mkdir -p $O
 client_free || { say "client not free"; exit 1; }
 ./settled.sh apply > $O/apply.txt 2>&1 || { say "not settled: $(grep -E 'BAD|FAILED' $O/apply.txt | head -3)"; exit 1; }
 ping -c1 -W2 192.168.1.106 > /dev/null && ping -c1 -W2 192.168.0.106 > /dev/null || { say "a port does not answer"; exit 1; }
-sync; for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-30}
+# No trim unless TRIM=1, which trims both, this one and twoport.sh's as
+# it exports each drive (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256: the READ passes after a WRITE pass that
+# trimmed read 78.9 to 80.1 for some 35 minutes, after one that did not
+# 81.2 to 83.1).
+TRIM=${TRIM:-0}
+sync; [ "$TRIM" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-30}
 dmesg > $O/dmesg.0
 env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \
 	WARM=${WARM:-3} RUNTIME=${RUNTIME:-15} RW=write KEEP_FILES=${KEEP_FILES:-1} RWTSV=$O/rw.tsv TAG=write-check \
-	WRITES=$TWO_WRITES BUDGET_PAGES=8198 ./twoport.sh $O/run ab > $O/run.log 2>&1 ||
+	TRIM=$TRIM WRITES=$TWO_WRITES BUDGET_PAGES=8198 ./twoport.sh $O/run ab > $O/run.log 2>&1 ||
 	{ say "run failed: $(grep -E 'BAD|FAILED|no answer|not free' $O/run.log | head -3)"; exit 1; }
 dmesg > $O/dmesg.1
 hung=$(diff $O/dmesg.0 $O/dmesg.1 | grep -v 'tracing to debugfs is deprecated' | grep -c -i -E 'hung|blocked for more|soft lockup|rcu.*stall|WARNING|BUG|NETDEV WATCHDOG|timed out|timeout')
@@ -59,7 +65,11 @@ down=$(grep -q 'no drive stepped down' $O/run.log && echo 0 || echo 1)
 v=$(awk -v g="$gbs" -v d=$down -v h=$hung 'BEGIN {
 	if (g == "" || d || h) print "FAIL"; else if (g >= 77.6) print "PASS";
 	else print "RERUN" }')
-say "t2-r$n write check: $v | $(grep '^total' $O/run.log) | $([ $down = 0 ] && echo 'no drive stepped down' || echo 'a drive stepped down') | new kernel warnings $hung"
+# A port whose placement saw fewer flows than it has connections
+# (twoport.sh's "short:" line, FLAMEGRAPH round 256) is named here: such
+# a port read about 1.5 GB/s slower before the placement was fixed.
+short=$(grep -h 'short:' $O/run/geometry.txt 2>/dev/null | paste -sd';')
+say "t2-r$n write check: $v | $(grep '^total' $O/run.log) | $([ $down = 0 ] && echo 'no drive stepped down' || echo 'a drive stepped down') | new kernel warnings $hung${short:+ | SHORT PLACEMENT: $short}"
 grep -E '^  write:|^port |drives of' $O/run.log | sed 's/^/    /'
 ./settled.sh apply > $O/apply-after.txt 2>&1; say "after: $(tail -1 $O/apply-after.txt)"
 [ $v = PASS ]

@@ -11,8 +11,10 @@
 #include <kunit/visibility.h>
 #include <linux/errno.h>
 #include <linux/freezer.h>
+#include <linux/jump_label.h>
 #include <linux/hash.h>
 #include <linux/slab.h>
+#include <linux/prefetch.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <linux/sunrpc/addr.h>
@@ -2773,7 +2775,18 @@ VISIBLE_IF_KUNIT bool svc_reply_recycle_take(struct svc_reply_recycle *rr,
 					     struct page **pages,
 					     unsigned long npages)
 {
-	unsigned long i;
+	unsigned long i, ahead = min_t(unsigned long, rr->count, npages);
+
+	/*
+	 * Each page's reference count was last written by the CPU that
+	 * took the client's ACK.  Fetch every line the fill will look at
+	 * before testing the first, so that their misses overlap rather
+	 * than follow one another.  The lines are fetched to be written,
+	 * since the reply's send takes references on the pages taken.
+	 */
+	for (i = 0; i < ahead; i++)
+		prefetchw(rr->pages[(rr->head + i) &
+				    (SVC_REPLY_RECYCLE_MAX - 1)]);
 
 	for (i = 0; i < npages; i++) {
 		if (pages[i])
@@ -3060,7 +3073,30 @@ EXPORT_SYMBOL_IF_KUNIT(svc_reply_page_keepable);
  * pages are marked.
  */
 static bool svc_reply_tx_discard;
-module_param(svc_reply_tx_discard, bool, 0644);
+
+/*
+ * Enabled the first time svc_reply_tx_discard is set, and never
+ * disabled: until then no socket reads once, no page carries the mark,
+ * and a reply need not look at its pages to set or clear it.
+ */
+static DEFINE_STATIC_KEY_FALSE(svc_reply_tx_discard_used);
+
+static int svc_reply_tx_discard_set(const char *val,
+				    const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret && *(bool *)kp->arg)
+		static_branch_enable(&svc_reply_tx_discard_used);
+	return ret;
+}
+
+static const struct kernel_param_ops svc_reply_tx_discard_ops = {
+	.set	= svc_reply_tx_discard_set,
+	.get	= param_get_bool,
+};
+module_param_cb(svc_reply_tx_discard, &svc_reply_tx_discard_ops,
+		&svc_reply_tx_discard, 0644);
 MODULE_PARM_DESC(svc_reply_tx_discard,
 		 "DROP: mark reply data pages sent on a svc_reply_tx_volatile connection for the device to read and invalidate");
 
@@ -3076,6 +3112,8 @@ void svc_reply_tx_discard_mark(struct svc_rqst *rqstp)
 	struct page **pp, **end;
 	bool mark;
 
+	if (!static_branch_unlikely(&svc_reply_tx_discard_used))
+		return;
 	if (!xdr->page_len)
 		return;
 	conn = READ_ONCE(rqstp->rq_xprt->xpt_rtc);
@@ -5208,29 +5246,21 @@ void svc_age_temp_xprts_now(struct svc_serv *serv, struct sockaddr *server_addr)
 {
 	struct svc_xprt *xprt;
 	struct list_head *le, *next;
-	LIST_HEAD(to_be_closed);
 
 	spin_lock_bh(&serv->sv_lock);
 	list_for_each_safe(le, next, &serv->sv_tempsocks) {
 		xprt = list_entry(le, struct svc_xprt, xpt_list);
-		if (rpc_cmp_addr(server_addr, (struct sockaddr *)
-				&xprt->xpt_local)) {
-			dprintk("svc_age_temp_xprts_now: found %p\n", xprt);
-			list_move(le, &to_be_closed);
-		}
-	}
-	spin_unlock_bh(&serv->sv_lock);
-
-	while (!list_empty(&to_be_closed)) {
-		le = to_be_closed.next;
+		if (!rpc_cmp_addr(server_addr, (struct sockaddr *)
+				&xprt->xpt_local))
+			continue;
 		list_del_init(le);
-		xprt = list_entry(le, struct svc_xprt, xpt_list);
 		set_bit(XPT_CLOSE, &xprt->xpt_flags);
 		set_bit(XPT_KILL_TEMP, &xprt->xpt_flags);
 		dprintk("svc_age_temp_xprts_now: queuing xprt %p for closing\n",
 				xprt);
 		svc_xprt_enqueue(xprt);
 	}
+	spin_unlock_bh(&serv->sv_lock);
 }
 EXPORT_SYMBOL_GPL(svc_age_temp_xprts_now);
 

@@ -494,7 +494,7 @@ nfsd4_q35_encode_write(__be32 *p, const u8 *payload, unsigned int payload_len,
 	*p++ = cpu_to_be32(OP_WRITE);
 	p = nfsd4_bvec_encode_stateid(p);
 	p = xdr_encode_hyper(p, offset);
-	*p++ = cpu_to_be32(NFS_FILE_SYNC);
+	*p++ = cpu_to_be32(FILE_SYNC4);
 	*p++ = cpu_to_be32(payload_len);
 	*payload_start = (void *)p - wire;
 	return xdr_encode_opaque_fixed(p, payload, payload_len);
@@ -701,7 +701,7 @@ static void nfsd4_bvec_compound_boundaries_test(struct kunit *test)
 	*p++ = cpu_to_be32(OP_WRITE);
 	p = nfsd4_bvec_encode_stateid(p);
 	p = xdr_encode_hyper(p, 0x0102030405060708ULL);
-	*p++ = cpu_to_be32(NFS_DATA_SYNC);
+	*p++ = cpu_to_be32(DATA_SYNC4);
 	*p++ = cpu_to_be32(sizeof(payload));
 	payload_start = (void *)p - (void *)wire;
 	p = xdr_encode_opaque_fixed(p, payload, sizeof(payload));
@@ -1648,7 +1648,7 @@ nfsd4_q35_dispatch_observer(struct svc_rqst *rqstp,
 			return nfserr_bad_xdr;
 		context->dispatch_payload_len = u->write.wr_buflen;
 		u->write.wr_bytes_written = u->write.wr_buflen;
-		u->write.wr_how_written = NFS_FILE_SYNC;
+		u->write.wr_how_written = FILE_SYNC4;
 		memset(&u->write.wr_verifier, 0, sizeof(u->write.wr_verifier));
 	}
 	return nfs_ok;
@@ -1753,7 +1753,7 @@ nfsd4_q35_expected_response(const struct nfsd4_q35_case *test_case,
 			break;
 		case NFSD4_Q35_WRITE:
 			*p++ = cpu_to_be32(19);
-			*p++ = cpu_to_be32(NFS_FILE_SYNC);
+			*p++ = cpu_to_be32(FILE_SYNC4);
 			*p++ = xdr_zero;
 			*p++ = xdr_zero;
 			break;

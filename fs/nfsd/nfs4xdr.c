@@ -44,6 +44,7 @@
 #include <linux/xattr.h>
 #include <linux/vmalloc.h>
 #include <linux/nfsacl.h>
+#include <uapi/linux/nfsacl.h>
 #include <kunit/visibility.h>
 
 #include <uapi/linux/xattr.h>
@@ -5429,7 +5430,8 @@ static __be32 nfsd4_encode_splice_read(
 	}
 
 	/*
-	 * Prepare to encode subsequent operations.
+	 * Bound the stream at the space left in the head page so a later
+	 * xdr_reserve_space() cannot write past it.
 	 *
 	 * xdr_truncate_encode() is not safe to use after a successful
 	 * splice read has been done, so the following stream
@@ -5438,7 +5440,7 @@ static __be32 nfsd4_encode_splice_read(
 	space_left = min_t(int, (void *)xdr->end - (void *)xdr->p,
 				buf->buflen - buf->len);
 	buf->buflen = buf->len + space_left;
-	xdr->end = (__be32 *)((void *)xdr->end + space_left);
+	xdr->end = (__be32 *)((void *)xdr->p + space_left);
 
 	return nfs_ok;
 
@@ -6595,6 +6597,7 @@ nfsd4_encode_listxattrs(struct nfsd4_compoundres *resp, __be32 nfserr,
 {
 	struct nfsd4_listxattrs *listxattrs = &u->listxattrs;
 	struct xdr_stream *xdr = resp->xdr;
+	unsigned int starting_len = xdr->buf->len;
 	u32 cookie_offset, count_offset, eof;
 	u32 left, xdrleft, slen, count;
 	u32 xdrlen, offset;
@@ -6702,6 +6705,8 @@ wreof:
 out:
 	if (listxattrs->lsxa_len)
 		kvfree(listxattrs->lsxa_buf);
+	if (status)
+		xdr_truncate_encode(xdr, starting_len);
 	return status;
 }
 

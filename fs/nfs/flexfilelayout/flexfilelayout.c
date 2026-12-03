@@ -11,6 +11,7 @@
 #include <linux/nfs_mount.h>
 #include <linux/nfs_page.h>
 #include <linux/module.h>
+#include <linux/bitmap.h>
 #include <linux/file.h>
 #include <linux/sched/mm.h>
 
@@ -342,6 +343,7 @@ static void _ff_layout_free_lseg(struct nfs4_ff_layout_segment *fls)
 {
 	if (fls) {
 		ff_layout_free_mirror_array(fls);
+		bitmap_free(fls->cancelled_stripes);
 		/*
 		 * pnfs_lookup_cached_lseg() may still be looking at
 		 * pls_refcount through a stale lseg_hint.  It touches
@@ -723,6 +725,12 @@ ff_layout_alloc_lseg(struct pnfs_layout_hdr *lh,
 		fls->mirror_array[i]->report_interval = be32_to_cpup(p);
 
 out_sort_mirrors:
+	fls->cancelled_stripes = bitmap_zalloc(
+		fls->mirror_array_cnt * dss_count, gfp_flags);
+	if (!fls->cancelled_stripes) {
+		rc = -ENOMEM;
+		goto out_err_free;
+	}
 	ff_layout_sort_mirrors(fls);
 	ret = &fls->generic_hdr;
 	dprintk("<-- %s (success)\n", __func__);
@@ -1307,6 +1315,10 @@ static unsigned int
 ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 				    struct nfs_page *req)
 {
+	struct inode *inode = pgio->pg_inode;
+	struct pnfs_layout_hdr *lo;
+	bool no_fallback;
+
 	if (!pgio->pg_lseg) {
 		pgio->pg_lseg = ff_layout_update_layout(pgio, req, IOMODE_RW,
 							false);
@@ -1346,8 +1358,13 @@ ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 			0, NFS4_MAX_UINT64, IOMODE_RW,
 			NFS_I(pgio->pg_inode)->layout,
 			pgio->pg_lseg);
-	if (NFS_I(pgio->pg_inode)->layout &&
-	    ff_layout_hdr_no_fallback_to_mds(NFS_I(pgio->pg_inode)->layout)) {
+
+	/* No lseg pins the layout hdr, and it is detached under i_lock */
+	spin_lock(&inode->i_lock);
+	lo = NFS_I(inode)->layout;
+	no_fallback = lo && ff_layout_hdr_no_fallback_to_mds(lo);
+	spin_unlock(&inode->i_lock);
+	if (no_fallback) {
 		/*
 		 * FF_FLAGS_NO_IO_THRU_MDS: no current lseg but the server's
 		 * policy forbids MDS fallback.  Surface -EAGAIN so writeback
@@ -1430,12 +1447,31 @@ static void ff_layout_reset_write(struct nfs_pgio_header *hdr, bool retry_pnfs)
 	}
 }
 
+static bool ff_layout_read_aborted_locally(const struct nfs_pgio_header *hdr)
+{
+	const struct rpc_task *task = &hdr->task;
+
+	return task->tk_status == -ECANCELED ||
+	       (task->tk_status == -EAGAIN &&
+		!RPC_WAS_SENT(task) &&
+		!pnfs_is_valid_lseg(hdr->lseg));
+}
+
 static void ff_layout_resend_pnfs_read(struct nfs_pgio_header *hdr)
 {
 	u32 idx = hdr->pgio_mirror_idx + 1;
 	u32 new_idx = 0;
 	u32 dss_id = 0;
 	struct nfs4_ff_layout_ds *mirror_ds;
+
+	/*
+	 * A local abort is no evidence against the DS, so skip DS failover
+	 * and don't request another layout return.
+	 */
+	if (ff_layout_read_aborted_locally(hdr)) {
+		pnfs_read_resend_pnfs(hdr, hdr->pgio_mirror_idx);
+		return;
+	}
 
 	mirror_ds = ff_layout_choose_any_ds_for_read(hdr->lseg, idx, &new_idx,
 						     hdr->args.offset, &dss_id);
@@ -1470,6 +1506,13 @@ static void ff_layout_reset_read(struct nfs_pgio_header *hdr)
 				hdr->lseg);
 		task->tk_status = pnfs_read_done_resend_to_mds(hdr);
 	}
+}
+
+/* LOCALIO completes I/O without ever running the rpc_task */
+static void ff_layout_rpc_delay(struct rpc_task *task, unsigned long delay)
+{
+	if (RPC_IS_ACTIVATED(task))
+		rpc_delay(task, delay);
 }
 
 static int ff_layout_async_handle_error_v4(struct rpc_task *task,
@@ -1509,7 +1552,7 @@ static int ff_layout_async_handle_error_v4(struct rpc_task *task,
 		nfs_inc_stats(lseg->pls_layout->plh_inode, NFSIOS_DELAY);
 		fallthrough;
 	case NFS4ERR_GRACE:
-		rpc_delay(task, FF_LAYOUT_POLL_RETRY_MAX);
+		ff_layout_rpc_delay(task, FF_LAYOUT_POLL_RETRY_MAX);
 		goto out_retry;
 	case NFS4ERR_RETRY_UNCACHED_REP:
 		goto out_retry;
@@ -1653,7 +1696,7 @@ out_reset_to_pnfs:
 out_retry:
 	task->tk_status = 0;
 	rpc_restart_call_prepare(task);
-	rpc_delay(task, NFS_JUKEBOX_RETRY_TIME);
+	ff_layout_rpc_delay(task, NFS_JUKEBOX_RETRY_TIME);
 	return -EAGAIN;
 }
 
@@ -2106,6 +2149,11 @@ static int ff_layout_commit_done_cb(struct rpc_task *task,
 		pnfs_generic_prepare_to_resend_writes(data);
 		return -EAGAIN;
 	case -EAGAIN:
+		/* A LOCALIO commit can't be restarted */
+		if (!RPC_IS_ACTIVATED(task)) {
+			pnfs_generic_prepare_to_resend_writes(data);
+			return -EAGAIN;
+		}
 		rpc_restart_call_prepare(task);
 		return -EAGAIN;
 	case -NFS4ERR_FATAL_IOERROR:
@@ -2720,6 +2768,10 @@ static void ff_layout_cancel_io(struct pnfs_layout_segment *lseg,
 			if (devid && memcmp(&mirror->dss[dss_id].devid, devid,
 					    sizeof(*devid)) != 0)
 				continue;
+			/* Do not cancel a stripe again while this lseg drains. */
+			if (test_and_set_bit(idx * mirror->dss_count + dss_id,
+					     flseg->cancelled_stripes))
+				continue;
 			rcu_read_lock();
 			mirror_ds = rcu_dereference(mirror->dss[dss_id].mirror_ds);
 			if (IS_ERR_OR_NULL(mirror_ds) ||
@@ -2737,10 +2789,9 @@ static void ff_layout_cancel_io(struct pnfs_layout_segment *lseg,
 			clnt = ds_clp->cl_rpcclient;
 			if (!clnt)
 				goto next;
-			if (!rpc_cancel_tasks(clnt, -ECANCELED,
-					      ff_layout_match_io, lseg))
-				goto next;
-			rpc_clnt_disconnect(clnt);
+			rpc_cancel_tasks_and_disconnect(clnt, -ECANCELED,
+							ff_layout_match_io,
+							lseg);
 next:
 			nfs4_ff_layout_put_deviceid(mirror_ds);
 		}

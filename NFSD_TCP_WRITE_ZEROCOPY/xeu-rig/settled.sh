@@ -39,6 +39,8 @@
 # EXP_NETAVARK=present holds a run to podman's netavark table with no container
 # (FLAMEGRAPH round 37's replay of round 01, whose host had it).
 # EXP_GRO_MAX holds the server ports' GRO max sizes to a run's GRO_MAX=.
+# EXP_GSO_MAX holds the server ports' GSO max sizes (and apply sets them)
+# to another size than GSO_MAX (FLAMEGRAPH round 243).
 # EXP_RINGS holds the ports' ring count to a run's RINGS= (with EXP_LAYOUT).
 # EXP_REFILL holds xeu's rx_refill_thresh to a run's REFILL= instead of 8,
 # and EXP_XEU_<parameter> (exported) holds any xeu parameter to a value, for
@@ -370,6 +372,9 @@ RODATA=noalias
 # xeu without it is not held to it.
 declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_indir_size]=128 [irq_msix_mask]=Y [rx_prefetch]=Y [rx_gro_frags]=Y [rx_refill_mid]=0)
 [ $HOST = tardis2 ] && XEU[rx_refill_mid]=16
+# tso_max_size (kmod-xsight Release 18, FLAMEGRAPH round 243): the largest
+# TSO skb the port takes; 256 KiB on tardis2, where GSO_MAX uses it.
+[ $HOST = tardis2 ] && XEU[tso_max_size]=262144
 # num_rings, the ring pairs a port can have (the driver's own, read only at
 # load; /etc/modprobe.d/xeu.conf): 4 on tardis2 since 11 November (Mike),
 # the four a port the setting uses.  At the driver's default of eight, each
@@ -719,9 +724,28 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # 213): the tip after round 212 (ee74e02f9fee3), its NFS client stack its
 # own, nothing in its updates/; 4.53, 4.59 and 4.48 M IOPS
 # (t2-r1904..r1906).
-CLI_KERNEL=7.3.3-16.hs.554.canary.el9.x86_64
+# Build 559 since 1 December (Mike: "yes, update CLI_KERNEL to 559"):
+# the gitlab build rebased onto upstream 7.3-stable v7.3.7, its NFS
+# client stack its own (sunrpc 85BF), nothing in its updates/.
+# Since 2 December its updates/ holds FLAMEGRAPH round 250's stack (Mike:
+# "keep this code ... and add using it to the settled.sh"): 559's own
+# source with 9acb465704eae, an O_DIRECT READ's pages in one header over
+# RPC (nfs 44B7, sunrpc 4CA9), and /etc/modprobe.d/zc-nfs.conf sets
+# nfs.direct_read_batching=1 at every load: the client's CPU a 256 KiB
+# READ 89.5 us against 107.7.  Since 2 December, late, round 255's (nfs
+# 9092, H255: NOWAIT READs from io_uring's registered buffers batched too,
+# an I/O of one page not; IOPS, READ and WRITE passes held).  Since 3
+# December, round 258's (nfs A21E, H258: a batch's pages extracted
+# without a reference; the client 3.7 us less a READ).  Since 3
+# December, late, round 259's (nfs 1CE3, H259: O_DIRECT WRITEs batched
+# into one header by RPC; the client 49.0 us a 256 KiB WRITE against
+# 90.1), and zc-nfs.conf also sets nfs.direct_write_batching=1, audited
+# at Y.  Nothing here writes to the client, so the
+# audit reads it: a loaded module without the parameter (559's own nfs)
+# is BAD, not "not loaded".
+CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
 CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
-declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N)
+declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N [nfs/direct_read_batching]=Y [nfs/direct_write_batching]=Y)
 declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
 CLI_MTU=9000
 CLI_WQ_SCOPE_REST=cache_shard
@@ -739,6 +763,17 @@ SRV_QDISC=fq_codel	# under the mq of each server port; apply puts it back (round
 GRO_MAX=65536	# each server port's gro_max_size and gro_ipv4_max_size (round 09 tries BIG TCP)
 gro_max() { ip -d link show $1 | grep -oE 'gro_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
 set_gro_max() { ip link set dev $1 gro_max_size $2 gro_ipv4_max_size $2; }
+# each server port's gso_max_size and gso_ipv4_max_size: the largest skb TCP
+# builds to send.  Above 64 KiB it needs an xeu with tso_max_size (FLAMEGRAPH
+# round 243); EXP_GSO_MAX holds a run, and apply, to another size.
+GSO_MAX=65536
+# tardis2 at 256 KiB since 2 December (FLAMEGRAPH round 243, Mike: "keep
+# it"): kmod-xsight Release 18's xeu (tso_max_size), installed from its
+# RPM, takes it.
+[ $HOST = tardis2 ] && GSO_MAX=262144
+GSO=${EXP_GSO_MAX:-$GSO_MAX}
+gso_max() { ip -d link show $1 | grep -oE 'gso_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
+set_gso_max() { ip link set dev $1 gso_max_size $2 gso_ipv4_max_size $2; }
 # NAPI's deferral of a port's receive interrupts, as napi_defer_hard_irqs
 # and gro_flush_timeout in ns: a poll that completes leaves the ring masked
 # and NAPI polls again from the timer, unmasking only after that many polls
@@ -869,6 +904,7 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ "${EXP_NOTRACK:-}" = absent ] && OFF="$OFF zc_notrack=absent"
 	[ "${EXP_NETAVARK:-}" = present ] && OFF="$OFF netavark=present"
 	[ -n "${EXP_GRO_MAX:-}" ] && [ "$EXP_GRO_MAX" != "$GRO_MAX" ] && OFF="$OFF gro_max=$EXP_GRO_MAX"
+	[ "$GSO" != "$GSO_MAX" ] && OFF="$OFF gso_max=$GSO"
 	for k in $PORTS; do [ -n "${EXP_DEFER:-}" ] && [ "$EXP_DEFER" != "${DEFER[$k]}" ] && OFF="$OFF defer_$k=$EXP_DEFER"; done
 	[ -n "${EXP_SRV_QDISC:-}" ] && [ "$EXP_SRV_QDISC" != "$SRV_QDISC" ] && OFF="$OFF srv_qdisc=$EXP_SRV_QDISC"
 	[ -n "${EXP_SKB_DEFER_MAX:-}" ] && [ "$EXP_SKB_DEFER_MAX" != "${SYSCTL[net.core.skb_defer_max]}" ] && OFF="$OFF skb_defer_max=$EXP_SKB_DEFER_MAX"
@@ -1030,7 +1066,7 @@ audit_client() {	# read only: nothing on the client is changed from here
 	# the kernel, its command line, workqueues and modules (CLI_KERNEL above)
 	out=$($SSHC "echo kernel \$(uname -r); echo cmdline \$(cat /proc/cmdline); \
 		for k in ${!CLI_WQ[*]}; do echo wq_\$k \$(cat /sys/devices/virtual/workqueue/\$k 2>/dev/null || echo absent); done; \
-		for k in ${!CLI_MOD[*]}; do echo mod_\$k \$(cat /sys/module/\${k%%/*}/parameters/\${k#*/} 2>/dev/null || echo unloaded); done; \
+		for k in ${!CLI_MOD[*]}; do echo mod_\$k \$( [ -d /sys/module/\${k%%/*} ] && { cat /sys/module/\${k%%/*}/parameters/\${k#*/} 2>/dev/null || echo absent; } || echo unloaded); done; \
 		echo scope \$(cat /sys/module/workqueue/parameters/default_affinity_scope); echo irqbalance \$(systemctl is-active irqbalance); \
 		for d in ${CLI_DEV[*]}; do echo mtu_\$d \$(cat /sys/class/net/\$d/mtu); done" 2>/dev/null) ||
 		{ bad "client reachable at $CLIMGMT" no yes; return; }
@@ -1073,6 +1109,16 @@ audit_netfilter() {
 	fi
 }
 
+# No trim of the data drives (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256): the rig's scripts trim only with TRIM=1,
+# and systemd's weekly fstrim.timer (fstrim -a, every mounted drive) is
+# held disabled.  Each fstrim discards a drive's whole free space again,
+# and the passes after trims read slow.
+audit_fstrim() {
+	want "fstrim.timer disabled" "$(systemctl is-enabled fstrim.timer 2>/dev/null)" disabled
+	want "fstrim.timer inactive" "$(systemctl is-active fstrim.timer 2>/dev/null)" inactive
+}
+
 audit_irqbalance() {
 	local p; p=$(pidof irqbalance)
 	want "irqbalance running" "${p:+yes}" yes
@@ -1108,6 +1154,7 @@ audit_port() {	# audit_port <a|b>
 	want "$d mtu" "$(cat /sys/class/net/$d/mtu)" $MTU
 	want "$d qdisc" "$(srv_qdisc $d)" "${EXP_SRV_QDISC:-$SRV_QDISC}"
 	want "$d GRO max size" "$(gro_max $d)" "${EXP_GRO_MAX:-$GRO_MAX}"
+	want "$d GSO max size" "$(gso_max $d)" "$GSO"
 	want "$d NAPI deferral" "$(defer $d)" "${EXP_DEFER:-${DEFER[$p]}}"
 	want "$d rings" "$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')" ${EXP_RINGS:-$RINGS}
 	want "$d ring depth" "$(ethtool -g $d | awk '/^RX:/ {v = $2} END {print v}')" "${ENTRIES[$p]}"
@@ -1162,6 +1209,7 @@ audit() {
 	fi
 	audit_nfsd
 	audit_irqbalance
+	audit_fstrim
 	audit_wq
 	audit_netfilter
 	audit_sysctl
@@ -1385,6 +1433,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 	[ -n "$WQ_CPUS" ] && [ "$(cat $WQM)" != "$(wq_mask $WQ_CPUS)" ] && echo "$(wq_mask $WQ_CPUS)" > $WQM
 	for k in $PORTS; do [ "$(srv_qdisc ${PDEV[$k]})" = "$SRV_QDISC" ] || set_srv_qdisc ${PDEV[$k]} $SRV_QDISC; done
 	for k in $PORTS; do [ "$(gro_max ${PDEV[$k]})" = "$GRO_MAX" ] || set_gro_max ${PDEV[$k]} $GRO_MAX; done
+	for k in $PORTS; do [ "$(gso_max ${PDEV[$k]})" = "$GSO" ] || set_gso_max ${PDEV[$k]} $GSO; done
 	k=${EXP_XEU_rx_prefetch:-${XEU[rx_prefetch]}}
 	[ -w $XP ] && [ "$(cat $XP)" != "$k" ] && echo "$k" > $XP
 	k=${EXP_XEU_rx_gro_frags:-${XEU[rx_gro_frags]}}
@@ -1424,6 +1473,7 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		echo "NFS connections are up: the sunrpc settings are left as they are"
 	fi
 	set_lazytime
+	[ "$(systemctl is-enabled fstrim.timer 2>/dev/null)" = disabled ] || systemctl disable --now fstrim.timer > /dev/null 2>&1
 	set_nvme_coal
 	audit rest
 }

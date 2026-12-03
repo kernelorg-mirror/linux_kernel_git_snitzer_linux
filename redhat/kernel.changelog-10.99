@@ -1,4 +1,4 @@
-* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-16.canary]
+* Wed Dec 02 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.3-16: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.7-18: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -105,7 +105,7 @@
   project's notes and rig scripts
 - Add NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS, built on
   NFSD_TCP_WRITE_ZEROCOPY-canary-part3: the rest of hs-gitlab's
-  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP8, the NFSv3
+  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP9, the NFSv3
   4 KiB IOPS work, each commit cherry-picked, its NFS client and client
   SUNRPC commits at its front in
   NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS-client.  NFSD lends each
@@ -138,7 +138,8 @@
   (the pages each CPU may keep, default 0, none) a reply's pages stay on
   a FIFO of the CPU that releases them, for that CPU's next replies,
   instead of going back to the page allocator, and a shrinker lets them
-  go under memory pressure (svc_reply_recycle_stats counts them).  With
+  go under memory pressure (svc_reply_recycle_stats counts them), and a
+  fill prefetches the pages it can take before it tests the first.  With
   svc_reply_tx_volatile (default N, needs svc_reply_recycle) a
   connection's socket is made volatile, through the new
   tcp_sock_set_tx_volatile(): TCP lets its owner reuse the pages of data
@@ -174,9 +175,17 @@
   line of its own, the nconnect round-robin finds its cursor's place in
   an array of the switch's transports, a transport's idle timer is
   stopped only when it is pending, a new pgio header's flags are set
-  without atomic operations, and a request awaiting its reply is found
-  by its XID's low bits in a table of 256 slots before the rb-tree.
-  With them come the project's notes and rig scripts
+  without atomic operations, an O_DIRECT READ by RPC can be sent as one
+  header of its buffer's pages, as LOCALIO's batching sends its direct
+  I/O (nfs.direct_read_batching, default N), and an O_DIRECT WRITE by
+  RPC likewise (nfs.direct_write_batching, default N), a batch sent
+  again whole as FILE_SYNC when a COMMIT finds the server's write
+  verifier changed, both batch paths also take a NOWAIT READ from a
+  bvec, gather a bvec's pages across its segments, take a bvec's or
+  kvec's pages without a reference, their issuer holding them, and leave
+  an I/O of one page to the usual path, and a request awaiting its reply
+  is found by its XID's low bits in a table of 256 slots before the
+  rb-tree.  With them come the project's notes and rig scripts
 - Add nfs-client-transport-percpu-with-nconnect, built on
   NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS: the per-CPU nconnect
   transports of hs-gitlab's kernel-7.3/canary-WIP, from David Flynn,
@@ -191,7 +200,7 @@
   transport on a core of the NUMA node of the NIC its route leaves by, a
   switch's transports on distinct cores, and xprtrdma interrupts a homed
   transport's completions on its home core
-- The topics are adapted to 7.3.3-16 where it changed under them, each
+- The topics are adapted to 7.3.7-18 where it changed under them, each
   such commit saying so: nfs-localio-performance-canary's per-CPU
   admission is rebuilt on "nfs/localio: pin UUIDs during global
   invalidation", whose temporary UUID references and sequence-bounded
@@ -202,18 +211,96 @@
   run-to-completion READs use the READ page cursor of "nfsd: locate the
   READ sink page from the reply buffer" and take the export's read_io=
   mode, nfsd_iter_read()'s dio_ok and the export's storage-read count,
-  and a run-to-completion READ misses when the export does not read
-  direct; the per-CPU nconnect transports drop the switch queue-length
-  decrement "SUNRPC: Balance switch queue length on transport removal"
-  adds, since the switch's length is summed from its transports; the
-  KUnit suites take nn->nfsd_mutex; __vfs_unlink() and
-  vfs_unlink_shared() take a const struct mnt_idmap;
-  nfs-localio-performance-canary's localio.rst entries follow the
-  removal of localio_O_DIRECT_semantics; the per-CPU rpciod keeps
-  WQ_SYSFS, which "SUNRPC: Make rpciod and xprtiod visible in sysfs"
-  adds; and the confined and run-to-completion READs pass
-  nfsd_direct_read_ok() their first reply page, as "NFSD: Refuse a
-  direct READ whose aligned range exceeds the reply pages" requires
+  pass nfsd_direct_read_ok() their first reply page, as "NFSD: Refuse a
+  direct READ whose aligned range exceeds the reply pages" requires, and
+  a run-to-completion READ misses when the export does not read direct;
+  the per-CPU nconnect transports drop the switch queue-length decrement
+  "SUNRPC: Balance switch queue length on transport removal" adds, since
+  the switch's length is summed from its transports; __vfs_unlink() and
+  vfs_unlink_shared() take a const struct mnt_idmap.  On nfsd-next's
+  xdrgen NFSv3 code, the run-to-completion NFSv3 READ and WRITE fill the
+  xdrgen reply and put the file handle as nfsd3_proc_read() and
+  nfsd3_proc_write() do, at completion or on a miss; the receive-bvec
+  WRITE, the WRITE's filesystem target, the post-op attributes without
+  the direct I/O alignment, the ID-mapping shortcut, the READ region
+  pages and the KUnit suites are ported onto it, and the suites take
+  nn->nfsd_mutex.  On trond-nfs-next, the per-CPU rpciod takes its
+  wq_flags (WQ_SYSFS from "SUNRPC: Set WQ_SYSFS on rpciod and xprtiod",
+  WQ_FREEZABLE), the sharded rpc_clnt task list keeps the request-scoped
+  disconnects when cancelling tasks, and the reply page recycle starts
+  after the PM notifier.  On v7.3.7's stable fixes, the async DIO middle
+  and NOWAIT admission keep the rejected bio's iterator restore (and
+  restore @prepared with it), the aligned bounce write, the NOWAIT block
+  device read and the iomap hole and tail-zeroing fixes; nvmet keeps the
+  integrity-failure plug finish, the range-error completion, the bounded
+  accept loop and the port-disable ordering; svc_create_pooled() keeps
+  sv_net; and localio.rst follows the localio_O_DIRECT_semantics
+  documentation removal
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18]
+- baseline-reverts also reverts v7.3.7's "mm/shmem: honour F_SEAL_EXEC when
+  an ACL is set", whose shmem_set_acl() takes the struct mnt_idmap that
+  vfs-7.4-rc1.idmap-and-misc makes const for ->set_acl, so mm/shmem.c did
+  not build with CONFIG_TMPFS_XATTR; fixes-from-stable-baseline carries its
+  upstream commit
+- Add trond-nfs-next: all of trond-nfs/testing after nfs-for-7.4-2, each
+  commit cherry-picked with -xs, on nfs-for-7.4-2: 57 NFS client and
+  SUNRPC commits new to this tree, among them pNFS layout recall and
+  blocklayout LAYOUTCOMMIT fixes, NFSv4.1 callback decoding and reply
+  bounds, SUNRPC record-fragment, XID and receive-lock changes, WQ_SYSFS
+  on nfsiod, and rpciod and xprtiod frozen across system sleep.
+  snitzer-nfs-fixes-canary is built on it, and it and the topics above
+  it leave what trond-nfs-next now carries: the four "don't run the
+  release ... in the submitter" fixes, the data server cache pair, the
+  flexfiles layoutstats series and the localio_O_DIRECT_semantics
+  documentation removal; "SUNRPC: Make rpciod and xprtiod visible in
+  sysfs" leaves too, for trond-nfs-next's "SUNRPC: Set WQ_SYSFS on rpciod
+  and xprtiod", the same change
+- Add trond-nfs-next-svc: trond-nfs/testing's "SUNRPC: Bound a backchannel
+  reply by its buffer length", on nfsd-next, since it changes
+  svcxdr_init_encode() beside nfsd-7.4
+- nfsd-next is all of cel/nfsd-next after its v7.4-rc5 base, after
+  "nfsd: unlock the locked parent after crossing a mount in CREATE":
+  93 commits new to this tree, among them xdrgen codecs for NFSv3 and
+  NFS_ACL v2 and v3, pNFS layout recall and fencing fixes, and COPY,
+  CLONE and PUTFH security checks; of the commits it had, two are as
+  Chuck Lever revised them: "nfsd: remove the nfsdcltrack usermodehelper
+  tracking backend" also drops linux/umh.h, and "SUNRPC: reset the svc
+  decode stream after unwrapping a privacy request" also resets
+  xdrgen_ctx.  It now carries the direct-mode commits and Jeff Layton's
+  NFSD_CMD_FILEHANDLE_GET and per-export I/O mode series that
+  nfsd-testing had; nfsd-testing keeps "NFSD: Refuse a direct READ whose
+  aligned range exceeds the reply pages", its -x trailer naming Chuck
+  Lever's rebased commit, and the topics built on nfsd-next are rebased
+  on it, code unchanged
+
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-17]
+- Rebase all branches on kernel-7.3.7-0
+- configs sets CONFIG_ARM64_ERRATUM_2738461 and CONFIG_DRM_AMD_DC_DCE,
+  new in v7.3.7
+- baseline-reverts also reverts 54 of v7.3.7's stable backports: 52
+  whose upstream commits the topics carry themselves (22 in
+  nfs-for-7.4-2, 17 in nfs-for-7.4-1, 13 in nfsd-7.4), and the ksmbd
+  backports of "ksmbd: look up stream size by exact xattr name" and
+  "ksmbd: return complete and aligned stream information", which build
+  on the ksmbd stream fixes it already reverts for
+  vfs-7.4-rc1.idmap-and-misc; fixes-from-stable-baseline carries those
+  two as their upstream commits
+- Add nfs-for-7.4-2: all of Anna Schumaker's nfs-for-7.4-2 pull, in its
+  order, each commit cherry-picked with -xs, after the v7.4-rc1 merge's
+  xprtrdma fix-up, on nfs-for-7.4-1; it replaces anna-nfs-next, which
+  carried the pull's first 16 commits, and snitzer-nfs-fixes-canary is
+  built on it.  Beyond what anna-nfs-next had, it adds the delegated
+  c/mtime and ctime-after-CLONE/truncate fixes, the CB_NOTIFY_LOCK and
+  blocking lock wakeup fixes, "xprtrdma: serialize unmap_sync with
+  xprt_disconnect", request-scoped transport disconnects for cancelled
+  I/O, cancelling each flexfiles stripe at most once per layout segment,
+  and "NFSv4: Prevent indefinite waits for out-of-order OPEN stateids"
+- nfs-testing-canary-reduce-ff-layout-contention keeps nfs-for-7.4-2's
+  cancelled_stripes in the read-mostly block of the flexfiles layout
+  segment, so five mirror slots share its cacheline rather than six
+
+* Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-0]
+- Linux v7.3.7
 
 * Thu Nov 12 2026 Mike Snitzer <snitzer@kernel.org> [7.3.3-16]
 - nfsd-testing takes "NFSD: Refuse a direct READ whose aligned range

@@ -218,6 +218,7 @@ struct rpc_xprt_switch *xprt_switch_alloc(struct rpc_xprt *xprt,
 		xps->xps_nxprts = xps->xps_nactive = 0;
 		xps->xps_net = NULL;
 		INIT_LIST_HEAD(&xps->xps_xprt_list);
+		xprt->main = true;
 		RCU_INIT_POINTER(xps->xps_array, NULL);
 		xps->xps_iter_ops = &rpc_xprt_iter_singular;
 		atomic_long_set(&xps->xps_queuelen, 0);

@@ -1,5 +1,7 @@
 # cstages.awk: the client's perf script -F comm,cpu,ip,sym,dso on stdin;
-# -v reads= hz= out=.  Each sample to one stage, the first frame from the
+# -v reads= out= and either period= (cycles a sample, perf record -c) with
+# ghz= (the client's clock while busy), or hz= (perf record -F, old runs;
+# see stages.awk).  Each sample to one stage, the first frame from the
 # leaf up that a rule names; idle left out.  Groups by command.
 function grp(c) { return c ~ /^fio/ ? "fio" : c ~ /^kworker/ ? "kworker" : c ~ /^swapper/ ? "idle-irq" : "other" }
 function stage(f, d) {
@@ -30,6 +32,7 @@ function flush(   i, s, st, k) {
 	if (st == "")
 		for (i = 1; i <= nf; i++) { s = stage(fr[i], ds[i]); if (s != "") { st = s; break } }
 	if (st == "") st = "other"
+	if (st == "idle") { idle[grp(comm)]++; idleall++ }
 	if (st != "idle") {
 		g = grp(comm); n[st, g]++; tot[g]++; all++; stg[st] = 1; G[g] = 1
 		leaf[fr[1], g]++; leaf[fr[1], "all"]++
@@ -44,8 +47,13 @@ function flush(   i, s, st, k) {
 /^$/ { flush() }
 END {
 	flush()
-	u = 1e6 / hz / reads
-	printf "READs in the window %d; us a READ from samples: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f)\n\n", reads, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u
+	if (period) {
+		u = period / (ghz * 1e3) / reads
+		printf "READs in the window %d; us a READ from counted cycles at %.1f GHz: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f); k cycles a READ %.2f, in the idle loop, not staged %.2f\n\n", reads, ghz, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u, all * period / 1e3 / reads, idleall * period / 1e3 / reads
+	} else {
+		u = 1e6 / hz / reads
+		printf "READs in the window %d; us a READ from samples: all %.2f (fio %.2f, kworker %.2f, idle CPUs' interrupts %.2f, other %.2f)\n\n", reads, all * u, tot["fio"] * u, tot["kworker"] * u, tot["idle-irq"] * u, tot["other"] * u
+	}
 	printf "%-28s %7s %7s %7s %7s %7s %6s\n", "stage", "fio", "kworker", "idleirq", "other", "all us", "share"
 	for (s in stg) order[s] = n[s, "fio"] + n[s, "kworker"] + n[s, "idle-irq"] + n[s, "other"]
 	PROCINFO["sorted_in"] = "@val_num_desc"

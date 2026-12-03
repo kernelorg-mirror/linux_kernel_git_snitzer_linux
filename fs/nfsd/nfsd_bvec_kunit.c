@@ -20,7 +20,6 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
-#include <linux/nfs3.h>
 #include <linux/nfs_dio.h>
 #include <linux/pagemap.h>
 #include <linux/shmem_fs.h>
@@ -36,6 +35,7 @@
 #include "nfsd_kunit_svc.h"
 #include "vfs.h"
 #include "xdr3.h"
+#include "nfs3xdr_gen.h"
 #include "filecache.h"
 
 #define NFSD_BVEC_Q20_PAYLOAD_LEN	300U
@@ -54,7 +54,7 @@ struct nfsd_bvec_wire_fixture {
 
 struct nfsd_bvec_decode_context {
 	struct svc_rqst		*rqstp;
-	struct nfsd3_writeargs	*args;
+	struct WRITE3args	*args;
 	struct xdr_stream	stream;
 };
 
@@ -64,7 +64,8 @@ struct nfsd_bvec_decode_context {
 /* Its threads hold what nfsd's do; hidden, it never asks rpcbind. */
 static const struct svc_version nfsd_bvec_test_version = {
 	.vs_vers = NFSD_BVEC_TEST_VERSION,
-	.vs_xdrsize = NFS3_SVC_XDRSIZE,
+	/* as nfs3proc.c's WRITE3args_wrapper, which the decoder fills */
+	.vs_xdrsize = sizeof(struct WRITE3args) + sizeof(struct svc_fh),
 	.vs_hidden = true,
 };
 
@@ -139,7 +140,7 @@ nfsd_bvec_wire_fixture_alloc(struct kunit *test, unsigned int odd_split)
 	*p++ = cpu_to_be32(0x01020304);
 	*p++ = cpu_to_be32(0x05060708);
 	*p++ = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN);
-	*p++ = cpu_to_be32(NFS_UNSTABLE);
+	*p++ = cpu_to_be32(UNSTABLE);
 	*p = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN);
 
 	fixture->legacy_page = nfsd_bvec_alloc_page(test);
@@ -188,7 +189,7 @@ nfsd_bvec_decode_context_init(struct kunit *test,
 static bool
 nfsd_bvec_decode_write(struct nfsd_bvec_decode_context *context)
 {
-	return nfs3svc_decode_writeargs(context->rqstp, &context->stream);
+	return nfs_svc_decode_WRITE3args(context->rqstp, &context->stream);
 }
 
 static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
@@ -203,8 +204,8 @@ static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
 		struct nfsd_bvec_decode_context *authoritative_context;
 		struct nfsd_bvec_decode_context *legacy_context;
 		struct nfsd_bvec_wire_fixture *fixture;
-		struct nfsd3_writeargs *authoritative_args;
-		struct nfsd3_writeargs *legacy_args;
+		struct WRITE3args *authoritative_args;
+		struct WRITE3args *legacy_args;
 		const void *authoritative_fh;
 		const void *legacy_fh;
 		u8 *authoritative_payload;
@@ -251,24 +252,24 @@ static void nfsd_bvec_decode_checksum_parity_test(struct kunit *test)
 				legacy_args->count);
 		KUNIT_EXPECT_EQ(test, authoritative_args->stable,
 				legacy_args->stable);
-		KUNIT_EXPECT_EQ(test, authoritative_args->len, legacy_args->len);
-		KUNIT_EXPECT_EQ(test, authoritative_args->fh.fh_handle.fh_size,
-				legacy_args->fh.fh_handle.fh_size);
-		authoritative_fh = &authoritative_args->fh.fh_handle.fh_raw;
-		legacy_fh = &legacy_args->fh.fh_handle.fh_raw;
-		fh_size = legacy_args->fh.fh_handle.fh_size;
+		KUNIT_EXPECT_EQ(test, authoritative_args->data.len, legacy_args->data.len);
+		KUNIT_EXPECT_EQ(test, authoritative_args->file.data.len,
+				legacy_args->file.data.len);
+		authoritative_fh = authoritative_args->file.data.data;
+		legacy_fh = legacy_args->file.data.data;
+		fh_size = legacy_args->file.data.len;
 		KUNIT_EXPECT_MEMEQ(test, authoritative_fh, legacy_fh, fh_size);
 
 		KUNIT_ASSERT_EQ(test,
-				read_bytes_from_xdr_buf(&legacy_args->payload, 0,
+				read_bytes_from_xdr_buf(&legacy_args->data, 0,
 							legacy_payload,
-							legacy_args->len),
+							legacy_args->data.len),
 				0);
 		KUNIT_ASSERT_EQ(test,
-				read_bytes_from_xdr_buf(&authoritative_args->payload,
+				read_bytes_from_xdr_buf(&authoritative_args->data,
 							0,
 							authoritative_payload,
-							authoritative_args->len),
+							authoritative_args->data.len),
 				0);
 		payload_len = sizeof(fixture->payload);
 		KUNIT_EXPECT_MEMEQ(test, legacy_payload, fixture->payload, payload_len);
@@ -303,16 +304,21 @@ static void nfsd_bvec_decode_error_test(struct kunit *test)
 	 * The selected public decoder rejects an out-of-range stable_how;
 	 * keep that provider behavior explicit while checking bvec errors.
 	 */
-	fixture->head[5] = cpu_to_be32(NFS_FILE_SYNC + 1);
+	fixture->head[5] = cpu_to_be32(FILE_SYNC + 1);
 	nfsd_bvec_decode_context_init(test, context, &fixture->authoritative);
 	decoded = nfsd_bvec_decode_write(context);
 	KUNIT_EXPECT_FALSE(test, decoded);
-	fixture->head[5] = cpu_to_be32(NFS_UNSTABLE);
+	fixture->head[5] = cpu_to_be32(UNSTABLE);
 
+	/*
+	 * A count that disagrees with the payload length decodes:
+	 * nfsd3_proc_write() refuses it with NFS3ERR_INVAL.
+	 */
 	fixture->head[4] = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN - 1);
 	nfsd_bvec_decode_context_init(test, context, &fixture->legacy);
 	decoded = nfsd_bvec_decode_write(context);
-	KUNIT_EXPECT_FALSE(test, decoded);
+	KUNIT_EXPECT_TRUE(test, decoded);
+	KUNIT_EXPECT_NE(test, context->args->count, context->args->data.len);
 	fixture->head[4] = cpu_to_be32(NFSD_BVEC_Q20_PAYLOAD_LEN);
 
 	short_buf = fixture->authoritative;
@@ -1300,13 +1306,13 @@ static void nfsd_bvec_nfs3_capability_test(struct kunit *test)
 	unsigned int capable = 0;
 	unsigned int i;
 
-	for (i = 0; i <= NFS3PROC_COMMIT; i++) {
+	for (i = 0; i <= NFSPROC3_COMMIT; i++) {
 		procedure = nfsd3_procedure(i);
 		KUNIT_ASSERT_NOT_NULL(test, procedure);
 		capable += procedure->pc_xdr_bvec;
 	}
 	KUNIT_EXPECT_EQ(test, capable, 1U);
-	procedure = nfsd3_procedure(NFS3PROC_WRITE);
+	procedure = nfsd3_procedure(NFSPROC3_WRITE);
 	KUNIT_ASSERT_NOT_NULL(test, procedure);
 	KUNIT_EXPECT_TRUE(test,
 			svc_proc_accepts_xdr_bvec(procedure, RPC_AUTH_NULL));
@@ -1314,7 +1320,7 @@ static void nfsd_bvec_nfs3_capability_test(struct kunit *test)
 			svc_proc_accepts_xdr_bvec(procedure, RPC_AUTH_UNIX));
 	KUNIT_EXPECT_FALSE(test,
 			svc_proc_accepts_xdr_bvec(procedure, RPC_AUTH_GSS));
-	KUNIT_EXPECT_PTR_EQ(test, nfsd3_procedure(NFS3PROC_COMMIT + 1), NULL);
+	KUNIT_EXPECT_PTR_EQ(test, nfsd3_procedure(NFSPROC3_COMMIT + 1), NULL);
 }
 
 /* These tests call the real block owners, not an eligibility/error model. */

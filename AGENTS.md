@@ -397,7 +397,8 @@ drives, fio reading 1 MiB at a time with the client's rsize at
 after 120 s of rest (**no trim since 30 November, Mike: "yes, make
 TRIM=0 the READ pass default"**: back-to-back passes after a trim fell
 from 83.38 to 79.67 GB/s, four without it read 81.51 to 82.89,
-FLAMEGRAPH round 229), **fio on io_uring with registered
+FLAMEGRAPH round 229; and since 2 December no trim at all: "No trims"
+below), **fio on io_uring with registered
 buffers since 17 November (Mike: "make io_uring with fixedbufs the
 READ pass's engine")**: 80.39 GB/s on it (t2-r867), passes before it
 on libaio.  The WRITE pass stays on libaio. It passes at **81.0 GB/s or
@@ -419,6 +420,26 @@ settled setting that day. Its first run was t2-r737, 73.47 GB/s
 (round 104's README). Do not move the mark, the rsize or the pass's shape
 without Mike's word. A round's README records its read pass beside
 its WRITE pass.
+
+## No trims (hard rule)
+
+**Mike, 2 December: "we need to disable all trims".**  Each `fstrim`
+of a data drive discards its whole free space again (about 13.7 TiB;
+XFS does not remember what it trimmed), and the passes after trims read
+slow.  FLAMEGRAPH round 256: the READ passes after a WRITE pass that
+trimmed read 78.9 to 80.1 GB/s for some 35 minutes, after one that did
+not 81.2 to 83.1, and back-to-back passes that each trimmed fell.
+
+- **The rig's scripts trim only with `TRIM=1`:** `twoport.sh` (each
+  drive as it exports it), `write-check.sh` (both its trims),
+  `read-check.sh` (`TRIM` and `TWO_TRIM`), `flame.sh`, `lat.sh`;
+  `sweep.sh` only when given `TRIM=<mount point>`.  Until 2 December
+  every READ and IOPS run trimmed once and every WRITE pass three times.
+- **systemd's weekly `fstrim.timer` is disabled on tardis2**, and
+  `settled.sh` audits it (`apply` disables it).
+- **The scripts of old FLAMEGRAPH rounds trim unconditionally** (188 of
+  them): run none again without taking its trim out.
+- The data drives are not mounted with `discard`; keep it so.
 
 ## A round's README is written as the round runs (hard rule)
 
@@ -637,6 +658,18 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**After tardis2's boot into build 558 (1 December, evening; Mike: "ok,
+going to reboot tardis2 in new kernel now"), the gitlab build rebased
+onto upstream 7.3-stable v7.3.7, the same source as the client's 559:**
+run `xeu-rig/bringup.sh` (kdump armed with a real copy of 558 in
+`/var/lib/kdump/boot/`), ping both ports, then `settled.sh apply`.
+Build 553's `updates/` held sunrpc 7C99 (`c36fb6f294654`, the rtc
+pool's floor); 558's `updates/` is empty, so check whether 558's own
+sunrpc carries that commit before any run, and what `settled.sh`
+audits for it.  Where things stood before the boot: FLAMEGRAPH rounds
+232 to 235 (client 559 shows no regression; READ passes read about 80
+on either client since 1 December, the drives in their slow state).
+
 **After tardis2's boot into the kernel Mike builds from the tip with
 TCP's change for RI (`938e97d2f1c1d`, 28 November), start at "Next
 boot: RI's integrity with TCP's change" at the end of
@@ -729,6 +762,86 @@ server commits and settings that carry a WRITE, and the TODO to recover
 the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
+
+**The client's build 559 runs FLAMEGRAPH round 259's NFS client stack
+from its `updates/` since 3 December, 02:30 (Mike: "keep FILE_SYNC;
+keep it and install H259 in the client's updates/"):** the 17 modules
+built with `cbuild136.sh` in the client's `/root/zc-ckern/H259` from 559's own
+source (`origin/kernel-7.3/hs-7.3.7-18.canary`) with round 250's
+`9acb465704eae` (an O_DIRECT READ's pages in one header over RPC),
+round 251's `e53960baa3e8c` (LOCALIO's batch across bvec segments),
+round 255's `2025e4fd3e502`, `e2b9c4b54b8be` (a NOWAIT READ from a bvec
+batched too) and `76583e7beed01` (an I/O of one page not batched), and
+round 258's `2caed5af57fce` (a batch's pages extracted without a
+reference, pinned if user memory), and round 259's `313782f85c03b`
+(an O_DIRECT WRITE's pages in one header over RPC, UNSTABLE, a batch
+sent again whole FILE_SYNC when its COMMIT's verifier changed).  nfs
+`1CE3BFC4266B80C46CF1190`, sunrpc `4CA9C7895BFF9DC6689D3E9` (559's
+source, built from the devel headers), `COMMIT` and `README` beside
+them.  `/etc/modprobe.d/zc-nfs.conf` sets `nfs.direct_read_batching=1`
+and `nfs.direct_write_batching=1` at every load, and `settled.sh`
+audits both at Y (a loaded nfs without a parameter audits BAD).  Round 250, on its stack H250b (nfs 44B7,
+kept in the client's `/root/zc-ckern/updates-H250b/`): the client's CPU
+a 256 KiB READ 89.5 us against 107.7, the READ rate the same, since
+the server's mesh is the limit.  Round 255 on H255: IOPS 4.55 and 4.50
+M against 4.35 and 4.52 on H250b, READ pass t2-r2156 81.83 GB/s, WRITE
+pass t2-r2157 78.72.  Round 258 on H258: the client 85.7 us a READ
+against 89.4 on H255, READ passes t2-r2181 and r2182 83.00 and 82.44,
+WRITE pass t2-r2184 78.83.  Round 259 on H259: the client 49.0 us a
+256 KiB WRITE against 90.1 with batching off, WRITE passes t2-r2186 and
+r2187 78.98 and 78.75, the resend forced and checked on both hosts.  To
+go back to H258 (nfs A21E, kept in the client's
+`/root/zc-ckern/updates-H258/`), H255 (`updates-H255/`) or H250b: its
+modules into `updates/`, `depmod -a`, `cswap131.sh stock`, and to H258
+or before also `direct_write_batching=1` out of `zc-nfs.conf` and
+`settled.sh`'s `CLI_MOD`.  To 559's own: remove the client's
+`/lib/modules/7.3.7-18.hs.559.canary.el9.x86_64/updates/` and
+`/etc/modprobe.d/zc-nfs.conf`, `depmod -a`, `cswap131.sh stock`, and
+drop the item from `settled.sh`'s `CLI_MOD`.
+
+**tardis2's build 558 runs kmod-xsight Release 18 from its RPM since 2
+December, 03:06 (Mike: "keep it", then "build the driver in terms of
+the update kmod-xsight rpm and install it in terms of that rather than
+updates/"):** kernel-rpmtree `a330cfb` adds Patch16, xeu's
+`tso_max_size` (256 KiB), and `settled.sh` holds tardis2's ports at
+`GSO_MAX` 262144, so a READ reply goes out in 1.7 TSO skbs instead of
+4.7 (FLAMEGRAPH round 243: 6.5 to 6.7 us less server CPU a READ, READ,
+IOPS and WRITE passes held, fio verify clean).  xeu 472A; `updates/`
+holds no xeu.  Builds 552 and 553 keep Release 17 kmods (rebuilt and
+installed beside it with `rpm -ivh --oldpackage`, since `rpm -Uvh` of
+one kernel's kmod-xsight erases every other kernel's: install a new
+release for one kernel with `rpm -ivh`, after `rpm -e` of that
+kernel's old one).
+
+**tardis2's build 558 runs sunrpc FEAD from its `updates/` since 2
+December, 02:00 (Mike: "keep it"):** `FEAD08D980F59D4267F27C2`, A70F's
+source (below) with `eb86e77433932` ("SUNRPC: Prefetch the recycled
+reply pages before taking them"), built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-241-prefetch`, its 470 exports A70F's,
+so it goes into `updates/` alone.  FLAMEGRAPH round 241:
+`svc_reply_recycle_take` 1.13 to 1.15 us a READ against 2.68 to 2.83
+on A70F; READ passes t2-r2078 and r2080 81.12 and 81.09, IOPS 4.50
+and 4.53 M (A70F 4.54 twice), WRITE pass t2-r2085 79.04.  To go back
+to A70F: `SUNRPC_KO=/var/tmp/zc-run-logs/sunrpc-237-mark/sunrpc/sunrpc.ko
+./swap-sunrpc.sh`, `settled.sh apply`.
+
+**tardis2's build 558 runs sunrpc A70F from its `updates/` since 1
+December, 21:45 (Mike: "yes, keep it, install B in updates/"):**
+`A70FBFDBDE45A913DC6BF25`, 558's own sunrpc source (HEAD's `net/sunrpc`
+is `origin/kernel-7.3/hs-7.3.7-18.canary`'s, the rtc pool's floor
+included) with `fbd95263895f8` ("DROP: SUNRPC: skip the discard mark
+until svc_reply_tx_discard is set"), built with `build-sunrpc.sh` into
+`/var/tmp/zc-run-logs/sunrpc-237-mark`, its exports 558's own 85BF's,
+so it goes into `updates/` alone.  FLAMEGRAPH round 237: the RI
+prototype's mark (0.90 us a READ with the switch off) gone, sunrpc's
+stage 0.8 us a READ lower; WRITE pass t2-r2054 78.98 GB/s, READ pass
+t2-r2055 79.48 (558's own six 78.76 to 80.94, the drives the limit),
+IOPS 4.52 M; on A70F alone t2-r2063 to r2066: WRITE 78.87, READ
+80.97 and 80.64 (558's own read 80.94 and 78.76 in the same pair),
+IOPS 4.56 M, kept by Mike after them ("yes, keep A70F").  To go back:
+remove `updates/sunrpc.ko`, `depmod -a`,
+`SUNRPC_KO=none ./swap-sunrpc.sh`, `settled.sh apply`.  Build 553's
+7C99, below, is not used on 558: 558's own sunrpc carries its commit.
 
 **tardis2's build 553 runs sunrpc 7C99 from its `updates/` since 30
 November (Mike: "yes, keep it"):** `7C993AE8AB6C048CA7827C0`, build

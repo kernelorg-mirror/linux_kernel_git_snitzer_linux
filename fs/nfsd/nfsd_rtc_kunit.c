@@ -7,12 +7,12 @@
  * The file is an anonymous inode on an internal mount whose read_iter
  * finishes synchronously, returns -EIOCBQUEUED or returns -EAGAIN for an
  * IOCB_NOWAIT read.  A hit's READ3res is encoded with the real
- * nfs3svc_encode_readres() and compared byte for byte with the thread
+ * nfs_svc_encode_READ3res() and compared byte for byte with the thread
  * path's (nfsd_iter_read() with io_cache_read direct) for the same READ.
  *
  * WRITE: the file's write_iter copies into a buffer, finishing synchronously,
  * returning -EIOCBQUEUED or returning -EAGAIN for IOCB_NOWAIT.  A hit's
- * WRITE3res (nfs3svc_encode_writeres()) is compared byte for byte with the
+ * WRITE3res (nfs_svc_encode_WRITE3res()) is compared byte for byte with the
  * thread path's (nfsd_vfs_write() with io_cache_write direct).
  *
  * Either file can also fail an IOCB_NOWAIT call with a chosen error, or
@@ -37,7 +37,6 @@
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/pseudo_fs.h>
-#include <linux/nfs3.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <linux/sunrpc/xdr.h>
@@ -48,6 +47,7 @@
 #include "cache.h"
 #include "vfs.h"
 #include "xdr3.h"
+#include "nfs3xdr_gen.h"
 #include "filecache.h"
 #include "nfserr.h"
 
@@ -59,6 +59,25 @@ enum { RTCN_SYNC, RTCN_ASYNC, RTCN_EAGAIN };
 #define RTCN_PAGES	8
 /* status, post_op_attr (absent), count, eof, opaque length */
 #define RTCN_HDR	(5 * XDR_UNIT)
+
+/*
+ * A READ or WRITE as nfsd3_proc_read() and nfsd3_proc_write() hold it: the
+ * file handle is the arguments', where nfsd3_rtc_complete() finds it, and
+ * the result is filled into the xdrgen reply by nfsd3_read_reply() or
+ * nfsd3_write_reply().
+ */
+struct rtcn_res {
+	struct svc_fh	*fh;
+	__be32		status;
+	unsigned long	count;
+	u32		eof;
+	int		committed;
+	__be32		*verf;		/* WRITE3resok's */
+	struct page	**pages;
+};
+
+/* cache_put()'s detail for the fixture's export, which is never freed */
+static struct cache_detail rtcn_export_cd;
 
 struct rtcn {
 	struct kunit		*test;
@@ -75,6 +94,8 @@ struct rtcn {
 	struct svc_xprt		xprt;
 	struct nfsd_file	nf;
 	struct svc_fh		fh;
+	struct rtcn_res		call[2];	/* the call on rq[i] */
+	struct svc_fh		*live_fh[2];	/* the handle rq[i]'s arguments hold */
 	u64			saved_io_cache_read;
 	bool			saved_rtc_read_on;
 	bool			saved_rtc_write_on;
@@ -213,8 +234,8 @@ static struct svc_rqst *rtcn_rqst(struct kunit *test, struct rtcn *t)
 	r->rq_xprt = &t->xprt;
 	r->rq_prog = RTCN_NFS_PROGRAM;
 	r->rq_vers = 3;
-	r->rq_proc = NFS3PROC_READ;
-	r->rq_procinfo = &nfsd_version3.vs_proc[NFS3PROC_READ];
+	r->rq_proc = NFSPROC3_READ;
+	r->rq_procinfo = &nfsd_version3.vs_proc[NFSPROC3_READ];
 	return r;
 }
 
@@ -281,6 +302,9 @@ static int rtcn_init(struct kunit *test)
 	t->exp = kunit_kzalloc(test, sizeof(*t->exp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->wdata);
 	KUNIT_ASSERT_NOT_NULL(test, t->exp);
+	/* a base reference: the puts of fh_put() never reach cd->cache_put */
+	kref_init(&t->exp->h.ref);
+	t->exp->cd = &rtcn_export_cd;
 	/*
 	 * Every request has an export, READs too: nfsd_rtc_read_file()
 	 * reads its I/O mode.  No read_io= or write_io=, so the modes
@@ -313,6 +337,8 @@ static int rtcn_init(struct kunit *test)
 	return 0;
 }
 
+static void rtcn_fh_release(struct rtcn *t, unsigned int i);
+
 static void rtcn_exit(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
@@ -320,6 +346,8 @@ static void rtcn_exit(struct kunit *test)
 
 	if (!t)
 		return;
+	rtcn_fh_release(t, 0);
+	rtcn_fh_release(t, 1);
 	nfsd_io_cache_read = t->saved_io_cache_read;
 	nfsd_rtc_read_on = t->saved_rtc_read_on;
 	nfsd_rtc_write_on = t->saved_rtc_write_on;
@@ -346,12 +374,58 @@ static void rtcn_exit(struct kunit *test)
 	}
 }
 
+/*
+ * The handle a call's arguments hold, as fh_verify() leaves it, with
+ * references of its own: nfsd3_read_reply() and nfsd3_write_reply() put
+ * it, as at the end of nfsd3_proc_read() and nfsd3_proc_write().
+ */
+static struct svc_fh *rtcn_fh_install(struct rtcn *t, unsigned int i,
+				      struct svc_fh *fhp)
+{
+	*fhp = t->fh;	/* fh_copy() would warn: fh_dentry is set */
+	dget(fhp->fh_dentry);
+	if (fhp->fh_export)
+		exp_get(fhp->fh_export);
+	t->live_fh[i] = fhp;
+	return fhp;
+}
+
+/* Put what a path that never reached a reply left in rq[i]'s arguments. */
+static void rtcn_fh_release(struct rtcn *t, unsigned int i)
+{
+	if (t->live_fh[i])
+		fh_put(t->live_fh[i]);
+	t->live_fh[i] = NULL;
+}
+
+/* nfsd3_proc_read()'s reply for @res, encoded as nfsd_dispatch() would. */
+static bool rtcn_encode_read(struct svc_rqst *r, struct rtcn_res *res)
+{
+	struct READ3res *x = r->rq_resp;
+
+	x->status = res->status;
+	nfsd3_read_reply(r, res->fh, res->count, res->eof);
+	return nfs_svc_encode_READ3res(r, &r->rq_res_stream);
+}
+
+/* nfsd3_proc_write()'s reply for @res, encoded as nfsd_dispatch() would. */
+static bool rtcn_encode_write(struct svc_rqst *r, struct rtcn_res *res)
+{
+	struct nfsd3_writeres *x = r->rq_resp;
+
+	x->xdrgen.status = res->status;
+	nfsd3_write_reply(r, res->fh, res->count);
+	return nfs_svc_encode_WRITE3res(r, &r->rq_res_stream);
+}
+
 /* svc_process()'s reply setup, then nfsd3_proc_read() up to the read. */
-static struct nfsd3_readres *rtcn_prep(struct rtcn *t, unsigned int i,
+static struct rtcn_res *rtcn_prep(struct rtcn *t, unsigned int i,
 				       bool try, u32 count)
 {
 	struct svc_rqst *r = t->rq[i];
-	struct nfsd3_readres *resp = r->rq_resp;
+	struct READ3args_wrapper *argp = r->rq_argp;
+	struct READ3res *rres = r->rq_resp;
+	struct rtcn_res *resp = &t->call[i];
 	struct kvec *resv = &r->rq_res.head[0];
 
 	clear_bit(RQ_RTC_TRY, &r->rq_flags);
@@ -369,10 +443,16 @@ static struct nfsd3_readres *rtcn_prep(struct rtcn *t, unsigned int i,
 	r->rq_res.tail[0].iov_base = NULL;
 	r->rq_res.tail[0].iov_len = 0;
 	svcxdr_init_encode(r);
+	rtcn_fh_release(t, i);
+	memset(argp, 0, sizeof(*argp));
+	memset(rres, 0, sizeof(*rres));
 	memset(resp, 0, sizeof(*resp));
 	resp->pages = r->rq_next_page;
 	resp->count = count;
-	resp->fh = t->fh;	/* fh_copy() would warn: fh_dentry is set */
+	argp->xdrgen.count = count;
+	/* where nfsd3_proc_read() keeps it for nfsd3_rtc_complete() */
+	rres->u.resok.count = count;
+	resp->fh = rtcn_fh_install(t, i, &argp->fh);
 	if (try)
 		set_bit(RQ_RTC_TRY, &r->rq_flags);
 	t->calls = 0;
@@ -395,15 +475,14 @@ static void rtcn_capture(struct rtcn *t, unsigned int i)
 /* The thread path's READ3res for the same READ, into reply[0]. */
 static void rtcn_thread_ref(struct rtcn *t, loff_t offset, u32 count)
 {
-	struct nfsd3_readres *resp = rtcn_prep(t, 0, false, count);
+	struct rtcn_res *resp = rtcn_prep(t, 0, false, count);
 
-	resp->status = nfsd_iter_read(t->rq[0], &resp->fh, &t->nf, offset,
+	resp->status = nfsd_iter_read(t->rq[0], resp->fh, &t->nf, offset,
 				      &resp->count, &resp->eof, true);
 	KUNIT_ASSERT_EQ(t->test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(t->test, t->calls, 1);
 	KUNIT_EXPECT_TRUE(t->test, t->flags & IOCB_DIRECT);
-	KUNIT_ASSERT_TRUE(t->test, nfs3svc_encode_readres(t->rq[0],
-					&t->rq[0]->rq_res_stream));
+	KUNIT_ASSERT_TRUE(t->test, rtcn_encode_read(t->rq[0], resp));
 	rtcn_capture(t, 0);
 }
 
@@ -449,13 +528,13 @@ static void nfsd_rtc_sync_hit(struct kunit *test)
 	/* In pages, so the READ reaches past EOF at any PAGE_SIZE. */
 	u32 want = 2 * PAGE_SIZE, count = RTCN_SIZE - offset;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 
 	rtcn_thread_ref(t, offset, want);
 	resp = rtcn_prep(t, 1, true, want);
 	rtcn_counts(&h0, &a0);
-	resp->status = nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), offset,
+	resp->status = nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), offset,
 					  &resp->count, &resp->eof);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
@@ -467,7 +546,7 @@ static void nfsd_rtc_sync_hit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
 	KUNIT_EXPECT_EQ(test, a1 - a0, 1);
 	rtcn_expect_ref_back(t);
-	KUNIT_ASSERT_TRUE(test, nfs3svc_encode_readres(r, &r->rq_res_stream));
+	KUNIT_ASSERT_TRUE(test, rtcn_encode_read(r, resp));
 	rtcn_capture(t, 1);
 	rtcn_expect_reply(t, offset, count, true);
 }
@@ -484,7 +563,7 @@ static void nfsd_rtc_async_complete(struct kunit *test)
 	loff_t offset = RTCN_ALIGN;
 	u32 count = 2 * PAGE_SIZE;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
@@ -492,7 +571,7 @@ static void nfsd_rtc_async_complete(struct kunit *test)
 	t->mode = RTCN_ASYNC;
 	resp = rtcn_prep(t, 1, true, count);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), offset, &resp->count,
+	nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), offset, &resp->count,
 			   &resp->eof);
 	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -525,20 +604,20 @@ static void nfsd_rtc_lent_sync_hit(struct kunit *test)
 	struct rtcn *t = test->priv;
 	loff_t offset = PAGE_SIZE + 1000;
 	u32 want = 2 * PAGE_SIZE, count = RTCN_SIZE - offset;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 
 	rtcn_thread_ref(t, offset, want);
 	resp = rtcn_prep(t, 1, true, want);
-	resp->fh.fh_file_lent = true;
-	resp->status = nfsd_rtc_read_file(r, &resp->fh, &t->nf, offset,
+	resp->fh->fh_file_lent = true;
+	resp->status = nfsd_rtc_read_file(r, resp->fh, &t->nf, offset,
 					  &resp->count, &resp->eof);
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(test, t->calls, 1);
-	KUNIT_EXPECT_FALSE(test, resp->fh.fh_file_lent);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
 	rtcn_expect_ref_back(t);
-	KUNIT_ASSERT_TRUE(test, nfs3svc_encode_readres(r, &r->rq_res_stream));
+	KUNIT_ASSERT_TRUE(test, rtcn_encode_read(r, resp));
 	rtcn_capture(t, 1);
 	rtcn_expect_reply(t, offset, count, true);
 }
@@ -549,25 +628,25 @@ static void nfsd_rtc_lent_async_complete(struct kunit *test)
 	struct rtcn *t = test->priv;
 	loff_t offset = RTCN_ALIGN;
 	u32 count = 2 * PAGE_SIZE;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
 	rtcn_thread_ref(t, offset, count);
 	t->mode = RTCN_ASYNC;
 	resp = rtcn_prep(t, 1, true, count);
-	resp->fh.fh_file_lent = true;
-	nfsd_rtc_read_file(r, &resp->fh, &t->nf, offset, &resp->count,
+	resp->fh->fh_file_lent = true;
+	nfsd_rtc_read_file(r, resp->fh, &t->nf, offset, &resp->count,
 			   &resp->eof);
 	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	KUNIT_EXPECT_PTR_EQ(test, c->nf, &t->nf);
 	KUNIT_EXPECT_EQ(test, refcount_read(&t->nf.nf_ref), 1);
-	KUNIT_EXPECT_TRUE(test, resp->fh.fh_file_lent);
+	KUNIT_EXPECT_TRUE(test, resp->fh->fh_file_lent);
 
 	c->res = t->res;
 	KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), 1);
 	KUNIT_EXPECT_NULL(test, c->nf);
-	KUNIT_EXPECT_FALSE(test, resp->fh.fh_file_lent);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
 	rtcn_expect_ref_back(t);
 	rtcn_capture(t, 1);
 	rtcn_expect_reply(t, offset, count, false);
@@ -577,17 +656,17 @@ static void nfsd_rtc_lent_async_complete(struct kunit *test)
 static void nfsd_rtc_lent_unaligned(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 
 	t->nf.nf_dio_read_offset_align = 0;
 	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
-	resp->fh.fh_file_lent = true;
-	nfsd_rtc_read_file(r, &resp->fh, &t->nf, 0, &resp->count,
+	resp->fh->fh_file_lent = true;
+	nfsd_rtc_read_file(r, resp->fh, &t->nf, 0, &resp->count,
 			   &resp->eof);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_UNALIGNED);
-	KUNIT_EXPECT_FALSE(test, resp->fh.fh_file_lent);
+	KUNIT_EXPECT_FALSE(test, resp->fh->fh_file_lent);
 	rtcn_expect_ref_back(t);
 	t->nf.nf_dio_read_offset_align = RTCN_ALIGN;
 }
@@ -597,7 +676,7 @@ static void nfsd_rtc_file_miss(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct svc_fh fh;
 
@@ -623,7 +702,7 @@ static void nfsd_rtc_unaligned(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	unsigned int i;
 
@@ -635,7 +714,7 @@ static void nfsd_rtc_unaligned(struct kunit *test)
 			t->file->f_mode &= ~FMODE_NOWAIT;
 		resp = rtcn_prep(t, 1, true, count);
 		rtcn_counts(&h0, &a0);
-		nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+		nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 				   &resp->eof);
 		rtcn_counts(&h1, &a1);
 		KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -655,14 +734,14 @@ static void nfsd_rtc_eagain_submit(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
 	t->mode = RTCN_EAGAIN;
 	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+	nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 			   &resp->eof);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -682,14 +761,14 @@ static void nfsd_rtc_eagain_complete(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
 	t->mode = RTCN_ASYNC;
 	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+	nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 			   &resp->eof);
 	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	c->res = -EAGAIN;
@@ -703,21 +782,29 @@ static void nfsd_rtc_eagain_complete(struct kunit *test)
 }
 
 /* svc_process()'s reply setup, then nfsd3_proc_write() up to the write. */
-static struct nfsd3_writeres *rtcn_wprep(struct rtcn *t, unsigned int i,
+static struct rtcn_res *rtcn_wprep(struct rtcn *t, unsigned int i,
 					 bool try, u32 count, int stable)
 {
 	struct svc_rqst *r = t->rq[i];
-	struct nfsd3_writeres *resp;
+	struct WRITE3args_wrapper *argp = r->rq_argp;
+	struct nfsd3_writeres *wres = r->rq_resp;
+	struct rtcn_res *resp = &t->call[i];
 
-	r->rq_proc = NFS3PROC_WRITE;
-	r->rq_procinfo = &nfsd_version3.vs_proc[NFS3PROC_WRITE];
+	r->rq_proc = NFSPROC3_WRITE;
+	r->rq_procinfo = &nfsd_version3.vs_proc[NFSPROC3_WRITE];
 	rtcn_prep(t, i, try, 0);
-	resp = r->rq_resp;
+	rtcn_fh_release(t, i);
+	memset(argp, 0, sizeof(*argp));
+	memset(wres, 0, sizeof(*wres));
 	memset(resp, 0, sizeof(*resp));
-	resp->fh = t->fh;
-	resp->fh.fh_export = t->exp;
-	resp->fh.fh_post_saved = true;
+	resp->fh = rtcn_fh_install(t, i, &argp->fh);
+	/* the export takes its own reference, which fh_put() drops */
+	if (resp->fh->fh_export != t->exp)
+		resp->fh->fh_export = exp_get(t->exp);
+	resp->fh->fh_post_saved = true;
 	resp->committed = stable;
+	argp->xdrgen.stable = stable;
+	resp->verf = (__be32 *)wres->xdrgen.u.resok.verf;
 	memset(&t->payload, 0, sizeof(t->payload));
 	t->payload.pages = t->wpages;
 	t->payload.page_len = count;
@@ -730,26 +817,25 @@ static struct nfsd3_writeres *rtcn_wprep(struct rtcn *t, unsigned int i,
 /* nfsd3_iocb_flags() */
 static int rtcn_iocb_flags(int stable)
 {
-	return stable == NFS_FILE_SYNC ? IOCB_DSYNC | IOCB_SYNC :
-	       stable == NFS_DATA_SYNC ? IOCB_DSYNC : 0;
+	return stable == FILE_SYNC ? IOCB_DSYNC | IOCB_SYNC :
+	       stable == DATA_SYNC ? IOCB_DSYNC : 0;
 }
 
 /* The thread path's WRITE3res for the same WRITE, into reply[0]. */
 static void rtcn_wthread_ref(struct rtcn *t, loff_t offset, u32 count,
 			     int stable)
 {
-	struct nfsd3_writeres *resp = rtcn_wprep(t, 0, false, count, stable);
+	struct rtcn_res *resp = rtcn_wprep(t, 0, false, count, stable);
 	unsigned long cnt = count;
 
-	resp->status = nfsd_vfs_write(t->rq[0], &resp->fh, &t->nf, offset,
+	resp->status = nfsd_vfs_write(t->rq[0], resp->fh, &t->nf, offset,
 				      &t->payload, &cnt,
 				      rtcn_iocb_flags(stable), resp->verf);
 	resp->count = cnt;
 	KUNIT_ASSERT_EQ(t->test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(t->test, t->calls, 1);
 	KUNIT_EXPECT_TRUE(t->test, t->flags & IOCB_DIRECT);
-	KUNIT_ASSERT_TRUE(t->test, nfs3svc_encode_writeres(t->rq[0],
-					&t->rq[0]->rq_res_stream));
+	KUNIT_ASSERT_TRUE(t->test, rtcn_encode_write(t->rq[0], resp));
 	rtcn_capture(t, 0);
 }
 
@@ -782,13 +868,13 @@ static void nfsd_rtc_write_sync_hit(struct kunit *test)
 	struct rtcn *t = test->priv;
 	u32 count = 2 * PAGE_SIZE;
 	unsigned long h0, a0, h1, a1, cnt = count;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 
-	rtcn_wthread_ref(t, 0, count, NFS_UNSTABLE);
-	resp = rtcn_wprep(t, 1, true, count, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, count, UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, count, UNSTABLE);
 	rtcn_counts(&h0, &a0);
-	resp->status = nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0,
+	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
 					   &t->payload, &cnt, 0, resp->verf);
 	resp->count = cnt;
 	rtcn_counts(&h1, &a1);
@@ -801,9 +887,9 @@ static void nfsd_rtc_write_sync_hit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
 	KUNIT_EXPECT_EQ(test, a1 - a0, 1);
 	rtcn_expect_ref_back(t);
-	KUNIT_ASSERT_TRUE(test, nfs3svc_encode_writeres(r, &r->rq_res_stream));
+	KUNIT_ASSERT_TRUE(test, rtcn_encode_write(r, resp));
 	rtcn_capture(t, 1);
-	rtcn_wexpect_reply(t, 0, count, NFS_UNSTABLE);
+	rtcn_wexpect_reply(t, 0, count, UNSTABLE);
 }
 
 /* An async WRITE hit, finished by nfsd3_rtc_complete() on the work item. */
@@ -813,7 +899,7 @@ static void rtcn_write_async(struct kunit *test, int stable)
 	u32 count = 2 * PAGE_SIZE;
 	loff_t offset = PAGE_SIZE;
 	unsigned long h0, a0, h1, a1, cnt = count;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
@@ -821,7 +907,7 @@ static void rtcn_write_async(struct kunit *test, int stable)
 	t->mode = RTCN_ASYNC;
 	resp = rtcn_wprep(t, 1, true, count, stable);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), offset, &t->payload,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), offset, &t->payload,
 			    &cnt, rtcn_iocb_flags(stable), resp->verf);
 	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -847,7 +933,7 @@ static void rtcn_write_async(struct kunit *test, int stable)
 
 static void nfsd_rtc_write_async_complete(struct kunit *test)
 {
-	rtcn_write_async(test, NFS_UNSTABLE);
+	rtcn_write_async(test, UNSTABLE);
 }
 
 /*
@@ -861,11 +947,11 @@ static void rtcn_write_stable(struct kunit *test, int stable)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 
 	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, stable);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    rtcn_iocb_flags(stable), resp->verf);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -885,8 +971,8 @@ static void rtcn_write_stable(struct kunit *test, int stable)
 /* DATA_SYNC and FILE_SYNC: never on the rtc path. */
 static void nfsd_rtc_write_stable(struct kunit *test)
 {
-	rtcn_write_stable(test, NFS_DATA_SYNC);
-	rtcn_write_stable(test, NFS_FILE_SYNC);
+	rtcn_write_stable(test, DATA_SYNC);
+	rtcn_write_stable(test, FILE_SYNC);
 }
 
 /* IOCB_NOWAIT write submit says -EAGAIN: a miss, nothing written or counted. */
@@ -894,14 +980,14 @@ static void nfsd_rtc_write_eagain_submit(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
 	t->mode = RTCN_EAGAIN;
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -914,7 +1000,7 @@ static void nfsd_rtc_write_eagain_submit(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
 	rtcn_expect_ref_back(t);
 	/* The thread rerun (no IOCB_NOWAIT) is the first write. */
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
 }
 
 /* The async write completes -EAGAIN: abandoned, nothing encoded or counted. */
@@ -922,14 +1008,14 @@ static void nfsd_rtc_write_eagain_complete(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 
 	t->mode = RTCN_ASYNC;
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	c->res = -EAGAIN;
@@ -948,7 +1034,7 @@ static void rtcn_drc_call(struct rtcn *t, struct svc_rqst *r, u32 xid,
 {
 	struct sockaddr_in *sin = (struct sockaddr_in *)&r->rq_addr;
 
-	rtcn_wprep(t, 1, try, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wprep(t, 1, try, PAGE_SIZE, UNSTABLE);
 	r->rq_xid = cpu_to_be32(xid);
 	r->rq_prot = IPPROTO_TCP;
 	memset(&r->rq_addr, 0, sizeof(r->rq_addr));
@@ -1181,14 +1267,14 @@ static void nfsd_rtc_write_unaligned(struct kunit *test)
 	for (i = 0; i < 4; i++) {
 		unsigned long cnt = i == 1 ? RTCN_ALIGN - 1 : PAGE_SIZE;
 		loff_t offset = i == 0 ? 100 : 0;
-		struct nfsd3_writeres *resp;
+		struct rtcn_res *resp;
 
 		if (i == 2)
 			t->file->f_mode &= ~FMODE_NOWAIT;
-		resp = rtcn_wprep(t, 1, true, cnt, NFS_UNSTABLE);
+		resp = rtcn_wprep(t, 1, true, cnt, UNSTABLE);
 		if (i == 3)
-			resp->fh.fh_use_wgather = true;
-		nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), offset,
+			resp->fh->fh_use_wgather = true;
+		nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), offset,
 				    &t->payload, &cnt, 0, resp->verf);
 		KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
@@ -1203,7 +1289,7 @@ static void nfsd_rtc_write_unaligned(struct kunit *test)
 	{
 		unsigned long cnt = PAGE_SIZE;
 
-		rtcn_wprep(t, 1, true, cnt, NFS_UNSTABLE);
+		rtcn_wprep(t, 1, true, cnt, UNSTABLE);
 		nfsd_rtc_write(r, &t->fh, 0, &t->payload, &cnt, 0, NULL);
 		KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_WRITE_MODE);
 	}
@@ -1222,7 +1308,7 @@ static void nfsd_rtc_read_nowait_errors(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(errs); i++) {
@@ -1230,7 +1316,7 @@ static void nfsd_rtc_read_nowait_errors(struct kunit *test)
 		t->nowait_err = errs[i];
 		resp = rtcn_prep(t, 1, true, PAGE_SIZE);
 		rtcn_counts(&h0, &a0);
-		nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+		nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 				   &resp->eof);
 		rtcn_counts(&h1, &a1);
 		KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -1249,7 +1335,7 @@ static void nfsd_rtc_read_nowait_errors(struct kunit *test)
 		t->mode = RTCN_ASYNC;
 		resp = rtcn_prep(t, 1, true, PAGE_SIZE);
 		rtcn_counts(&h0, &a0);
-		nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+		nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 				   &resp->eof);
 		KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 		c->res = errs[i];
@@ -1271,7 +1357,7 @@ static u8 *rtcn_wbaseline(struct rtcn *t, unsigned int *len)
 {
 	u8 *base;
 
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
 	base = kunit_kmalloc(t->test, t->reply_len[0], GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(t->test, base);
 	memcpy(base, t->reply[0], t->reply_len[0]);
@@ -1283,7 +1369,7 @@ static u8 *rtcn_wbaseline(struct rtcn *t, unsigned int *len)
 static void rtcn_wexpect_rerun(struct rtcn *t, const u8 *base,
 			       unsigned int len)
 {
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
 	KUNIT_ASSERT_EQ(t->test, t->reply_len[0], len);
 	KUNIT_EXPECT_EQ(t->test, memcmp(t->reply[0], base, len), 0);
 }
@@ -1300,7 +1386,7 @@ static void nfsd_rtc_write_nowait_err_submit(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	unsigned int i, len;
 	u8 *base = rtcn_wbaseline(t, &len);
 
@@ -1308,9 +1394,9 @@ static void nfsd_rtc_write_nowait_err_submit(struct kunit *test)
 		t->nowait_err = errs[i];
 		t->nowait_short = errs[i] ? 0 : PAGE_SIZE / 2;
 		cnt = PAGE_SIZE;
-		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 		rtcn_counts(&h0, &a0);
-		KUNIT_EXPECT_EQ(test, nfsd_rtc_write_file(r, &resp->fh,
+		KUNIT_EXPECT_EQ(test, nfsd_rtc_write_file(r, resp->fh,
 				rtcn_get(t), 0, &t->payload, &cnt, 0,
 				resp->verf), nfs_ok);
 		rtcn_counts(&h1, &a1);
@@ -1339,16 +1425,16 @@ static void nfsd_rtc_write_nowait_err_complete(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	unsigned int i, len;
 	u8 *base = rtcn_wbaseline(t, &len);
 
 	for (i = 0; i < ARRAY_SIZE(res); i++) {
 		t->mode = RTCN_ASYNC;
 		cnt = PAGE_SIZE;
-		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 		rtcn_counts(&h0, &a0);
-		nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload,
+		nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload,
 				    &cnt, 0, resp->verf);
 		KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 		c->res = res[i];
@@ -1386,12 +1472,12 @@ static void nfsd_rtc_read_no_dio_wq(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1;
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 
 	rtcn_drop_dio_wq(t);
 	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_read_file(r, &resp->fh, rtcn_get(t), 0, &resp->count,
+	nfsd_rtc_read_file(r, resp->fh, rtcn_get(t), 0, &resp->count,
 			   &resp->eof);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -1413,12 +1499,12 @@ static void nfsd_rtc_write_no_dio_wq(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 
 	rtcn_drop_dio_wq(t);
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -1430,7 +1516,7 @@ static void nfsd_rtc_write_no_dio_wq(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, a1 - a0, 0);
 	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
 	rtcn_expect_ref_back(t);
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
 	KUNIT_EXPECT_NOT_NULL(test, t->mnt->mnt_sb->s_dio_done_wq);
 }
 
@@ -1446,12 +1532,12 @@ static void nfsd_rtc_write_frozen(struct kunit *test)
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 
 	KUNIT_ASSERT_EQ(test, freeze_super(sb, FREEZE_HOLDER_KERNEL, NULL), 0);
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	rtcn_counts(&h0, &a0);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_EQ(test, thaw_super(sb, FREEZE_HOLDER_KERNEL, NULL), 0);
@@ -1465,7 +1551,7 @@ static void nfsd_rtc_write_frozen(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
 	rtcn_expect_ref_back(t);
 	/* Thawed, the thread rerun is the first write. */
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, UNSTABLE);
 }
 
 /*
@@ -1477,11 +1563,11 @@ static void nfsd_rtc_write_fallbacks(struct kunit *test)
 	struct rtcn *t = test->priv;
 	struct svc_rqst *r = t->rq[1];
 	unsigned long h0, a0, h1, a1, cnt;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	struct svc_fh fh;
 
 	cnt = PAGE_SIZE;
-	rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	set_bit(RQ_LOCAL, &r->rq_flags);
 	KUNIT_EXPECT_EQ(test, nfsd_rtc_write(r, &t->fh, 0, &t->payload, &cnt,
 					     0, NULL), nfs_ok);
@@ -1490,7 +1576,7 @@ static void nfsd_rtc_write_fallbacks(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->calls, 0);
 
 	cnt = PAGE_SIZE;
-	rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	fh_init(&fh, NFS3_FHSIZE);
 	fh.fh_handle.fh_size = 8;
 	fh.fh_handle.fh_version = 0;		/* nfserr_badhandle */
@@ -1507,8 +1593,8 @@ static void nfsd_rtc_write_fallbacks(struct kunit *test)
 
 	t->file->f_flags |= O_APPEND;
 	cnt = PAGE_SIZE;
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	t->file->f_flags &= ~O_APPEND;
 	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_UNALIGNED);
@@ -1517,9 +1603,9 @@ static void nfsd_rtc_write_fallbacks(struct kunit *test)
 
 	/* Memory-misaligned payload: nfsd_vfs_write() would bounce it. */
 	cnt = PAGE_SIZE;
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_UNSTABLE);
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
 	t->payload.page_base = 100;
-	nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    0, resp->verf);
 	t->payload.page_base = 0;
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
@@ -1537,16 +1623,16 @@ static void nfsd_rtc_write_async_export(struct kunit *test)
 	struct rtcn *t = test->priv;
 	struct svc_rqst *r = t->rq[1];
 	unsigned long cnt = PAGE_SIZE;
-	struct nfsd3_writeres *resp;
+	struct rtcn_res *resp;
 	int saved = t->exp->ex_flags;
 
 	t->exp->ex_flags |= NFSEXP_ASYNC;
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, NFS_FILE_SYNC);
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, FILE_SYNC);
 	KUNIT_EXPECT_FALSE(test, t->flags & IOCB_DSYNC);
-	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, NFS_FILE_SYNC);
-	resp->status = nfsd_rtc_write_file(r, &resp->fh, rtcn_get(t), 0,
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, FILE_SYNC);
+	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
 					   &t->payload, &cnt,
-					   rtcn_iocb_flags(NFS_FILE_SYNC),
+					   rtcn_iocb_flags(FILE_SYNC),
 					   resp->verf);
 	resp->count = cnt;
 	t->exp->ex_flags = saved;
@@ -1556,9 +1642,9 @@ static void nfsd_rtc_write_async_export(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT | IOCB_NOWAIT | IOCB_DSYNC),
 			IOCB_DIRECT | IOCB_NOWAIT);
 	rtcn_expect_ref_back(t);
-	KUNIT_ASSERT_TRUE(test, nfs3svc_encode_writeres(r, &r->rq_res_stream));
+	KUNIT_ASSERT_TRUE(test, rtcn_encode_write(r, resp));
 	rtcn_capture(t, 1);
-	rtcn_wexpect_reply(t, 0, PAGE_SIZE, NFS_FILE_SYNC);
+	rtcn_wexpect_reply(t, 0, PAGE_SIZE, FILE_SYNC);
 }
 
 static void rtcn_serv_destroy(void *unused)
@@ -1673,13 +1759,13 @@ static void nfsd_rtc_switch_matrix(struct kunit *test)
 		nfsd_rtc_write_on = wr;
 		KUNIT_EXPECT_EQ(test, ops->want(x), rd || wr);
 		KUNIT_EXPECT_EQ(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
-						     NFS3PROC_READ), rd);
+						     NFSPROC3_READ), rd);
 		KUNIT_EXPECT_EQ(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
-						     NFS3PROC_WRITE), wr);
+						     NFSPROC3_WRITE), wr);
 		KUNIT_EXPECT_FALSE(test, ops->want_call(x, RTCN_NFS_PROGRAM, 3,
-							NFS3PROC_GETATTR));
+							NFSPROC3_GETATTR));
 		KUNIT_EXPECT_FALSE(test, ops->want_call(x, RTCN_NFS_PROGRAM, 4,
-							NFS3PROC_READ));
+							NFSPROC3_READ));
 	}
 
 	nfsd_rtc_read_on = true;
@@ -1702,11 +1788,11 @@ static void nfsd_rtc_switch_read_off(struct kunit *test)
 {
 	struct rtcn *t = test->priv;
 	struct svc_rqst *r = t->rq[1];
-	struct nfsd3_readres *resp;
+	struct rtcn_res *resp;
 
 	nfsd_rtc_read_on = false;
 	resp = rtcn_prep(t, 1, true, PAGE_SIZE);
-	KUNIT_EXPECT_EQ(test, nfsd_rtc_read(r, &resp->fh, 0, &resp->count,
+	KUNIT_EXPECT_EQ(test, nfsd_rtc_read(r, resp->fh, 0, &resp->count,
 					    &resp->eof), nfs_ok);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
@@ -1726,7 +1812,7 @@ static void nfsd_rtc_switch_write_off(struct kunit *test)
 	unsigned long cnt = PAGE_SIZE;
 
 	nfsd_rtc_write_on = false;
-	rtcn_wprep(t, 1, true, cnt, NFS_UNSTABLE);
+	rtcn_wprep(t, 1, true, cnt, UNSTABLE);
 	KUNIT_EXPECT_EQ(test, nfsd_rtc_write(r, &t->fh, 0, &t->payload, &cnt,
 					     0, NULL), nfs_ok);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));

@@ -119,7 +119,7 @@ struct nfs4_ff_layout_mirror {
  * every RPC (->pg_init(), write/read_pagelist, prepare_ds, the done
  * callbacks, the first page's pg_get_mirror_count): they start a cacheline
  * of their own so those reads do not miss each time another CPU touches the
- * refcount.  mirror_array[] follows in the same line (6 slots with 64-byte
+ * refcount.  mirror_array[] follows in the same line (5 slots with 64-byte
  * lines; more mirrors spill into the next line, which is read-mostly too).
  * rcu is written only by kfree_rcu(), so it can live in the refcount's line.
  *
@@ -136,6 +136,7 @@ struct nfs4_ff_layout_segment {
 	u64				stripe_unit ____cacheline_aligned_in_smp;
 	u32				flags;
 	u32				mirror_array_cnt;
+	unsigned long			*cancelled_stripes;
 	struct nfs4_ff_layout_mirror	*mirror_array[] __counted_by(mirror_array_cnt);
 };
 
