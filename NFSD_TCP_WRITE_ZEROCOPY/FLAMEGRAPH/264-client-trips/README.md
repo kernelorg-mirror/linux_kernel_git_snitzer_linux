@@ -638,3 +638,34 @@ the writes, not the client, but a pass below 80 is not explained away:
 the READ passes are run again, H259 and H265 interleaved (B N N B), so
 that a stack would show beside the other and the drives' recovery shows
 in both.
+
+### The READ passes again (21:42 to 21:56)
+
+[`readab264.sh`](readab264.sh), log `/var/tmp/zc-run-logs/readab264.log`:
+
+| run | client | GB/s | each drive, GB/s | client busy |
+|---|---|---|---|---|
+| t2-r2216 | H265 | 76.06 FAIL | 9.6 to 9.7 | 48% |
+| t2-r2217 | H259 | 77.98 FAIL | 9.7 to 10.0 | 50% |
+| t2-r2218 | H265 | 78.37 FAIL | 9.8 to 9.9 | 48% |
+| t2-r2219 | H265, the drives trimmed first | 79.26 FAIL | 9.7 to 10.2 | 49% |
+
+**H259 fails as H265 does: the READ passes are the drives', not the
+client stack's.**  Every pass is drive-bound (each drive 98 to 99% busy
+at under 10.2 GB/s, where every good pass had 10.4 to 10.6), the client
+under half busy, and the two stacks read the same in turns, rising
+slowly together as the drives recover from t2-r2215's writes.
+
+- Mike stopped the A/B ("stop the current A/B") after t2-r2218 had
+  started; its run was interrupted (twoport.sh's EXIT trap) as it was
+  finishing, so it has its result, and its clean-up and read-check.sh's
+  apply left the setting at rest.  Mike: "well we need to cleanly
+  stop.. don't create problems needlessly": a run is stopped between
+  passes, not inside one.
+- **t2-r2219, Mike's "ok, do a TRIM run"**, a one-off against "No
+  trims" on his word (`trim264.sh`: read-check.sh `TRIM=1`, the eight
+  drives fstrimmed, 120 s, the pass): 79.26 GB/s, no better than the
+  untrimmed passes beside it.
+
+The client stack is left on H259 (its `updates/`), the audit the
+settled setting.
