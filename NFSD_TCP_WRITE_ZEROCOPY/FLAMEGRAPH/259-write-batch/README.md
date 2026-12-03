@@ -188,3 +188,32 @@ and scanned for the COMMIT under the inode's commit mutex, whose
 spinning goes with them; a batch is one.  What is left is libaio's pins
 (a page each, the same as before but now in the leaves' top) and the
 send.
+
+### The resend forced on the client (3 December, 02:10 to 02:12)
+
+[`force259.sh`](force259.sh), log `/var/tmp/zc-run-logs/force259.log`:
+**PASS.**  H259F (nfs 278D, the same source as tardis2's F), by port a
+at wsize 256 KiB, 4 KiB pages (a batch 64 pages):
+
+| engine, bs | UNSTABLE | FILE_SYNC, sent again | reschedules | read back |
+|---|---|---|---|---|
+| libaio 1 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 4096 | verified |
+| libaio 8 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 512 | verified |
+| io_uring fixedbufs 1 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 4096 | verified |
+| io_uring fixedbufs 8 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 512 | verified |
+
+`odirect259.py` 209 WRITEs (every one sent again) matched O_DIRECT and
+cached; `odirect250.py` 0 mismatched; no new kernel warning on the
+client.  The client back on H258 (nfs A21E); the audit reads the
+settled setting.
+
+## Conclusion
+
+Integrity clean with batching on, on tardis2 by loopback and on the
+client by the ports, on user memory (pinned) and io_uring's registered
+buffers, and the resend forced on both hosts: every UNSTABLE batch sent
+again whole, FILE_SYNC, from the right pages.  On the client, a 256 KiB
+WRITE takes 49.0 us of its CPU against 90.1 (45% less); WRITE passes
+78.98 and 78.75 with batching on, 78.78 twice without.  Whether to keep
+it (H259 into the client's `updates/` and `direct_write_batching=1` in
+`zc-nfs.conf` and `settled.sh`) is Mike's.
