@@ -734,8 +734,10 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # nfs.direct_read_batching=1 at every load: the client's CPU a 256 KiB
 # READ 89.5 us against 107.7.  Since 2 December, late, round 255's (nfs
 # 9092, H255: NOWAIT READs from io_uring's registered buffers batched too,
-# an I/O of one page not; IOPS, READ and WRITE passes held).  The
-# parameter is the same.  Nothing here writes to the client, so the
+# an I/O of one page not; IOPS, READ and WRITE passes held).  Since 3
+# December, round 258's (nfs A21E, H258: a batch's pages extracted
+# without a reference; the client 3.7 us less a READ).  The parameter is
+# the same.  Nothing here writes to the client, so the
 # audit reads it: a loaded module without the parameter (559's own nfs)
 # is BAD, not "not loaded".
 CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
