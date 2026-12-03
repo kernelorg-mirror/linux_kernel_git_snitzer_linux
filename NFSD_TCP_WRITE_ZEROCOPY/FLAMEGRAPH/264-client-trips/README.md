@@ -695,8 +695,14 @@ client would read the same way.  Not yet measured, but what would fit:
 the worker that handles a reply now runs its READ's completion before
 it takes the next reply on that connection, where nfsiod took it on
 another CPU; at 4 KiB, the client CPU-bound, the trip saved wins
-(IOPS +2.1%), and at 256 KiB on 32 connections the time added to each
-reply's handling may cost more.  The flexfiles run on loopback (round
+(IOPS +2.1%), and in the READ pass (fio reading 1 MiB at a time, each
+split by the client's rsize into four 256 KiB READs, on 32 connections)
+the time added to each reply's handling may cost more.  Though what is
+added there is small: of a 1 MiB I/O's four releases, three only drop
+their header's and request's references (a registered buffer's pages
+are neither dirtied nor unpinned since round 258), and the fourth
+completes the I/O to io_uring too; so this is to be measured before it
+is believed.  The flexfiles run on loopback (round
 265: one connection, bound by latency, IOPS 4% lower) points the same
 way.
 
