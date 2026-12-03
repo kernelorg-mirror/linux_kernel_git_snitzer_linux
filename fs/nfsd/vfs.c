@@ -3857,9 +3857,39 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
  */
 
 /*
+ * Runs on every miss, with the attempt's result @res.  The rerun on a
+ * thread samples file->f_wb_err afresh.  A stable attempt's
+ * generic_write_sync() advanced it past any writeback error recorded since
+ * @c->since, so the rerun cannot see that error: reset the verifier here,
+ * as nfsd_rtc_write_end() would have (without a sync the rerun sees the
+ * error too, and its second reset is harmless).  A stable attempt's sync
+ * can also fail without a writeback error (a log force or cache flush
+ * error) and the rerun then succeed: reset for that too, as
+ * nfsd_vfs_write() does for any error.  -EAGAIN, -EOPNOTSUPP and -EINVAL
+ * are IOCB_NOWAIT artifacts, not a failed sync.
+ */
+static void nfsd_rtc_write_miss_err(struct svc_rqst *rqstp,
+				    struct file *file, long res)
+{
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	int err = filemap_check_wb_err(file->f_mapping, c->since);
+
+	if (!err && res < 0 &&
+	    (c->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC)) &&
+	    res != -EOPNOTSUPP && res != -EINVAL)
+		err = res;
+	if (err)
+		nfsd_maybe_reset_write_verifier(net_generic(SVC_NET(rqstp),
+							    nfsd_net_id),
+						rqstp, err);
+}
+
+/*
  * What nfsd_vfs_write() does after a nfsd_direct_write() that wrote all
  * of a one-segment WRITE.  Only a whole write is served here: everything
- * else reruns on a thread, which owns the error and verifier handling.
+ * else reruns on a thread, which owns the error and verifier handling
+ * except a writeback error recorded before it or a failed stable sync
+ * (nfsd_rtc_write_miss_err()).
  */
 static __be32 nfsd_rtc_write_end(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				 struct nfsd_file *nf, unsigned long *cnt)
@@ -4038,13 +4068,16 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	c->kiocb.ki_flags |= iocb_flags;
 	/*
 	 * A stable WRITE (DATA_SYNC or FILE_SYNC on a sync export, or a sync
-	 * inode) runs on a thread: only writes with no sync flag are served.
+	 * inode) keeps IOCB_DSYNC/IOCB_SYNC on the one direct kiocb, as
+	 * nfsd_direct_write()'s single segment does.  It parks until
+	 * ki_complete: iomap calls that after the FUA write ended or after
+	 * generic_write_sync() ran on s_dio_done_wq, never before (a file
+	 * system that returns the whole write from ->write_iter() synced
+	 * it there), so the reply is encoded after the data (FILE_SYNC:
+	 * and the metadata) is stable.  A sync failure completes with the
+	 * error and reruns on a thread, which resets the verifier first
+	 * (nfsd_rtc_write_miss_err()).
 	 */
-	if (c->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC)) {
-		nfsd_file_put(nf);
-		svc_rtc_miss(rqstp, SVC_RTC_FB_STABLE);
-		return nfs_ok;
-	}
 
 	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxbvecs, payload);
 	if (nvecs <= 0 || !*cnt || !(file->f_mode & FMODE_NOWAIT) ||
@@ -4118,7 +4151,7 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	c->dio_mem_offset = split.mem_offset;
 	if (verf)
 		nfsd_copy_write_verifier(verf, nn);
-	/* No IOCB_DSYNC/IOCB_SYNC: a stable WRITE missed above. */
+	/* seg->flags carries the stable WRITE's IOCB_DSYNC/IOCB_SYNC. */
 	c->kiocb.ki_flags = seg->flags | IOCB_NOWAIT;
 	c->kiocb.ki_complete = nfsd_rtc_read_complete;
 	/* Before submit: the completion may run before it returns. */
@@ -4135,11 +4168,12 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		 * error that exists only because of IOCB_NOWAIT or the async
 		 * kiocb (-EOPNOTSUPP from a !bdev_nowait() stack, -EINVAL
 		 * where the thread path would take IOCB_DIO_GEOMETRY's
-		 * buffered rewrite, -EIO from a split bio), or a short write.
-		 * No verifier reset and no reply here: the thread rerun
-		 * rewrites the same bytes at the same offset and gives the
-		 * definitive status.
+		 * buffered rewrite, -EIO from a split bio), a failed sync of
+		 * a stable WRITE, or a short write.  No reply here: the thread
+		 * rerun rewrites the same bytes at the same offset and gives
+		 * the definitive status.
 		 */
+		nfsd_rtc_write_miss_err(rqstp, file, host_err);
 		if (host_err == -EAGAIN && !frozen &&
 		    !READ_ONCE(nf->nf_rtc_alloc))
 			WRITE_ONCE(nf->nf_rtc_alloc, true);
@@ -4181,6 +4215,7 @@ int nfsd_rtc_write_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	kiocb_end_write(&c->kiocb);
 	if (c->res != (long)c->cnt) {
 		/* As at submit: any error or a short write reruns. */
+		nfsd_rtc_write_miss_err(rqstp, nf->nf_file, c->res);
 		if (c->res == -EAGAIN && !READ_ONCE(nf->nf_rtc_alloc))
 			WRITE_ONCE(nf->nf_rtc_alloc, true);
 		nfsd_file_put(nf);

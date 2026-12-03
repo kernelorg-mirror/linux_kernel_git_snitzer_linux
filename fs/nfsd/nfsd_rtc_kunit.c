@@ -52,6 +52,7 @@
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/netdevice.h>
+#include <linux/pagemap.h>
 #include <linux/pseudo_fs.h>
 #include <linux/rtnetlink.h>
 #include <linux/nfs4.h>
@@ -130,6 +131,9 @@ struct rtcn {
 	struct svc_export	*exp;
 	int			nowait_err;	/* IOCB_NOWAIT I/O fails so */
 	size_t			nowait_short;	/* IOCB_NOWAIT write stops here */
+	int			werr;		/* any write fails so */
+	int			sync_err;	/* next DSYNC write: sync fails so */
+	bool			sync_nomap;	/* ... with no writeback error */
 	bool			rd_wdata;	/* reads return what writes stored */
 	/* ki_flags, position and length of the first RTCN_LOG I/Os */
 	int			log_flags[RTCN_LOG];
@@ -181,6 +185,7 @@ static ssize_t rtcn_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct rtcn *t = iocb->ki_filp->private_data;
 	loff_t pos = iocb->ki_pos;
+	ssize_t ret;
 	size_t n;
 
 	rtcn_log(t, iocb, from);
@@ -192,17 +197,41 @@ static ssize_t rtcn_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return t->nowait_err;
 	if (pos >= RTCN_SIZE)
 		return -EFBIG;
+	/*
+	 * A write that fails on either path (-ENOSPC, -EIO): from
+	 * ->write_iter, or as the result ki_complete carries when async.
+	 */
+	ret = t->werr;
+	if (ret)
+		goto out;
 	n = min_t(size_t, iov_iter_count(from), RTCN_SIZE - pos);
 	if (t->nowait_short && (iocb->ki_flags & IOCB_NOWAIT))
 		n = min(n, t->nowait_short);
 	n = copy_from_iter(t->wdata + pos, n, from);
 	iocb->ki_pos += n;
+	ret = n;
+	/*
+	 * generic_write_sync() failing after the data was written: writeback
+	 * recorded the error, file_write_and_wait_range() consumed it (f_wb_err
+	 * advanced past it), or (@sync_nomap) the log force or cache flush
+	 * failed with no writeback error.  iomap hands it to ki_complete
+	 * (async) or returns it (sync).  Once: the next write's sync succeeds.
+	 */
+	if (t->sync_err && (iocb->ki_flags & IOCB_DSYNC)) {
+		ret = t->sync_err;
+		if (!t->sync_nomap) {
+			mapping_set_error(iocb->ki_filp->f_mapping, ret);
+			ret = file_check_and_advance_wb_err(iocb->ki_filp);
+		}
+		t->sync_err = 0;
+	}
+out:
 	if (t->mode == RTCN_ASYNC && !is_sync_kiocb(iocb)) {
 		t->pending = iocb;
-		t->res = n;
+		t->res = ret;
 		return -EIOCBQUEUED;
 	}
-	return n;
+	return ret;
 }
 
 static const struct file_operations rtcn_fops = {
@@ -949,8 +978,8 @@ static void rtcn_wexpect_reply(struct rtcn *t, loff_t offset, u32 count,
 					     PAGE_SIZE), 0);
 }
 
-/* A synchronous WRITE hit, UNSTABLE: the thread path's reply, counted once. */
-static void nfsd_rtc_write_sync_hit(struct kunit *test)
+/* A synchronous WRITE hit: the thread path's reply, counted once. */
+static void rtcn_write_sync_hit(struct kunit *test, int stable)
 {
 	struct rtcn *t = test->priv;
 	u32 count = 2 * PAGE_SIZE;
@@ -958,25 +987,45 @@ static void nfsd_rtc_write_sync_hit(struct kunit *test)
 	struct rtcn_res *resp;
 	struct svc_rqst *r = t->rq[1];
 
-	rtcn_wthread_ref(t, 0, count, UNSTABLE);
-	resp = rtcn_wprep(t, 1, true, count, UNSTABLE);
+	rtcn_wthread_ref(t, 0, count, stable);
+	resp = rtcn_wprep(t, 1, true, count, stable);
 	rtcn_counts(&h0, &a0);
 	resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
-					   &t->payload, &cnt, 0, resp->verf);
+					   &t->payload, &cnt,
+					   rtcn_iocb_flags(stable), resp->verf);
 	resp->count = cnt;
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
 	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
 	KUNIT_EXPECT_EQ(test, t->calls, 1);
-	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT | IOCB_NOWAIT | IOCB_DSYNC),
-			IOCB_DIRECT | IOCB_NOWAIT);
+	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT | IOCB_NOWAIT | IOCB_DSYNC |
+					  IOCB_SYNC),
+			IOCB_DIRECT | IOCB_NOWAIT | rtcn_iocb_flags(stable));
 	KUNIT_EXPECT_EQ(test, h1 - h0, 1);
 	KUNIT_EXPECT_EQ(test, a1 - a0, 1);
 	rtcn_expect_ref_back(t);
 	KUNIT_ASSERT_TRUE(test, rtcn_encode_write(r, resp));
 	rtcn_capture(t, 1);
-	rtcn_wexpect_reply(t, 0, count, UNSTABLE);
+	rtcn_wexpect_reply(t, 0, count, stable);
+}
+
+static void nfsd_rtc_write_sync_hit(struct kunit *test)
+{
+	rtcn_write_sync_hit(test, UNSTABLE);
+}
+
+/*
+ * A stable WRITE whose write and sync finished before ->write_iter()
+ * returned: served in place, the thread path's reply.
+ */
+static void nfsd_rtc_write_stable_sync_hit(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+
+	rtcn_write_sync_hit(test, DATA_SYNC);
+	t->mode = RTCN_SYNC;
+	rtcn_write_sync_hit(test, FILE_SYNC);
 }
 
 /* An async WRITE hit, finished by nfsd3_rtc_complete() on the work item. */
@@ -1024,42 +1073,291 @@ static void nfsd_rtc_write_async_complete(struct kunit *test)
 }
 
 /*
- * A stable WRITE on a sync export: a counted stable miss before
- * ->write_iter, nothing written or counted; the thread rerun is the first
- * write and carries the client's IOCB_DSYNC (and IOCB_SYNC).
+ * A stable WRITE on a sync export is served on the work item: the client's
+ * IOCB_DSYNC (and IOCB_SYNC) ride on the one direct NOWAIT kiocb, the WRITE
+ * parks until ki_complete (the file system's sync is done by then) and the
+ * reply, committed as asked, is the thread path's.  No stable miss.
  */
-static void rtcn_write_stable(struct kunit *test, int stable)
+static void nfsd_rtc_write_stable(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+
+	rtcn_write_async(test, DATA_SYNC);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &t->rq[1]->rq_flags));
+}
+
+static void nfsd_rtc_write_stable_file_sync(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+
+	rtcn_write_async(test, FILE_SYNC);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &t->rq[1]->rq_flags));
+}
+
+/* The thread path's WRITE3res for a WRITE that fails: its wire status. */
+static __be32 rtcn_wthread_status(struct rtcn *t, loff_t offset, u32 count,
+				  int stable)
+{
+	struct rtcn_res *resp;
+	unsigned long cnt = count;
+	int iocb_flags = rtcn_iocb_flags(stable);
+
+	t->mode = RTCN_SYNC;
+	resp = rtcn_wprep(t, 0, false, count, stable);
+	resp->status = nfsd_vfs_write(t->rq[0], resp->fh, &t->nf, offset,
+				      &t->payload, &cnt, iocb_flags,
+				      resp->verf);
+	resp->count = cnt;
+	KUNIT_ASSERT_TRUE(t->test, rtcn_encode_write(t->rq[0], resp));
+	rtcn_capture(t, 0);
+	KUNIT_ASSERT_GE(t->test, t->reply_len[0], XDR_UNIT);
+	return *(__be32 *)t->reply[0];
+}
+
+/*
+ * Ordering, DATA_SYNC and FILE_SYNC: while the write is parked, before
+ * ki_complete, submit has recorded no result, counted nothing and encoded
+ * no reply byte; the OK reply exists only after the completion's result
+ * (the whole write, its sync done) is recorded and the work item's
+ * complete() ran.  ki_complete itself (record, svc_rtc_complete()) needs
+ * a live connection: here its record step is done by hand, as elsewhere.
+ */
+static void nfsd_rtc_write_stable_order(struct kunit *test)
+{
+	static const int how[] = { DATA_SYNC, FILE_SYNC };
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
+	unsigned long h0, a0, h1, a1, cnt;
+	struct rtcn_res *resp;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(how); i++) {
+		t->mode = RTCN_ASYNC;
+		cnt = PAGE_SIZE;
+		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, how[i]);
+		c->res = LONG_MIN;
+		rtcn_counts(&h0, &a0);
+		nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload,
+				    &cnt, rtcn_iocb_flags(how[i]), resp->verf);
+		rtcn_counts(&h1, &a1);
+		KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+		KUNIT_ASSERT_PTR_EQ(test, t->pending, &c->kiocb);
+		KUNIT_EXPECT_NOT_NULL(test, c->kiocb.ki_complete);
+		KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DSYNC | IOCB_SYNC),
+				rtcn_iocb_flags(how[i]));
+		KUNIT_EXPECT_EQ(test, c->res, LONG_MIN);
+		KUNIT_EXPECT_EQ(test, r->rq_res.len, 0);
+		KUNIT_EXPECT_EQ(test, h1 - h0, 0);
+		KUNIT_EXPECT_EQ(test, a1 - a0, 0);
+
+		c->res = t->res;
+		KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), 1);
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+		rtcn_capture(t, 1);
+		KUNIT_ASSERT_GE(test, t->reply_len[1], XDR_UNIT);
+		KUNIT_EXPECT_EQ(test, *(__be32 *)t->reply[1], nfs_ok);
+		rtcn_expect_ref_back(t);
+		t->mode = RTCN_SYNC;
+	}
+}
+
+/*
+ * A stable WRITE that fails with @err on the rtc path, at submit or as the
+ * completion's result (@async), before any data (@sync_fail false) or in
+ * the sync after the data was written (@sync_fail): never a reply from the
+ * work item, so never NFS_OK; a counted nowait_err miss, and the thread
+ * rerun replies @want.  The miss resets the verifier: after a failed sync
+ * the rerun's own sync succeeds, so its NFS_OK carries the new verifier.
+ */
+static void rtcn_write_stable_err(struct kunit *test, int stable, int err,
+				  __be32 want, bool async, bool sync_fail)
 {
 	struct rtcn *t = test->priv;
 	struct svc_rqst *r = t->rq[1];
 	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
 	unsigned long h0, a0, h1, a1, cnt = PAGE_SIZE;
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	__be32 v0[2], v1[2], *p;
 	struct rtcn_res *resp;
 
+	t->mode = async ? RTCN_ASYNC : RTCN_SYNC;
 	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, stable);
+	nfsd_copy_write_verifier(v0, nn);
+	if (sync_fail)
+		t->sync_err = err;
+	else
+		t->werr = err;
 	rtcn_counts(&h0, &a0);
 	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
 			    rtcn_iocb_flags(stable), resp->verf);
+	if (async) {
+		KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+		KUNIT_ASSERT_PTR_EQ(test, t->pending, &c->kiocb);
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+		KUNIT_EXPECT_EQ(test, r->rq_res.len, 0);
+		KUNIT_EXPECT_EQ(test, t->res, err);
+		c->res = t->res;
+		KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), -EAGAIN);
+	} else {
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+	}
 	rtcn_counts(&h1, &a1);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
-	KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
-	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_STABLE);
-	KUNIT_EXPECT_EQ(test, t->calls, 0);
-	KUNIT_EXPECT_NULL(test, c->nf);
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_NOWAIT_ERR);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_NOWAIT | IOCB_DSYNC | IOCB_SYNC),
+			IOCB_NOWAIT | rtcn_iocb_flags(stable));
 	KUNIT_EXPECT_EQ(test, h1 - h0, 0);
 	KUNIT_EXPECT_EQ(test, a1 - a0, 0);
-	KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
+	KUNIT_EXPECT_NULL(test, c->nf);
+	KUNIT_EXPECT_EQ(test, r->rq_res.len, 0);
+	if (sync_fail)
+		KUNIT_EXPECT_EQ(test, memcmp(t->wdata,
+					     page_address(t->wpages[0]),
+					     PAGE_SIZE), 0);
+	else
+		KUNIT_EXPECT_NULL(test, memchr_inv(t->wdata, 0, RTCN_SIZE));
 	rtcn_expect_ref_back(t);
-	rtcn_wthread_ref(t, 0, PAGE_SIZE, stable);
+	nfsd_copy_write_verifier(v1, nn);
+	KUNIT_EXPECT_NE(test, memcmp(v0, v1, sizeof(v0)), 0);
+
+	/* The rerun owns the status, on the wire. */
+	KUNIT_EXPECT_EQ(test, rtcn_wthread_status(t, 0, PAGE_SIZE, stable),
+			want);
 	KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DSYNC | IOCB_SYNC),
 			rtcn_iocb_flags(stable));
+	if (sync_fail) {
+		/* OK under the new verifier, WRITE3resok's last field. */
+		p = (__be32 *)(t->reply[0] + t->reply_len[0]) - 2;
+		KUNIT_EXPECT_EQ(test, memcmp(p, v1, sizeof(v1)), 0);
+	}
+	t->werr = 0;
+	t->sync_err = 0;
 }
 
-/* DATA_SYNC and FILE_SYNC: never on the rtc path. */
-static void nfsd_rtc_write_stable(struct kunit *test)
+/*
+ * The sync (generic_write_sync(), from the dio completion or before
+ * ->write_iter() returned) fails with -EIO after consuming the writeback
+ * error: the rerun's write and sync succeed, under a reset verifier.
+ */
+static void nfsd_rtc_write_stable_sync_err(struct kunit *test)
 {
-	rtcn_write_stable(test, DATA_SYNC);
-	rtcn_write_stable(test, FILE_SYNC);
+	rtcn_write_stable_err(test, DATA_SYNC, -EIO, nfs_ok, true, true);
+	rtcn_write_stable_err(test, FILE_SYNC, -EIO, nfs_ok, true, true);
+	rtcn_write_stable_err(test, DATA_SYNC, -EIO, nfs_ok, false, true);
+	rtcn_write_stable_err(test, FILE_SYNC, -EIO, nfs_ok, false, true);
+}
+
+/* As above, the log force or cache flush failing: no writeback error. */
+static void nfsd_rtc_write_stable_sync_err_nomap(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+
+	t->sync_nomap = true;
+	nfsd_rtc_write_stable_sync_err(test);
+	t->sync_nomap = false;
+}
+
+/* -ENOSPC and -EIO from the NOWAIT submit of a stable WRITE. */
+static void nfsd_rtc_write_stable_err_submit(struct kunit *test)
+{
+	rtcn_write_stable_err(test, DATA_SYNC, -ENOSPC, nfserr_nospc,
+			      false, false);
+	rtcn_write_stable_err(test, FILE_SYNC, -ENOSPC, nfserr_nospc,
+			      false, false);
+	rtcn_write_stable_err(test, DATA_SYNC, -EIO, nfserr_io, false,
+			      false);
+	rtcn_write_stable_err(test, FILE_SYNC, -EIO, nfserr_io, false,
+			      false);
+}
+
+/* -ENOSPC and -EIO as the parked stable WRITE's completion result. */
+static void nfsd_rtc_write_stable_err_complete(struct kunit *test)
+{
+	rtcn_write_stable_err(test, DATA_SYNC, -ENOSPC, nfserr_nospc,
+			      true, false);
+	rtcn_write_stable_err(test, FILE_SYNC, -ENOSPC, nfserr_nospc,
+			      true, false);
+	rtcn_write_stable_err(test, DATA_SYNC, -EIO, nfserr_io, true,
+			      false);
+	rtcn_write_stable_err(test, FILE_SYNC, -EIO, nfserr_io, true,
+			      false);
+}
+
+/*
+ * The whole write completed but a writeback error was recorded on the
+ * mapping while it was parked: nfsd_rtc_write_end()'s
+ * filemap_check_wb_err() makes the work item's own reply NFS3ERR_IO and
+ * resets the verifier, DATA_SYNC and FILE_SYNC.
+ */
+static void nfsd_rtc_write_stable_wb_err(struct kunit *test)
+{
+	static const int how[] = { DATA_SYNC, FILE_SYNC };
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct nfsd_rtc_ctx *c = r->rq_rtc_priv;
+	struct rtcn_res *resp;
+	__be32 v0[2], v1[2];
+	unsigned long cnt;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(how); i++) {
+		t->mode = RTCN_ASYNC;
+		cnt = PAGE_SIZE;
+		resp = rtcn_wprep(t, 1, true, PAGE_SIZE, how[i]);
+		nfsd_copy_write_verifier(v0, nn);
+		nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload,
+				    &cnt, rtcn_iocb_flags(how[i]), resp->verf);
+		KUNIT_ASSERT_TRUE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+		KUNIT_EXPECT_EQ(test, r->rq_res.len, 0);
+		mapping_set_error(t->file->f_mapping, -EIO);
+		c->res = t->res;
+		KUNIT_EXPECT_EQ(test, nfsd3_rtc_ops.complete(r), 1);
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+		rtcn_capture(t, 1);
+		KUNIT_ASSERT_GE(test, t->reply_len[1], XDR_UNIT);
+		KUNIT_EXPECT_EQ(test, *(__be32 *)t->reply[1], nfserr_io);
+		nfsd_copy_write_verifier(v1, nn);
+		KUNIT_EXPECT_NE(test, memcmp(v0, v1, sizeof(v0)), 0);
+		rtcn_expect_ref_back(t);
+		/* Still pending; consume it, as a later sync would. */
+		KUNIT_EXPECT_EQ(test, file_check_and_advance_wb_err(t->file),
+				-EIO);
+		t->mode = RTCN_SYNC;
+	}
+}
+
+/*
+ * A writeback error is pending when an UNSTABLE WRITE misses (-EAGAIN, no
+ * sync): the miss resets the verifier, and the rerun, seeing the same
+ * error, replies NFS3ERR_IO.
+ */
+static void nfsd_rtc_write_unstable_miss_wb_err(struct kunit *test)
+{
+	struct nfsd_net *nn = net_generic(&init_net, nfsd_net_id);
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	unsigned long cnt = PAGE_SIZE;
+	struct rtcn_res *resp;
+	__be32 v0[2], v1[2];
+
+	t->mode = RTCN_EAGAIN;
+	resp = rtcn_wprep(t, 1, true, PAGE_SIZE, UNSTABLE);
+	nfsd_copy_write_verifier(v0, nn);
+	mapping_set_error(t->file->f_mapping, -EIO);
+	KUNIT_EXPECT_EQ(test, nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
+				&t->payload, &cnt, 0, resp->verf), nfs_ok);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, r->rq_rtc_reason, SVC_RTC_FB_EAGAIN_SUBMIT);
+	rtcn_expect_ref_back(t);
+	nfsd_copy_write_verifier(v1, nn);
+	KUNIT_EXPECT_NE(test, memcmp(v0, v1, sizeof(v0)), 0);
+	KUNIT_EXPECT_EQ(test, rtcn_wthread_status(t, 0, PAGE_SIZE,
+						  UNSTABLE), nfserr_io);
+	KUNIT_EXPECT_EQ(test, file_check_and_advance_wb_err(t->file), -EIO);
 }
 
 /* IOCB_NOWAIT write submit says -EAGAIN: a miss, nothing written or counted. */
@@ -2465,6 +2763,15 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_write_sync_hit),
 	KUNIT_CASE(nfsd_rtc_write_async_complete),
 	KUNIT_CASE(nfsd_rtc_write_stable),
+	KUNIT_CASE(nfsd_rtc_write_stable_file_sync),
+	KUNIT_CASE(nfsd_rtc_write_stable_order),
+	KUNIT_CASE(nfsd_rtc_write_stable_sync_hit),
+	KUNIT_CASE(nfsd_rtc_write_stable_sync_err),
+	KUNIT_CASE(nfsd_rtc_write_stable_sync_err_nomap),
+	KUNIT_CASE(nfsd_rtc_write_stable_err_submit),
+	KUNIT_CASE(nfsd_rtc_write_stable_err_complete),
+	KUNIT_CASE(nfsd_rtc_write_stable_wb_err),
+	KUNIT_CASE(nfsd_rtc_write_unstable_miss_wb_err),
 	KUNIT_CASE(nfsd_rtc_write_eagain_submit),
 	KUNIT_CASE(nfsd_rtc_write_eagain_complete),
 	KUNIT_CASE(nfsd_rtc_write_alloc_skip),
