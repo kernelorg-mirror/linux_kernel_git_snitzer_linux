@@ -93,3 +93,41 @@ A READ costs 22% less (96 k cycles a MiB against 123.5), a WRITE 5%
 16 KiB: about 27 k cycles less a READ is about 430 cycles a page, a
 get and a put on a page io_uring has pinned since registration (the
 WRITE's put was `release_pages()`, batched, so it saved less).
+
+### The client by RPC (3 December, 00:51 to 01:15)
+
+[`client258.sh`](client258.sh) `2180`, log
+`/var/tmp/zc-run-logs/client258.log`.
+
+**Integrity on X passed** on both paths: `verify-rs.sh` on libaio (user
+memory, the batch pinned) and on io_uring with fixedbufs (a bvec, no
+reference), each 4 GiB of 4 KiB and 8 GiB of 256 KiB random writes read
+back verified, then both read again at iodepth 64 and verified;
+`odirect250.py` 409 READs, 0 mismatched; no new kernel warning on the
+client.
+
+**I X X I, each a READ pass profiled** (`prof-read.sh`, counted
+cycles):
+
+| run | arm | READ pass | client us a READ | server us a READ (nfsd + rings) |
+|---|---|---|---|---|
+| t2-r2180 | I | PASS 82.24 | 90.30 | 44.02 (24.17 + 19.85) |
+| t2-r2181 | X | PASS 83.00 | **85.71** | 43.70 (24.07 + 19.64) |
+| t2-r2182 | X | PASS 82.44 | **85.65** | 43.61 (24.09 + 19.51) |
+| t2-r2183 | I | RERUN 80.28 | 88.45 | 43.60 (24.49 + 19.11) |
+
+The client's leaves, us a READ:
+
+| leaf | I r2180 | X r2181 | X r2182 | I r2183 |
+|---|---|---|---|---|
+| `__iov_iter_get_pages_alloc` | 1.64 | - | - | 1.65 |
+| `nfs_direct_read_completion` | 1.36 | below the list | below the list | 1.31 |
+| `iov_iter_extract_pages` | - | 0.37 | 0.35 | - |
+| `__pi_memcpy` | 36.78 | 35.73 | 36.03 | 36.01 |
+
+**The client: 85.7 us a READ against 89.4, 3.7 us (4%) less**, both X
+passes below both I passes.  The two leaves of the references (3.0 us
+on I) give way to the extraction's 0.35.  The server is the same.  The
+X passes read 83.00 and 82.44; t2-r2183's RERUN is I's, the client's
+stack in `updates/`, its port a's drives at 9.9 GB/s: the mesh's luck
+of the pass (round 256), not the change.
