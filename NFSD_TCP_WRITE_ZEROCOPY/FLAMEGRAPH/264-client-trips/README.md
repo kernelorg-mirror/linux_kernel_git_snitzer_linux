@@ -386,3 +386,16 @@ build with `direct_trip_test=2` as the control:
    expected, which shows the probe would see it.
 
 Then the rate: R against H259's build, as step 2 ran.
+
+### The checks: the first run (18:10), stopped by its own probe
+
+Log `/var/tmp/zc-run-logs/check264-run1.log`.  Step 1's twelve reads
+(4 KiB, 256 KiB, 1 MiB on the four engines, LOCALIO off) all verified,
+every completion on an RPC worker but for 3 of 180,224 in the submitter,
+none on nfsiod, no new kernel warning.  But the probe reported sleeps in
+the release, and the script stopped after step 1 as written.  They are
+the probe's: its kprobe on `nfs_pgio_direct_read_release()` counted each
+call twice and its kretprobe left the mark set (the marks still set at
+exit show it), so the worker's later sleeps, idle in `worker_thread()`
+and in `lock_sock()` sending other tasks, were counted as in the
+release.  The probe now uses fentry and fexit; run again from the start.
