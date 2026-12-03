@@ -1599,6 +1599,8 @@ struct nfs_direct_req {
 	bool			nowait_rpc;
 	struct list_head	nowait_reqs;
 	struct work_struct	nowait_work;
+	/* Batched WRITEs by RPC, kept until the write finishes. */
+	struct list_head	write_batches;
 	/* for write */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
 #define NFS_ODIRECT_RESCHED_WRITES	(2)	/* write verification failed */
