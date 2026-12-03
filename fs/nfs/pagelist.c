@@ -778,12 +778,15 @@ static void nfs_pgio_rpcsetup(struct nfs_pgio_header *hdr, unsigned int pgbase,
 
 /*
  * Transfer a direct I/O's pages and one context request to a header of its
- * own, bound for LOCALIO or for an RPC.
+ * own, bound for LOCALIO or for an RPC.  @pinned says the pages are pinned
+ * user memory; otherwise the header holds no reference on them, and the
+ * I/O's issuer keeps them until it completes (nfs_direct_batch_pages()).
  */
 struct nfs_pgio_header *
 nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 			   struct nfs_page *req, struct page **pages,
-			   unsigned int npages, unsigned int count)
+			   unsigned int npages, unsigned int count,
+			   bool pinned)
 {
 	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
 	struct nfs_pgio_header *hdr;
@@ -808,6 +811,8 @@ nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 	hdr->page_array.pagevec = pages;
 	hdr->page_array.npages = npages;
 	set_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags);
+	if (pinned)
+		set_bit(NFS_IOHDR_PINNED_PAGES, &hdr->flags);
 	nfs_pgio_rpcsetup(hdr, req->wb_pgbase, count, FLUSH_STABLE, NULL);
 	desc->pg_rpc_callops = &nfs_pgio_common_ops;
 	return hdr;

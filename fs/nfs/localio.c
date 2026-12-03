@@ -737,16 +737,17 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	struct page **pages;
 	size_t pgbase, iosize;
 	ssize_t bytes, ret;
-	unsigned int npages, i;
+	unsigned int npages;
 	bool write = iov_iter_rw(iter) == WRITE;
 	bool nowait = desc->pg_nowait;
+	bool pinned;
 	gfp_t gfp = nowait ? GFP_NOWAIT : nfs_io_gfp_mask();
 	size_t count = iov_iter_count(iter);
 
 	/*
 	 * A local MDS does not authorize bypassing a selected pNFS layout.  An
 	 * I/O of no more than a page is one request either way, and a batch
-	 * would add the array and a page reference to it.
+	 * would add the array to it.
 	 */
 	if (desc->pg_ops != &nfs_pgio_rw_ops || count <= PAGE_SIZE)
 		return 0;
@@ -775,7 +776,8 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	 */
 	iosize = max_t(size_t, write ? NFS_SERVER(inode)->wsize :
 				     NFS_SERVER(inode)->rsize, PAGE_SIZE);
-	bytes = nfs_direct_batch_pages(iter, iosize, &pages, &pgbase, gfp);
+	bytes = nfs_direct_batch_pages(iter, iosize, &pages, &pgbase, &pinned,
+				       gfp);
 	if (bytes < 0) {
 		ret = bytes;
 		goto out_file;
@@ -795,7 +797,8 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	}
 	if (write)
 		nfs_lock_request(req);
-	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes);
+	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes,
+					 pinned);
 	if (IS_ERR(hdr)) {
 		ret = PTR_ERR(hdr);
 		if (write)
@@ -816,8 +819,7 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 
 out_pages:
 	iov_iter_revert(iter, bytes);
-	for (i = 0; i < npages; i++)
-		put_page(pages[i]);
+	nfs_direct_release_batch(pages, npages, pinned);
 	kvfree(pages);
 out_file:
 	if (!nowait)
