@@ -399,3 +399,18 @@ call twice and its kretprobe left the mark set (the marks still set at
 exit show it), so the worker's later sleeps, idle in `worker_thread()`
 and in `lock_sock()` sending other tasks, were counted as in the
 release.  The probe now uses fentry and fexit; run again from the start.
+
+### The checks: the second run (18:12 to 18:19), steps 1 and 2 good
+
+Log `/var/tmp/zc-run-logs/check264-run2.log`.  Every read verified, no
+new kernel warning, and with fentry the release's count is the READs'
+and its sleeps 0.  The script stopped after step 2 on one "sleep" in
+the killed readers on the LOCALIO mount, which is a preemption (from an
+interrupt in `mod_node_page_state()`; a preempted task is switched out
+with a state that is not 0 too).  The probe now sets preemptions aside;
+run again from the start, and the table is that run's.  What this run
+showed of the routes on a LOCALIO mount, which the third repeats:
+with `localio_direct_request_batching=N` 4 KiB reads all go local, 256
+KiB and 1 MiB reads go by RPC but for io_uring's NOWAIT ones from a
+registered buffer (and 64 of 4096 on plain io_uring); with Y everything
+goes local.

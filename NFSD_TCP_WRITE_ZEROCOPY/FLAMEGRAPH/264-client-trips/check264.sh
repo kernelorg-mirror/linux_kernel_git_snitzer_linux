@@ -104,10 +104,14 @@ for k, c in maps('deact'):
     elif 'nfs_free_open_context_work' in k: cl = 'nfsiod'
     else: cl = 'a task'
     d[cl] = d.get(cl, 0) + c
-slept = sum(c for k, c in maps('slept'))
-print("READ completions %d: %s; headers by RPC %d, local %d; released in place %d, on nfsiod %d; slept in the release %d; last context puts: %s (%d by nfsiod's work)" % (
+# A preempted task is switched out with a state that is not 0 too
+# (TASK_REPORT_MAX): the second run counted one, preempted from an
+# interrupt in mod_node_page_state().  Preempted is not asleep.
+slept = sum(c for k, c in maps('slept') if 'preempt_schedule' not in k)
+preempted = sum(c for k, c in maps('slept') if 'preempt_schedule' in k)
+print("READ completions %d: %s; headers by RPC %d, local %d; released in place %d, on nfsiod %d; slept in the release %d (preempted %d); last context puts: %s (%d by nfsiod's work)" % (
     scalar('reads'), ', '.join('%s %d' % x for x in sorted(w.items())) or '-', scalar('rpc_tasks'), scalar('local_headers'),
-    scalar('in_place'), scalar('nfsiod_release'), slept, ', '.join('%s %d' % x for x in sorted(d.items())) or 'none', scalar('ctx_on_nfsiod')))
+    scalar('in_place'), scalar('nfsiod_release'), slept, preempted, ', '.join('%s %d' % x for x in sorted(d.items())) or 'none', scalar('ctx_on_nfsiod')))
 bad = w.get('IRQ', 0) + w.get('OTHER', 0) + slept + d.get('UNDER AN RPC WORKER', 0)
 if not scalar('reads'): print("NO COMPLETION SEEN: the probes did not attach or nothing was read"); bad = 1
 sys.exit(1 if bad else 0)
