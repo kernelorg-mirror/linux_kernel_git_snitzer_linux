@@ -144,3 +144,47 @@ libaio and io_uring with fixedbufs at 1 MiB and 8 MiB, read back
 verified, the bytes sent again FILE_SYNC equal to those sent UNSTABLE
 (bpftrace on the client); `odirect259.py` and `odirect250.py`; the
 client back on H258.
+
+### The client by RPC (3 December, 01:57 to 02:10)
+
+[`client259.sh`](client259.sh) `2185`, log
+`/var/tmp/zc-run-logs/client259.log`.
+
+**Integrity with batching on passed** on both engines: `verify-rs.sh`
+at wsize 64 KiB (its 256 KiB writes four UNSTABLE WRITEs and a COMMIT;
+8 GiB of them and 4 GiB of 4 KiB written and read back verified, then
+read again at iodepth 64 and verified), on libaio and on io_uring with
+fixedbufs; `odirect259.py` 209 WRITEs matched O_DIRECT and cached;
+`odirect250.py` 409 READs, 0 mismatched; no new kernel warning.
+
+**O B B O, each a WRITE pass profiled** (`profwrite259.sh`, 8 MiB writes
+on libaio, wsize 256 KiB, counted cycles):
+
+| run | arm | WRITE pass | client us a WRITE (fio, kworker, idle CPUs' interrupts) | server us a WRITE (nfsd + rings) |
+|---|---|---|---|---|
+| t2-r2185 | O | PASS 78.78 | 90.80 (29.20, 51.19, 8.91) | 99.35 (71.96 + 27.40) |
+| t2-r2186 | B | PASS 78.98 | **49.02** (18.28, 16.94, 12.74) | 98.78 (71.58 + 27.21) |
+| t2-r2187 | B | PASS 78.75 | **49.01** (18.24, 17.19, 12.86) | 98.43 (71.40 + 27.03) |
+| t2-r2188 | O | PASS 78.78 | 89.44 (28.94, 50.54, 9.12) | 98.71 (71.61 + 27.10) |
+
+**The client: 49.0 us a 256 KiB WRITE against 90.1, 45% less**, at the
+same rate, the server the same.  (The client's whole count, perf stat,
+is 574 k cycles a WRITE in every arm: it boots with `idle=poll`, so
+what the WRITE no longer takes is spent polling idle.)  The leaves:
+
+| leaf, us a WRITE | O r2185 | B r2186 | B r2187 |
+|---|---|---|---|
+| `get_io_u` (fio) | 12.33 | 12.01 | 12.00 |
+| `__list_del_entry_valid_or_report` | 7.22 | - | - |
+| `mutex_spin_on_owner` + `osq_lock` | 7.25 | - | - |
+| `nfs_page_create` | 2.96 | - | - |
+| `nfs_scan_commit_list` | 2.44 | - | - |
+| spin lock (slow path + `_raw_spin_lock`) | 5.25 | 3.75 | 3.71 |
+| `try_grab_folio_fast` + `unpin_user_pages` | - | 2.99 | 3.05 |
+
+("-": not among the eight largest.)  Each 256 KiB WRITE was 64
+`nfs_page`s at 4 KiB pages, each created, listed, put on the commit list
+and scanned for the COMMIT under the inode's commit mutex, whose
+spinning goes with them; a batch is one.  What is left is libaio's pins
+(a page each, the same as before but now in the leaves' top) and the
+send.
