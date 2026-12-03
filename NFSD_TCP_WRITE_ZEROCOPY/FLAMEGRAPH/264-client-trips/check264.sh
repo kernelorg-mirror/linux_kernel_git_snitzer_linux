@@ -62,8 +62,9 @@ warns() { dmesg | diff $G/dmesg.0 - | grep -c -i -E 'WARNING|BUG|Oops|Call Trace
 [ "$(cat /sys/kernel/kexec_crash_loaded)" = 1 ] || { say "kdump not armed"; exit 1; }
 grep -q -E ' nfs4? ' /proc/mounts && { say "tardis2 has an NFS mount: stop"; exit 1; }
 [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "nfsd has connections: stop"; exit 1; }
-a=$(AUDIT_CLIENT=0 ./settled.sh audit rest 2>&1 | tail -1); say "before: $a"
-[[ "$a" == *"the settled setting"* ]] || exit 1
+[ "${ONLY:-}" = v42 ] && export EXP_NFSD_V4=on
+AUDIT_CLIENT=0 ./settled.sh audit rest > $G/audit.0 2>&1; a=$(tail -1 $G/audit.0); say "before: $a"
+[[ "$a" == *"the settled setting"* ]] || { grep BAD $G/audit.0; exit 1; }
 mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
 dmesg > $G/dmesg.0
 mkdir -p $E && chmod 777 $E && exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9264 127.0.0.1:$E || exit 1
