@@ -18,14 +18,33 @@
 #include <linux/sunrpc/xprt.h>
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/xprtmultipath.h>
+#include <linux/inetdevice.h>
+#include <linux/moduleparam.h>
+#include <linux/topology.h>
+#include <net/inet_dscp.h>
+#include <net/route.h>
 
+#include "sunrpc.h"
 #include "sysfs.h"
 
 typedef struct rpc_xprt *(*xprt_switch_find_xprt_t)(struct rpc_xprt_switch *xps,
 		const struct rpc_xprt *cur);
 
 static const struct rpc_xprt_iter_ops rpc_xprt_iter_singular;
+static const struct rpc_xprt_iter_ops rpc_xprt_iter_percpu;
 static const struct rpc_xprt_iter_ops rpc_xprt_iter_roundrobin;
+
+/*
+ * The policy of an nconnect switch: each CPU its own transport (Y), or
+ * round-robin over the transports, skipping any that holds more than
+ * the switch's average queue (N, the default).  Read when a transport is
+ * added, and the round-robin's queue count is kept only under N, so it
+ * is fixed at load.  xprt_numa_map takes effect only under Y.
+ */
+bool rpc_xprt_nconnect_percpu __read_mostly;
+module_param_named(nconnect_percpu, rpc_xprt_nconnect_percpu, bool, 0444);
+MODULE_PARM_DESC(nconnect_percpu,
+		 "nconnect transports: per-CPU (Y) or balanced round-robin (N, default)");
 static const struct rpc_xprt_iter_ops rpc_xprt_iter_listall;
 static const struct rpc_xprt_iter_ops rpc_xprt_iter_listoffline;
 
@@ -76,6 +95,7 @@ static void xprt_switch_add_xprt_locked(struct rpc_xprt_switch *xps,
 	xps->xps_nxprts++;
 	xps->xps_nactive++;
 	xprt_switch_rebuild_array(xps);
+	rpc_xprt_switch_update_cpu_map_locked(xps);
 }
 
 /**
@@ -90,6 +110,7 @@ void rpc_xprt_switch_add_xprt(struct rpc_xprt_switch *xps,
 {
 	if (xprt == NULL)
 		return;
+	rpc_xprt_numa_assign(xprt, xps);
 	spin_lock(&xps->xps_lock);
 	if (xps->xps_net == xprt->xprt_net || xps->xps_net == NULL)
 		xprt_switch_add_xprt_locked(xps, xprt);
@@ -110,6 +131,8 @@ static void xprt_switch_remove_xprt_locked(struct rpc_xprt_switch *xps,
 	smp_wmb();
 	list_del_rcu(&xprt->xprt_switch);
 	xprt_switch_rebuild_array(xps);
+	WRITE_ONCE(xprt->xprt_home_cpu, -1);
+	rpc_xprt_switch_update_cpu_map_locked(xps);
 }
 
 /**
@@ -193,13 +216,15 @@ struct rpc_xprt_switch *xprt_switch_alloc(struct rpc_xprt *xprt,
 		kref_init(&xps->xps_kref);
 		xprt_switch_alloc_id(xps, gfp_flags);
 		xps->xps_nxprts = xps->xps_nactive = 0;
-		atomic_long_set(&xps->xps_queuelen, 0);
 		xps->xps_net = NULL;
 		INIT_LIST_HEAD(&xps->xps_xprt_list);
 		xprt->main = true;
 		RCU_INIT_POINTER(xps->xps_array, NULL);
 		xps->xps_iter_ops = &rpc_xprt_iter_singular;
+		atomic_long_set(&xps->xps_queuelen, 0);
+		RCU_INIT_POINTER(xps->xps_cpu_map, NULL);
 		rpc_sysfs_xprt_switch_setup(xps, xprt, gfp_flags);
+		rpc_xprt_numa_assign(xprt, xps);
 		xprt_switch_add_xprt_locked(xps, xprt);
 		xps->xps_nunique_destaddr_xprts = 1;
 		rpc_sysfs_xprt_setup(xps, xprt, gfp_flags);
@@ -230,6 +255,7 @@ static void xprt_switch_free(struct kref *kref)
 			struct rpc_xprt_switch, xps_kref);
 
 	xprt_switch_free_entries(xps);
+	kfree(rcu_dereference_protected(xps->xps_cpu_map, true));
 	rpc_sysfs_xprt_switch_destroy(xps);
 	xprt_switch_free_id(xps);
 	kfree_rcu(xps, xps_rcu);
@@ -260,6 +286,344 @@ void xprt_switch_put(struct rpc_xprt_switch *xps)
 		kref_put(&xps->xps_kref, xprt_switch_free);
 }
 
+struct rpc_xprt_cpu_map {
+	struct rcu_head		rcu;
+	struct rpc_xprt		*xprt[];	/* indexed by CPU; NULL: none */
+};
+
+/*
+ * LAB ONLY switch, set on the boot line.  Y: each transport gets a home
+ * core on the NUMA node of the NIC its route leaves by: a core no other
+ * transport of its switch is homed on, then the core with the fewest
+ * live homes, ties round robin, so a switch's transports take distinct
+ * cores and every core of the node is home before any is home to two; a
+ * per-CPU switch is then mapped around those homes.  N (the default): the
+ * CPU-count split of rpc_xprt_switch_update_cpu_map_locked().  The homes
+ * serve only the per-CPU choice, so Y takes effect only with
+ * nconnect_percpu=Y; under round-robin no transport gets a home and the
+ * xprtrdma CQs are spread as before.
+ */
+static bool rpc_xprt_numa_map __read_mostly;
+module_param_named(xprt_numa_map, rpc_xprt_numa_map, bool, 0444);
+MODULE_PARM_DESC(xprt_numa_map,
+		 "LAB ONLY: home nconnect transports on their NIC's NUMA node, one core each, staggered across servers; needs nconnect_percpu=Y (default N)");
+
+/* xprt_numa_map=Y with nconnect_percpu=Y: both are fixed at load */
+static bool rpc_xprt_numa_map_on(void)
+{
+	return READ_ONCE(rpc_xprt_numa_map) &&
+	       READ_ONCE(rpc_xprt_nconnect_percpu);
+}
+
+/**
+ * rpc_xprt_numa_map_check - Report an xprt_numa_map=Y that has no effect
+ *
+ * Called once at module load.
+ */
+void rpc_xprt_numa_map_check(void)
+{
+	if (rpc_xprt_numa_map && !rpc_xprt_nconnect_percpu)
+		pr_info("RPC: xprt_numa_map=Y ignored: it needs nconnect_percpu=Y\n");
+}
+
+static DEFINE_SPINLOCK(rpc_xprt_numa_lock);
+static unsigned int rpc_xprt_numa_rotor[MAX_NUMNODES];
+static DEFINE_PER_CPU(unsigned int, rpc_xprt_numa_homes);	/* live homes */
+
+/* The NUMA node of the NIC the route to @xprt's server leaves by */
+static int rpc_xprt_route_node(struct rpc_xprt *xprt)
+{
+	const struct sockaddr_in *sin = (const struct sockaddr_in *)&xprt->addr;
+	struct net_device *dev;
+	struct rtable *rt;
+	int node = NUMA_NO_NODE;
+
+	if (xprt->addr.ss_family != AF_INET || !xprt->xprt_net)
+		return NUMA_NO_NODE;
+	rt = ip_route_output(xprt->xprt_net, sin->sin_addr.s_addr, 0,
+			     inet_dsfield_to_dscp(0), 0, RT_SCOPE_UNIVERSE);
+	if (IS_ERR(rt))
+		return NUMA_NO_NODE;
+	dev = rt->dst.dev;
+	if (dev && (dev->flags & IFF_LOOPBACK)) {
+		/* A server address of this host: the NIC that owns it */
+		rcu_read_lock();
+		dev = __ip_dev_find(xprt->xprt_net, sin->sin_addr.s_addr, false);
+		if (dev)
+			node = dev_to_node(&dev->dev);
+		rcu_read_unlock();
+	} else if (dev) {
+		node = dev_to_node(&dev->dev);
+	}
+	ip_rt_put(rt);
+	return node;
+}
+
+/* Position of @cpu among the online CPUs of @node, or -1 */
+static int rpc_xprt_numa_pos(int cpu, int node)
+{
+	int c, pos = 0;
+
+	if (cpu < 0 || node == NUMA_NO_NODE)
+		return -1;
+	for_each_cpu_and(c, cpumask_of_node(node), cpu_online_mask) {
+		if (c == cpu)
+			return pos;
+		pos++;
+	}
+	return -1;
+}
+
+/* How many transports of @xps, other than @xprt, are homed on @cpu */
+static unsigned int rpc_xprt_numa_switch_homes(struct rpc_xprt_switch *xps,
+					       const struct rpc_xprt *xprt,
+					       int cpu)
+{
+	struct rpc_xprt *pos;
+	unsigned int n = 0;
+
+	if (!xps)
+		return 0;
+	list_for_each_entry_rcu(pos, &xps->xps_xprt_list, xprt_switch)
+		if (pos != xprt && READ_ONCE(pos->xprt_numa_home) == cpu)
+			n++;
+	return n;
+}
+
+/**
+ * rpc_xprt_numa_assign - Give @xprt a home core on its NIC's NUMA node
+ * @xprt: transport, before it joins a switch and before it connects
+ * @xps: the switch @xprt is joining, or NULL
+ *
+ * Takes the online core of the node carrying the fewest transports of
+ * @xps, then the fewest live homes, ties round robin.  A switch's
+ * transports are added one at a time, so they take distinct cores.
+ * Process context.  Does nothing unless xprt_numa_map=Y and
+ * nconnect_percpu=Y, if @xprt already has a home, or if the route to its
+ * server gives no node.
+ */
+void rpc_xprt_numa_assign(struct rpc_xprt *xprt, struct rpc_xprt_switch *xps)
+{
+	unsigned int cnt, start, key, same, homes, pos = 0;
+	unsigned int best_key = UINT_MAX, best_same = UINT_MAX;
+	unsigned int best_homes = UINT_MAX;
+	const struct cpumask *mask;
+	int node, cpu, best = -1;
+
+	if (!rpc_xprt_numa_map_on() || READ_ONCE(xprt->xprt_numa_home) >= 0)
+		return;
+	node = rpc_xprt_route_node(xprt);
+	if (node < 0 || node >= nr_node_ids)
+		return;
+	mask = cpumask_of_node(node);
+
+	spin_lock(&rpc_xprt_numa_lock);
+	cnt = cpumask_weight_and(mask, cpu_online_mask);
+	if (!cnt)
+		goto out_unlock;
+	start = rpc_xprt_numa_rotor[node]++ % cnt;
+	rcu_read_lock();
+	for_each_cpu_and(cpu, mask, cpu_online_mask) {
+		same = rpc_xprt_numa_switch_homes(xps, xprt, cpu);
+		homes = per_cpu(rpc_xprt_numa_homes, cpu);
+		key = (pos + cnt - start) % cnt;
+		if (same < best_same ||
+		    (same == best_same &&
+		     (homes < best_homes ||
+		      (homes == best_homes && key < best_key)))) {
+			best_same = same;
+			best_homes = homes;
+			best_key = key;
+			best = cpu;
+		}
+		pos++;
+	}
+	rcu_read_unlock();
+	if (best >= 0) {
+		per_cpu(rpc_xprt_numa_homes, best)++;
+		WRITE_ONCE(xprt->xprt_numa_node, node);
+		WRITE_ONCE(xprt->xprt_numa_home, best);
+	}
+out_unlock:
+	spin_unlock(&rpc_xprt_numa_lock);
+}
+
+/**
+ * rpc_xprt_numa_release - Drop @xprt's home from the live count
+ * @xprt: transport being freed
+ */
+void rpc_xprt_numa_release(struct rpc_xprt *xprt)
+{
+	int cpu = READ_ONCE(xprt->xprt_numa_home);
+
+	if (cpu < 0)
+		return;
+	spin_lock(&rpc_xprt_numa_lock);
+	if (per_cpu(rpc_xprt_numa_homes, cpu))
+		per_cpu(rpc_xprt_numa_homes, cpu)--;
+	spin_unlock(&rpc_xprt_numa_lock);
+	WRITE_ONCE(xprt->xprt_numa_home, -1);
+}
+
+/**
+ * rpc_xprt_numa_comp_vector - The completion vector of @xprt's home core
+ * @xprt: transport
+ * @nvec: completion vectors of its device
+ *
+ * Assumes vector i interrupts on the i-th online CPU of the device's node,
+ * as mlx5 spreads them and as the lab pins them.  Returns -1 without a home.
+ */
+int rpc_xprt_numa_comp_vector(const struct rpc_xprt *xprt, int nvec)
+{
+	int pos;
+
+	if (!rpc_xprt_numa_map_on() || nvec <= 0)
+		return -1;
+	pos = rpc_xprt_numa_pos(READ_ONCE(xprt->xprt_numa_home),
+				READ_ONCE(xprt->xprt_numa_node));
+	return pos < 0 ? -1 : pos % nvec;
+}
+EXPORT_SYMBOL_GPL(rpc_xprt_numa_comp_vector);
+
+/*
+ * Map a per-CPU switch around its transports' homes.  On the transports'
+ * NIC node each home core uses the transport homed on it and the other
+ * cores are dealt round the transports in turn; the cores of any other
+ * node are dealt round them the same way.  Returns false, leaving @map
+ * alone, unless every active transport has a home on one node.
+ */
+static bool rpc_xprt_switch_numa_map_locked(struct rpc_xprt_cpu_map *map,
+					    struct rpc_xprt **active,
+					    unsigned int n)
+{
+	int node = READ_ONCE(active[0]->xprt_numa_node);
+	unsigned int i, k;
+	int cpu, other;
+
+	if (!rpc_xprt_numa_map_on() || node == NUMA_NO_NODE)
+		return false;
+	for (i = 0; i < n; i++)
+		if (READ_ONCE(active[i]->xprt_numa_node) != node ||
+		    READ_ONCE(active[i]->xprt_numa_home) < 0)
+			return false;
+
+	for (i = 0; i < n; i++) {
+		cpu = READ_ONCE(active[i]->xprt_numa_home);
+		WRITE_ONCE(active[i]->xprt_home_cpu, cpu);
+		if (!map->xprt[cpu])
+			map->xprt[cpu] = active[i];
+	}
+	k = 0;
+	for_each_cpu_and(cpu, cpumask_of_node(node), cpu_online_mask)
+		if (!map->xprt[cpu])
+			map->xprt[cpu] = active[k++ % n];
+	for_each_node_with_cpus(other) {
+		if (other == node)
+			continue;
+		k = 0;
+		for_each_cpu_and(cpu, cpumask_of_node(other), cpu_online_mask)
+			map->xprt[cpu] = active[k++ % n];
+	}
+	return true;
+}
+
+/**
+ * rpc_xprt_switch_update_cpu_map_locked - Rebuild a per-CPU switch's CPU map
+ * @xps: pointer to struct rpc_xprt_switch, with xps_lock held
+ *
+ * Gives each online CPU one active transport and each such transport a home
+ * CPU, the way nvme-tcp gives each CPU an I/O queue.  Each NUMA node gets a
+ * share of the transports in proportion to its online CPUs, so a CPU's
+ * transport is homed on its own node.  CPUs that come online later, or a
+ * failed allocation, have no entry and use the round-robin fallback.  A
+ * switch with fewer than two active transports, or with transports to more
+ * than one server address, gets no map and no home CPU.
+ */
+void rpc_xprt_switch_update_cpu_map_locked(struct rpc_xprt_switch *xps)
+{
+	struct rpc_xprt_cpu_map *map, *old;
+	struct rpc_xprt **active, *xprt;
+	unsigned int n = 0, seen = 0, total;
+	bool multiaddr = false;
+	int node, cpu;
+
+	if (xps->xps_iter_ops != &rpc_xprt_iter_percpu)
+		return;
+	list_for_each_entry(xprt, &xps->xps_xprt_list, xprt_switch)
+		WRITE_ONCE(xprt->xprt_home_cpu, -1);
+
+	map = kzalloc(struct_size(map, xprt, nr_cpu_ids), GFP_ATOMIC);
+	active = kmalloc_array(max(xps->xps_nactive, 1U), sizeof(*active),
+			       GFP_ATOMIC);
+	if (map && active)
+		list_for_each_entry(xprt, &xps->xps_xprt_list, xprt_switch)
+			if (!test_bit(XPRT_OFFLINE, &xprt->state) &&
+			    n < xps->xps_nactive) {
+				if (n && !rpc_cmp_addr(
+					(struct sockaddr *)&xprt->addr,
+					(struct sockaddr *)&active[0]->addr))
+					multiaddr = true;
+				active[n++] = xprt;
+			}
+	total = num_online_cpus();
+	/*
+	 * Steer only nconnect: one transport (failed trunking, a lone DS
+	 * alias) has nothing to steer, and session trunking to several
+	 * server addresses keeps spreading every CPU's load across them.
+	 * Compare addresses only: nconnect clones of a port-0 (rpcbind)
+	 * transport are added before their port is set.
+	 */
+	if (n < 2 || multiaddr) {
+		kfree(map);
+		map = NULL;
+		goto publish;
+	}
+	if (rpc_xprt_switch_numa_map_locked(map, active, n))
+		goto publish;
+	for_each_node_with_cpus(node) {
+		const struct cpumask *mask = cpumask_of_node(node);
+		unsigned int cnt = cpumask_weight_and(mask, cpu_online_mask);
+		unsigned int start, end, span, j = 0;
+
+		if (cnt == 0)
+			continue;
+		start = n * seen / total;
+		end = n * (seen + cnt) / total;
+		span = end > start ? end - start : 1;
+		for_each_cpu_and(cpu, mask, cpu_online_mask) {
+			xprt = active[(start + j++ % span) % n];
+			map->xprt[cpu] = xprt;
+			if (READ_ONCE(xprt->xprt_home_cpu) < 0)
+				WRITE_ONCE(xprt->xprt_home_cpu, cpu);
+		}
+		seen += cnt;
+	}
+publish:
+	kfree(active);
+	old = rcu_replace_pointer(xps->xps_cpu_map, map,
+				  lockdep_is_held(&xps->xps_lock));
+	if (old)
+		kfree_rcu(old, rcu);
+}
+
+/**
+ * rpc_xprt_switch_set_percpu - Set the per-CPU policy on rpc_xprt_switch
+ * @xps: pointer to struct rpc_xprt_switch
+ *
+ * Each submitting CPU uses its own transport (see
+ * rpc_xprt_switch_update_cpu_map_locked()), so CPUs do not share a cursor,
+ * a send lock or a socket.
+ */
+void rpc_xprt_switch_set_percpu(struct rpc_xprt_switch *xps)
+{
+	spin_lock(&xps->xps_lock);
+	if (xps->xps_iter_ops != &rpc_xprt_iter_percpu) {
+		WRITE_ONCE(xps->xps_iter_ops, &rpc_xprt_iter_percpu);
+		rpc_xprt_switch_update_cpu_map_locked(xps);
+	}
+	spin_unlock(&xps->xps_lock);
+}
+
 /**
  * rpc_xprt_switch_set_roundrobin - Set a round-robin policy on rpc_xprt_switch
  * @xps: pointer to struct rpc_xprt_switch
@@ -270,6 +634,22 @@ void rpc_xprt_switch_set_roundrobin(struct rpc_xprt_switch *xps)
 {
 	if (READ_ONCE(xps->xps_iter_ops) != &rpc_xprt_iter_roundrobin)
 		WRITE_ONCE(xps->xps_iter_ops, &rpc_xprt_iter_roundrobin);
+}
+
+/**
+ * rpc_xprt_switch_queuelen - Sum the queue lengths of a switch's transports
+ * @xps: pointer to struct rpc_xprt_switch
+ */
+long rpc_xprt_switch_queuelen(struct rpc_xprt_switch *xps)
+{
+	struct rpc_xprt *xprt;
+	long sum = 0;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(xprt, &xps->xps_xprt_list, xprt_switch)
+		sum += atomic_long_read(&xprt->queuelen);
+	rcu_read_unlock();
+	return sum;
 }
 
 static
@@ -521,6 +901,13 @@ static
 struct rpc_xprt *xprt_switch_find_next_entry_roundrobin(struct rpc_xprt_switch *xps,
 		const struct rpc_xprt *cur)
 {
+	return xprt_switch_array_next_roundrobin(xps, cur);
+}
+
+static
+struct rpc_xprt *xprt_switch_find_next_entry_balanced(struct rpc_xprt_switch *xps,
+		const struct rpc_xprt *cur)
+{
 	struct rpc_xprt *xprt;
 	unsigned int nactive;
 
@@ -545,7 +932,40 @@ static
 struct rpc_xprt *xprt_iter_next_entry_roundrobin(struct rpc_xprt_iter *xpi)
 {
 	return xprt_iter_next_entry_multiple(xpi,
+			xprt_switch_find_next_entry_balanced);
+}
+
+/*
+ * A CPU that submits far more than its share (one busy job on a quiet
+ * mount) spills to the round-robin choice once its own transport holds
+ * this many tasks and that choice holds fewer than half as many.
+ */
+#define RPC_XPRT_PERCPU_SPILL	64
+
+static
+struct rpc_xprt *xprt_iter_next_entry_percpu(struct rpc_xprt_iter *xpi)
+{
+	struct rpc_xprt_switch *xps = rcu_dereference(xpi->xpi_xpswitch);
+	struct rpc_xprt_cpu_map *map;
+	struct rpc_xprt *xprt = NULL, *other;
+	long len;
+
+	if (xps == NULL)
+		return NULL;
+	map = rcu_dereference(xps->xps_cpu_map);
+	if (map)
+		xprt = map->xprt[raw_smp_processor_id()];
+	if (!xprt || !xprt_is_active(xprt))
+		return xprt_iter_next_entry_multiple(xpi,
+				xprt_switch_find_next_entry_roundrobin);
+	len = atomic_long_read(&xprt->queuelen);
+	if (len < RPC_XPRT_PERCPU_SPILL)
+		return xprt;
+	other = xprt_iter_next_entry_multiple(xpi,
 			xprt_switch_find_next_entry_roundrobin);
+	if (other && 2 * atomic_long_read(&other->queuelen) < len)
+		return other;
+	return xprt;
 }
 
 static
@@ -714,6 +1134,17 @@ const struct rpc_xprt_iter_ops rpc_xprt_iter_singular = {
 	.xpi_rewind = xprt_iter_no_rewind,
 	.xpi_xprt = xprt_iter_first_entry,
 	.xpi_next = xprt_iter_first_entry,
+};
+
+/*
+ * Policy for per-CPU selection of entries in the rpc_xprt_switch, falling
+ * back to round-robin where the CPU has no active entry
+ */
+static
+const struct rpc_xprt_iter_ops rpc_xprt_iter_percpu = {
+	.xpi_rewind = xprt_iter_default_rewind,
+	.xpi_xprt = xprt_iter_current_entry,
+	.xpi_next = xprt_iter_next_entry_percpu,
 };
 
 /* Policy for round-robin iteration of entries in the rpc_xprt_switch */
