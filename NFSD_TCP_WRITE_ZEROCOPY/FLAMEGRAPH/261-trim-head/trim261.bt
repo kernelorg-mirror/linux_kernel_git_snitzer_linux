@@ -1,0 +1,18 @@
+// trim261.bt: FLAMEGRAPH round 261, TCP's trims of a partly acknowledged
+// TSO skb on tardis2 during a READ pass (8 s, then exit).
+kprobe:tcp_trim_head
+{
+	$skb = (struct sk_buff *)arg1;
+	$sh = (struct skb_shared_info *)($skb->head + $skb->end);
+	@trims = count();
+	@trim_bytes = sum(arg2);
+	@trim_len_kib = lhist(arg2 / 1024, 0, 264, 8);
+	@skb_len_kib = lhist($skb->len / 1024, 0, 264, 8);
+	@nr_frags = lhist($sh->nr_frags, 0, 20, 1);
+	@cloned = sum($skb->cloned);
+	@frags_total = sum($sh->nr_frags);
+}
+kprobe:pskb_expand_head { @expand_head = count(); }
+kprobe:tcp_clean_rtx_queue { @clean_rtx = count(); }
+kprobe:xeu_tx_tso { @tso_skbs = count(); }
+interval:s:8 { exit(); }
