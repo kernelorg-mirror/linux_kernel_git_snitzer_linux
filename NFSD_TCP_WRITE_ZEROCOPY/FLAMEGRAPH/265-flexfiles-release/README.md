@@ -71,8 +71,13 @@ is loaded only by a flexfiles mount.
 does with `CONFIG_NFSD_FLEXFILELAYOUT=y` on the make line, into
 `/var/tmp/zc-run-logs/nfsd-265-ff`: nfsd `B16CEA1A97DBEF2024C0DB4`, no
 warning, its 630 imports all at the running kernel's versions.  Loaded
-for the run only, in place of 558's own (`154985D0C9EE8377311DDEF`), not
-put in `updates/`.
+for the run only, in place of 558's own (`154985D0C9EE8377311DDEF`), by
+`swap-sunrpc.sh` (`NFSD_KO=`, with `SUNRPC_KO=` the FEAD already
+running), which puts it in `updates/` for the run and takes it out after
+(`NFSD_KO=none`).  The first attempt (19:50) unloaded nfsd by hand,
+which `/proc/fs/nfsd`'s mount refused; it put everything back but left
+nfs-server stopped, restarted by hand at once (512 threads, the
+settled setting); nothing ran against it.
 
 **The plan, [`ff265.sh`](ff265.sh):** the flexfiles nfsd loaded and
 NFSv4 served (as round 264's NFSv4.2 arm: the v3-only drop-in aside,
