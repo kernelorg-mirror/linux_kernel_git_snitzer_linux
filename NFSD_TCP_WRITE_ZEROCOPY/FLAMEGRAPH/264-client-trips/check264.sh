@@ -68,7 +68,7 @@ AUDIT_CLIENT=0 ./settled.sh audit rest > $G/audit.0 2>&1; a=$(tail -1 $G/audit.0
 [[ "$a" == *"the settled setting"* ]] || { grep BAD $G/audit.0; exit 1; }
 mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
 dmesg > $G/dmesg.0
-mkdir -p $E && chmod 777 $E && exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9264 127.0.0.1:$E || exit 1
+mkdir -p $E && chmod 777 $E && exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9264 127.0.0.1:$E || { say "the export of $E failed"; exit 1; }
 F="--directory=$M --direct=1 --group_reporting --output-format=json --numjobs=4"
 # The probes.  $1: 1 when the build has nfs_pgio_direct_read_release.
 # fentry and fexit for it: the first run's kprobe counted each call twice and
