@@ -914,6 +914,83 @@ static void xk_tcp_reply_early(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, 2U);
 }
 
+/*
+ * The reply to a request the send lock holder sent for another task must
+ * not land between xprt_request_sleep_receive()'s RPC_TASK_NEED_RECV test
+ * and its move of that task from xprt->sending to xprt->pending: the
+ * reply's wake would find the task on xprt->sending and do nothing, and
+ * the moved task would wait for the reply timer (10 s here, past
+ * XK_WAIT_MS).  The test and the move run under xprt->recv_lock, which the
+ * reply path holds to clear the bit and wake.  A probe at
+ * rpc_sleep_move_timeout() entry completes the first moved task's reply
+ * whenever it can take xprt->recv_lock there; the peer is held until all
+ * requests are queued, so nothing else holds it, and the reply can land
+ * only if the move runs without it.
+ */
+static atomic_t xk_move_hits;
+static atomic_t xk_move_replies;	/* replies completed inside the move */
+
+static int xk_move_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct rpc_task *task =
+		(struct rpc_task *)regs_get_kernel_argument(regs, 2);
+	struct xk_ctx *ctx = READ_ONCE(xk_cur);
+	struct rpc_rqst *req = task->tk_rqstp;
+	struct rpc_xprt *xprt = req->rq_xprt;
+	__be32 *r = req->rq_private_buf.head[0].iov_base;
+
+	if (task->tk_client != ctx->clnt || atomic_inc_return(&xk_move_hits) != 1)
+		return 0;
+	if (!spin_trylock(&xprt->recv_lock))
+		return 0;
+	atomic_inc(&xk_move_replies);
+	ctx->skip = true;
+	ctx->skip_xid = be32_to_cpu(req->rq_xid);
+	r[0] = req->rq_xid;
+	r[1] = cpu_to_be32(RPC_REPLY);
+	r[2] = cpu_to_be32(RPC_MSG_ACCEPTED);
+	r[3] = cpu_to_be32(RPC_AUTH_NULL);
+	r[4] = 0;
+	r[5] = cpu_to_be32(RPC_SUCCESS);
+	xprt_complete_rqst(task, 24);
+	spin_unlock(&xprt->recv_lock);
+	return 0;
+}
+
+static struct kprobe xk_move_probe = {
+	.symbol_name	= "rpc_sleep_move_timeout",
+	.pre_handler	= xk_move_pre,
+};
+
+static void xk_unregister_move_probe(void *unused)
+{
+	unregister_kprobe(&xk_move_probe);
+}
+
+static void xk_tcp_reply_before_move(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	unsigned int i;
+
+	atomic_set(&xk_move_hits, 0);
+	atomic_set(&xk_move_replies, 0);
+	KUNIT_ASSERT_EQ_MSG(test, register_kprobe(&xk_move_probe), 0,
+			    "kprobe rpc_sleep_move_timeout");
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				xk_unregister_move_probe, NULL), 0);
+	xk_batch(test, ctx, 3, NULL, 1);
+	xk_serve(test, ctx, 3);
+	for (i = 0; i < ctx->ntask; i++)
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      xk_wait_for(!RPC_IS_ACTIVATED(ctx->task[i])),
+				      "task %u waited for the reply timer", i);
+	xk_finish(test, ctx);
+	xk_expect_status(test, ctx, 0);
+	KUNIT_EXPECT_GE(test, atomic_read(&xk_move_hits), 1);
+	KUNIT_EXPECT_EQ_MSG(test, atomic_read(&xk_move_replies), 0,
+			    "a reply landed inside the move: it ran without xprt->recv_lock");
+}
+
 /* Where a task's post-reply leg (rpc_call_done) ran */
 struct xk_where {
 	const struct work_struct *recv_worker;
@@ -2416,6 +2493,7 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_tls),
 	KUNIT_CASE(xk_tcp_successor_signalled),
 	KUNIT_CASE(xk_tcp_reply_early),
+	KUNIT_CASE(xk_tcp_reply_before_move),
 	KUNIT_CASE(xk_tcp_reply_leg_worker),
 	KUNIT_CASE(xk_tcp_deferred_wake),
 	KUNIT_CASE(xk_tcp_inline_release),
