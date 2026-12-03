@@ -38,3 +38,24 @@ the READs scheduled (and their size), the batch path's calls and what
 they returned, batched headers, per-page extractions and `nfs_page`s
 created, against the client's READ calls in the same 8 s.  The probes
 cost the client CPU, so that run's IOPS are not compared.
+
+**t2-r2193, H259 with the client's probes: 4.39 M** (not compared, the
+probes' cost), no new kernel warning.  In 8 s
+(`/var/tmp/zc-run-logs/t2-r2193/batch263.txt`):
+
+| on the client | count |
+|---|---|
+| READs scheduled (`nfs_direct_read_schedule_iovec`) | 36.68 M, every one 4 to 8 KiB |
+| `nfs_direct_read_batch` called | 36.39 M, every return "declined" (34.59 M counted by the return probe) |
+| `nfs_direct_batch_pages` | **0** |
+| batched headers (`nfs_pgio_header_from_pages`) | **0** |
+| `nfs_direct_extract_pages` (per page) | 35.48 M |
+| `nfs_page_create_from_page` | 35.17 M |
+| `nfs_local_direct_pgio` | 0 |
+| the client's NFSv3 READ calls | 41.88 M (over the probe's 8 s and its start and exit) |
+
+**No 4 KiB READ takes the batch path**: each calls
+`nfs_direct_read_batch()`, whose one-page check (`76583e7beed01`,
+round 255) declines it at once, and goes the per-page way.  So from
+H255 to H259 a 4 KiB READ runs the same code, and 4.46 M against
+round 255's 4.50 and 4.55 is the runs' spread, not rounds 258 and 259.
