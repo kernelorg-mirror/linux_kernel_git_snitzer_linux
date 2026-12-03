@@ -259,6 +259,8 @@ MAX_BLOCK_SIZE=1048576
 # rig makes is vers=3, but nfsd had v4 on, so nfs-server started nfsdcld,
 # the NFSv4 client tracking daemon; it spun all day on a broken pipe
 # after an nfs-server restart (FLAMEGRAPH round 109).  The drop-in
+# EXP_NFSD_V4=on holds one run to an nfsd serving NFSv4 too (FLAMEGRAPH
+# round 264's NFSv4.2 arm, v42-264.sh, which puts NFSv3 only back).
 # V3ONLY_CONF turns v4 off for nfsdctl at each start (apply restarts
 # nfs-server when /proc/fs/nfsd/versions still has it), and
 # nfsdcld.service is masked and stopped, so nfs-server's Wants= of it
@@ -1026,7 +1028,7 @@ audit_nfsd() {
 		fi
 	done
 	want "nfsd max_block_size" "$(cat /proc/fs/nfsd/max_block_size 2>/dev/null)" "${EXP_MAX_BLOCK_SIZE:-$MAX_BLOCK_SIZE}"
-	want "nfsd NFSv4" "$(nfsd_v4)" off
+	want "nfsd NFSv4" "$(nfsd_v4)" "${EXP_NFSD_V4:-off}"
 	want "nfsdcld" "$(nfsdcld_state)" "masked, not running"
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES}
 	if [ -e $DRC ]; then
