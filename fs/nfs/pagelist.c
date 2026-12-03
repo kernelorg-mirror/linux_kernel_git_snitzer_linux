@@ -863,9 +863,11 @@ static bool nfs_pgio_goes_local(const struct nfs_client *clp,
  * workers but for dropping the last reference to the open context, and
  * nfs_pgio_direct_read_release() leaves that to nfsiod.
  *
- * A WRITE's release takes the inode's commit_mutex.  A layout driver's
- * READ to a data server has call_ops of its own, whose release may send
- * a LAYOUTGET and wait for it.  Both keep nfsiod.
+ * A WRITE's release takes the inode's commit_mutex, and keeps nfsiod.  A
+ * layout driver's READ to a data server has call_ops of its own, whose
+ * release may send a LAYOUTGET and wait for it: it keeps nfsiod unless
+ * the driver lets the READ go once it has succeeded (flexfiles:
+ * ff_layout_read_choose_release()).
  */
 static bool nfs_pgio_release_in_place(const struct nfs_pgio_header *hdr,
 				      const struct rpc_call_ops *call_ops)
@@ -953,8 +955,9 @@ int nfs_initiate_pgio(struct rpc_clnt *clnt, struct nfs_pgio_header *hdr,
 	}
 	/*
 	 * The caller may be writeback: don't run rpc_release() here.  Only
-	 * a task of nfs_pgio_release_in_place() has no workqueue, and its
-	 * submitter is never writeback: if this is the last reference, the
+	 * a task of nfs_pgio_release_in_place(), or a layout driver's O_DIRECT
+	 * READ once it has succeeded, has no workqueue, and the submitter of
+	 * either is never writeback: if this is the last reference, the
 	 * release runs here.
 	 */
 	rpc_put_task_async(task);
