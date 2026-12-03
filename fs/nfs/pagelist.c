@@ -106,10 +106,11 @@ void nfs_pgheader_init(struct nfs_pageio_descriptor *desc,
 	hdr->good_bytes = mirror->pg_count;
 	hdr->io_completion = desc->pg_io_completion;
 	hdr->dreq = desc->pg_dreq;
+	/* @hdr is the caller's alone until its RPC is started. */
 	if (desc->pg_nowait)
-		set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
+		__set_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
 	if (desc->pg_nowait_rpc)
-		set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
+		__set_bit(NFS_IOHDR_NOWAIT_RPC, &hdr->flags);
 	nfs_netfs_set_pgio_header(hdr, desc);
 	hdr->release = release;
 	hdr->completion_ops = desc->pg_completion_ops;
@@ -775,17 +776,26 @@ static void nfs_pgio_rpcsetup(struct nfs_pgio_header *hdr, unsigned int pgbase,
 	nfs_fattr_init(&hdr->fattr);
 }
 
-#if IS_ENABLED(CONFIG_NFS_LOCALIO)
-/* Transfer the pinned payload and one context request to a LOCALIO header. */
+/*
+ * Transfer a direct I/O's pages and one context request to a header of its
+ * own, bound for LOCALIO or for an RPC.  @pinned says the pages are pinned
+ * user memory; otherwise the header holds no reference on them, and the
+ * I/O's issuer keeps them until it completes (nfs_direct_batch_pages()).
+ */
 struct nfs_pgio_header *
 nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 			   struct nfs_page *req, struct page **pages,
-			   unsigned int npages, unsigned int count)
+			   unsigned int npages, unsigned int count,
+			   bool pinned)
 {
 	struct nfs_pgio_mirror *mirror = nfs_pgio_current_mirror(desc);
 	struct nfs_pgio_header *hdr;
 
-	/* The direct scheduler can switch from LOCALIO to RPC only once. */
+	/*
+	 * A batched header is sent before any nfs_page of the same O_DIRECT
+	 * I/O is coalesced: once the I/O falls back to an nfs_page a page, it
+	 * is not batched again.
+	 */
 	if (WARN_ON_ONCE(!list_empty(&mirror->pg_list) || desc->pg_lseg ||
 			 desc->pg_mirror_count != 1))
 		return ERR_PTR(-EINVAL);
@@ -801,11 +811,12 @@ nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 	hdr->page_array.pagevec = pages;
 	hdr->page_array.npages = npages;
 	set_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags);
+	if (pinned)
+		set_bit(NFS_IOHDR_PINNED_PAGES, &hdr->flags);
 	nfs_pgio_rpcsetup(hdr, req->wb_pgbase, count, FLUSH_STABLE, NULL);
 	desc->pg_rpc_callops = &nfs_pgio_common_ops;
 	return hdr;
 }
-#endif
 
 /**
  * nfs_pgio_prepare - Prepare pageio hdr to go over the wire
