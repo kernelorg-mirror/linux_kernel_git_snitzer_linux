@@ -295,6 +295,7 @@ struct pool_workqueue {
 	 * WORK_STRUCT_INACTIVE iff it is in pwq->inactive_works.
 	 */
 	int			nr_active;	/* L: nr of active works */
+	int			nr_handoffs;	/* L: see pwq_handoff_nr_active() */
 	struct list_head	inactive_works;	/* L: inactive works */
 	struct list_head	pending_node;	/* LN: node on wq_node_nr_active->pending_pwqs */
 	struct list_head	pwqs_node;	/* WR: node on wq->pwqs */
@@ -1171,7 +1172,8 @@ static void move_linked_works(struct work_struct *work, struct list_head *head,
 	 */
 	list_for_each_entry_safe_from(work, n, NULL, entry) {
 		list_move_tail(&work->entry, head);
-		if (!(*work_data_bits(work) & WORK_STRUCT_LINKED))
+		/* PENDING may change atomically; only LINKED is sampled here. */
+		if (!data_race(*work_data_bits(work) & WORK_STRUCT_LINKED))
 			break;
 	}
 
@@ -2007,6 +2009,73 @@ out_unlock:
 	}
 }
 
+/*
+ * Number of consecutive nr_active counts an unbound pwq may hand to its own
+ * inactive work items before it must return one through $nna->pending_pwqs.
+ */
+#define WQ_NNA_HANDOFF_BATCH	16
+
+/**
+ * pwq_handoff_nr_active - Hand a retiring nr_active count to @pwq itself
+ * @pwq: unbound pool_workqueue retiring an nr_active count
+ * @nna: wq_node_nr_active @pwq draws from
+ *
+ * When $nna is saturated, every retired count is handed to the first pwq on
+ * $nna->pending_pwqs, which usually belongs to another pool.  That takes
+ * $nna->lock and the other pool's lock, with an unlock / relock of our own,
+ * on every work item completion.  If @pwq itself is waiting on $nna, keep the
+ * count and activate @pwq's first inactive work item under the pool lock we
+ * already hold.  $nna->nr is unchanged, so max_active is honoured exactly.
+ * After WQ_NNA_HANDOFF_BATCH such hand-offs the count goes back through
+ * $nna->pending_pwqs so that the other pending pwqs keep making progress.
+ *
+ * Returns %true if the count was handed to @pwq.
+ */
+static bool pwq_handoff_nr_active(struct pool_workqueue *pwq,
+				  struct wq_node_nr_active *nna)
+{
+	struct work_struct *work;
+
+	lockdep_assert_held(&pwq->pool->lock);
+
+	/*
+	 * @pwq->pending_node is only modified with @pwq->pool->lock held, or
+	 * by pwq_release_workfn() after the last reference, which our caller
+	 * still holds, is gone.  It is stable here.  A plugged pwq is never
+	 * pending.
+	 */
+	if (list_empty(&pwq->pending_node))
+		return false;
+
+	work = list_first_entry_or_null(&pwq->inactive_works,
+					struct work_struct, entry);
+	if (!work)
+		return false;
+
+	/* $nna->max may have dropped: CPU hotplug, max_active, freezing */
+	if (atomic_read(&nna->nr) > READ_ONCE(nna->max))
+		return false;
+
+	if (++pwq->nr_handoffs > WQ_NNA_HANDOFF_BATCH) {
+		pwq->nr_handoffs = 0;
+		return false;
+	}
+
+	pwq->nr_active++;
+	__pwq_activate_work(pwq, work);
+
+	/*
+	 * An empty pwq must not stay pending: pwq_tryinc_nr_active() would
+	 * then park its next work item behind a count nobody hands over.
+	 */
+	if (list_empty(&pwq->inactive_works)) {
+		raw_spin_lock(&nna->lock);
+		list_del_init(&pwq->pending_node);
+		raw_spin_unlock(&nna->lock);
+	}
+	return true;
+}
+
 /**
  * pwq_dec_nr_active - Retire an active count
  * @pwq: pool_workqueue of interest
@@ -2037,6 +2106,9 @@ static void pwq_dec_nr_active(struct pool_workqueue *pwq)
 	}
 
 	nna = wq_node_nr_active(pwq->wq, pool->node);
+
+	if (pwq_handoff_nr_active(pwq, nna))
+		return;
 
 	/*
 	 * If @pwq is for an unbound workqueue, it's more complicated because
