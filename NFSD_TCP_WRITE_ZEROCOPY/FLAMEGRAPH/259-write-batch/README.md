@@ -217,3 +217,18 @@ WRITE takes 49.0 us of its CPU against 90.1 (45% less); WRITE passes
 78.98 and 78.75 with batching on, 78.78 twice without.  Whether to keep
 it (H259 into the client's `updates/` and `direct_write_batching=1` in
 `zc-nfs.conf` and `settled.sh`) is Mike's.
+
+## Kept
+
+Mike, 3 December, asked why a batch is sent again FILE_SYNC: as every
+`nfs_page` is (`nfs_direct_write_reschedule()` has set up its WRITEs
+`FLUSH_STABLE` since at least `a20c93e3160e3`, 2014), so that a
+resend after the server's restart needs no second COMMIT.  Then: "keep
+FILE_SYNC; keep it and install H259 in the client's updates/".  The
+client's `updates/` holds H259's 17 modules (nfs 1CE3, sunrpc 4CA9),
+`COMMIT` and `README` beside them; H258's are kept in the client's
+`/root/zc-ckern/updates-H258/`.  `/etc/modprobe.d/zc-nfs.conf` reads
+`options nfs direct_read_batching=1 direct_write_batching=1`, and
+`settled.sh` audits `nfs/direct_write_batching` at Y.  A reload through
+`cswap131.sh stock` came up with nfs 1CE3 and both switches Y.  The
+test builds (tardis2's `nfs-259-F`, the client's `H259F`) are not used.
