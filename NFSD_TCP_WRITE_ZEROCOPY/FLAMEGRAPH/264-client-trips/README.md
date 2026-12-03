@@ -574,3 +574,29 @@ Open, outside the commit: flexfiles' data server READs
 split"), the in-kernel iocb completions on rpciod, `exit_nfs_fs()`'s
 `synchronize_rcu_tasks()` only under LOCALIO, swap-in's
 `RPC_TASK_INLINE_OK`.
+
+## On 106 (3 December, 21:00): the client stack and the passes
+
+Mike: "the 106 client is available again, we can test the nfs client
+changes completely with READ and WRITE and IOPS passes that haven't
+happened since I let a coworker borrow the 106 client".  106 came back
+on 559 with H259 in its `updates/` and `zc-nfs.conf` as left; the audit,
+the client's included, the settled setting.
+
+**The stack, H265:** `/root/zc-ckern/H265`, H259's tree (its `fs/nfs`
+and `fs/nfs_common` checked the same as the branch's at
+`313782f85c03b`; its `net/sunrpc` 559's, which differs from the branch
+only in the server's `svc_xprt.c`) with the five files the branch has
+changed since: `588beb43ebe51` (round 264) and `016ddafa7e7eb` (round
+265).  Built with `cbuild136.sh`: nfs `9836D769B05FA5F3ED6705B` (the
+source tardis2's `nfs-265-F` built, the same srcversion),
+nfs_layout_flexfiles `05E252BAE88941423023F41`, sunrpc
+`4CA9C7895BFF9DC6689D3E9` as H259's; 17 modules, the 8 compiler and
+pahole notes every client build has.
+
+**The plan, [`client264.sh`](client264.sh) from t2-r2206:** the trips
+counted on H265 (nfsiod's release to 0 against step 1's 0.94 on H259);
+IOPS B N N B N B B N (H259, H265); then with the client on H265 the
+WRITE pass (77.6) and the READ pass (81.0), each run again on RERUN.
+The client is left on H259 after, its `updates/` unchanged until Mike
+says otherwise.
