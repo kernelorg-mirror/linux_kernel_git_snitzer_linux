@@ -210,6 +210,98 @@ elsewhere keeps its count.  `nfs_pgio_header_from_pages()` refuses
 `pg_mirror_count != 1` today, so this is new code wherever mirrors
 are batched.
 
+## A flexfiles data server READ's release, split
+
+**Why.**  FLAMEGRAPH round 264 releases an O_DIRECT READ's RPC task
+where its reply is handled instead of on nfsiod (`36cec58f5e8ea`,
+`44253fd35898c`): on loopback 8.9% fewer cycles a 4 KiB READ over the
+whole host and 1.9% more IOPS (step 2, `ab264l.sh`).  It leaves out a
+layout driver's READs to a data server, so under flexfiles, nearly all
+of the I/O, every READ still takes the trip to nfsiod.  Mike, 3
+December: "so wait, this change doesn't benefit flexfiles?", then
+"scope the flexfiles split release as a follow-up".
+
+**Why they were left out.**  `ff_layout_read_release()` does, on
+nfsiod today:
+
+1. `ff_layout_read_record_layoutstats_done()`: the layout statistics'
+   spinlock and a bit on the layout segment.  Never waits.
+2. On a failed READ (`NFS_IOHDR_RESEND_PNFS`, `RESEND_MDS`, set in
+   `ff_layout_read_done_cb()`): `ff_layout_resend_pnfs_read()` (another
+   mirror, a LAYOUTERROR, the layout marked for return, the READ sent
+   again through `pnfs_read_resend_pnfs()`, which can wait for a
+   LAYOUTGET) or `ff_layout_reset_read()` (through the MDS).  Must stay
+   off rpciod: `42f86b44a4d35` ("pNFS/flexfiles: Don't tie up all the
+   rpciod threads in resends") put it on nfsiod for that.
+3. `pnfs_generic_rw_release()`: `nfs_put_client(hdr->ds_clp)`, whose
+   last put frees the data server's client (`rpc_shutdown_client()`,
+   which waits for that client's tasks: not on rpciod).
+4. The generic release (`hdr->mds_ops->rpc_release`, `nfs_pgio_release()`)
+   and through the header's `pnfs_readhdr_free()`:
+   - `pnfs_put_ds_dev()`: a last put frees the device
+     (`nfs4_ff_layout_free_deviceid()` → `nfs4_pnfs_ds_put()`, which
+     lingers on nfsiod or tears the data server down);
+   - `pnfs_put_lseg()`: a last put frees the segment and may put the
+     layout header, whose last put can return the layout;
+   - the open context, as for any direct READ (what `36cec58f5e8ea`
+     already hands to nfsiod when last).
+
+On a READ that succeeds only 1 and 4's completion are work; 2 does not
+run, and 3 and 4's puts are almost never the last (the device cache,
+the layout and the open file hold their own references).  So the split
+is: **a READ that succeeded is released in place, and anything that
+might wait goes to nfsiod.**
+
+**The shape (to be designed, not yet audited):**
+
+- **Decide after the reply, not before.**  `tk_workqueue` is read only
+  when the task is released (`rpc_release_task()`, and the submitter's
+  `rpc_put_task_async()`), so flexfiles' `rpc_call_done`, which runs on
+  the same worker before the release, can choose: left NULL when the
+  READ succeeded and no resend flag is set, set back to
+  `nfsiod_workqueue` otherwise.  The resend path then runs exactly as
+  today.  This needs `nfs_initiate_pgio()` to start such a task with no
+  workqueue, on the layout driver's word (a header flag the driver sets
+  before calling it, so that the generic test on
+  `nfs_pgio_common_ops` stays as it is), and the submitter's put to be
+  safe with either value.
+- **The puts that can wait, made safe in place.**  Each of the data
+  server's client, the device and the layout segment dropped with "not
+  the last" (`refcount_dec_not_one()`, and `atomic_add_unless(&ref, -1,
+  1)` for the device, whose `NFS_DEVICEID_NOCACHE` case is a last put
+  in all but name), and when any would be the last, the remaining puts
+  and the header's free queued to nfsiod together.  That needs a work
+  item in the header (the task's own `u.tk_work` is the item the worker
+  is running).  Or, simpler, the same decision moved into
+  `rpc_call_done`: a reference count that is 1 there sends the whole
+  release to nfsiod.
+- **The open context** as `36cec58f5e8ea` does it.
+- **flexfiles' LOCALIO to a data server** (`ff_local_open_fh()`) goes
+  local in `nfs_initiate_pgio()` and is not changed.
+- **Mirrors** (a READ from one mirror at a time) need nothing more; the
+  release is the header's.
+
+**What to read first, before any code:** the same audit as round 264's
+over the in-place set: the layout statistics' lock against what holds
+it elsewhere (`ff_layout_stats` in a LAYOUTRETURN's encode), whether
+`NFS_LSEG_LAYOUTRETURN` set on rpciod changes when a return is sent,
+whether a successful READ can still carry `NFS_IOHDR_REDO` or a stale
+resend bit from a reused header, and the NFSv4.1 sequence slot freed in
+`rpc_call_done` for a v4 data server.
+
+**Testing:** a flexfiles server, as "pNFS flexfiles batching" above
+says (neither host's nfsd has `CONFIG_NFSD_FLEXFILELAYOUT`: an nfsd
+built with it, an export with `pnfs`, knfsd as its own NFSv3 data
+server, the client on NFSv4.1 or 4.2), then round 264's `check264.sh`
+over it, with the resends forced (a data server failing mid-READ, so
+that the READ goes to another mirror or the MDS) and their release seen
+on nfsiod, and the trips counted (`trips264.bt`): the nfsiod release
+gone for READs that succeeded only.
+
+**Then WRITEs**, for flexfiles and the MDS alike, only after their own
+release is looked at: a WRITE's completion takes the inode's
+`commit_mutex` (round 264's audit), which the READ's does not.
+
 ## Computing the E1's RSS hash: Toeplitz's linearity
 
 **Why.**  `twoport.sh` places each connection on a ring through the
