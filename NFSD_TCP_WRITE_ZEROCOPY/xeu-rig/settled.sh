@@ -709,6 +709,9 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # GB/s against 77.8 on 469 (WRITE.md).  twoport.sh holds xprtiod strict
 # (and leaves it so), and for a run sets the workqueue scope to numa and
 # stops irqbalance, putting both back after: at rest they read as below.
+# AUDIT_CLIENT=0 leaves the client out, for a run on tardis2 alone (by
+# loopback, FLAMEGRAPH round 264: Mike lent 106 to a coworker for the day
+# on 3 December, booted into another kernel, and it is not to be touched).
 # EXP_CLI_KERNEL holds a run to another client kernel, and EXP_CLI_WQ
 # ("rpciod/per_cpu=0 ...") its workqueues to what that kernel has
 # (build 469's rpciod is not per-CPU: FLAMEGRAPH round 136).
@@ -1213,7 +1216,11 @@ audit() {
 	audit_wq
 	audit_netfilter
 	audit_sysctl
-	audit_client
+	if [ "${AUDIT_CLIENT:-1}" = 0 ]; then
+		printf '  --   %-34s %s\n' "client" "not audited (AUDIT_CLIENT=0)"
+	else
+		audit_client
+	fi
 	for k in $PORTS; do audit_port $k; done
 	for k in $(printf '%s\n' "${!EXPECT[@]}" | sort); do
 		if [ ! -e $SUNRPC/$k ] && [ -n "${GONE_LATER[$k]:-}${NEW_LATER[$k]:-}" ]; then
