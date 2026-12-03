@@ -957,12 +957,6 @@ out:
 	hdr->release(hdr);
 }
 
-unsigned long
-nfs_reqs_to_commit(struct nfs_commit_info *cinfo)
-{
-	return atomic_long_read(&cinfo->mds->ncommit);
-}
-
 /* NFS_I(cinfo->inode)->commit_mutex held by caller */
 int
 nfs_scan_commit_list(struct list_head *src, struct list_head *dst,

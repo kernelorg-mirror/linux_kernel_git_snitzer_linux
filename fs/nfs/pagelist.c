@@ -753,17 +753,7 @@ static void nfs_pgio_rpcsetup(struct nfs_pgio_header *hdr, unsigned int pgbase,
 	hdr->args.count  = count;
 	hdr->args.context = get_nfs_open_context(nfs_req_openctx(req));
 	hdr->args.lock_context = req->wb_lock_context;
-	hdr->args.stable  = NFS_UNSTABLE;
-	switch (how & (FLUSH_STABLE | FLUSH_COND_STABLE)) {
-	case 0:
-		break;
-	case FLUSH_COND_STABLE:
-		if (nfs_reqs_to_commit(cinfo))
-			break;
-		fallthrough;
-	default:
-		hdr->args.stable = NFS_FILE_SYNC;
-	}
+	hdr->args.stable  = nfs_pgio_stable_how(hdr, how, cinfo);
 
 	hdr->res.fattr   = &hdr->fattr;
 	hdr->res.count   = 0;

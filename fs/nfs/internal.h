@@ -1181,7 +1181,10 @@ extern void nfs_init_commit(struct nfs_commit_data *data,
 			    struct nfs_commit_info *cinfo);
 int nfs_scan_commit_list(struct list_head *src, struct list_head *dst,
 			 struct nfs_commit_info *cinfo, int max);
-unsigned long nfs_reqs_to_commit(struct nfs_commit_info *);
+static inline unsigned long nfs_reqs_to_commit(struct nfs_commit_info *cinfo)
+{
+	return atomic_long_read(&cinfo->mds->ncommit);
+}
 int nfs_scan_commit(struct inode *inode, struct list_head *dst,
 		    struct nfs_commit_info *cinfo);
 void nfs_mark_request_commit(struct nfs_page *req,
@@ -1608,9 +1611,41 @@ struct nfs_direct_req {
 	/* Batched WRITEs by RPC, kept until the write finishes. */
 	struct list_head	write_batches;
 	/* for write */
+	bool			datasync;	/* O_DSYNC without __O_SYNC */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
 #define NFS_ODIRECT_RESCHED_WRITES	(2)	/* write verification failed */
 	/* for read */
 #define NFS_ODIRECT_SHOULD_DIRTY	(3)	/* dirty user-space page after read */
 #define NFS_ODIRECT_DONE		INT_MAX	/* write verification failed */
 };
+
+/* O_DSYNC without __O_SYNC asks for data integrity only (RFC 1813 3.3.7). */
+static inline bool nfs_direct_iocb_datasync(int ki_flags)
+{
+	return (ki_flags & (IOCB_DSYNC | IOCB_SYNC)) == IOCB_DSYNC;
+}
+
+/*
+ * The stable_how of a WRITE: UNSTABLE unless @how asks for a stable one (a
+ * lone request under FLUSH_COND_STABLE with nothing to commit counts), then
+ * NFS_DATA_SYNC for an O_DSYNC direct write and NFS_FILE_SYNC for the rest.
+ * A pNFS data-server write (hdr->lseg set) stays NFS_FILE_SYNC: a DATA_SYNC
+ * reply from a files-layout DS needs a LAYOUTCOMMIT for the new size, which
+ * the O_DSYNC path never sends (pnfs_nfs_generic_sync() stops at datasync).
+ */
+static inline enum nfs3_stable_how
+nfs_pgio_stable_how(const struct nfs_pgio_header *hdr, int how,
+		    struct nfs_commit_info *cinfo)
+{
+	switch (how & (FLUSH_STABLE | FLUSH_COND_STABLE)) {
+	case 0:
+		return NFS_UNSTABLE;
+	case FLUSH_COND_STABLE:
+		if (nfs_reqs_to_commit(cinfo))
+			return NFS_UNSTABLE;
+		fallthrough;
+	default:
+		return hdr->dreq && hdr->dreq->datasync && !hdr->lseg ?
+			NFS_DATA_SYNC : NFS_FILE_SYNC;
+	}
+}

@@ -1047,7 +1047,7 @@ MODULE_PARM_DESC(direct_write_batching,
  * request stands for the whole batch on the commit list.  An UNSTABLE WRITE
  * is sent again if its COMMIT finds the server's write verifier changed: an
  * nfs_page's request is added to a new WRITE, but a batch's request covers
- * only its first page, so the batch is sent again whole, FILE_SYNC, from the
+ * only its first page, so the batch is sent again whole and stable, from the
  * pages kept here (nfs_direct_write_reschedule()).  The pages are given back
  * only when nothing can be sent again, as the write finishes.  The record
  * holds a reference on the request, so that its address is not reused by
@@ -1109,7 +1109,10 @@ static int nfs_direct_write_batch_send(struct nfs_pageio_descriptor *desc,
 					 wb->count, wb->pinned);
 	if (IS_ERR(hdr))
 		return PTR_ERR(hdr);
-	/* nfs_pgio_header_from_pages() asks for FILE_SYNC. */
+	/*
+	 * nfs_pgio_header_from_pages() asks for FILE_SYNC (DATA_SYNC for an
+	 * O_DSYNC request, nfs_pgio_stable_how()).
+	 */
 	if (unstable)
 		hdr->args.stable = NFS_UNSTABLE;
 	set_bit(NFS_IOHDR_KEPT_PAGES, &hdr->flags);
@@ -1528,7 +1531,10 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 		hdr->page_array.pagevec = hdr->page_array.page_array;
 		hdr->page_array.npages = 0;
 	} else if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
-		/* LOCALIO batches request FILE_SYNC and never need a commit list. */
+		/*
+		 * LOCALIO batches request FILE_SYNC (DATA_SYNC for an O_DSYNC
+		 * direct request) and never need a commit list.
+		 */
 		nfs_direct_release_batch(hdr->page_array.pagevec,
 					 hdr->page_array.npages,
 					 test_bit(NFS_IOHDR_PINNED_PAGES,
@@ -2029,6 +2035,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	dreq->io_start = pos;
 	if (nowait)
 		dreq->max_good_end = 0;
+	dreq->datasync = nfs_direct_iocb_datasync(iocb->ki_flags);
 	dreq->ctx = get_nfs_open_context(nfs_file_open_context(iocb->ki_filp));
 	l_ctx = nfs_get_lock_context_gfp(dreq->ctx,
 			nowait ? GFP_NOWAIT | __GFP_ACCOUNT : GFP_KERNEL_ACCOUNT);

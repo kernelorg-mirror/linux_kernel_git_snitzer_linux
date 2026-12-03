@@ -1761,7 +1761,7 @@ static void nfs_local_call_write(struct work_struct *work)
 	/* Capture the segment count before a callback can consume its token. */
 	n_iters = atomic_read(&iocb->n_iters) - 1;
 	iocb->sync = nfs_dio_sync_flags(&iocb->split, stable) & IOCB_DSYNC;
-	iocb->datasync = !(stable & IOCB_SYNC);
+	iocb->datasync = nfs_local_stable_datasync(stable);
 	for (int i = 0; i < n_iters ; i++) {
 		struct nfs_dio_seg *seg = &iocb->split.segs[i];
 		bool wait_async = false;
@@ -1855,19 +1855,10 @@ static void nfs_local_do_write(struct nfs_local_kiocb *iocb,
 	if (test_bit(NFS_CONTEXT_WRITE_SYNC,
 		     &hdr->req->wb_lock_context->open_context->flags))
 		hdr->args.stable = NFS_FILE_SYNC;
-	if (nfs_local_dsync_enabled() &&
-	    test_bit(NFS_IOHDR_ODIRECT, &hdr->flags) &&
-	    hdr->args.stable == NFS_UNSTABLE)
-		hdr->args.stable = NFS_DATA_SYNC;
-	switch (hdr->args.stable) {
-	default:
-		break;
-	case NFS_DATA_SYNC:
-		iocb->kiocb.ki_flags |= IOCB_DSYNC;
-		break;
-	case NFS_FILE_SYNC:
-		iocb->kiocb.ki_flags |= IOCB_DSYNC|IOCB_SYNC;
-	}
+	hdr->args.stable = nfs_local_write_stable(hdr->args.stable,
+			nfs_local_dsync_enabled() &&
+			test_bit(NFS_IOHDR_ODIRECT, &hdr->flags));
+	iocb->kiocb.ki_flags |= nfs_local_stable_iocb_flags(hdr->args.stable);
 
 	/*
 	 * Report the stability the write will actually have.  A DIO WRITE
