@@ -40,7 +40,8 @@ say "applied with NFSv4 held on: $(tail -1 /var/tmp/zc-run-logs/v42-264-apply-v4
 grep -q 'the settled setting' <(tail -1 /var/tmp/zc-run-logs/v42-264-apply-v4.txt) && grep -q -w -e '+4.2' /proc/fs/nfsd/versions || { say "not the setting with 4.2"; back; exit 1; }
 say "waiting 95 s for the grace period"
 sleep 95
-ONLY=v42 bash $R/check264.sh; rc=$?
+ONLY=v42 bash -x $R/check264.sh 2> /var/tmp/zc-run-logs/v42-264.xtrace; rc=$?
+grep -v '^+' /var/tmp/zc-run-logs/v42-264.xtrace | tail -5
 say "check264.sh ONLY=v42: exit $rc"
 back
 say "v42-264 done"
