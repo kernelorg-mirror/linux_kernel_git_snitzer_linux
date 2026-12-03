@@ -1,10 +1,11 @@
 #!/bin/bash
 # check264.sh: FLAMEGRAPH round 264, step 3, on tardis2 by loopback: the
-# real change, 36cec58f5e8ea ("NFS: Release an O_DIRECT READ's RPC task
-# where its reply is handled"), checked before any rate is measured.
-#   R  /var/tmp/zc-run-logs/nfs-264-R2 (nfs C961: the commit and
-#      44253fd35898c, the pNFS server's MDS READs too; the runs before
-#      18:30 were on nfs-264-R, nfs 2920, the first commit alone)
+# real change, 588beb43ebe51 ("NFS: Complete an O_DIRECT READ without a
+# trip to nfsiod"; 36cec58f5e8ea and 44253fd35898c until they were
+# folded), checked before any rate is measured.
+#   R  /var/tmp/zc-run-logs/nfs-264-R2 (nfs C961, the commit; the runs
+#      before 18:30 were on nfs-264-R, nfs 2920, 36cec58f5e8ea alone,
+#      which also kept a pNFS server's MDS READs on nfsiod)
 #   T  /var/tmp/zc-run-logs/nfs-264-T (nfs DDBA, step 2's test build) with
 #      direct_trip_test=2: every direct header released in place and the
 #      open context put there too, the negative control of step 3

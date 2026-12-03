@@ -5,8 +5,8 @@
 # nconnect 4, LOCALIO off, fio 16 jobs on CPUs 0-7 and 56-63, 4 KiB
 # random READs on io_uring with registered buffers, iodepth 64).
 #   P  /var/tmp/zc-run-logs/nfs-259-W  (nfs 1CE3, H259's source)
-#   R  /var/tmp/zc-run-logs/nfs-264-R2 (nfs C961: 36cec58f5e8ea and
-#      44253fd35898c, an O_DIRECT READ released where its reply is handled)
+#   R  /var/tmp/zc-run-logs/nfs-264-R2 (nfs C961: 588beb43ebe51, an O_DIRECT
+#      READ released where its reply is handled)
 # Each arm is a module load and its own mounts.
 # 1. The trips counted on each, 8 s with trips264.bt: R must show the
 #    nfsiod release gone, or nothing after.

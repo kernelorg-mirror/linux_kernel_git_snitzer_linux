@@ -504,3 +504,18 @@ drift over the run, both arms rising), since fio's CPUs are full on
 both: the saving shows as the host 6 points less busy.  No fio error,
 no new kernel warning, the setting at rest after it.  On 106 the client
 has its own CPUs, so what this buys there is for a run there to show.
+
+### The commit folded (18:57)
+
+Mike: "fold 44253fd35898c into 36cec58f5e8ea and the header for
+36cec58f5e8ea is quite long, try to improve it without making it
+confusing".  The two are one commit, `588beb43ebe51` ("NFS: Complete an
+O_DIRECT READ without a trip to nfsiod"), whose message is half the
+length: what the trip costs, why nfsiod holds the release (the three
+commits), why an O_DIRECT READ sent with the generic call ops needs
+none of it but the open context, what the change does, and what keeps
+nfsiod.  The tree is the same as before the fold (checked with `git
+diff`), and the commit's change is exactly the two's.  The tip before
+it is kept as `kernel-7.3/canary.pre-fold-264`.  The build tested
+(`nfs-264-R2`, nfs C961) is this commit's source: everything above
+measured on C961 stands for it.
