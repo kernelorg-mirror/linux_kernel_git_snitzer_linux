@@ -136,3 +136,53 @@ what is left is state the audit does not see.  Rounds 240 and 241 (1
 and 2 December) read 4.41 to 4.57 on 559's own modules, so round 243's
 4.62 to 4.66 may be the high end of the runs as much as today's are the
 low end.
+
+### Step 1: the trips counted (t2-r2205, 04:22)
+
+[`trips264.sh`](trips264.sh) `2205`, H259: 4.07 M IOPS with the probes
+(not compared), no new kernel warning.  In the 8 s window
+(`/var/tmp/zc-run-logs/t2-r2205/trips264.txt`), 34.01 M RPC tasks
+started (`rpc_run_task`), so a READ:
+
+| work item | workqueue | queued | a READ | what it is |
+|---|---|---|---|---|
+| `rpc_async_schedule` | rpciod | 64.15 M | **1.89** | the first leg (encode, send) and the reply's (decode, complete) |
+| `rpc_async_release` | nfsiod | 32.07 M | **0.94** | the task's final release, the READ's completion to io_uring in it |
+| `xs_stream_data_receive_workfn` | xprtiod | 3.19 M | 0.094 | one receive reads about 11 replies |
+| `tcp_tsq_workfn` | events_bh | 1.80 M | 0.053 | |
+| everything else | | under 0.2 M | | mlx5's DIM and command work, vm, timers |
+
+Run: `rpc_async_schedule` 67.50 M (1.98 a READ), `rpc_async_release`
+33.45 M; io-wq submissions 0 (no NOWAIT READ refused); context
+switches 20.70 M (0.61 a READ: the workers take several items a wake).
+
+**Where the three come from:**
+
+- **The first leg on rpciod:** `nfs_initiate_pgio()` sets
+  `RPC_TASK_INLINE_OK` only for a header that is not NOWAIT ("a NOWAIT
+  submitter must not block"), and io_uring issues every READ NOWAIT
+  first: the encode and send go to rpciod, one trip a READ.
+- **The reply's leg on rpciod:** xprtiod finds the reply and wakes the
+  task (`rpc_make_runnable()` queues `rpc_async_schedule`).
+- **The release on nfsiod:** `rpc_release_task()` →
+  `rpc_final_put_task(task, task->tk_workqueue)`, nfsiod for every pgio
+  task (`nfs_initiate_pgio()`'s `.workqueue`), so the header's release,
+  `nfs_direct_read_completion()` and the iocb's completion run there.
+
+## Step 2, proposed: each trip's prize, measured before any real change
+
+Round 263's profile gives the workqueue 0.63 and the scheduler 0.74 us
+of the client's 10.13 a READ, for about three trips: some 0.4 us a trip
+before what the hand-off costs in moving the task's lines between CPUs.
+So each is measured first, with a test build that skips it outright
+(not safe to keep), IOPS interleaved against H259:
+
+- **T1, the NOWAIT first leg inline:** `RPC_TASK_INLINE_OK` for a NOWAIT
+  header too.  Unsafe as it stands: the leg can sleep (`lock_sock()` in
+  the send), which a NOWAIT submitter may not.
+- **T2, the release inline:** the final put of a direct I/O pgio task
+  run where it drops (the reply's leg on rpciod) instead of on nfsiod.
+  Unsafe as it stands until every release callback is shown not to
+  sleep or take what rpciod holds.
+
+If either is worth it, the real change is designed for it.
