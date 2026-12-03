@@ -57,11 +57,45 @@ points, all taken before the commit:
    is set only once the task is done); dropped.
 4. `WRITE_ONCE` for the workqueue (KCSAN).
 
-## Not run
+## A flexfiles server, for one run
 
-There is no flexfiles server here: neither host's nfsd has
-`CONFIG_NFSD_FLEXFILELAYOUT` (558, 559).  What running it takes is in
-FUTURE-SUBPROJECTS.md under the same heading.  The change to `nfs.ko`
-is two comments, an export and a flag bit, so round 264's results on
+There was no flexfiles server here: neither host's nfsd has
+`CONFIG_NFSD_FLEXFILELAYOUT` (558, 559).  Mike, 3 December: "yes, build
+nfsd with flexfiles and test it on loopback".  The change to `nfs.ko` is
+two comments, an export and a flag bit, so round 264's results on
 NFSv3, LOCALIO and NFSv4.2 are not affected; `nfs_layout_flexfiles.ko`
 is loaded only by a flexfiles mount.
+
+**The nfsd:** 558's own source (HEAD's `fs/nfsd` is
+`origin/kernel-7.3/hs-7.3.7-18.canary`'s), built as `build-nfsd.sh`
+does with `CONFIG_NFSD_FLEXFILELAYOUT=y` on the make line, into
+`/var/tmp/zc-run-logs/nfsd-265-ff`: nfsd `B16CEA1A97DBEF2024C0DB4`, no
+warning, its 630 imports all at the running kernel's versions.  Loaded
+for the run only, in place of 558's own (`154985D0C9EE8377311DDEF`), not
+put in `updates/`.
+
+**The plan, [`ff265.sh`](ff265.sh):** the flexfiles nfsd loaded and
+NFSv4 served (as round 264's NFSv4.2 arm: the v3-only drop-in aside,
+`settled.sh apply` with `EXP_NFSD_V4=on`), `/hs/nvme0/zc265` exported
+to 127.0.0.1 with `pnfs` (knfsd its own NFSv3 data server), the client
+on NFSv4.2 with LOCALIO off.  XFS on NVMe also offers the SCSI layout,
+which the client prefers, so `/etc/modprobe.d/zc265-noblock.conf` keeps
+`blocklayoutdriver` from loading for the run.  Then, on the commit's
+build (F, `nfs-265-F`):
+
+1. The layout in use (flexfiles in mountstats, DS READs counted), and
+   4 KiB and 256 KiB files written with crc32c and read back verified on
+   the four engines, probed: where each completion ran, the DS READs
+   released in place and those left to nfsiod by a put that would have
+   been last, whether the in-place release slept, and no last put of an
+   open context, DS client, device node or layout segment in a release
+   on an RPC worker.
+2. Readers killed with RPCs in flight, 80 times, probed the same.
+3. The trips counted on 4 KiB random READs on H259's build (P,
+   `nfs-259-W`, neither round) and F, then P F F P: IOPS and the whole
+   host's cycles a READ.
+
+After it, everything undone: 558's own nfsd, NFSv3 only, the override
+removed, `settled.sh apply`.  Not covered: a resend forced through
+another mirror or the MDS (knfsd's layout has one mirror; a data server
+failing mid-READ is not staged here).
