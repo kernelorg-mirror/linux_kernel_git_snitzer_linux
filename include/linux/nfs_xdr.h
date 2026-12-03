@@ -1657,6 +1657,7 @@ enum {
 	NFS_IOHDR_FRAGMENTED,	/* requests are not page-contiguous; LOCALIO only */
 	NFS_IOHDR_NOWAIT_RPC,	/* NOWAIT I/O its submitter routed to RPC */
 	NFS_IOHDR_PINNED_PAGES,	/* LOCAL_PAGES pinned, else not referenced */
+	NFS_IOHDR_KEPT_PAGES,	/* LOCAL_PAGES kept by the dreq, not the header */
 };
 
 struct nfs_io_completion;

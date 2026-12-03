@@ -303,6 +303,7 @@ static inline struct nfs_direct_req *nfs_direct_req_alloc(gfp_t gfp)
 	kref_get(&dreq->kref);
 	init_completion(&dreq->completion);
 	INIT_LIST_HEAD(&dreq->mds_cinfo.list);
+	INIT_LIST_HEAD(&dreq->write_batches);
 	pnfs_init_ds_commit_info(&dreq->ds_cinfo);
 	INIT_WORK(&dreq->work, nfs_direct_write_schedule_work);
 	spin_lock_init(&dreq->lock);
@@ -982,6 +983,97 @@ out:
 	return result;
 }
 
+/*
+ * As for READs (direct_read_batching), creating, coalescing and releasing an
+ * nfs_page for every page of a large O_DIRECT WRITE is most of the client's
+ * work on it.  When set, a WRITE that goes by RPC takes up to wsize bytes of
+ * the buffer's pages into one header with a single context request instead.
+ */
+static bool direct_write_batching __read_mostly;
+module_param(direct_write_batching, bool, 0644);
+MODULE_PARM_DESC(direct_write_batching,
+		 "Send an O_DIRECT WRITE's pages by RPC in one header, not one request per page");
+
+/*
+ * A batched WRITE by RPC, kept by its dreq until the write finishes.  Its one
+ * request stands for the whole batch on the commit list.  An UNSTABLE WRITE
+ * is sent again if its COMMIT finds the server's write verifier changed: an
+ * nfs_page's request is added to a new WRITE, but a batch's request covers
+ * only its first page, so the batch is sent again whole, FILE_SYNC, from the
+ * pages kept here (nfs_direct_write_reschedule()).  The pages are given back
+ * only when nothing can be sent again, as the write finishes.  The record
+ * holds a reference on the request, so that its address is not reused by
+ * another batch's request while the record is looked up by it.
+ */
+struct nfs_direct_write_batch {
+	struct list_head	list;		/* on dreq->write_batches */
+	struct nfs_page		*req;
+	struct page		**pages;
+	unsigned int		npages;
+	unsigned int		count;
+	bool			pinned;
+};
+
+static struct nfs_direct_write_batch *
+nfs_direct_find_write_batch(struct nfs_direct_req *dreq, struct nfs_page *req)
+{
+	struct nfs_direct_write_batch *wb, *found = NULL;
+
+	spin_lock(&dreq->lock);
+	list_for_each_entry(wb, &dreq->write_batches, list) {
+		if (wb->req == req) {
+			found = wb;
+			break;
+		}
+	}
+	spin_unlock(&dreq->lock);
+	return found;
+}
+
+static void nfs_direct_write_release_batches(struct nfs_direct_req *dreq)
+{
+	struct nfs_direct_write_batch *wb, *tmp;
+
+	list_for_each_entry_safe(wb, tmp, &dreq->write_batches, list) {
+		list_del(&wb->list);
+		nfs_direct_release_batch(wb->pages, wb->npages, wb->pinned);
+		kvfree(wb->pages);
+		nfs_release_request(wb->req);
+		kfree(wb);
+	}
+}
+
+/*
+ * Send a batch's WRITE, as nfs_direct_read_batch() sends a READ: a header
+ * holding the pages, whose array the dreq keeps (NFS_IOHDR_KEPT_PAGES).
+ * Returns 0 once the header owns @wb's request, or an error, the request
+ * then still the caller's.
+ */
+static int nfs_direct_write_batch_send(struct nfs_pageio_descriptor *desc,
+				       struct nfs_direct_write_batch *wb,
+				       bool unstable)
+{
+	struct inode *inode = desc->pg_inode;
+	unsigned short task_flags = RPC_TASK_CRED_NOREF;
+	struct nfs_pgio_header *hdr;
+
+	hdr = nfs_pgio_header_from_pages(desc, wb->req, wb->pages, wb->npages,
+					 wb->count, wb->pinned);
+	if (IS_ERR(hdr))
+		return PTR_ERR(hdr);
+	/* nfs_pgio_header_from_pages() asks for FILE_SYNC. */
+	if (unstable)
+		hdr->args.stable = NFS_UNSTABLE;
+	set_bit(NFS_IOHDR_KEPT_PAGES, &hdr->flags);
+	if (NFS_SERVER(inode)->nfs_client->cl_minorversion)
+		task_flags |= RPC_TASK_MOVEABLE;
+	/* A failure to start the RPC completes the header with it. */
+	nfs_initiate_pgio(NFS_CLIENT(inode), hdr, hdr->cred, NFS_PROTO(inode),
+			  desc->pg_rpc_callops, desc->pg_ioflags, task_flags,
+			  NULL);
+	return 0;
+}
+
 static void nfs_direct_add_page_head(struct list_head *list,
 				     struct nfs_page *req)
 {
@@ -1039,7 +1131,8 @@ nfs_direct_write_scan_commit_list(struct inode *inode,
 
 static void nfs_direct_write_reschedule(struct nfs_direct_req *dreq)
 {
-	struct nfs_pageio_descriptor desc;
+	struct nfs_pageio_descriptor desc, batch_desc;
+	struct nfs_direct_write_batch *wb;
 	struct nfs_page *req;
 	LIST_HEAD(reqs);
 	struct nfs_commit_info cinfo;
@@ -1055,12 +1148,30 @@ static void nfs_direct_write_reschedule(struct nfs_direct_req *dreq)
 	nfs_pageio_init_write(&desc, dreq->inode, FLUSH_STABLE, false,
 			      &nfs_direct_write_completion_ops);
 	desc.pg_dreq = dreq;
+	/* A batch is sent whole, from a descriptor no nfs_page is added to. */
+	nfs_pageio_init_write(&batch_desc, dreq->inode, FLUSH_STABLE, false,
+			      &nfs_direct_write_completion_ops);
+	batch_desc.pg_dreq = dreq;
 
 	while (!list_empty(&reqs)) {
+		bool sent;
+
 		req = nfs_list_entry(reqs.next);
 		/* Bump the transmission count */
 		req->wb_nio++;
-		if (!nfs_pageio_add_request(&desc, req)) {
+		wb = list_empty(&dreq->write_batches) ? NULL :
+			nfs_direct_find_write_batch(dreq, req);
+		if (wb) {
+			nfs_list_remove_request(req);
+			desc.pg_error = nfs_direct_write_batch_send(&batch_desc,
+								    wb, false);
+			sent = !desc.pg_error;
+			if (!sent)
+				nfs_list_add_request(req, &reqs);
+		} else {
+			sent = nfs_pageio_add_request(&desc, req);
+		}
+		if (!sent) {
 			spin_lock(&dreq->lock);
 			if (dreq->error < 0) {
 				desc.pg_error = dreq->error;
@@ -1077,6 +1188,7 @@ static void nfs_direct_write_reschedule(struct nfs_direct_req *dreq)
 		nfs_release_request(req);
 	}
 	nfs_pageio_complete(&desc);
+	nfs_pageio_complete(&batch_desc);
 
 	while (!list_empty(&reqs)) {
 		req = nfs_list_entry(reqs.next);
@@ -1222,6 +1334,8 @@ static void nfs_direct_write_finish(struct nfs_direct_req *dreq)
 {
 	if (atomic_long_read(&dreq->mds_cinfo.ncommit))
 		nfs_direct_write_clear_reqs(dreq);
+	/* Nothing is left to resend: give back the batches' pages. */
+	nfs_direct_write_release_batches(dreq);
 	nfs_zap_mapping(dreq->inode, dreq->inode->i_mapping);
 	nfs_direct_complete(dreq);
 }
@@ -1357,7 +1471,15 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 		spin_unlock(&inode->i_lock);
 	}
 
-	if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
+	if (test_bit(NFS_IOHDR_KEPT_PAGES, &hdr->flags)) {
+		/*
+		 * A batch by RPC: the dreq keeps its pages for a resend
+		 * (struct nfs_direct_write_batch), and its one request goes
+		 * on the commit list below as an nfs_page's would.
+		 */
+		hdr->page_array.pagevec = hdr->page_array.page_array;
+		hdr->page_array.npages = 0;
+	} else if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
 		/* LOCALIO batches request FILE_SYNC and never need a commit list. */
 		nfs_direct_release_batch(hdr->page_array.pagevec,
 					 hdr->page_array.npages,
@@ -1554,6 +1676,87 @@ static bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
  * handled automatically by nfs_direct_write_result().  Otherwise, if
  * no requests have been sent, just return an error.
  */
+/*
+ * Send up to @wsize bytes of @iter as one WRITE whose header holds the pages,
+ * instead of an nfs_page for each page.  Returns the bytes sent, an error, or
+ * 0 having taken nothing from @iter, in which case the caller builds the
+ * WRITE the usual way, an nfs_page a page (nfs_direct_extract_pages()).
+ *
+ * The WRITE is UNSTABLE, as an nfs_page's WRITE is (FLUSH_COND_STABLE),
+ * unless it is all of the I/O (@first, and @iter is empty after it) with
+ * nothing awaiting a COMMIT, or the I/O is stable (FLUSH_STABLE).  The dreq
+ * keeps the pages until the write finishes, for a resend.
+ */
+static ssize_t nfs_direct_write_batch(struct nfs_pageio_descriptor *desc,
+				      struct iov_iter *iter, loff_t pos,
+				      size_t wsize, bool first)
+{
+	struct nfs_direct_req *dreq = desc->pg_dreq;
+	gfp_t gfp = nfs_io_gfp_mask();
+	struct nfs_direct_write_batch *wb;
+	struct nfs_commit_info cinfo;
+	struct nfs_page *req;
+	size_t pgbase;
+	bool unstable;
+	ssize_t bytes;
+	int ret;
+
+	/* As nfs_direct_read_batch(): no layout, more than one page. */
+	if (desc->pg_ops != &nfs_pgio_rw_ops ||
+	    iov_iter_count(iter) <= PAGE_SIZE)
+		return 0;
+
+	wb = kmalloc(sizeof(*wb), gfp);
+	if (!wb)
+		return -ENOMEM;
+	bytes = nfs_direct_batch_pages(iter, wsize, &wb->pages, &pgbase,
+				       &wb->pinned, gfp);
+	if (bytes < 0) {
+		kfree(wb);
+		return bytes;
+	}
+	wb->npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
+	wb->count = bytes;
+	req = nfs_page_create_from_page(dreq->l_ctx, wb->pages[0], false,
+					pgbase, pos,
+					min_t(size_t, bytes, PAGE_SIZE - pgbase),
+					gfp);
+	if (IS_ERR(req)) {
+		ret = PTR_ERR(req);
+		goto out_pages;
+	}
+	nfs_lock_request(req);
+	wb->req = req;
+
+	nfs_init_cinfo_from_dreq(&cinfo, dreq);
+	unstable = !(desc->pg_ioflags & FLUSH_STABLE) &&
+		   !((desc->pg_ioflags & FLUSH_COND_STABLE) && first &&
+		     !iov_iter_count(iter) && !nfs_reqs_to_commit(&cinfo));
+
+	/* The record's reference on the request, before the header's. */
+	kref_get(&req->wb_kref);
+	spin_lock(&dreq->lock);
+	list_add_tail(&wb->list, &dreq->write_batches);
+	spin_unlock(&dreq->lock);
+	ret = nfs_direct_write_batch_send(desc, wb, unstable);
+	if (ret) {
+		spin_lock(&dreq->lock);
+		list_del(&wb->list);
+		spin_unlock(&dreq->lock);
+		nfs_release_request(req);
+		nfs_unlock_and_release_request(req);
+		goto out_pages;
+	}
+	return bytes;
+
+out_pages:
+	iov_iter_revert(iter, bytes);
+	nfs_direct_release_batch(wb->pages, wb->npages, wb->pinned);
+	kvfree(wb->pages);
+	kfree(wb);
+	return ret;
+}
+
 static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 					       struct iov_iter *iter,
 					       loff_t pos, int ioflags,
@@ -1574,6 +1777,8 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 	bool local = !nowait && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
 		     localio_direct_request_batching &&
 		     nfs_server_is_local(NFS_SERVER(inode)->nfs_client);
+	/* A NOWAIT write is not batched by RPC. */
+	bool batch = !nowait && READ_ONCE(direct_write_batching);
 
 	/* Routed at admission (nfs_direct_write_nowait_refused()) */
 	if (dreq->nowait_rpc)
@@ -1610,6 +1815,18 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 				continue;
 			}
 			local = false;
+		}
+		if (batch) {
+			result = nfs_direct_write_batch(&desc, iter, pos, wsize,
+							!requested_bytes);
+			if (result < 0)
+				break;
+			if (result > 0) {
+				requested_bytes += result;
+				pos += result;
+				continue;
+			}
+			batch = false;
 		}
 
 		result = nfs_direct_extract_pages(dreq, iter, wsize, &pos, &nfs_page_list,
