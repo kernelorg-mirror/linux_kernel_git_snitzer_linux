@@ -451,3 +451,56 @@ put under an RPC worker, no new kernel warning); step 3 did not start,
 since `nfsv4.ko` needs `nfsidmap.ko` loaded first, and the control did
 not run.  The script loads it now and runs the final build; the table
 is the fourth run's.
+
+### The checks: the fifth run (18:35 to 18:42), on the final build: PASS
+
+Log `/var/tmp/zc-run-logs/check264.log`, nfs C961 (`36cec58f5e8ea` and
+`44253fd35898c`), NFSv3.  `check264 PASS`: 36 reads written and read
+back verified, none failed; no new kernel warning at any step; the
+release never asleep (and never preempted in this run); every READ by
+RPC released in place, none on nfsiod; and, with readers killed with
+RPCs in flight, no last put of an open context under an RPC worker,
+those that were last handed to nfsiod (`nfs_free_open_context_work`).
+NFSv4.2 not run here (nfsd serves NFSv3 alone; it has its own run,
+below).  The control, step 2's test build releasing the context in
+place too, put 131 last ones under an RPC worker in the same sequence:
+the probe sees the hazard, and the commit removes it.
+
+| arm | READs | where completed | released in place | last context puts |
+|---|---|---|---|---|
+| R-rpc, readers killed 80 times | 302730 | RPC worker 302557, submitter 173 | 302730 | a task 185, nfsiod 135 |
+| R-localio-N, readers killed 80 times | 493482 | LOCALIO 289406, RPC worker 203915, submitter 161 | 204076 | a task 191, nfsiod 129 |
+| R-localio-Y, readers killed 80 times | 642851 | LOCALIO 642851 | 0 | a task 320 |
+| T-control, readers killed 80 times | 290223 | RPC worker 290064, submitter 159 | 0 | UNDER AN RPC WORKER 131, a task 189 |
+| R-rpc 4k, four engines (verify exit 0) | 131072 | RPC worker 131069, submitter 3 | 131072 | - |
+| R-rpc 256k, four engines (verify exit 0) | 16384 | RPC worker 16384 | 16384 | - |
+| R-rpc 1m, four engines (verify exit 0) | 32768 | RPC worker 32767, submitter 1 | 32768 | - |
+| R-localio-N 4k, four engines (verify exit 0) | 131072 | LOCALIO 131072 | 0 | - |
+| R-localio-N 256k, four engines (verify exit 0) | 16384 | LOCALIO 8128, RPC worker 8256 | 8256 | - |
+| R-localio-N 1m, four engines (verify exit 0) | 32768 | RPC worker 32766, submitter 2 | 32768 | - |
+| R-localio-Y 4k, four engines (verify exit 0) | 131072 | LOCALIO 131072 | 0 | - |
+| R-localio-Y 256k, four engines (verify exit 0) | 16384 | LOCALIO 16384 | 0 | - |
+| R-localio-Y 1m, four engines (verify exit 0) | 32768 | LOCALIO 32768 | 0 | - |
+
+### The rate: the final build against H259's (18:43 to 18:49)
+
+[`ab264r.sh`](ab264r.sh), log `/var/tmp/zc-run-logs/ab264r.log`, step
+2's geometry (eight mounts at 127.0.0.23x, NFSv3, nconnect 4, LOCALIO
+off, fio 16 jobs on CPUs 0-7 and 56-63, 4 KiB random READs on io_uring
+with registered buffers, iodepth 64), each arm its own load and mounts.
+Counted first: rpciod 1.89 a READ on both, nfsiod's release 0.89 on
+H259 (nfs 1CE3) and 0.00 on the commit (nfs C961).  Then P R R P R P P
+R, unprobed:
+
+| arm | runs, M IOPS | mean | k cycles a READ, whole host | host busy |
+|---|---|---|---|---|
+| P, H259 | 1.573, 1.578, 1.596, 1.601 | 1.587 | 64.02, 64.44, 64.41, 64.35 (64.31) | 75.3 to 77.1% (76.4) |
+| R, the commit | 1.572, 1.581, 1.612, 1.618 | 1.596 | 58.57, 58.77, 59.78, 59.43 (59.14) | 69.1 to 71.3% (70.2) |
+
+**8.0% fewer cycles a READ over the whole host** (client and server
+together, so the client's own share is larger), 4.7 to 5.9 k in every
+pair, as step 2's test build (8.9%); **IOPS level** (+0.6%, inside the
+drift over the run, both arms rising), since fio's CPUs are full on
+both: the saving shows as the host 6 points less busy.  No fio error,
+no new kernel warning, the setting at rest after it.  On 106 the client
+has its own CPUs, so what this buys there is for a run there to show.

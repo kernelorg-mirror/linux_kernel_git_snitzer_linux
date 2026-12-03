@@ -162,6 +162,9 @@ kill_readers() {	# kill_readers <tag> <new release 0|1>: needs fio's v1m.0.0 to 
 	return $src
 }
 ok=1
+# ONLY=v42 (v42-264.sh, with nfsd serving 4.2 for it): step 3 alone, with
+# its own 1 MiB files for the killed readers.
+if [ "${ONLY:-}" != v42 ]; then
 # 1. R, LOCALIO off
 arm R N 3 || { cleanup; exit 1; }
 for b in 4k:32m 256k:256m 1m:512m; do
@@ -186,18 +189,21 @@ for lb in N Y; do
 	say "new kernel warnings: $(warns)"; [ "$(warns)" = 0 ] || ok=0
 done
 [ $ok = 1 ] || { say "step 2 failed: nothing more"; cleanup; exit 1; }
+fi
 # 3. R, NFSv4.2, LOCALIO off
 if ! grep -q -w -e '+4.2' /proc/fs/nfsd/versions; then
 	say "NFSv4.2 NOT RUN: nfsd serves $(cat /proc/fs/nfsd/versions); serving 4.2 means restarting nfsd off the settled setting, which is Mike's to say"
 elif arm R N 4.2; then
 	wr 256k 256m && rd R-v42 1 256k 256m || ok=0
 	rm -f $M/v256k.*
+	if [ "${ONLY:-}" = v42 ]; then wr 1m 512m && rd R-v42 1 1m 512m || ok=0; fi
 	kill_readers R-v42 1 || ok=0
 	say "new kernel warnings: $(warns)"; [ "$(warns)" = 0 ] || ok=0
 else
 	say "NFSv4.2 not run"; ok=0
 fi
 [ $ok = 1 ] || { say "step 3 failed: no control"; cleanup; exit 1; }
+if [ "${ONLY:-}" = v42 ]; then rm -f $M/v1m.*; cleanup; [ $ok = 1 ] && say "check264 v42 PASS" || say "check264 v42 FAILED"; exit $((1 - ok)); fi
 # 4b. the control: T, every direct header released in place with its context
 arm T N 3 direct_trip_test=2 || { cleanup; exit 1; }
 kill_readers T-control 0; say "the control's probe: exit $? (1 expected: a last put under an RPC worker)"
