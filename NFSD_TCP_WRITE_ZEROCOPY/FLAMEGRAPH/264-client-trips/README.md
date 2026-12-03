@@ -279,3 +279,110 @@ everything `nfs_pgio_release()` reaches (the completion, the iocb's
 `ki_complete`, the dreq's last put) must be shown not to sleep or take
 what rpciod or the submitter holds.  Then it is measured on 106 when
 Mike has it back.
+
+## Step 3: T2 made safe
+
+Mike, 3 December: "I authorize it.  In fact, use ultracode with fable
+and opus in workers to cover as much ground as you can with verifying
+no sleeping and no lock that rpciod or the submitter holds", and
+"you'll need to also verify completion with LOCALIO usage (loopback
+with localio_enabled=Y)".
+
+### The audit (17:25 to 18:10, reading only)
+
+36 workers: eight dimensions, each read by a Fable and an Opus worker
+on their own (where the last reference can drop; the READ release; the
+WRITE release; what the iocb's completion and the request's last put
+reach; self-deadlock, reclaim and latency on rpciod; pNFS and NFSv4;
+LOCALIO; history and alternatives), each report then attacked by the
+other model, then a design from each model and each design attacked by
+the other.  What it found, the designs and the critiques are in
+[`audit/`](audit/).
+
+**The test patch (`hdr->dreq` gets no workqueue) must not be a
+commit.**  Where the release runs is never atomic and never under a
+lock of rpciod's: it is the worker that ends the reply's leg (rpciod,
+or xprtiod when the leg was woken off the transport's send queue), or
+the submitter's own `rpc_put_task_async()` when the task has ended
+first.  The trouble is what the release reaches:
+
+- **The last reference to the open context** (confirmed by all 16):
+  the completion tells the application its I/O is done before the
+  header and the request drop their references, so the file can be
+  closed, or a synchronous reader killed, by then, and the release
+  drops the last one: the NFSv4 CLOSE, the last `dput()` and `iput()`
+  (a delegation or layout returned and waited for), `nfs_close_local_fh()`
+  and `deactivate_super()`, on the workqueue those wait on.  It is what
+  `32bfb5c0f495d` and `101070ca2fe67` made nfsiod for.
+- **pNFS** (confirmed): flexfiles and filelayout send their DS I/O
+  through `nfs_initiate_pgio()` too, and their release resends through
+  the layout (a LAYOUTGET waited for) and drops the layout segment and
+  the DS client (`42f86b44a4d35`).
+- **WRITEs:** the completion takes the inode's `commit_mutex` and may
+  finish a whole request's batches; not measured, so left alone.
+- **LOCALIO** (both models, confirmed): a header that goes local
+  returns into `nfs_local_doio()` before `rpc_run_task()` and nothing
+  in `localio.c` reads `tk_workqueue`, so the change cannot reach a
+  local completion.  It reaches a LOCALIO mount through the headers
+  that go by RPC there: with `localio_direct_request_batching=N`, the
+  default, a batched READ that is not NOWAIT; I/O before the probe
+  answers; I/O after `localio_enabled` is cleared.  So a loopback run
+  must count the headers by route, or it passes on nothing.
+- Refuted in review: that the release runs inside the inline first leg
+  (the count is 2 there: it only completes), and that aio's `fput()`
+  runs on the worker (a kthread's is deferred).
+
+**The shape kept**, the nfs-only design ([`audit/design-nfs-only.md`](audit/design-nfs-only.md)):
+an O_DIRECT READ sent to the MDS by the generic code, on a server with
+no layout driver, and not swap, gets no workqueue and a release of its
+own, which takes the header's reference to the open context, runs the
+completion, and drops that reference last with
+`put_nfs_open_context_async()`: no reference dropped inside the
+completion can then be the last, and a last one goes to nfsiod as
+before.  WRITEs, pNFS, swap and the page cache keep nfsiod.  The other
+design ([`audit/design-sunrpc-flag.md`](audit/design-sunrpc-flag.md))
+adds a flag to sunrpc so that only a worker releases in place and the
+submitter's put still goes to nfsiod; it needs sunrpc and, on a server,
+the whole stack rebuilt, and both critiques found the submitter's
+release safe for these READs (their one submitter,
+`nfs_direct_read_schedule_iovec()`, holds an I/O reference on the
+request, so nothing is completed under its locks), so it is not taken.
+
+**The commit:** `36cec58f5e8ea` ("NFS: Release an O_DIRECT READ's RPC
+task where its reply is handled"), `fs/nfs/pagelist.c` and a
+`pnfs_enabled_sb()` stub for kernels without NFSv4 in `fs/nfs/pnfs.h`.
+Built on tardis2 into `/var/tmp/zc-run-logs/nfs-264-R` with `W=1`: nfs
+`2920106075FB3DC5476BAFB`, no warning; checkpatch quiet.
+
+**Left open, outside the commit:**
+
+- nfs.ko's text still running on an RPC worker after the last
+  superblock reference: `exit_nfs_fs()` waits with
+  `synchronize_rcu_tasks()` only under `CONFIG_NFS_LOCALIO` (set here);
+  the same exposure `nfs4_delegreturn_release()` has today.
+- In-kernel iocb completions (loop, nvmet, cachefiles on an NFS file)
+  now run on the per-CPU rpciod worker: latency only, not read.
+- `RPC_TASK_INLINE_OK` for a swap-in READ under the mmap lock
+  contradicts its own comment; it predates this round.
+- No lockdep or `DEBUG_ATOMIC_SLEEP` kernel is run here: the probes
+  below stand in for it.
+
+### The checks, on loopback: the plan
+
+[`check264.sh`](check264.sh), R the commit's build, T step 2's test
+build with `direct_trip_test=2` as the control:
+
+1. R, LOCALIO off: 4 KiB, 256 KiB and 1 MiB files written with crc32c
+   and read back verified on io_uring with registered buffers,
+   io_uring, libaio and psync, probed: where
+   `nfs_direct_read_completion()` runs (by its stack), whether the new
+   release is ever switched out not runnable, where the last put of an
+   open context runs.
+2. R, LOCALIO on, `localio_direct_request_batching` N and Y: the same,
+   the headers counted by route.
+3. R on NFSv4.2: 256 KiB.
+4. Readers killed with RPCs in flight, 80 times an arm, and the umount
+   timed: on R no last put of a context under an RPC worker; on T it is
+   expected, which shows the probe would see it.
+
+Then the rate: R against H259's build, as step 2 ran.
