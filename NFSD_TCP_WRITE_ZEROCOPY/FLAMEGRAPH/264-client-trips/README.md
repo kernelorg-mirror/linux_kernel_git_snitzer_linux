@@ -96,3 +96,43 @@ is not it: gcc 11.5.0 for both (the kernel's package 11.5.0-17, the
 client's 11.5.0-5), `-O2`, retpolines, no LTO; only the package
 release and pahole differ.  An A/B of 559's own modules against H259
 would say whether the build is the step at all.
+
+### 559's own modules against H259 ([`ab264s.sh`](ab264s.sh), 03:49 to 04:02)
+
+Mike: "ok, do the A/B before round 264's trip count".  S is 559's own
+NFS client modules (the module root `/root/zc-ckern/R559/root`: the
+rpm's `kernel/` tree, nothing in `updates/`; nfs D6C9, sunrpc 85BF), B
+H259:
+
+| run | arm | M IOPS (ports a / b) | p99 ms a / b | client busy (busiest) |
+|---|---|---|---|---|
+| t2-r2201 | S, 559's own | 4.46 (2.25 / 2.21) | 2.83 / 2.87 | 90% (98%) |
+| t2-r2202 | B, H259 | 4.41 (2.21 / 2.21) | 2.87 / 2.87 | 91% (98%) |
+| t2-r2203 | B, H259 | 4.37 (2.22 / 2.14) | 2.87 / 2.97 | 90% (98%) |
+| t2-r2204 | S, 559's own | 4.43 (2.23 / 2.20) | 2.87 / 2.90 | 91% (95%) |
+
+No new kernel warning; the client left on H259.  S 4.45 on average, B
+4.39: S ahead in both pairs by 0.05 to 0.06 (about 1%, inside a run's
+spread), and **559's own modules read 4.45, not round 243's 4.55 to
+4.66**: the step since round 243 is not the client's stack.
+
+**What else was looked at:**
+
+- **Trims:** `twoport.sh` trimmed every drive before every run until
+  `0debd7c3398ee` (2 December, 22:40), so rounds 243, 250 and 255 all
+  trimmed: round 250's batching-off runs read 4.46 and 4.47 trimmed,
+  and today's untrimmed runs read as round 255's trimmed did.  Not it.
+- **xeu:** round 243's runs had xeu 472A from `updates/` (labelled
+  Release 17); today's are the Release 18 RPM, the same srcversion 472A.
+  Not it.
+- **The settled setting:** the audits of t2-r2093 (round 243's 4.66)
+  and t2-r2204 differ only in those labels and in `gso_max`, which
+  t2-r2093's arm held at 262144 and the setting now holds itself.
+- **The boots:** both hosts are on the boots of 1 December evening (the
+  client 19:22, tardis2 19:52), before round 243.
+
+So the client stack, trims, xeu and the audited setting are ruled out;
+what is left is state the audit does not see.  Rounds 240 and 241 (1
+and 2 December) read 4.41 to 4.57 on 559's own modules, so round 243's
+4.62 to 4.66 may be the high end of the runs as much as today's are the
+low end.
