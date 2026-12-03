@@ -79,3 +79,54 @@ sunrpc 4CA9).  All without warnings.
 CPU a WRITE lower; the WRITE passes at 77.6.
 
 ## Results
+
+### tardis2 by RPC (3 December, 01:53 to 01:58)
+
+[`local259.sh`](local259.sh), log `/var/tmp/zc-run-logs/local259.log`.
+
+**Integrity with batching on (B) passed**, every fio write read back
+verified, no error:
+
+| engine, bs | batched headers | UNSTABLE WRITEs | FILE_SYNC WRITEs |
+|---|---|---|---|
+| io_uring fixedbufs 4 KiB | 0 (one page) | 0 | 262144 |
+| io_uring fixedbufs 256 KiB | 16384 | 0 | 16384 (each the whole I/O) |
+| io_uring fixedbufs 1 MiB | 16384 | 16384 | 0 |
+| io_uring fixedbufs 8 MiB | 32768 | 32768 | 0 |
+| libaio 4 KiB | 0 | 0 | 262144 |
+| libaio 256 KiB | 16384 | 0 | 16384 |
+| libaio 1 MiB | 16384 | 16384 | 0 |
+| libaio 8 MiB | 32768 | 32768 | 0 |
+
+`odirect259.py` 209 WRITEs, the file matched read O_DIRECT and cached;
+`odirect250.py` 409 READs, 0 mismatched; no new kernel warning.
+
+**The resend, forced on F, passed:** every UNSTABLE batch was sent
+again whole, FILE_SYNC, from the kept pages, the right ones (fio's
+checksums held):
+
+| engine, bs | UNSTABLE | FILE_SYNC, sent again | reschedules |
+|---|---|---|---|
+| io_uring fixedbufs 1 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 4096 (one an I/O) |
+| io_uring fixedbufs 8 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 512 |
+| libaio 1 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 4096 |
+| libaio 8 MiB | 16384, 4.000 GiB | 16384, 4.000 GiB | 512 |
+
+`odirect259.py` and `odirect250.py` matched on F too; no new kernel
+warning.
+
+**P B B P**, 8 MiB writes on libaio, the whole host's cycles (client
+and nfsd both, by loopback):
+
+| | P | B | B | P |
+|---|---|---|---|---|
+| GB/s | 4.14 | 3.41 | 4.16 | 4.17 |
+| k cycles a MiB | 1629 | 1710 | 1504 | 1632 |
+
+Mixed: the second B 8% under both P at their rate, the first B slower
+and dearer.  The host's count is mostly nfsd's and TCP's over loopback;
+the client's own CPU a WRITE is the client's passes below.  (The
+batched headers' count runs about 15% over the WRITEs' in these 5 s
+windows, against exactly equal in the integrity runs: bpftrace was
+started inside the load, and its kprobe counts before its tracepoint is
+attached.)
