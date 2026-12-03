@@ -172,8 +172,13 @@ void rx_loan_table_free(struct rx_loan_table *t)
 }
 EXPORT_SYMBOL_GPL(rx_loan_table_free);
 
-/* The counts agree and every borrowed entry holds a page. */
-bool rx_loan_table_refs_valid(const struct rx_loan_table *t)
+/*
+ * The counts agree and every borrowed entry holds a page; with @checked,
+ * whoever built the table checked its entries, and only the counts and the
+ * bitmaps are checked again.
+ */
+static bool __rx_loan_table_refs_valid(const struct rx_loan_table *t,
+				       bool checked)
 {
 	unsigned int index;
 
@@ -185,6 +190,8 @@ bool rx_loan_table_refs_valid(const struct rx_loan_table *t)
 	if (bitmap_weight(t->borrowed, t->count) != t->borrowed_count ||
 	    !bitmap_subset(t->page_pool, t->borrowed, t->count))
 		return false;
+	if (checked)
+		return true;
 	for (index = 0; index < t->count; index++)
 		if (test_bit(index, t->borrowed) &&
 		    (!t->bvec[index].bv_page ||
@@ -195,7 +202,23 @@ bool rx_loan_table_refs_valid(const struct rx_loan_table *t)
 			return false;
 	return true;
 }
+
+/* The counts agree and every borrowed entry holds a page. */
+bool rx_loan_table_refs_valid(const struct rx_loan_table *t)
+{
+	return __rx_loan_table_refs_valid(t, false);
+}
 EXPORT_SYMBOL_GPL(rx_loan_table_refs_valid);
+
+/*
+ * rx_loan_table_refs_valid() for a table whose entries were checked when it
+ * was published and have not changed since: the counts and bitmaps only.
+ */
+bool rx_loan_table_refs_valid_checked(const struct rx_loan_table *t)
+{
+	return __rx_loan_table_refs_valid(t, true);
+}
+EXPORT_SYMBOL_GPL(rx_loan_table_refs_valid_checked);
 
 /*
  * Page-pool pages of one record returned to their pool at a time.
@@ -206,6 +229,53 @@ EXPORT_SYMBOL_GPL(rx_loan_table_refs_valid);
 #define RX_LOAN_PUT_BATCH	XDP_BULK_QUEUE_SIZE
 
 /*
+ * Return @refs references to page-pool @netmem, held by entries side by
+ * side.  A driver that cuts a page into several receive buffers puts them
+ * in an skb in turn, so a record often holds two or more of one page's
+ * buffers next to each other, and often every reference to the page.
+ * Then page_pool_unref_netmem() drops them all with a read of the page's
+ * count, where one at a time the first drops took an atomic on a line
+ * other CPUs write.  Its last user holds the page at a count of 1, and
+ * the batch returns it by dropping that.
+ */
+static void rx_loan_put_run(netmem_ref *batch, unsigned int *nr,
+			    netmem_ref netmem, long refs)
+{
+	if (refs > 1 && page_pool_unref_netmem(netmem, refs))
+		return;
+	batch[(*nr)++] = netmem;
+	if (*nr == RX_LOAN_PUT_BATCH) {
+		page_pool_put_netmem_bulk(batch, *nr);
+		*nr = 0;
+	}
+}
+
+/*
+ * A prefetch is a hint the CPU may drop, and when the release's misses are
+ * many, it drops some: a page whose struct page is fetched only a batch
+ * ahead still misses at its drop.  So each is fetched a second time.  On
+ * arm64 the second request goes ahead of the first, into the L2 only and
+ * two batches ahead, and the prefetch a batch ahead finds it there.  Where
+ * there is no such prefetch, the page is prefetched again a few entries
+ * before its drop.
+ */
+#ifdef CONFIG_ARM64
+#define RX_LOAN_PREFETCH_AGAIN	(2 * RX_LOAN_PUT_BATCH)
+
+static __always_inline void rx_loan_prefetch_again(const void *p)
+{
+	asm volatile("prfm pstl2keep, %a0" : : "p" (p));
+}
+#else
+#define RX_LOAN_PREFETCH_AGAIN	4
+
+static __always_inline void rx_loan_prefetch_again(const void *p)
+{
+	prefetchw(p);
+}
+#endif
+
+/*
  * Return every borrowed entry of @t, whose references the caller checked
  * with rx_loan_table_refs_valid(): its bytes stay counted.  -EINVAL if
  * the table does not come out empty.
@@ -214,6 +284,8 @@ int rx_loan_table_release(struct rx_loan_table *t)
 {
 	netmem_ref batch[RX_LOAN_PUT_BATCH];
 	unsigned int index, nr = 0;
+	netmem_ref run = 0;
+	long run_refs = 0;
 
 	/* page_pool_put_netmem_bulk() does not check its array's bound. */
 	BUILD_BUG_ON(RX_LOAN_PUT_BATCH > XDP_BULK_QUEUE_SIZE);
@@ -222,7 +294,23 @@ int rx_loan_table_release(struct rx_loan_table *t)
 		     offsetofend(struct rx_loan_budget, stock) >
 		     offsetof(struct rx_loan_budget, lock));
 
+	/*
+	 * Each borrowed page's struct page has left this CPU's caches while
+	 * the record was written out, and is read and written again to drop
+	 * its references.  Fetch each a batch of entries ahead of its drop,
+	 * so that a batch's misses are in flight together and not taken one
+	 * page after another, and again as rx_loan_prefetch_again() says.
+	 */
+	for (index = 0; index < min(t->count, RX_LOAN_PUT_BATCH); index++)
+		prefetchw(t->bvec[index].bv_page);
+	for (; index < min(t->count, RX_LOAN_PREFETCH_AGAIN); index++)
+		rx_loan_prefetch_again(t->bvec[index].bv_page);
 	for (index = 0; index < t->count; index++) {
+		if (index + RX_LOAN_PREFETCH_AGAIN < t->count)
+			rx_loan_prefetch_again(t->bvec[index +
+					RX_LOAN_PREFETCH_AGAIN].bv_page);
+		if (index + RX_LOAN_PUT_BATCH < t->count)
+			prefetchw(t->bvec[index + RX_LOAN_PUT_BATCH].bv_page);
 		if (!test_bit(index, t->borrowed))
 			continue;
 		/*
@@ -231,10 +319,18 @@ int rx_loan_table_release(struct rx_loan_table *t)
 		 */
 		if (IS_ENABLED(CONFIG_PAGE_POOL) &&
 		    test_bit(index, t->page_pool)) {
-			batch[nr++] = page_to_netmem(t->bvec[index].bv_page);
-			if (nr == ARRAY_SIZE(batch)) {
-				page_pool_put_netmem_bulk(batch, nr);
-				nr = 0;
+			struct page *page = t->bvec[index].bv_page;
+			netmem_ref netmem;
+
+			netmem = netmem_compound_head(page_to_netmem(page));
+			if (run_refs && netmem == run) {
+				run_refs++;
+			} else {
+				if (run_refs)
+					rx_loan_put_run(batch, &nr, run,
+							run_refs);
+				run = netmem;
+				run_refs = 1;
 			}
 		} else {
 			rx_loan_put_borrowed(t->bvec[index].bv_page, false);
@@ -244,6 +340,8 @@ int rx_loan_table_release(struct rx_loan_table *t)
 		t->refs_released++;
 		t->borrowed_count--;
 	}
+	if (run_refs)
+		rx_loan_put_run(batch, &nr, run, run_refs);
 	if (nr)
 		page_pool_put_netmem_bulk(batch, nr);
 	if (WARN_ON_ONCE(t->borrowed_count ||
@@ -581,32 +679,6 @@ unsigned int rx_loan_hold_factor(const struct rx_loan_hold *h,
 EXPORT_SYMBOL_GPL(rx_loan_hold_factor);
 
 #if IS_ENABLED(CONFIG_INET)
-/*
- * A socket held again at a lower factor (rx_loan_hold_stale()) gets a
- * higher ratio ceiling and window clamp, but neither lifts what the first
- * hold held down: TCP lowers its ratio to a lower ceiling at once and
- * raises it only when it next measures a segment of a new size, and a
- * higher clamp raises rcv_ssthresh only as far as the window TCP already
- * offers.  The window would stay where the first hold left it for the
- * socket's life, so that a socket held before its budget had learned its
- * factor never had the window of those held after.  Lift both: the ratio
- * to the new ceiling where the old one held it, rcv_ssthresh by what the
- * clamp rose.  TCP still offers no more window than the free buffer
- * allows.
- */
-static void rx_loan_hold_raise(struct sock *sk, u8 old_ratio, u32 old_clamp)
-{
-	struct tcp_sock *tp = tcp_sk(sk);
-
-	lock_sock(sk);
-	if (tp->scaling_ratio == old_ratio && tp->scaling_ratio_max > old_ratio)
-		tp->scaling_ratio = tp->scaling_ratio_max;
-	if (tp->window_clamp > old_clamp)
-		tp->rcv_ssthresh = min(tp->window_clamp, tp->rcv_ssthresh +
-				       (tp->window_clamp - old_clamp));
-	release_sock(sk);
-}
-
 /**
  * rx_loan_hold_apply - hold a TCP socket's receive buffer
  * @h: the socket's hold; its pending request is cleared
@@ -663,7 +735,7 @@ int rx_loan_hold_apply(struct rx_loan_hold *h, struct sock *sk,
 	tcp_sock_set_scaling_ratio_max(sk, ratio);
 	err = tcp_sock_set_window_clamp(sk, *clamp);
 	if (!err && again)
-		rx_loan_hold_raise(sk, old_ratio, old_clamp);
+		tcp_sock_raise_rcv_window(sk, old_ratio, old_clamp);
 	h->held = true;
 	return err;
 }
@@ -751,7 +823,7 @@ void rx_loan_hold_release(struct sock *sk)
 	release_sock(sk);
 
 	if ((u32)clamp > old_clamp && !tcp_sock_set_window_clamp(sk, clamp))
-		rx_loan_hold_raise(sk, old_ratio, old_clamp);
+		tcp_sock_raise_rcv_window(sk, old_ratio, old_clamp);
 }
 EXPORT_SYMBOL_GPL(rx_loan_hold_release);
 #endif /* CONFIG_INET */
@@ -1505,13 +1577,14 @@ static void rx_loan_wait_locked(struct rx_loan_budget *lb,
 		return;
 	w->ticket = ticket;
 	w->budget = lb;
-	list_for_each_entry(pos, &lb->waiters, node) {
-		if (pos->ticket > ticket) {
-			list_add_tail(&w->node, &pos->node);
+	/* From the newest: a waiter refused for the first time goes last. */
+	list_for_each_entry_reverse(pos, &lb->waiters, node) {
+		if (pos->ticket <= ticket) {
+			list_add(&w->node, &pos->node);
 			return;
 		}
 	}
-	list_add_tail(&w->node, &lb->waiters);
+	list_add(&w->node, &lb->waiters);
 }
 
 /* @w no longer waits. */
@@ -1529,13 +1602,18 @@ static void rx_loan_link_locked(struct rx_loan_budget *lb,
 {
 	struct rx_loan_credit *pos;
 
-	list_for_each_entry(pos, &lb->inflight, node) {
-		if (pos->ticket > cr->ticket) {
-			list_add_tail(&cr->node, &pos->node);
+	/*
+	 * From the newest: a record is admitted only as the oldest waiter or
+	 * with nobody waiting, so its ticket is nearly always the newest, and
+	 * walking from the oldest would touch every record in flight.
+	 */
+	list_for_each_entry_reverse(pos, &lb->inflight, node) {
+		if (pos->ticket <= cr->ticket) {
+			list_add(&cr->node, &pos->node);
 			goto linked;
 		}
 	}
-	list_add_tail(&cr->node, &lb->inflight);
+	list_add(&cr->node, &lb->inflight);
 linked:
 	cr->linked = true;
 	cr->budget = lb;
