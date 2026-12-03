@@ -1779,7 +1779,7 @@ static bool xprt_request_sleep_receive(struct rpc_task *task)
 	if (xprt->ops->wait_for_reply_request !=
 	    xprt_wait_for_reply_request_def)
 		return false;
-	spin_lock(&xprt->queue_lock);
+	spin_lock(&xprt->recv_lock);
 	if (test_bit(RPC_TASK_NEED_RECV, &task->tk_runstate) &&
 	    !xprt_request_retransmit_after_disconnect(task)) {
 		moved = rpc_sleep_move_timeout(&xprt->sending, &xprt->pending,
@@ -1790,7 +1790,7 @@ static bool xprt_request_sleep_receive(struct rpc_task *task)
 			rpc_wake_up_queued_task_set_status(&xprt->pending,
 					task, -ENOTCONN);
 	}
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 	return moved;
 }
 
