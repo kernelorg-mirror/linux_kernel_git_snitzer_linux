@@ -600,3 +600,41 @@ IOPS B N N B N B B N (H259, H265); then with the client on H265 the
 WRITE pass (77.6) and the READ pass (81.0), each run again on RERUN.
 The client is left on H259 after, its `updates/` unchanged until Mike
 says otherwise.
+
+### On 106: the results (21:04 to 21:40)
+
+Log `/var/tmp/zc-run-logs/client264.log`.
+
+**The trips on H265 (t2-r2206, probed, 4.55 M IOPS):** nfsiod's
+release **0.000 a READ** against step 1's 0.94 on H259 (t2-r2205,
+probed, 4.07 M).  (rpciod 1.66 a READ call here, counted against the
+client's NFSv3 READ calls, where step 1 counted against RPC tasks.)
+
+**IOPS, B N N B N B B N, unprobed:**
+
+| arm | runs | M IOPS | mean | client busy |
+|---|---|---|---|---|
+| B, H259 | t2-r2207, r2210, r2212, r2213 | 4.57, 4.51, 4.63, 4.54 | 4.56 | 90 to 91% |
+| N, H265 | t2-r2208, r2209, r2211, r2214 | 4.65, 4.73, 4.62, 4.63 | **4.66** | 88 to 89% |
+
+**+2.1%**, H265 ahead in three pairs and level in the fourth (4.62
+against 4.63), the client 2 points less busy; every H265 run above 4.6,
+and t2-r2209's **4.73 M the best IOPS run on record** (round 243's 4.66
+before it).  H259 itself read 4.51 to 4.63, against this morning's 4.37
+to 4.50 on the same stack: 106 was rebooted while lent out, so the step
+round 264 could not explain may have been the client's state.
+
+**The WRITE pass on H265: t2-r2215, PASS, 78.90 GB/s**, no drive
+stepped down, no new kernel warning.
+
+**The READ pass on H265: t2-r2216, FAIL, 76.06 GB/s**, no new kernel
+warning.  The drives were the limit: all eight read 9.6 to 9.7 GB/s at
+98% busy, where every good pass had them at 10.4 to 10.6 (t2-r2189
+84.32, r2181 83.00, r2156 81.83); the client 48% busy, the server's
+CPUs 15 to 18%, both ports even, no drops.  It ran about 3 minutes
+after the WRITE pass had written some 159 GB to each drive (t2-r2189
+ran 20 minutes after its WRITE passes).  So the drives look slowed by
+the writes, not the client, but a pass below 80 is not explained away:
+the READ passes are run again, H259 and H265 interleaved (B N N B), so
+that a stack would show beside the other and the drives' recovery shows
+in both.
