@@ -58,6 +58,101 @@ extern atomic_t			nfsd_th_cnt;		/* number of available threads */
 
 extern const struct seq_operations nfs_exports_op;
 
+/*
+ * One cached export: a key and the slot's own reference on the
+ * svc_expkey it found and on the svc_export that resolves to.
+ */
+struct nfsd_exp_slot_ent {
+	u64			used;		/* the slot's clock at last use */
+	struct net		*net;
+	struct auth_domain	*client;	/* compared only; ek pins it */
+	struct cache_detail	*ekcd;
+	struct svc_expkey	*ek;
+	struct svc_export	*exp;
+	u32			fsid[6];
+	u8			fsid_type;
+};
+
+/* The most words of a file id a slot keeps; a longer one is not lent. */
+#define NFSD_FH_SLOT_WORDS	6
+
+/*
+ * A list of things for the nfsd threads to release, as the open file
+ * cache's closes and the file handle borrow's unlinked dentries are: a
+ * producer queues an item and wakes a thread; a thread, between
+ * requests, takes a few and wakes another when more are left.
+ */
+
+/* Queue @item at the tail of @head, under @lock, and wake a thread of @serv. */
+static inline void nfsd_dispose_queue(spinlock_t *lock, struct list_head *head,
+				      struct list_head *item,
+				      struct svc_serv *serv)
+{
+	spin_lock(lock);
+	list_move_tail(item, head);
+	spin_unlock(lock);
+	if (serv)
+		svc_wake_up(serv);
+}
+
+/* Move up to @max items of @head to @batch under @lock; any left? */
+static inline bool nfsd_dispose_take(spinlock_t *lock, struct list_head *head,
+				     struct list_head *batch, unsigned int max)
+{
+	unsigned int i;
+	bool more;
+
+	spin_lock(lock);
+	for (i = 0; i < max && !list_empty(head); i++)
+		list_move_tail(head->next, batch);
+	more = !list_empty(head);
+	spin_unlock(lock);
+	return more;
+}
+
+/*
+ * One decoded file handle: the dentry that file id @fid of type
+ * @fileid_type resolved to under @exp, one of the slot's exports, and
+ * the slot's own reference on it.  Only regular files are kept.
+ */
+struct nfsd_fh_slot_ent {
+	u64			used;		/* the slot's clock at last use */
+	time64_t		last;		/* seconds_since_boot() then */
+	struct svc_export	*exp;		/* compared only; an entry pins it */
+	struct dentry		*dentry;
+	struct nfsd_file	*nf;		/* its open file, a reference */
+	u32			fid[NFSD_FH_SLOT_WORDS];
+	u8			fileid_type;
+	u8			len;		/* words of @fid */
+};
+
+/*
+ * The exports an nfsd thread has cached, for NFSv3 requests from an
+ * AUTH_SYS or AUTH_NULL client: up to @nr entries, the least recently
+ * used replaced on a miss.  A request whose key matches one borrows that
+ * export for the life of its svc_fh instead of looking it up and taking
+ * and dropping shared references.
+ *
+ * @lock guards @borrowed and @dead.  While @borrowed is set only its
+ * holder (the owner thread, or a drain that claimed an idle slot) reads
+ * or changes the entries.  See export.c.
+ */
+struct nfsd_exp_slot {
+	spinlock_t		lock;		/* guards borrowed, dead */
+	bool			borrowed;	/* the entries are claimed */
+	bool			dead;		/* drained while borrowed */
+	bool			enabled;	/* a thread's or rtc rqst's slot */
+	bool			registered;	/* on the drain list (owner) */
+	unsigned int		nr;		/* entries in @ent */
+	unsigned int		mru;		/* the entry hit or filled last */
+	u64			clock;		/* bumped on every hit and fill */
+	struct nfsd_exp_slot_ent *ent;
+	unsigned int		nfh;		/* entries in @fh */
+	unsigned int		fh_mru;		/* the file handle hit or filled last */
+	struct nfsd_fh_slot_ent	*fh;		/* decoded handles under @ent's exports */
+	struct list_head	link;
+};
+
 struct nfsd_thread_local_info {
 	struct nfs4_client	**ntli_lease_breaker;
 	int			ntli_cachetype;
@@ -66,6 +161,9 @@ struct nfsd_thread_local_info {
 	/* the decode's raised copy of ntli_fh_base (nfsd_set_fh_dentry()) */
 	const struct cred	*ntli_fh_base;
 	const struct cred	*ntli_fh_cred;
+	/* ntli_fh_base was its task's real cred */
+	bool			ntli_fh_real;
+	struct nfsd_exp_slot	ntli_exp_slot;
 };
 
 /*

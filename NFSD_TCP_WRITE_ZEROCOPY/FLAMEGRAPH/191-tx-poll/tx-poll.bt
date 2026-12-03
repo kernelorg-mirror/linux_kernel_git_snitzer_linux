@@ -1,0 +1,91 @@
+/*
+ * tx-poll.bt: FLAMEGRAPH round 191, how long after xeu_start_xmit() an
+ * nfsd skb's transmit completion is reported, and where that time goes.
+ * Each TX ring has its own interrupt on its own CPU (the odd CPUs 1-7 and
+ * 57-63 on tardis2), apart from the RX rings, so a ring is its CPU here.
+ * One nfsd skb in eight is sampled (by its address).
+ *   wire  : xeu_start_xmit() -> the interrupt of the poll that frees it,
+ *           with the bytes BQL had queued ahead of it on its TX queue at
+ *           xmit (dql num_queued - num_completed): the time to send those
+ *           at a queue's share of the port is the wait for the wire.
+ *   irq   : the TX interrupt -> xeu_tx_poll() on its CPU (softirq).
+ *   batch : xeu_tx_poll() -> the skb's tcp_wfree() inside it.
+ * Also each TX poll's skbs freed, the gap between a ring's polls, and the
+ * polls that start with no interrupt before them (a re-poll at budget).
+ */
+kprobe:xeu_napi_intr
+/cpu % 2 == 1/
+{
+	@irq_t[cpu] = nsecs;
+	@tx_irqs = count();
+}
+
+kprobe:xeu_tx_poll
+{
+	if (@pc[cpu]) { @poll_skbs = hist((uint64)@pc[cpu]); }
+	@pc[cpu] = 0;
+	if (@last[cpu]) { @poll_gap_us = hist((uint64)(nsecs - @last[cpu]) / 1000); }
+	@last[cpu] = nsecs;
+	if (@irq_t[cpu]) {
+		@irq_us = hist((uint64)(nsecs - @irq_t[cpu]) / 1000);
+		@irq_sum += nsecs - @irq_t[cpu]; @irq_n++;
+		@poll_irq[cpu] = @irq_t[cpu];
+		delete(@irq_t[cpu]);
+	} else {
+		@poll_irq[cpu] = 0;
+		@polls_no_irq = count();
+	}
+	@poll_t[cpu] = nsecs;
+	@tx_polls = count();
+}
+
+kprobe:xeu_start_xmit
+/((struct sk_buff *)arg0)->sk &&
+ ((struct sk_buff *)arg0)->sk->__sk_common.skc_num == 2049 &&
+ ((arg0 >> 8) & 7) == 0/
+{
+	$skb = (struct sk_buff *)arg0;
+	$dev = (struct net_device *)arg1;
+	$q = (struct netdev_queue *)((uint64)$dev->_tx +
+		(uint64)$skb->queue_mapping * sizeof(struct netdev_queue));
+	$ahead = (uint32)($q->dql.num_queued - $q->dql.num_completed);
+	@x_t[arg0] = nsecs;
+	@x_ahead[arg0] = $ahead;
+	@ahead_kb = hist((uint64)$ahead / 1024);
+	@ahead_sum += $ahead; @ahead_n++;
+	@skb_kb = hist((uint64)$skb->len / 1024);
+}
+
+kprobe:tcp_wfree
+{
+	@pc[cpu]++;
+	if (@x_t[arg0]) {
+		$x = @x_t[arg0];
+		@total_us = hist((uint64)(nsecs - $x) / 1000);
+		@total_sum += nsecs - $x; @total_n++;
+		if (@poll_irq[cpu] > $x) {
+			@wire_us = hist((uint64)(@poll_irq[cpu] - $x) / 1000);
+			@wire_sum += @poll_irq[cpu] - $x; @wire_n++;
+			@batch_us = hist((uint64)(nsecs - @poll_t[cpu]) / 1000);
+			@batch_sum += nsecs - @poll_t[cpu]; @batch_n++;
+		} else {
+			@freed_before_its_irq = count();
+		}
+		delete(@x_t[arg0]); delete(@x_ahead[arg0]);
+	}
+}
+
+END
+{
+	printf("mean us: xmit to wfree %d (n %d); xmit to irq %d (n %d), irq to poll %d (n %d), poll to wfree %d (n %d); BQL ahead at xmit %d KiB (n %d)\n",
+	       @total_n ? (uint64)@total_sum / (uint64)@total_n / 1000 : 0, @total_n,
+	       @wire_n ? (uint64)@wire_sum / (uint64)@wire_n / 1000 : 0, @wire_n,
+	       @irq_n ? (uint64)@irq_sum / (uint64)@irq_n / 1000 : 0, @irq_n,
+	       @batch_n ? (uint64)@batch_sum / (uint64)@batch_n / 1000 : 0, @batch_n,
+	       @ahead_n ? (uint64)@ahead_sum / (uint64)@ahead_n / 1024 : 0, @ahead_n);
+	clear(@irq_t); clear(@pc); clear(@last); clear(@poll_irq); clear(@poll_t);
+	clear(@x_t); clear(@x_ahead);
+	clear(@total_sum); clear(@total_n); clear(@wire_sum); clear(@wire_n);
+	clear(@irq_sum); clear(@irq_n); clear(@batch_sum); clear(@batch_n);
+	clear(@ahead_sum); clear(@ahead_n);
+}

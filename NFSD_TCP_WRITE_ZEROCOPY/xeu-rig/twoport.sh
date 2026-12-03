@@ -37,7 +37,8 @@
 # port down and up first, which zeroes its rings' counters, and puts the
 # rings' interrupts back on their CPUs afterwards.
 # IOENGINE=<fio engine> (libaio; io_uring, with FIXEDBUFS=1 for registered
-# buffers, FLAMEGRAPH round 107; the fill stays on libaio),
+# buffers, FLAMEGRAPH round 107, and REGISTERFILES=1 for registered files,
+# round 228; the fill stays on libaio),
 # RUNTIME=<s> (45), JOBS=<n> (16), BS (8M), NCONN (16 on one port; on two,
 # common.sh's TWO_NCONN: 12 on tardis2, 16 on tardis1), PLACE=0 to leave
 # the flows where they fall.  For a run and put back after it:
@@ -98,6 +99,10 @@
 #                    CLIENT-SUNRPC.md)
 #   CLI_IRQB=keep    leave the client's irqbalance running (it is stopped for the run
 #                    and started again after it, so the NICs' interrupts stay put)
+#   CLI_PREP=<cmd>   run <cmd> on the client once its irqbalance is stopped, before
+#                    the mounts (an A/B's client setting, such as its interrupts'
+#                    placement), and CLI_UNPREP=<cmd> in the cleanup, before the end
+#                    audit and the irqbalance restart (FLAMEGRAPH round 195)
 #   PIN=0            leave the client's writers unpinned (PIN=1, the default since
 #                    7 November: each port's writers on the client CPUs of its NIC's
 #                    NUMA node, about 6% more on 514, t2-r209 to t2-r214)
@@ -184,6 +189,59 @@ ringdrop() { ethtool -S $1 | awk '/rx_hw_tail_drop_packets/{s+=$2} END{print s+0
 rxbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{s+=$2} END{print s+0}'; }
 txbytes() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_tx_bytes:$/{s+=$2} END{print s+0}'; }
 ringshare() { ethtool -S $1 | awk '$1 ~ /^ring_[0-9]+_rx_bytes:$/{print $2}' | tr '\n' ' '; }
+# ringstats <port>: each of the port's rings over the window, from the
+# whole ethtool -S taken at its start and end (srv-ethtool-<port>.0 and
+# .1) and the CPU of each ring's interrupt (srv-irqs-<port>.txt): its
+# share of the frames received, and what it dropped and why (tail: the
+# ring had no buffer for a frame; pp: its page_pool had none; sw: the
+# driver dropped it), with the page_pool's slow allocations, empty
+# caches, refills and returns that found the ring full.  FLAMEGRAPH
+# round 195: t2-r1652 and r1664 dropped on port a for the whole pass,
+# and the rig had only the port's sum.  Since t2-r1673 found one ring
+# so (port a's ring 1, CPU 2), also the frames it received for each it
+# sent (a ring polled late merges more into each GRO packet and ACKs
+# less: 21.6 there against 16.1) and its CPU's softnet counts over the
+# window (srv-softnet.0 and .1: frames processed, dropped at the
+# backlog, and net_rx_action's time squeezes, out of budget or time).
+ringstats() {
+	paste srv-ethtool-$1.0 srv-ethtool-$1.1 | awk -v p=$1 -v irqs="$(cat srv-irqs-$1.txt 2>/dev/null)" -v sn0="$(cat srv-softnet.0 2>/dev/null)" -v sn1="$(cat srv-softnet.1 2>/dev/null)" '
+	function sn(text, arr,   l, n, i, f) { n = split(text, l, "\n"); for (i = 1; i <= n; i++) if (split(l[i], f, " ") >= 13) { c = strtonum("0x" f[13]); arr[c, 1] = strtonum("0x" f[1]); arr[c, 2] = strtonum("0x" f[2]); arr[c, 3] = strtonum("0x" f[3]) } }
+	$1 ~ /^ring_[0-9]+_(rx|tx)_/ && $1 == $3 {
+		k = $1; sub(/:$/, "", k); r = k; sub(/^ring_/, "", r); sub(/_.*/, "", r); k = substr(k, length("ring_" r "_") + 1)
+		if (k ~ /^rx_/) k = substr(k, 4)
+		d[r, k] = $4 - $2; if (r + 1 > nr) nr = r + 1
+	}
+	END {
+		n = split(irqs, a, " "); for (i = 1; i <= n; i++) { split(a[i], b, "="); cpu[b[1]] = b[2] }
+		sn(sn0, s0); sn(sn1, s1)
+		for (r = 0; r < nr; r++) t += d[r, "packets"]
+		printf "rings of %s in the window:", p
+		for (r = 0; r < nr; r++) {
+			c = cpu["Rx-" r]
+			printf "%s ring %d (CPU %s) %.0f%%, drops tail %d pp %d sw %d, pp slow %d empty %d refill %d, ring full %d, %.1f frames a frame sent", (r ? ";" : ""), r, (c != "" ? c : "-"), (t ? 100 * d[r, "packets"] / t : 0), d[r, "hw_tail_drop_packets"], d[r, "hw_pp_drop_packets"], d[r, "sw_dropped"], d[r, "pp_alloc_slow"], d[r, "pp_alloc_empty"], d[r, "pp_alloc_refill"], d[r, "pp_recycle_ring_full"], (d[r, "tx_packets"] ? d[r, "packets"] / d[r, "tx_packets"] : 0)
+			if (c ~ /^[0-9]+$/ && (c, 1) in s1)
+				printf ", softnet %d processed, %d dropped, %d squeezed", s1[c, 1] - s0[c, 1], s1[c, 2] - s0[c, 2], s1[c, 3] - s0[c, 3]
+		}
+		print ""
+	}'
+}
+# ringsec <seconds>: each ring's tail drops, slow allocations and frames
+# received, every second of the window, into ring-sec-<port>.tsv, to see
+# when a ring's drops begin and whether they come in bursts.  On CPU 55,
+# as wframe.sh's depth sampler.
+ringsec() {
+	local i p
+	for p in $PORTS; do echo "t ring tail slow rx_packets" > ring-sec-$p.tsv; done
+	for ((i = 0; i < $1; i++)); do
+		for p in $PORTS; do
+			taskset -c 55 ethtool -S ${DEV[$p]} | awk -v t=$i '
+				$1 ~ /^ring_[0-9]+_rx_(hw_tail_drop_packets|pp_alloc_slow|packets):$/ {
+					k = $1; sub(/:$/, "", k); r = k; sub(/^ring_/, "", r); sub(/_.*/, "", r); k = substr(k, length("ring_" r "_rx_") + 1); v[r, k] = $2; if (r + 1 > nr) nr = r + 1 }
+				END { for (r = 0; r < nr; r++) print t, r, v[r, "hw_tail_drop_packets"], v[r, "pp_alloc_slow"], v[r, "packets"] }' >> ring-sec-$p.tsv
+		done
+		sleep 1
+	done
+}
 cretr() { cl "awk '/^Tcp:/ && !h {for (i = 1; i <= NF; i++) if (\$i == \"RetransSegs\") c = i; h = 1; next} /^Tcp:/ {print \$c}' /proc/net/snmp"; }
 
 SP=/sys/module/sunrpc/parameters
@@ -222,6 +280,10 @@ setq() {	# setq <client dev> <codel|fq|fqNN>
 }
 declare -A ALIASES
 cleanup() {
+	# the placement's histograms, if a run stopped while they were armed
+	for p in a b; do
+		echo "!hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]:-}\"" >> /sys/kernel/tracing/events/net/napi_gro_receive_entry/trigger 2>/dev/null
+	done
 	for k in rcvbuf linger_us copy_threads lowat keep want_eighths; do [ -e $SP/svc_tcp_rx_$k ] && echo ${SAVE[$k]} > $SP/svc_tcp_rx_$k; done
 	[ -n "${SAVE[spare]}" ] && echo ${SAVE[spare]} > $SP/svc_tcp_spare_bytes_max
 	echo ${SAVE[refill]} > /sys/module/xeu/parameters/rx_refill_thresh
@@ -234,9 +296,9 @@ cleanup() {
 	[ -n "${ENTRIES:-}${RINGS:-}" ] && { for p in $PORTS; do ethtool -G ${DEV[$p]} rx 256 2>/dev/null; done; sleep 7; }
 	for p in $PORTS; do
 		if [ "${KEEP_FILES:-0}" = 1 ]; then
-			cl "rm -f /mnt/rxr-$p[0-9]*/bal-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+			cl "for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
 		else
-			cl "rm -f /mnt/rxr-$p[0-9]*/f-* /mnt/rxr-$p[0-9]*/bal-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
+			cl "rm -f /mnt/rxr-$p[0-9]*/f-* 2>/dev/null; for m in /mnt/rxr-$p[0-9]*; do umount -f \$m 2>/dev/null; done"
 			for fs in ${FS[$p]}; do rm -f $fs/zcbudget/.twoport-filled; done
 		fi
 		for fs in ${FS[$p]}; do exportfs -u "${CLI[$p]}:$fs/zcbudget" 2>/dev/null; done
@@ -250,6 +312,7 @@ cleanup() {
 	# moved nfsd: the settled CPU layout back, and the host as the run left it.
 	"$RIG/settled.sh" place $PORTS
 	[ -n "${MAXBLK:-}" ] && "$RIG/settled.sh" apply > $OUT/maxblk-back.txt 2>&1	# max_block_size back, nfs-server restarted
+	[ -n "${PREPPED:-}" ] && { cl "${CLI_UNPREP:-true}" > $OUT/cli-unprep.txt 2>&1 || { echo "the client's CLI_UNPREP failed:"; cat $OUT/cli-unprep.txt; }; }
 	sleep 2
 	"$RIG/settled.sh" audit rest > $OUT/audit-end.txt 2>&1 || { echo "the host is not at the settled setting after the run:"; grep -E 'BAD|FAILED' $OUT/audit-end.txt; }
 	puppet_resume	# the client's puppet agent on again, if this run turned it off
@@ -295,11 +358,19 @@ SAVE[cscope]=$(cl "cat $WQS"); SAVE[cirqb]=$(cl "systemctl is-active irqbalance"
 cl "echo $CLI_SCOPE > $WQS" && [ "$(cl "cat $WQS")" = $CLI_SCOPE ] || { echo "the client's workqueue scope not set to $CLI_SCOPE"; exit 1; }
 # rpciod and xprtiod held to the node of the CPU that queues their work
 # (affinity_strict): none of the client's sends leaves from the far node.
-cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
+# A per-CPU workqueue (per_cpu 1: rpciod on the canary-WIP tip, David
+# Flynn's ccaaf769083fe) runs each item on the CPU that queued it, which
+# is stricter still, and has no affinity_strict: it is left as it is.
+cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && continue; [ -e \$d/affinity_strict ] || exit 1; echo $CLI_STRICT > \$d/affinity_strict; [ \$(cat \$d/affinity_strict) = $CLI_STRICT ] || exit 1; done" ||
 	{ [ $CLI_STRICT = 0 ] || { echo "the client's rpciod and xprtiod not made strict: is its sunrpc.ko the one in updates/ (WQ_SYSFS)? CLI_STRICT=0 runs without"; exit 1; }; }
 [ $CLI_IRQB = stop ] && [ "${SAVE[cirqb]}" = active ] && { cl "systemctl stop irqbalance" || { echo "the client's irqbalance not stopped"; exit 1; }; }
-echo "client: writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "cat /sys/devices/virtual/workqueue/{rpciod,xprtiod}/affinity_strict 2>/dev/null | paste -sd/" || echo -) (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
-echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}" | tee -a geometry.txt
+if [ -n "${CLI_PREP:-}" ]; then
+	PREPPED=1
+	cl "$CLI_PREP" > $OUT/cli-prep.txt 2>&1 || { echo "the client's CLI_PREP failed:"; cat $OUT/cli-prep.txt; exit 1; }
+	echo "client prep: $CLI_PREP ($(tail -1 $OUT/cli-prep.txt))" | tee -a geometry.txt
+fi
+echo "client: kernel $(cl "uname -r"), writers pinned $PIN, workqueue scope $(cl "cat $WQS") (was ${SAVE[cscope]}), rpciod and xprtiod strict $(cl "for w in rpciod xprtiod; do d=/sys/devices/virtual/workqueue/\$w; [ \"\$(cat \$d/per_cpu 2>/dev/null)\" = 1 ] && echo per-cpu || cat \$d/affinity_strict 2>/dev/null || echo -; done | paste -sd/") (sunrpc $(cl "cat /sys/module/sunrpc/srcversion")), irqbalance $(cl "systemctl is-active irqbalance") (was ${SAVE[cirqb]})" | tee -a geometry.txt
+echo "this run: rcvbuf $(cat $SP/svc_tcp_rx_rcvbuf) linger $(cat $SP/svc_tcp_rx_linger_us 2>/dev/null || echo -) copy_threads $(cat $SP/svc_tcp_rx_copy_threads 2>/dev/null || echo -) lowat $(cat $SP/svc_tcp_rx_lowat 2>/dev/null || echo -) keep $(cat $SP/svc_tcp_rx_keep 2>/dev/null || echo -) want_eighths $(cat $SP/svc_tcp_rx_want_eighths 2>/dev/null || echo -) spare $(cat $SP/svc_tcp_spare_bytes_max 2>/dev/null || echo -) rings ${RINGS:-4} entries ${ENTRIES:-256} qdisc ${QDISC:-codel} nconn $NCONN jobs $JOBS bs $BS rw $RW${RWMIX:+ rwmixread $RWMIX} iodepth $IODEPTH size $SIZE rsize $RSIZE wsize $WSIZE max_block_size $(cat /proc/fs/nfsd/max_block_size) io_cache_read $(cat /sys/kernel/debug/nfsd/io_cache_read) client pin $PIN ioengine ${IOENGINE:-libaio}${FIXEDBUFS:+ fixedbufs $FIXEDBUFS}${REGISTERFILES:+ registerfiles $REGISTERFILES}" | tee -a geometry.txt
 
 for p in $PORTS; do
 	d=${DEV[$p]}
@@ -357,7 +428,11 @@ for p in $PORTS; do
 	for fs in ${FS[$p]}; do
 		i=$((i + 1))
 		mountpoint -q $fs || { echo "$p: $fs is not mounted"; exit 1; }
-		fstrim $fs
+		# No trim unless TRIM=1 (Mike, 2 December: "we need to disable all
+		# trims"; FLAMEGRAPH round 256: each fstrim discards the drive's
+		# whole free space again, and the READ passes after trims read
+		# slow).
+		if [ "${TRIM:-0}" = 1 ]; then fstrim $fs; fi
 		mkdir -p $fs/zcbudget; chmod 777 $fs/zcbudget
 		exportfs -o rw,${EXPORT_SYNC:-sync},no_root_squash,insecure,no_subtree_check,fsid=${FSID[$p]}$i "${CLI[$p]}:$fs/zcbudget" || exit 1
 		srv=${SRV[$p]}
@@ -386,6 +461,7 @@ job() {	# job <port> <prefix> <seconds> [seconds of warm-up fio leaves out of it
 	local n=${NFS[$1]} per i
 	per=$(( JOBS / n )); [ $per -lt 1 ] && per=1
 	FB=; [ "${FIXEDBUFS:-0}" = 1 ] && FB=$'\nfixedbufs=1'
+	[ "${REGISTERFILES:-0}" = 1 ] && FB+=$'\nregisterfiles=1'
 	cat <<J
 [global]
 rw=${5:-$RW}
@@ -439,11 +515,57 @@ wrote > wrote.0
 # at a ring.  The mounts stay up, so the flows measured are those placed.
 if [ "${PLACE:-1}" != 0 ]; then
 	for p in $PORTS; do job $p bal 16 "" write | clput /tmp/twoport-bal-$p.fio; done
-	for p in $PORTS; do cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1; rm -f /mnt/rxr-$p[0-9]*/bal-*" & done
+	# The bal-* files are kept and written in place each run (Mike, 21
+	# November: "yes, keep the bal files"): deleted, their extents were
+	# freed by XFS's inodegc on a ring CPU of the server, into the load
+	# (FLAMEGRAPH round 175, "Why the runs spread").
+	# BAL_RM=1 deletes them after the placement load as before, for a run
+	# that is to show where their inodegc goes (round 175's trace).
+	# Each port's flows are counted in the kernel by an ftrace histogram on
+	# net:napi_gro_receive_entry, armed before the load starts (FLAMEGRAPH
+	# round 256): bpftrace's 3 s took its own start-up out of the window,
+	# and a port that placed only the flows it saw in what was left (0 to 5
+	# of 16, 14 of 86 port-passes on 2 December) read about 1.5 GB/s slower.
+	# The histograms are read until each port has a flow carrying data for
+	# each of its connections, or 10 s; a port still short is named in
+	# geometry.txt.  place-flows-<p>.txt keeps bpftrace's format for
+	# rss-place.py.
+	TRH=/sys/kernel/tracing/events/net/napi_gro_receive_entry
+	for p in $PORTS; do
+		echo "hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]}\"" >> $TRH/trigger
+	done
+	for p in $PORTS; do
+		brm=; [ "${BAL_RM:-0}" = 1 ] && brm="; rm -f /mnt/rxr-$p[0-9]*/bal-*"
+		cl "fio /tmp/twoport-bal-$p.fio > /tmp/twoport-bal-$p.out 2>&1$brm" &
+	done
+	place_hist() {	# place_hist <p>: the port's histogram as bpftrace printed it
+		awk -v want="name=place_$1:" '/^# trigger info:/ {on = index($0, want) > 0} on && /hash:/ {
+			h = $0; sub(/.*hash: */, "", h); sub(/[ ,].*/, "", h)
+			n = $0; sub(/.*napi_id: */, "", n); sub(/[ }].*/, "", n)
+			v = $0; sub(/.*len: */, "", v); sub(/ .*/, "", v)
+			printf "@flow[%s, %s]: %s\n", h, n, v }' $TRH/hist
+	}
+	place_flows() {	# place_flows <p>: flows carrying 5% or more of the busiest's bytes
+		place_hist $1 | awk -F': ' '{b[NR] = $2; if ($2 + 0 > t) t = $2 + 0} END {for (i in b) if (b[i] * 20 >= t) n++; print n + 0}'
+	}
+	declare -A PCONN
+	for p in $PORTS; do PCONN[$p]=$(ss -tnH state established "( sport = :2049 )" dst ${CLI[$p]} | wc -l); done
 	sleep 3
+	for i in $(seq 1 14); do
+		short=; for p in $PORTS; do [ "$(place_flows $p)" -ge "${PCONN[$p]}" ] || short=1; done
+		[ -z "$short" ] && break
+		sleep 0.5
+	done
+	for p in $PORTS; do
+		place_hist $p > place-flows-$p.txt
+		[ "$(place_flows $p)" -ge "${PCONN[$p]}" ] ||
+			echo "$p: short: $(place_flows $p) flows seen of ${PCONN[$p]} connections" | tee -a geometry.txt
+	done
+	for p in $PORTS; do
+		echo "!hist:name=place_$p:keys=hash,napi_id:vals=len:size=4096 if name == \"${DEV[$p]}\"" >> $TRH/trigger
+	done
 	for p in $PORTS; do
 		d=${DEV[$p]}
-		timeout -s INT 3 bpftrace -e "tracepoint:net:napi_gro_receive_entry /str(args.name) == \"$d\"/ { @flow[args.hash, args.napi_id] = sum(args.len); }" > place-flows-$p.txt 2>&1 < /dev/null
 		nr=$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')
 		n=$($YNL --do rss-get --json "{\"header\": {\"dev-name\": \"$d\"}}" --output-json 2>/dev/null | python3 -c 'import json, sys; print(len(json.load(sys.stdin).get("indir", [])))')
 		if tbl=$("$RIG/rss-place.py" place-flows-$p.txt "${RX_RINGS:-$nr}" "$n" 13 2> place-$p.txt) &&
@@ -465,7 +587,7 @@ for p in $PORTS; do job $p f $RUNTIME $WARM | clput /tmp/twoport-$p.fio; done
 # fill's sizes, so the read after it skips the fill (write-check.sh, then
 # read-check.sh).  A write that finds no valid marker, and any run without
 # KEEP_FILES, deletes the files and the markers after its load.
-for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' -e 's/^ioengine=.*/ioengine=libaio/' -e '/^fixedbufs=/d' > fill-$p.fio; done	# the fill always on libaio, so its marker holds whatever IOENGINE a run reads with
+for p in $PORTS; do job $p f 0 "" write | sed -e '/^time_based/d' -e '/^runtime=/d' -e '/^rwmixread=/d' -e 's/^bs=.*/bs=8M/' -e 's/^ioengine=.*/ioengine=libaio/' -e '/^fixedbufs=/d' -e '/^registerfiles=/d' -e 's/^iodepth=.*/iodepth=16/' > fill-$p.fio; done	# the fill always on libaio at iodepth 16, so its marker holds whatever IOENGINE and IODEPTH a run reads with
 FILLSUM=$(cat $(for p in $PORTS; do echo fill-$p.fio; done) | md5sum | cut -c1-32)
 filled=1
 for p in $PORTS; do for fs in ${FS[$p]}; do
@@ -540,6 +662,28 @@ ss -tmi '( sport = :2049 )' > ss-server.txt 2>&1
 cl "ss -tmi '( dport = :2049 )'" > ss-client.txt 2>&1
 declare -A F0 T0 B0 S0 TB0 X0
 R0=$(cretr)
+for p in $PORTS; do
+	ethtool -S ${DEV[$p]} > srv-ethtool-$p.0 2>&1
+	awk -v d=${DEV[$p]} '$NF ~ ("^" d "-Rx-[0-9]+$") {sub(/:/, "", $1); n = $NF; sub(/^.*-Rx-/, "Rx-", n); printf "%s=%s\n", n, $1}' /proc/interrupts |
+		while IFS== read -r n i; do echo -n "$n=$(cat /proc/irq/$i/effective_affinity_list) "; done > srv-irqs-$p.txt
+done
+cat /proc/net/softnet_stat > srv-softnet.0
+ringsec $W > /dev/null 2>&1 &
+# NAPI=1: 3 s of the window's end, each ring's NAPI polls (napi_poll,
+# by NAPI id: polls, polls that used their whole budget, frames, and the
+# time from one poll of it to the next as a histogram in us), into
+# napi-polls.txt.  It costs the rings' CPUs a little: opt in.
+if [ "${NAPI:-0}" = 1 ]; then
+	( sleep $(( W > 8 ? W - 5 : 1 )); timeout -s INT 3 bpftrace -e '
+	tracepoint:napi:napi_poll /str(args.dev_name) == "'${DEV[a]:-x}'" || str(args.dev_name) == "'${DEV[b]:-x}'"/ {
+		$id = ((struct napi_struct *)args.napi)->napi_id;
+		@polls[$id] = count(); @frames[$id] = sum(args.work);
+		if (args.work == args.budget) { @full[$id] = count(); }
+		if (@last[$id]) { @gap_us[$id] = hist((uint64)(nsecs - (uint64)@last[$id]) / (uint64)1000); }
+		@last[$id] = nsecs; @cpu[$id] = cpu;
+	}
+	END { clear(@last); }' > napi-polls.txt 2>&1 < /dev/null ) &
+fi
 for p in $PORTS; do d=${DEV[$p]}; F0[$p]=$(fifo $d); T0[$p]=$(ringdrop $d); B0[$p]=$(rxbytes $d); X0[$p]=$(txbytes $d); TB0[$p]=$(now); S0[$p]=$(ringshare $d); done
 N0=$(nfsdc); TN0=$(now)
 mpstat -P ALL $W 1 > srv-mpstat.txt 2>&1 &
@@ -588,6 +732,8 @@ for p in $PORTS; do
 		     if (rmax > 0.05) printf " and reading %.1f to %.1f", rmin, rmax
 		     printf ", busiest %.0f%% busy\n", umax}'
 done > drives.txt
+for p in $PORTS; do ethtool -S ${DEV[$p]} > srv-ethtool-$p.1 2>&1; done
+cat /proc/net/softnet_stat > srv-softnet.1
 {
 	echo "port dev fio_GBps wire_GBps fifo_drops ring_drops ring_shares window_s"
 	for p in $PORTS; do
@@ -738,6 +884,7 @@ for q in sys.argv[1:]:
             if t and qc:
                 print("client NIC of %s: %.1f%% of its packets sent from the far node's CPUs" % (q, 100 * far / t))
 EOF
+for p in $PORTS; do ringstats $p; done | tee -a summary.txt
 region_sampled() {
 	echo "region pages in use, sampled every ${REGION_MS:-20} ms, the slots and caches free (a lower bound of the peak): $(awk 'NR > 1 {h[++n] = $2} END {asort(h); printf "median %d, 99th percentile %d, at most %d", h[int(n / 2) + 1], h[int(n * 0.99) + 1], h[n]}' region-sec.tsv)" | tee -a summary.txt
 }

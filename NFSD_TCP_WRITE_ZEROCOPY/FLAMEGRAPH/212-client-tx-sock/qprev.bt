@@ -1,0 +1,29 @@
+// qprev.bt: FLAMEGRAPH round 212.  For each transport, the CPU and
+// function of the last queue_lock user that can be probed (its entry
+// stands for its acquisition), and at each receive-side user (6 lookup,
+// 7 complete) whether that last user ran on the same CPU, which it was
+// (1 enqueue_receive, 2 enqueue_transmit, 3 xprt_transmit, 4
+// wait_receive, 5 dequeue_xprt, 6 lookup, 7 complete) and how long ago.
+// struct rpc_task's tk_xprt is at 168 in the client's sunrpc.ko (pahole).
+kprobe:xprt_request_enqueue_receive { $x = *(uint64 *)(arg0 + 168); @c[$x] = cpu + 1; @f[$x] = 1; @t[$x] = nsecs; }
+kprobe:xprt_request_enqueue_transmit { $x = *(uint64 *)(arg0 + 168); @c[$x] = cpu + 1; @f[$x] = 2; @t[$x] = nsecs; }
+kprobe:xprt_transmit { $x = *(uint64 *)(arg0 + 168); @c[$x] = cpu + 1; @f[$x] = 3; @t[$x] = nsecs; }
+kprobe:xprt_request_wait_receive { $x = *(uint64 *)(arg0 + 168); @c[$x] = cpu + 1; @f[$x] = 4; @t[$x] = nsecs; }
+kprobe:xprt_request_dequeue_xprt { $x = *(uint64 *)(arg0 + 168); @c[$x] = cpu + 1; @f[$x] = 5; @t[$x] = nsecs; }
+kprobe:xprt_lookup_rqst {
+	$x = arg0;
+	if (@c[$x]) {
+		@prev[6, @c[$x] - 1 == cpu ? 1 : 0, @f[$x]] = count();
+		@gap[6, @c[$x] - 1 == cpu ? 1 : 0] = hist(nsecs - @t[$x]);
+	}
+	@c[$x] = cpu + 1; @f[$x] = 6; @t[$x] = nsecs;
+}
+kprobe:xprt_complete_rqst {
+	$x = *(uint64 *)(arg0 + 168);
+	if (@c[$x]) {
+		@prev[7, @c[$x] - 1 == cpu ? 1 : 0, @f[$x]] = count();
+	}
+	@c[$x] = cpu + 1; @f[$x] = 7; @t[$x] = nsecs;
+}
+interval:s:4 { exit(); }
+END { clear(@c); clear(@f); clear(@t); }

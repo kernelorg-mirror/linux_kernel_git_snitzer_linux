@@ -1,0 +1,64 @@
+// ack.bt: FLAMEGRAPH round 197, step 1, the window at each pure ACK
+// nfsd's reads of a WRITE's record send (Mike, 26 November: "trace the
+// window first").  On port 2049's sockets only.  At __tcp_cleanup_rbuf
+// (sk, copied), the call ->read_sock makes once it has read, the
+// inputs to its two tests are taken: the delayed ACK's (an ACK
+// scheduled and more than one rcv_mss unacked, or a pushed segment
+// with the queue drained) and the window's (the window the client was
+// last given, rcv_wup + rcv_wnd - rcv_nxt, at most half the clamp, and
+// the window that could be offered now at least twice it).  A
+// tcp_send_ack inside the call is counted by which test sent it, with
+// the window then left to the client as a share of the clamp and the
+// bytes unacknowledged; a tcp_send_ack outside it (__tcp_ack_snd_check
+// from the softirq, mostly) is counted on its own.  The replies'
+// ACKs are not pure and are not counted here.
+kprobe:__tcp_cleanup_rbuf
+{
+	$sk = (struct sock *)arg0;
+	if ($sk->__sk_common.skc_num == 2049) {
+		$tp = (struct tcp_sock *)$sk;
+		$ic = (struct inet_connection_sock *)$sk;
+		$copied = (int64)(int32)arg1;
+		$p = $ic->icsk_ack.pending;
+		$un = $tp->rcv_nxt - $tp->rcv_wup;
+		$win = (int64)$tp->rcv_wup + $tp->rcv_wnd - $tp->rcv_nxt;
+		$win = $win < 0 ? 0 : $win;
+		$clamp = $tp->window_clamp;
+		$r = 0;
+		if (($p & 1) && $un > $ic->icsk_ack.rcv_mss) { $r = 1; }
+		else if (($p & 1) && $copied > 0 && (($p & 8) || (($p & 4) && $ic->icsk_ack.pingpong == 0)) && $sk->sk_backlog.rmem_alloc.counter == 0) { $r = 2; }
+		else if ($copied > 0 && 2 * $win <= $clamp) { $r = 3; }
+		@calls = count();
+		@copied_kib = hist($copied / 1024);
+		@clamp = stats($clamp);
+		@rcv_wnd = stats($tp->rcv_wnd);
+		@mss = stats($ic->icsk_ack.rcv_mss);
+		@pingpong = lhist($ic->icsk_ack.pingpong, 0, 4, 1);
+		@c[tid] = 1; @r[tid] = $r; @win[tid] = $clamp ? $win * 100 / $clamp : 0; @un[tid] = $un;
+	}
+}
+
+kretprobe:__tcp_cleanup_rbuf
+{
+	delete(@c[tid]); delete(@r[tid]); delete(@win[tid]); delete(@un[tid]);
+}
+
+kprobe:tcp_send_ack
+{
+	$sk = (struct sock *)arg0;
+	if ($sk->__sk_common.skc_num == 2049) {
+		if (@c[tid]) {
+			$r = @r[tid];
+			@ack_read[$r == 1 ? "1 delayed: >1 mss unacked" : $r == 2 ? "2 delayed: pushed, queue empty" : $r == 3 ? "3 window raised" : "0 none of the three?"] = count();
+			@ack_read_win_pct = lhist(@win[tid], 0, 101, 5);
+			@ack_read_unacked_kib = hist(@un[tid] / 1024);
+		} else {
+			@ack_other = count();
+		}
+	}
+}
+
+END
+{
+	clear(@c); clear(@r); clear(@win); clear(@un);
+}

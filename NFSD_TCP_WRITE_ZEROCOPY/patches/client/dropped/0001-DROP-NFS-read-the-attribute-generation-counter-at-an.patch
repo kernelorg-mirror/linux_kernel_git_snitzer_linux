@@ -1,0 +1,54 @@
+From 48b36df7fc69ec1fa3ad90d96ffb90ba6b58e480 Mon Sep 17 00:00:00 2001
+From: Mike Snitzer <snitzer@kernel.org>
+Date: Sat, 28 Nov 2026 19:58:36 +0000
+Subject: [PATCH] DROP: NFS: read the attribute generation counter at an RPC's
+ start
+
+FLAMEGRAPH round 208's test kernel, not to be kept: what the shared
+counter costs a 4 KiB READ.  nfs_fattr_init() takes the counter's
+value without incrementing it, and nfs_inc_attr_generation_counter(),
+which every barrier uses, returns the value before its increment.  An
+RPC started after a barrier then still reads a later value than the
+barrier's, and one started before it the barrier's value or an
+earlier one, but two RPCs started between the same two barriers share
+a value, and a reply whose value equals the inode's is not taken as
+newer.
+
+Signed-off-by: Mike Snitzer <snitzer@gmail.com>
+---
+ fs/nfs/inode.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/fs/nfs/inode.c b/fs/nfs/inode.c
+index 05f7d30f3b557..de4fd8f0e3e68 100644
+--- a/fs/nfs/inode.c
++++ b/fs/nfs/inode.c
+@@ -1991,9 +1991,14 @@ static unsigned long nfs_read_attr_generation_counter(void)
+ 	return atomic_long_read(&nfs_attr_generation_counter);
+ }
+ 
++/*
++ * A barrier takes the counter's value and moves the counter past it, so
++ * that an RPC started after the barrier reads a later value and one
++ * started before it reads the barrier's value or an earlier one.
++ */
+ unsigned long nfs_inc_attr_generation_counter(void)
+ {
+-	return atomic_long_inc_return(&nfs_attr_generation_counter);
++	return atomic_long_fetch_inc(&nfs_attr_generation_counter);
+ }
+ EXPORT_SYMBOL_GPL(nfs_inc_attr_generation_counter);
+ 
+@@ -2001,7 +2006,8 @@ void nfs_fattr_init(struct nfs_fattr *fattr)
+ {
+ 	fattr->valid = 0;
+ 	fattr->time_start = jiffies;
+-	fattr->gencount = nfs_inc_attr_generation_counter();
++	/* Read, not incremented: only a barrier moves the counter. */
++	fattr->gencount = nfs_read_attr_generation_counter();
+ 	fattr->owner_name = NULL;
+ 	fattr->group_name = NULL;
+ 	fattr->mdsthreshold = NULL;
+-- 
+2.52.0
+
