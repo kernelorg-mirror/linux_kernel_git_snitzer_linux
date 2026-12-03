@@ -63,3 +63,33 @@ completion's leaf smaller), READ passes at the mark (rate is the
 mesh's, round 256), the WRITE pass at 77.6.
 
 ## Results
+
+### LOCALIO on tardis2 (3 December, 00:46 to 00:52)
+
+[`local258.sh`](local258.sh), log `/var/tmp/zc-run-logs/local258.log`.
+
+**Integrity on X passed:** fio crc32c, 4 GiB each, written then read back
+and verified with the page cache dropped, no error in any:
+
+| engine | 4 KiB | 256 KiB | 1 MiB |
+|---|---|---|---|
+| io_uring, fixedbufs (bvec: no reference) | not batched (one page) | 16384 batched, 256 KiB each | 4096 batched, 1 MiB each |
+| libaio (user memory: pinned) | not batched (one page) | 16384 batched, 256 KiB each | 4096 batched, 1 MiB each |
+
+`odirect250.py` 409 READs, 0 mismatched; no new kernel warning.
+
+**A X X A**, 1 MiB O_DIRECT from io_uring's registered buffers, every
+I/O a batched header of 1 MiB:
+
+| | A | X | X | A |
+|---|---|---|---|---|
+| read GB/s | 13.02 | 12.93 | 12.94 | 12.94 |
+| read k cycles a MiB | 125 | **95** | **97** | 122 |
+| write GB/s | 10.21 | 10.21 | 10.20 | 10.21 |
+| write k cycles a MiB | 236 | **223** | **225** | 237 |
+
+A READ costs 22% less (96 k cycles a MiB against 123.5), a WRITE 5%
+(224 against 236.5), at the same rates.  A 1 MiB I/O is 64 pages of
+16 KiB: about 27 k cycles less a READ is about 430 cycles a page, a
+get and a put on a page io_uring has pinned since registration (the
+WRITE's put was `release_pages()`, batched, so it saved less).
