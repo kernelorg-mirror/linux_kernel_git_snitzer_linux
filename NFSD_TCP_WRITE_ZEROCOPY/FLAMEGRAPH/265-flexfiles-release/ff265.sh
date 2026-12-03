@@ -33,6 +33,9 @@ X=/home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig; cd "$X"
 . ./common.sh > /dev/null 2>&1
 R=$X/../FLAMEGRAPH/265-flexfiles-release T264=$X/../FLAMEGRAPH/264-client-trips G=$L/ff265; mkdir -p $G
 NFSD_KO=$L/nfsd-265-ff/nfsd/nfsd.ko
+# swap-sunrpc.sh swaps nfsd (its mounts and namespaces handled), and the
+# sunrpc with it: given the one already running, FEAD (AGENTS.md).
+FEAD=$L/sunrpc-241-prefetch/sunrpc/sunrpc.ko
 C=/etc/nfs.conf.d/zc-nfsv3-only.conf NOBLK=/etc/modprobe.d/zc265-noblock.conf
 E=/hs/nvme0/zc265 M=/mnt/zc265
 say() { echo "$(date +%T) $*"; }
@@ -51,10 +54,13 @@ arm() {	# arm F|P
 	say "arm $1: $SRC, NFSv4.2, localio_enabled $(cat /sys/module/nfs/parameters/localio_enabled)"
 }
 server_back() {
-	systemctl stop nfs-server
-	lsmod | grep -q '^nfsd ' && rmmod nfsd
 	[ -e $C.round265 ] && mv $C.round265 $C
 	rm -f $NOBLK
+	if [ -e /lib/modules/$(uname -r)/updates/nfsd.ko ]; then
+		SUNRPC_KO=$FEAD NFSD_KO=none ./swap-sunrpc.sh > $G/swap-back.txt 2>&1
+		say "swap back: $(tail -2 $G/swap-back.txt | paste -sd ' ')"
+	fi
+	systemctl is-active -q nfs-server || systemctl start nfs-server
 	AUDIT_CLIENT=0 ./settled.sh apply > $G/apply-back.txt 2>&1
 	say "server back: nfsd $(cat /sys/module/nfsd/srcversion 2>/dev/null) (558's own $(modinfo -F srcversion nfsd)), serves $(cat /proc/fs/nfsd/versions); drop-in $([ -s $C ] && echo there || echo MISSING); $(tail -1 $G/apply-back.txt)"
 }
@@ -164,8 +170,11 @@ mountpoint -q /hs/nvme0 || { say "/hs/nvme0 is not mounted"; exit 1; }
 dmesg > $G/dmesg.0
 # The server: the flexfiles nfsd, NFSv4 on
 echo 'install blocklayoutdriver /bin/false' > $NOBLK
-systemctl stop nfs-server && rmmod nfsd && insmod $NFSD_KO || { say "nfsd swap failed"; server_back; exit 1; }
-mv $C $C.round265 && systemctl start nfs-server || { say "nfs-server did not start"; server_back; exit 1; }
+[ "$(cat /sys/module/sunrpc/srcversion)" = "$(modinfo -F srcversion $FEAD)" ] || { say "the running sunrpc is not FEAD"; exit 1; }
+mv $C $C.round265
+SUNRPC_KO=$FEAD NFSD_KO=$NFSD_KO ./swap-sunrpc.sh > $G/swap-in.txt 2>&1
+say "swap in: $(tail -2 $G/swap-in.txt | paste -sd ' ')"
+systemctl is-active -q nfs-server || { say "nfs-server is not running"; server_back; exit 1; }
 EXP_NFSD_V4=on AUDIT_CLIENT=0 ./settled.sh apply > $G/apply-v4.txt 2>&1
 say "server: nfsd $(cat /sys/module/nfsd/srcversion), serves $(cat /proc/fs/nfsd/versions), $(cat /proc/fs/nfsd/threads) threads; $(tail -1 $G/apply-v4.txt)"
 [ "$(cat /sys/module/nfsd/srcversion)" = "$(modinfo -F srcversion $NFSD_KO)" ] && grep -q -w -e '+4.2' /proc/fs/nfsd/versions && grep -q 'the settled setting' <(tail -1 $G/apply-v4.txt) || { say "not the server wanted"; server_back; exit 1; }
