@@ -39,6 +39,7 @@
 #include <linux/mount.h>
 #include <linux/filelock.h>
 #include <linux/sched/mm.h>
+#include <linux/iversion.h>
 
 static const struct vm_operations_struct xfs_file_vm_ops;
 
@@ -714,6 +715,44 @@ xfs_file_write_zero_eof(
 }
 
 /*
+ * c/mtime update for a write whose kernel caller (nfsd) set IOCB_LAZYTIME:
+ * what xfs_vn_update_time() does on a lazytime mount when no i_version
+ * increment is due.  The timestamps change in core and I_DIRTY_TIME leaves
+ * them to sync_lazytime, the next transaction that logs the inode, or
+ * writeback, as on a lazytime mount (an inode already I_DIRTY_SYNC keeps
+ * that state, also as there).  Returns false when kiocb_modified() must do the
+ * work: a lazytime or read-only mount (already lazy, or no update), privileges
+ * to remove (!IS_NOSEC), a NOCMTIME inode or file, a file not open for write
+ * (FMODE_WRITER, as file_modified_flags() checks), or an i_version increment
+ * due.
+ */
+static bool
+xfs_file_lazy_cmtime(
+	struct file		*file)
+{
+	struct inode		*inode = file_inode(file);
+	struct timespec64	now, mtime, ctime;
+
+	if ((inode->i_sb->s_flags & (SB_LAZYTIME | SB_RDONLY)) ||
+	    !IS_NOSEC(inode) || IS_NOCMTIME(inode) ||
+	    (file->f_mode & (FMODE_NOCMTIME | FMODE_WRITER)) != FMODE_WRITER)
+		return false;
+	if (IS_I_VERSION(inode) && inode_iversion_need_inc(inode))
+		return false;
+
+	now = current_time(inode);
+	mtime = inode_get_mtime(inode);
+	ctime = inode_get_ctime(inode);
+	if (timespec64_equal(&mtime, &now) && timespec64_equal(&ctime, &now))
+		return true;
+
+	trace_xfs_update_time(XFS_I(inode));
+	inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+	__mark_inode_dirty(inode, I_DIRTY_TIME);
+	return true;
+}
+
+/*
  * Common pre-write limit and setup checks.
  *
  * Called with the iolock held either shared and exclusive according to
@@ -790,6 +829,10 @@ restart:
 		if (error)
 			return error;
 	}
+
+	if ((iocb->ki_flags & IOCB_LAZYTIME) &&
+	    xfs_file_lazy_cmtime(iocb->ki_filp))
+		return 0;
 
 	error = kiocb_modified(iocb);
 	if (defer_cmtime && error == -EAGAIN) {

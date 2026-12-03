@@ -1028,6 +1028,44 @@ static void nfsd_rtc_write_stable_sync_hit(struct kunit *test)
 	rtcn_write_sync_hit(test, FILE_SYNC);
 }
 
+/*
+ * IOCB_LAZYTIME: both WRITE kiocb constructors set it unless the file
+ * handle gathers writes (NFSv2 wgather); nfsd_rtc_write_file() builds no
+ * kiocb for one (a miss).
+ */
+static void nfsd_rtc_write_lazytime(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct rtcn_res *resp;
+	unsigned long cnt = PAGE_SIZE;
+	int iocb_flags = 0;
+
+	rtcn_wthread_ref(t, 0, PAGE_SIZE, DATA_SYNC);
+	KUNIT_EXPECT_TRUE(test, t->flags & IOCB_LAZYTIME);
+	t->flags = 0;
+	rtcn_write_sync_hit(test, DATA_SYNC);
+	KUNIT_EXPECT_TRUE(test, t->flags & IOCB_LAZYTIME);
+
+	resp = rtcn_wprep(t, 0, false, cnt, UNSTABLE);
+	resp->fh->fh_use_wgather = true;
+	resp->status = nfsd_vfs_write(t->rq[0], resp->fh, &t->nf, 0,
+				      &t->payload, &cnt, iocb_flags,
+				      resp->verf);
+	KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+	KUNIT_EXPECT_EQ(test, t->calls, 1);
+	KUNIT_EXPECT_FALSE(test, t->flags & IOCB_LAZYTIME);
+
+	cnt = PAGE_SIZE;
+	resp = rtcn_wprep(t, 1, true, cnt, UNSTABLE);
+	resp->fh->fh_use_wgather = true;
+	nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0, &t->payload, &cnt,
+			    0, resp->verf);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &r->rq_flags));
+	KUNIT_EXPECT_EQ(test, t->calls, 0);
+	rtcn_expect_ref_back(t);
+}
+
 /* An async WRITE hit, finished by nfsd3_rtc_complete() on the work item. */
 static void rtcn_write_async(struct kunit *test, int stable)
 {
@@ -2766,6 +2804,7 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_write_stable_file_sync),
 	KUNIT_CASE(nfsd_rtc_write_stable_order),
 	KUNIT_CASE(nfsd_rtc_write_stable_sync_hit),
+	KUNIT_CASE(nfsd_rtc_write_lazytime),
 	KUNIT_CASE(nfsd_rtc_write_stable_sync_err),
 	KUNIT_CASE(nfsd_rtc_write_stable_sync_err_nomap),
 	KUNIT_CASE(nfsd_rtc_write_stable_err_submit),

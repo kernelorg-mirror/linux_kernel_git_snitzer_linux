@@ -1967,8 +1967,14 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		iocb_flags = 0;
 	init_sync_kiocb(&kiocb, file);
 	kiocb.ki_pos = offset;
+	/*
+	 * c/mtime stay in core (I_DIRTY_TIME) where the file system honors
+	 * IOCB_LAZYTIME; FILE_SYNC and COMMIT persist them via sync_lazytime.
+	 * A gathered (NFSv2) stable WRITE syncs only on I_DIRTY, so it keeps
+	 * logging them.
+	 */
 	if (likely(!fhp->fh_use_wgather))
-		kiocb.ki_flags |= iocb_flags;
+		kiocb.ki_flags |= iocb_flags | IOCB_LAZYTIME;
 
 	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxbvecs, payload);
 	if (nvecs < 0) {
@@ -4065,7 +4071,8 @@ __be32 nfsd_rtc_write_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		iocb_flags = 0;
 	init_sync_kiocb(&c->kiocb, file);
 	c->kiocb.ki_pos = offset;
-	c->kiocb.ki_flags |= iocb_flags;
+	/* Never a gathered WRITE here: nfsd_vfs_write()'s IOCB_LAZYTIME. */
+	c->kiocb.ki_flags |= iocb_flags | IOCB_LAZYTIME;
 	/*
 	 * A stable WRITE (DATA_SYNC or FILE_SYNC on a sync export, or a sync
 	 * inode) keeps IOCB_DSYNC/IOCB_SYNC on the one direct kiocb, as
