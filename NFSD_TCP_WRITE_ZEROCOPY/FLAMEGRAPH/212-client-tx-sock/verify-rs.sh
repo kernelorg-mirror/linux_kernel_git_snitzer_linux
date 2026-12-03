@@ -15,9 +15,11 @@
 # with non-temporal stores).  DRB, if set, is written to the build's
 # nfs.direct_read_batching (round 250), and ENGINE replaces fio's libaio
 # (io_uring with fixedbufs is the READ pass's engine, FIO_EXTRA its
-# flags).  CLIENT_CHECK, a local script, is copied to the client and run
-# there with the mount's directory after fio's checks; it fails the
-# check if it exits non-zero.
+# flags).  CLIENT_CHECK, local scripts (one or several, by spaces), is
+# copied to the client and each run there with the mount's directory
+# after fio's checks; one that exits non-zero fails the check.  DWB, if
+# set, is written to nfs.direct_write_batching (round 259), and WSIZE is
+# the mount's wsize (the default, the server's largest, otherwise).
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 . ./common.sh > /dev/null 2>&1
 say() { echo "$(date +%T) $*"; }
@@ -35,10 +37,14 @@ if [ -n "${DRB:-}" ]; then
 	$SSHC "echo $DRB > /sys/module/nfs/parameters/direct_read_batching" || exit 1
 	say "direct_read_batching $($SSHC cat /sys/module/nfs/parameters/direct_read_batching)"
 fi
+if [ -n "${DWB:-}" ]; then
+	$SSHC "echo $DWB > /sys/module/nfs/parameters/direct_write_batching" || exit 1
+	say "direct_write_batching $($SSHC cat /sys/module/nfs/parameters/direct_write_batching)"
+fi
 mkdir -p $E && chmod 777 $E
 exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=9212 "$cli:$E" || exit 1
-$SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12 $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
-G=/var/tmp/zc-run-logs/verify-rs-212-$(basename $H)${NT_MIN:+-nt$NT_MIN}${DRB:+-drb$DRB}${ENGINE:+-$ENGINE}; mkdir -p $G; k=0
+$SSHC "mkdir -p $M && mount -t nfs -o vers=3,nolock,proto=tcp,sec=sys,nconnect=12${WSIZE:+,wsize=$WSIZE} $srv:$E $M" || { say "mount failed"; exportfs -u "$cli:$E"; exit 1; }
+G=/var/tmp/zc-run-logs/verify-rs-212-$(basename $H)${NT_MIN:+-nt$NT_MIN}${DRB:+-drb$DRB}${DWB:+-dwb$DWB}${WSIZE:+-w$WSIZE}${ENGINE:+-$ENGINE}; mkdir -p $G; k=0
 F="--directory=$M --ioengine=${ENGINE:-libaio}${FIO_EXTRA:+ $FIO_EXTRA} --direct=1 --verify=crc32c --verify_fatal=1 --group_reporting --output-format=json"
 run() { local name=$1; shift; k=$((k + 1)); local j=$G/$k-$name.json
 	$SSHC "fio --name=$name $F $*" > $j 2> $j.err; local rc=$?
@@ -54,11 +60,11 @@ run w4k --rw=randwrite --bs=4k --size=512m --numjobs=8 --iodepth=32 --do_verify=
 run w256k --rw=randwrite --bs=256k --size=2g --numjobs=4 --iodepth=16 --do_verify=1 || ok=0
 run w4k --rw=randread --bs=4k --size=512m --numjobs=8 --iodepth=64 --verify_only=1 || ok=0
 run w256k --rw=randread --bs=256k --size=2g --numjobs=4 --iodepth=64 --verify_only=1 || ok=0
-if [ -n "${CLIENT_CHECK:-}" ]; then
-	$SSHC "cat > /root/zc-ckern/$(basename $CLIENT_CHECK)" < $CLIENT_CHECK
-	say "$(basename $CLIENT_CHECK): $($SSHC "python3 /root/zc-ckern/$(basename $CLIENT_CHECK) $M" 2>&1 | tail -6 | tr '\n' ' ')" | tee $G/client-check.txt
-	grep -q ', 0 mismatched' $G/client-check.txt || ok=0
-fi
+for c in ${CLIENT_CHECK:-}; do
+	$SSHC "cat > /root/zc-ckern/$(basename $c)" < $c
+	$SSHC "python3 /root/zc-ckern/$(basename $c) $M" > $G/client-check-$(basename $c).txt 2>&1 || ok=0
+	say "$(basename $c): $(tail -6 $G/client-check-$(basename $c).txt | tr '\n' ' ')"
+done
 $SSHC "umount $M" ; exportfs -u "$cli:$E"; rm -rf $E
 say "arm B: $($SSHC "NFSM='$NFSM' /root/zc-csunrpc/cswap131.sh stock 2>&1 | tail -1"); client sunrpc $($SSHC cat /sys/module/sunrpc/srcversion)"
 say "new kernel warnings on the client: $($SSHC "dmesg --since '-15 min' 2>/dev/null | grep -c -E 'WARNING|BUG|Oops|Call Trace|RPC: .*error|not responding|server .* OK'")"
