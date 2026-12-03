@@ -471,16 +471,20 @@ static void nfs_direct_read_completion(struct nfs_pgio_header *hdr)
 	if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
 		unsigned int i, base = hdr->req->wb_pgbase;
 
-		for (i = 0; i < hdr->page_array.npages; i++) {
+		/* Only user memory is dirtied, and it is pinned. */
+		for (i = 0; dreq->flags == NFS_ODIRECT_SHOULD_DIRTY &&
+			    i < hdr->page_array.npages; i++) {
 			struct page *page = hdr->page_array.pagevec[i];
 
-			if (!PageCompound(page) && bytes < hdr->good_bytes &&
-			    dreq->flags == NFS_ODIRECT_SHOULD_DIRTY)
+			if (!PageCompound(page) && bytes < hdr->good_bytes)
 				set_page_dirty(page);
 			bytes += PAGE_SIZE - base;
 			base = 0;
-			put_page(page);
 		}
+		nfs_direct_release_batch(hdr->page_array.pagevec,
+					 hdr->page_array.npages,
+					 test_bit(NFS_IOHDR_PINNED_PAGES,
+						  &hdr->flags));
 		nfs_list_remove_request(hdr->req);
 		nfs_release_request(hdr->req);
 		goto out_put;
@@ -541,37 +545,52 @@ MODULE_PARM_DESC(direct_read_batching,
 		 "Send an O_DIRECT READ's pages by RPC in one header, not one request per page");
 
 /*
- * Take up to @size bytes of @iter's pages, with a reference on each, for one
- * batched header (a direct READ by RPC, or LOCALIO's direct I/O).  A header's
- * pages are an array with one offset into the first, so after the first page
- * only whole pages are taken.  iov_iter_get_pages2() gives one segment of a
- * bvec iterator at a time (io_uring's registered buffers are a bvec of single
- * pages), so it is called until @size is reached or a segment would not
- * continue the array.  Returns the bytes taken, with the array in @pagesp
- * (to be kvfree()d, allocated with @gfp) and the first page's offset in
- * @pgbase, or an error.  For a bvec iterator nothing here sleeps but the
- * array's allocation.
+ * Give back @npages of a batch's pages: unpin them if they are pinned user
+ * memory.  Otherwise no reference was taken on them, and nothing is to do.
+ */
+void nfs_direct_release_batch(struct page **pages, unsigned int npages,
+			      bool pinned)
+{
+	if (pinned)
+		unpin_user_pages(pages, npages);
+}
+
+/*
+ * Extract up to @size bytes of @iter's pages for one batched header (a direct
+ * READ by RPC, or LOCALIO's direct I/O), as nfs_direct_extract_pages() does
+ * for an nfs_page a page: user memory is pinned, and the pages of a bvec or
+ * kvec iterator are taken with no reference, their issuer keeping them until
+ * the I/O completes (io_uring holds its registered buffers for the request).
+ * *@pinned says which, for nfs_direct_release_batch().  A header's pages are
+ * an array with one offset into the first, so after the first page only
+ * whole pages are taken, and iov_iter_extract_pages() is called until @size
+ * is reached or what it gives would not continue the array.  Returns the
+ * bytes taken, with the array in @pagesp (to be kvfree()d, allocated with
+ * @gfp) and the first page's offset in @pgbase, or an error.  For a bvec
+ * iterator nothing here sleeps but the array's allocation.
  */
 ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
 			       struct page ***pagesp, size_t *pgbase,
-			       gfp_t gfp)
+			       bool *pinned, gfp_t gfp)
 {
-	unsigned int max = DIV_ROUND_UP(size, PAGE_SIZE) + 1, n = 0, i;
+	unsigned int max = DIV_ROUND_UP(size, PAGE_SIZE) + 1, n = 0;
 	struct page **pages;
 	size_t bytes = 0;
 
+	*pinned = iov_iter_extract_will_pin(iter);
 	pages = kvmalloc_array(max, sizeof(*pages), gfp);
 	if (!pages)
 		return -ENOMEM;
 	while (bytes < size && iov_iter_count(iter)) {
+		struct page **next = pages + n;
 		unsigned int got_pages;
 		size_t start;
 		ssize_t got;
 
 		if (n && (*pgbase + bytes) % PAGE_SIZE)
 			break;
-		got = iov_iter_get_pages2(iter, pages + n, size - bytes,
-					  max - n, &start);
+		got = iov_iter_extract_pages(iter, &next, size - bytes,
+					     max - n, 0, &start);
 		if (got <= 0) {
 			if (n)
 				break;
@@ -582,8 +601,8 @@ ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
 		if (n && start) {
 			/* It does not continue the array: give it back. */
 			iov_iter_revert(iter, got);
-			for (i = 0; i < got_pages; i++)
-				put_page(pages[n + i]);
+			nfs_direct_release_batch(pages + n, got_pages,
+						 *pinned);
 			break;
 		}
 		if (!n)
@@ -627,20 +646,22 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 	struct nfs_pgio_header *hdr;
 	struct nfs_page *req;
 	struct page **pages;
-	unsigned int npages, i;
+	unsigned int npages;
 	size_t pgbase;
 	ssize_t bytes, ret;
+	bool pinned;
 
 	/*
 	 * A pNFS layout's READ goes through the layout, an nfs_page a page.
 	 * A READ of no more than a page is a single nfs_page all the same,
-	 * and a batch would only add the page array and a page reference.
+	 * and a batch would only add the page array.
 	 */
 	if (desc->pg_ops != &nfs_pgio_rw_ops || count <= PAGE_SIZE ||
 	    (nowait && !iov_iter_is_bvec(iter)))
 		return 0;
 
-	bytes = nfs_direct_batch_pages(iter, rsize, &pages, &pgbase, gfp);
+	bytes = nfs_direct_batch_pages(iter, rsize, &pages, &pgbase, &pinned,
+				       gfp);
 	if (bytes < 0)
 		return nowait && bytes == -ENOMEM ? -EAGAIN : bytes;
 	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
@@ -655,7 +676,8 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 		ret = PTR_ERR(req);
 		goto out_pages;
 	}
-	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes);
+	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes,
+					 pinned);
 	if (IS_ERR(hdr)) {
 		ret = PTR_ERR(hdr);
 		nfs_release_request(req);
@@ -670,8 +692,7 @@ static ssize_t nfs_direct_read_batch(struct nfs_pageio_descriptor *desc,
 
 out_pages:
 	iov_iter_revert(iter, bytes);
-	for (i = 0; i < npages; i++)
-		put_page(pages[i]);
+	nfs_direct_release_batch(pages, npages, pinned);
 	kvfree(pages);
 	return nowait && ret == -ENOMEM ? -EAGAIN : ret;
 }
@@ -1338,8 +1359,10 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 
 	if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
 		/* LOCALIO batches request FILE_SYNC and never need a commit list. */
-		/* nfs_local_direct_pgio() took FOLL_GET references, not pins. */
-		release_pages(hdr->page_array.pagevec, hdr->page_array.npages);
+		nfs_direct_release_batch(hdr->page_array.pagevec,
+					 hdr->page_array.npages,
+					 test_bit(NFS_IOHDR_PINNED_PAGES,
+						  &hdr->flags));
 		nfs_list_remove_request(hdr->req);
 		nfs_unlock_and_release_request(hdr->req);
 		goto out_put;

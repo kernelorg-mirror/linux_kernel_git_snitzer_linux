@@ -179,7 +179,8 @@ extern bool localio_direct_request_batching;
 struct nfs_pgio_header *
 nfs_pgio_header_from_pages(struct nfs_pageio_descriptor *desc,
 			   struct nfs_page *req, struct page **pages,
-			   unsigned int npages, unsigned int count);
+			   unsigned int npages, unsigned int count,
+			   bool pinned);
 
 #if IS_ENABLED(CONFIG_NFS_LOCALIO)
 ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
