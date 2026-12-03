@@ -54,3 +54,45 @@ the candidates as the code stands:
 ## Results
 
 ### The three unprofiled IOPS runs (round 263's request)
+
+| run | stack | M IOPS (ports a / b) | p99 ms a / b | client busy (busiest) |
+|---|---|---|---|---|
+| t2-r2194 | H259 | 4.39 (2.24 / 2.16) | 2.87 / 3.03 | 91% (99%) |
+| t2-r2195 | H259 | 4.40 (2.24 / 2.17) | 2.83 / 3.00 | 90% (100%) |
+| t2-r2196 | H259 | 4.49 (2.27 / 2.22) | 2.74 / 2.90 | 91% (100%) |
+
+With t2-r2192's 4.46: H259 reads 4.39 to 4.49 M unprofiled.
+
+### H255 against H259 ([`ab264.sh`](ab264.sh), 03:29 to 03:42)
+
+Mike: "yikes, still low.. we were solidly over 4.5".  A is H255
+(round 255's stack, its audit held to its lack of
+`direct_write_batching` by `EXP_CLI_MOD`), B H259:
+
+| run | arm | M IOPS (ports a / b) | p99 ms a / b | client busy (busiest) |
+|---|---|---|---|---|
+| t2-r2197 | A, H255 | 4.45 (2.23 / 2.22) | 2.87 / 2.87 | 90% (99%) |
+| t2-r2198 | B, H259 | 4.42 (2.26 / 2.17) | 2.83 / 2.90 | 90% (98%) |
+| t2-r2199 | B, H259 | 4.50 (2.26 / 2.24) | 2.87 / 2.83 | 91% (96%) |
+| t2-r2200 | A, H255 | 4.50 (2.29 / 2.21) | 2.70 / 2.90 | 90% (98%) |
+
+No new kernel warning; the client left on H259.  **The same: H255 4.48
+on average, H259 4.46.**  Rounds 258 and 259 cost IOPS nothing (no 4
+KiB READ batches, round 263).  What reads lower is the rig on any of
+our stacks:
+
+| rounds | the client's NFS stack | M IOPS |
+|---|---|---|
+| 240, 241 (1 and 2 December) | 559's own modules | 4.41 to 4.57 |
+| 243 (2 December, early) | 559's own modules | 4.55 to 4.66 |
+| 250 | H250b (O: batching off) | O 4.46, 4.47; B 4.47, 4.61 |
+| 255 | H250b and H255 | 4.35 to 4.55 |
+| 263 and 264 (today) | H255 and H259 | 4.39 to 4.50 |
+
+The step is between round 243 and round 250, and round 250's O arm
+(batching off) has it: when the client went from 559's own modules to
+a stack built on the client with `cbuild136.sh`.  The build's compiler
+is not it: gcc 11.5.0 for both (the kernel's package 11.5.0-17, the
+client's 11.5.0-5), `-O2`, retpolines, no LTO; only the package
+release and pahole differ.  An A/B of 559's own modules against H259
+would say whether the build is the step at all.
