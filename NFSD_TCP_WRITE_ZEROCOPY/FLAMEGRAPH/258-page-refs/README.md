@@ -131,3 +131,17 @@ on I) give way to the extraction's 0.35.  The server is the same.  The
 X passes read 83.00 and 82.44; t2-r2183's RERUN is I's, the client's
 stack in `updates/`, its port a's drives at 9.9 GB/s: the mesh's luck
 of the pass (round 256), not the change.
+
+**WRITE pass on X, t2-r2184: PASS, 78.83 GB/s**, no drive stepped down,
+no new kernel warning.  (A WRITE by RPC is never batched, so the change
+does not reach it; the pass shows the stack holds.)  The client was put
+back on I, its `updates/` (H255).
+
+## Conclusion
+
+Integrity clean by RPC and by LOCALIO, on user memory (pinned) and on
+io_uring's registered buffers (no reference).  The client's CPU a 256
+KiB READ by RPC 3.7 us (4%) less, LOCALIO's READ 22% fewer cycles a
+MiB and its WRITE 5%; READ passes on X 83.00 and 82.44, WRITE pass
+78.83.  Whether to keep it (H258 into the client's `updates/`) is
+Mike's.
