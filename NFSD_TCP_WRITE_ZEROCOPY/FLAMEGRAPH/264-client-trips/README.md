@@ -186,3 +186,40 @@ So each is measured first, with a test build that skips it outright
   sleep or take what rpciod holds.
 
 If either is worth it, the real change is designed for it.
+
+### Step 2 on loopback: the plan (3 December, 16:35)
+
+Mike, 3 December: "yes, build T1 and T2 and run the A/B, but only do so
+with loopback mount on tardis2.  I have yielded the 106 client to a
+coworker for the day".  106 is booted into another kernel
+(`7.4.0-rc1-dcA+`) and is not touched: `settled.sh` gained
+`AUDIT_CLIENT=0` to leave it out of the audit.
+
+Both trips are decided in nfs.ko alone (`tk_workqueue` is read only by
+the final release), so one test build carries both behind a switch read
+at every `nfs_initiate_pgio()`: [`trip-test.patch`](trip-test.patch),
+`nfs.direct_trip_test`, bit 0 T1 (`RPC_TASK_INLINE_OK` for a NOWAIT
+direct header too), bit 1 T2 (`.workqueue = NULL` for a direct header,
+so the release runs where the last reference drops).  Built on tardis2
+from HEAD's `fs/nfs` (H259's, `313782f85c03b`) into
+`/var/tmp/zc-run-logs/nfs-264-T`: nfs `DDBAD76B8EBD1063F44CDAC`, no
+warnings.  Never on the branch.
+
+[`ab264l.sh`](ab264l.sh): tardis2 reads its own eight drives' kept
+`f-*` files over RPC, each drive exported to `127.0.0.0/8` and mounted
+from its own address (127.0.0.231 to .238, an `nfs_client` each, as
+`SRV_ALIAS=1`), NFSv3, nconnect 4, LOCALIO off, batching on; fio 16
+jobs on CPUs 0-7 and 56-63 (away from nfsd's 8-55), 4 KiB random READs
+on io_uring with registered buffers, iodepth 64; nfsd at the rest
+setting.  One load and one set of mounts, the arm switched between runs:
+
+1. Each arm's trips counted with `trips264.bt`: T1 must take
+   `rpc_async_schedule` from about 2 a READ to about 1, T2
+   `rpc_async_release` to about 0, or nothing after.
+2. 0 1 2 3 3 2 1 0, 25 s each: IOPS, the whole host's cycles a READ
+   (client and server both, so a client saving shows diluted), busy.
+
+Client and server share the host's CPUs, so the rate is not 106's; what
+decides is each arm against 0 in the same pair, cycles a READ first.  A
+trip worth chasing shows as fewer cycles a READ in both pairs and IOPS
+not lower; one that shows nothing is not chased on 106 either.
