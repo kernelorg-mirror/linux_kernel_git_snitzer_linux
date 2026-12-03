@@ -104,3 +104,64 @@ After it, everything undone: 558's own nfsd, NFSv3 only, the override
 removed, `settled.sh apply`.  Not covered: a resend forced through
 another mirror or the MDS (knfsd's layout has one mirror; a data server
 failing mid-READ is not staged here).
+
+## The run (19:54 to 20:02): PASS
+
+Log `/var/tmp/zc-run-logs/ff265.log` (the attempts before it,
+`ff265-try1.log` and `ff265-try2.log`, stopped on the harness and put
+the server back: the nfsd unload refused, then mountstats read for a
+`pnfs:` line where it has the option `pnfs=`).  The flexfiles nfsd
+(B16C) on FEAD, NFSv4.2 served at the settled setting, the client's
+mount `pnfs=LAYOUT_FLEX_FILES`.  After it: 558's own nfsd (1549),
+NFSv3 only, the override and the test nfsd out of `updates/`, the audit
+the settled setting, no NFS client module loaded.
+
+**1. Integrity and where each READ was released, F (nfs 9836,
+flexfiles 05E2):**
+
+| size | engines | DS READs | completed on | released in place | left to nfsiod by a last put | asleep |
+|---|---|---|---|---|---|---|
+| 256 KiB | io_uring fixedbufs, io_uring, libaio, psync | 4 x 4,096 | RPC worker, 1 in the submitter | all | 0 | 0 |
+| 4 KiB | the same | 4 x 32,768 | RPC worker, 54 in the submitter | all | 0 | 0 |
+
+Every read verified (crc32c, written on libaio through the layout).
+No last put of a layout segment, DS client, device node or open
+context in a release on an RPC worker; the few seen (4 segments, 13
+contexts a set) ran as fio closed its files.  No new kernel warning.
+
+**2. Readers killed with RPCs in flight, 80 times:** 217,193 DS READs,
+all released in place, never asleep; the last puts reached from a
+release all on nfsiod (210 open contexts, 88 layout segments freed
+under them), none on an RPC worker; no new kernel warning; the umount
+0.1 s.
+
+**Not exercised:** the fallback, a release finding a put that would be
+the last and leaving the rest to nfsiod (0 in every set: the layout
+and the device node stayed cached throughout), and a resend through
+another mirror or the MDS.  Both are the review's reading only.
+
+**3. The trips and the rate** (4 KiB random READs, io_uring with
+registered buffers, one mount, 4 jobs at iodepth 64, P H259's build,
+nfs 1CE3 and flexfiles 3748):
+
+- Counted: nfsiod's release **0.91 a READ on P, 0.00 on F**; rpciod
+  0.95 and 0.96.
+- P F F P, unprobed:
+
+| arm | M IOPS | k cycles a READ, whole host | host busy | completion mean / p99, ms |
+|---|---|---|---|---|
+| P | 0.132, 0.135 | 88.67, 88.17 (88.4) | 11.8, 12.0% | 1.94 / 2.15, 1.90 / 2.18 |
+| F | 0.129, 0.127 | 76.77, 77.86 (77.3) | 11.0, 11.0% | 1.98 / 2.41, 2.02 / 2.41 |
+
+**12.5% fewer cycles a READ** over the whole host, but **IOPS 4%
+lower** and the p99 11% longer, in both pairs.  This load is not the
+rig's: one mount and one connection to the data server, the host 12%
+busy, each READ about 2 ms, so it is bound by latency, not CPU.  A
+completion run on the worker that handled the reply is time that
+worker does not spend on the next reply, where nfsiod took it on
+another CPU before; with every reply on one connection that shows.
+Round 264's NFSv3 runs (eight mounts, 32 connections, fio's CPUs full)
+showed IOPS level.  So before this goes to a product mount: the same
+A/B with the connections a flexfiles mount has there (nconnect to the
+data servers), which says whether the 4% is this geometry's or the
+change's.
