@@ -223,3 +223,59 @@ Client and server share the host's CPUs, so the rate is not 106's; what
 decides is each arm against 0 in the same pair, cycles a READ first.  A
 trip worth chasing shows as fewer cycles a READ in both pairs and IOPS
 not lower; one that shows nothing is not chased on 106 either.
+
+### Step 2 on loopback: the results (16:34 to 16:41)
+
+Log `/var/tmp/zc-run-logs/ab264l.log`, runs in
+`/var/tmp/zc-run-logs/ab264l/`.  No fio error, no new kernel warning;
+after it no NFS client module loaded, the 127.0.0.0/8 exports gone,
+and the audit at rest the settled setting.
+
+**The trips counted (8 s with `trips264.bt`, probed rates):** loopback
+has 106's shape, and each arm takes away exactly its trip:
+
+| arm | rpciod a READ | nfsiod a READ | io-wq | M IOPS probed |
+|---|---|---|---|---|
+| 0, H259 | 1.90 | 0.90 | 0 | 1.284 |
+| 1, T1 | **0.96** | 0.92 | 0 | 1.304 |
+| 2, T2 | 1.89 | **0.00** | 0 | 1.327 |
+| 3, both | **0.95** | **0.00** | 0 | 1.333 |
+
+**The A/B, 0 1 2 3 3 2 1 0, unprobed:**
+
+| arm | runs, M IOPS | k cycles a READ, whole host | host busy | fio's CPUs |
+|---|---|---|---|---|
+| 0, H259 | 1.533, 1.532 | 64.42, 64.31 | 74.8, 74.4% | 97, 96% |
+| 1, T1 | 1.423, 1.417 (**-7.4%**) | 71.88, 72.14 (**+11.8%**) | 74.5, 74.3% | 94, 94% |
+| 2, T2 | 1.562, 1.562 (**+1.9%**) | 58.77, 58.52 (**-8.9%**) | 69.1, 68.7% | 97, 96% |
+| 3, both | 1.420, 1.414 (-7.5%) | 69.16, 69.47 (+7.6%) | 70.6, 70.8% | 94, 94% |
+
+Each pair agrees within 0.5%.
+
+- **T2 (the release where it drops) is worth having:** 5.7 k fewer
+  cycles a READ over the whole host, 6 points less busy, and IOPS
+  higher, though fio's CPUs are full.  The nfsiod trip costs much more
+  than step 1's estimate of about 0.4 us: the queue and wake, a
+  context switch on another CPU, and the task's and header's lines
+  moved there, all saved together.  Arm 3 is arm 1's figure less about
+  T2's saving, so the two add.
+- **T1 (the NOWAIT first leg in the submitter) costs:** 7.6 k more
+  cycles a READ and 7% fewer IOPS.  Sending from fio's 16 CPUs makes
+  them contend for the transport and socket where rpciod's workers send
+  in batches, and puts the send on CPUs already at 97%.  Not chased.
+
+What these are not: client and server share tardis2's 64 Neoverse-N2
+CPUs, so the cycles are the two together and the rate is not 106's;
+106's client (x86, 10.1 us a READ in round 263) has to show T2's saving
+for itself.  Nothing was kept: the build is a test build, tardis2's
+modules and setting are as before, and 106 was not touched, so no WRITE
+or READ pass is owed.
+
+**Next, proposed:** T2 made safe, as a real change for the branch.
+`.workqueue = NULL` sends every direct I/O release to wherever the last
+put happens: on rpciod as the reply's leg ends (what was measured), but
+also to the submitter when its own `rpc_put_task_async()` is last, and
+everything `nfs_pgio_release()` reaches (the completion, the iocb's
+`ki_complete`, the dreq's last put) must be shown not to sleep or take
+what rpciod or the submitter holds.  Then it is measured on 106 when
+Mike has it back.
