@@ -1342,8 +1342,11 @@ drc_live() { awk -F: '/^max entries/ {print $2 + 0}' /proc/fs/nfsd/reply_cache_s
 sizes() {
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES} stk=${EXP_RX_REGION_STACK:-$RX_REGION_STACK} p
 	local idle; [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] && idle=1
-	# NFSv3 only, nfsdcld masked and stopped (above, V3ONLY_CONF)
-	if [ ! -s $V3ONLY_CONF ]; then
+	# NFSv3 only, nfsdcld masked and stopped (above, V3ONLY_CONF), but
+	# for a run held to NFSv4 (EXP_NFSD_V4=on), whose v4 is left on
+	if [ "${EXP_NFSD_V4:-off}" = on ]; then
+		echo "nfsd's NFSv4 left on for this run (EXP_NFSD_V4=on)"
+	elif [ ! -s $V3ONLY_CONF ]; then
 		mkdir -p ${V3ONLY_CONF%/*} && printf '[nfsd]\nvers4=n\nvers4.0=n\nvers4.1=n\nvers4.2=n\n' > $V3ONLY_CONF || return 1
 		echo "NFSv4 off at nfs-server's next start: $V3ONLY_CONF"
 	fi
@@ -1352,7 +1355,7 @@ sizes() {
 		systemctl mask nfsdcld > /dev/null 2>&1 || return 1
 	fi
 	pgrep -x nfsdcld > /dev/null && { echo "nfsdcld: stopped"; systemctl stop nfsdcld; pkill -x nfsdcld; }
-	if [ "$(nfsd_v4)" = on ]; then
+	if [ "$(nfsd_v4)" = on ] && [ "${EXP_NFSD_V4:-off}" != on ]; then
 		if [ -n "${idle:-}" ]; then
 			echo "nfsd has NFSv4 on: restarting nfs-server, v3 only"
 			systemctl restart nfs-server || return 1
