@@ -11,6 +11,8 @@
  *
  * The pNFS datasync cases drive pnfs_nfs_generic_sync() and an aio write's
  * completion, nfs_direct_write_complete(), with a fake layout driver.
+ * The sync cases drive a synchronous write's result, nfs_direct_write_wait(),
+ * with a fake fsync.
  */
 #include <kunit/test.h>
 #include <linux/fs.h>
@@ -297,6 +299,69 @@ static void direct_aio_no_dsync_skips_layoutcommit_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, aio_res, 8192L);
 }
 
+/*
+ * A synchronous O_DSYNC direct write, once its WRITEs complete: the result
+ * nfs_file_direct_write() returns is generic_write_sync()'s, so a failed
+ * sync fails the write (POSIX O_DSYNC; generic_file_write_iter() does the
+ * same), and a good sync returns the count.
+ */
+static int sync_ret;
+static loff_t sync_start, sync_end;
+static int sync_datasync;
+
+static int fake_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	sync_start = start;
+	sync_end = end;
+	sync_datasync = datasync;
+	return sync_ret;
+}
+
+static const struct file_operations fake_fops = { .fsync = fake_fsync };
+
+static ssize_t sync_write_done(struct kunit *test, int fsync_ret)
+{
+	struct inode *inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	struct kiocb *iocb = kunit_kzalloc(test, sizeof(*iocb), GFP_KERNEL);
+	struct file *filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	struct nfs_direct_req *dreq = kunit_kzalloc(test, sizeof(*dreq), GFP_KERNEL);
+	ssize_t res;
+
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, iocb);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	KUNIT_ASSERT_NOT_NULL(test, dreq);
+	inode->i_mapping = &inode->i_data;
+	inode->i_data.host = inode;
+	filp->f_mapping = inode->i_mapping;
+	filp->f_op = &fake_fops;
+	iocb->ki_filp = filp;
+	iocb->ki_flags = IOCB_DSYNC;
+	init_completion(&dreq->completion);
+	complete_all(&dreq->completion);	/* every WRITE has completed */
+	dreq->count = 8192;
+	sync_ret = fsync_ret;
+	sync_start = sync_end = -1;
+	sync_datasync = -1;
+
+	res = nfs_direct_write_wait(dreq, iocb, 4096);
+	KUNIT_EXPECT_EQ(test, iocb->ki_pos, 4096 + 8192);
+	KUNIT_EXPECT_EQ(test, sync_start, 4096);
+	KUNIT_EXPECT_EQ(test, sync_end, 4096 + 8192 - 1);
+	KUNIT_EXPECT_EQ(test, sync_datasync, 1);
+	return res;
+}
+
+static void direct_sync_dsync_failed_sync_fails_write_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, sync_write_done(test, -EIO), (ssize_t)-EIO);
+}
+
+static void direct_sync_dsync_returns_count_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, sync_write_done(test, 0), (ssize_t)8192);
+}
+
 static struct kunit_case nfs_direct_dsync_cases[] = {
 	KUNIT_CASE(direct_odsync_is_data_sync_test),
 	KUNIT_CASE(direct_osync_is_file_sync_test),
@@ -311,6 +376,8 @@ static struct kunit_case nfs_direct_dsync_cases[] = {
 	KUNIT_CASE(pnfs_datasync_without_flag_skips_layoutcommit_test),
 	KUNIT_CASE(direct_aio_odsync_sends_layoutcommit_test),
 	KUNIT_CASE(direct_aio_no_dsync_skips_layoutcommit_test),
+	KUNIT_CASE(direct_sync_dsync_failed_sync_fails_write_test),
+	KUNIT_CASE(direct_sync_dsync_returns_count_test),
 	{}
 };
 
