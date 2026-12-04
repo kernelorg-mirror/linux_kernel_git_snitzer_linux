@@ -253,6 +253,16 @@ static void xprt_clear_locked(struct rpc_xprt *xprt)
 		queue_work(xprtiod_workqueue, &xprt->task_cleanup);
 }
 
+static void xprt_sleep_on_sending(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	task->tk_status = -EAGAIN;
+	if (RPC_IS_SOFT(task) || RPC_IS_SOFTCONN(task))
+		rpc_sleep_on_timeout(&xprt->sending, task, NULL,
+				xprt_request_timeout(task->tk_rqstp));
+	else
+		rpc_sleep_on(&xprt->sending, task, NULL);
+}
+
 /**
  * xprt_reserve_xprt - serialize write access to transports
  * @task: task that is requesting access to the transport
@@ -264,8 +274,6 @@ static void xprt_clear_locked(struct rpc_xprt *xprt)
  */
 int xprt_reserve_xprt(struct rpc_xprt *xprt, struct rpc_task *task)
 {
-	struct rpc_rqst *req = task->tk_rqstp;
-
 	if (test_and_set_bit(XPRT_LOCKED, &xprt->state)) {
 		if (task == xprt->snd_task)
 			goto out_locked;
@@ -282,12 +290,7 @@ out_locked:
 out_unlock:
 	xprt_clear_locked(xprt);
 out_sleep:
-	task->tk_status = -EAGAIN;
-	if (RPC_IS_SOFT(task) || RPC_IS_SOFTCONN(task))
-		rpc_sleep_on_timeout(&xprt->sending, task, NULL,
-				xprt_request_timeout(req));
-	else
-		rpc_sleep_on(&xprt->sending, task, NULL);
+	xprt_sleep_on_sending(xprt, task);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(xprt_reserve_xprt);
@@ -367,6 +370,20 @@ static inline int xprt_lock_write(struct rpc_xprt *xprt, struct rpc_task *task)
 
 	if (test_bit(XPRT_LOCKED, &xprt->state) && xprt->snd_task == task)
 		return 1;
+	/*
+	 * Held by another task: queue on ->sending without transport_lock.
+	 * Pairs with the clear, smp_mb(), qlen read in __xprt_lock_write_next():
+	 * either the releaser sees us queued or we see XPRT_LOCKED clear.
+	 */
+	if (test_bit(XPRT_LOCKED, &xprt->state) &&
+	    READ_ONCE(xprt->snd_task) != task &&
+	    xprt->ops->reserve_xprt == xprt_reserve_xprt) {
+		xprt_sleep_on_sending(xprt, task);
+		smp_mb();
+		if (!test_bit(XPRT_LOCKED, &xprt->state))
+			rpc_wake_up_queued_task(&xprt->sending, task);
+		return 0;
+	}
 	spin_lock(&xprt->transport_lock);
 	retval = xprt->ops->reserve_xprt(xprt, task);
 	spin_unlock(&xprt->transport_lock);
@@ -383,6 +400,7 @@ static bool __xprt_lock_write_func(struct rpc_task *task, void *data)
 
 static void __xprt_lock_write_next(struct rpc_xprt *xprt)
 {
+retry:
 	if (test_and_set_bit(XPRT_LOCKED, &xprt->state))
 		return;
 	if (test_bit(XPRT_WRITE_SPACE, &xprt->state))
@@ -390,6 +408,13 @@ static void __xprt_lock_write_next(struct rpc_xprt *xprt)
 	if (rpc_wake_up_first_on_wq(xprtiod_workqueue, &xprt->sending,
 				__xprt_lock_write_func, xprt))
 		return;
+	xprt_clear_locked(xprt);
+	/* A lockless sleeper in xprt_lock_write() may have queued after the
+	 * scan and seen our transient XPRT_LOCKED: hand it the lock. */
+	smp_mb();
+	if (READ_ONCE(xprt->sending.qlen))
+		goto retry;
+	return;
 out_unlock:
 	xprt_clear_locked(xprt);
 }
@@ -1856,14 +1881,13 @@ xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task)
 	xprt_inject_disconnect(xprt);
 
 	task->tk_flags |= RPC_TASK_SENT;
-	spin_lock(&xprt->transport_lock);
 
+	/* Written only by the XPRT_LOCKED holder; read only by mountstats. */
 	xprt->stat.sends++;
 	xprt->stat.req_u += xprt->stat.sends - xprt->stat.recvs;
 	xprt->stat.bklog_u += xprt->backlog.qlen;
 	xprt->stat.sending_u += xprt->sending.qlen;
 	xprt->stat.pending_u += xprt->pending.qlen;
-	spin_unlock(&xprt->transport_lock);
 
 	req->rq_connect_cookie = connect_cookie;
 out_dequeue:
