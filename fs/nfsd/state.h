@@ -1218,6 +1218,7 @@ enum nfsd4_kunit_park_at {
 	NFSD4_KUNIT_PARK_STID,		/* stateid lookup: typed, not yet pinned */
 	NFSD4_KUNIT_PARK_STID_REF,	/* stateid lookup: pinned, not rechecked */
 	NFSD4_KUNIT_PARK_INIT,		/* open/lock stid init: in the idr, not yet built */
+	NFSD4_KUNIT_PARK_PIN,		/* slot claimed (INUSE), liveness not read */
 };
 void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
 void nfsd4_kunit_park_init(struct nfs4_stid *s);

@@ -5870,6 +5870,7 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 			pre_gen = slot->sl_generation;
 			pre_flags = slot->sl_flags;
 			slot->sl_flags |= NFSD4_SLOT_INUSE;
+			nfsd4_kunit_park(NFSD4_KUNIT_PARK_PIN);
 			/* Race A: INUSE, then the flags, one sl_lock section */
 			pinned = READ_ONCE(clp->cl_state) == NFSD4_ACTIVE &&
 				 !READ_ONCE(session->se_dead) &&
@@ -12437,8 +12438,9 @@ EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_slot_ceiling);
  * One thread parks at the armed point until the case releases it.  It
  * spins: at NFSD4_KUNIT_PARK_SLOT, NFSD4_KUNIT_PARK_CLIENT,
  * NFSD4_KUNIT_PARK_SLOW and NFSD4_KUNIT_PARK_CONN a SEQUENCE is inside an RCU
- * read-side section, as a stateid lookup is at NFSD4_KUNIT_PARK_STID; at
- * NFSD4_KUNIT_PARK_COURTESY the laundromat holds client_lock.
+ * read-side section (at NFSD4_KUNIT_PARK_PIN also holding sl_lock), as a
+ * stateid lookup is at NFSD4_KUNIT_PARK_STID; at NFSD4_KUNIT_PARK_COURTESY
+ * the laundromat holds client_lock.
  */
 static atomic_t nfsd4_kunit_park_point = ATOMIC_INIT(NFSD4_KUNIT_PARK_NONE);
 static atomic_t nfsd4_kunit_parked;
