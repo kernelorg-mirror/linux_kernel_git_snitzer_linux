@@ -1199,8 +1199,8 @@ static void ebt_rtc_rqst(struct kunit *test)
 	EBT_EXPECT_DELTA(test, &d, fill, 0);
 	EBT_EXPECT_DELTA(test, &d, skip, 0);
 
-	/* a request that is not NFSv3 is not counted as a skip */
-	t->rqstp->rq_vers = 4;
+	/* a request that is neither NFSv3 nor NFSv4 is not counted as a skip */
+	t->rqstp->rq_vers = 2;
 	ebt_mark(&d);
 	KUNIT_EXPECT_NULL(test, ebt_borrow(t, &slot));
 	EBT_EXPECT_DELTA(test, &d, skip, 0);

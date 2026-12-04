@@ -2214,9 +2214,11 @@ gss:
 /*
  * Per-thread export borrow.
  *
- * Every NFSv3 request otherwise looks up the one svc_expkey and the one
- * svc_export that serve it (exp_find_key() and exp_get_by_name()) and
- * drops the export reference again at fh_put(), so every nfsd thread
+ * Every NFSv3 request, and every NFSv4 PUTFH or other file handle verify
+ * while no other handle of the compound is lent, otherwise looks up the
+ * one svc_expkey and the one svc_export that serve it (exp_find_key() and
+ * exp_get_by_name()) and drops the export reference again at fh_put(), so
+ * every nfsd thread
  * walks two hash chains and writes the same two refcounts of each export
  * it serves.  Instead each nfsd thread keeps up to export_borrow_slots
  * (expkey, export) pairs in its nfsd_thread_local_info slot, with its own
@@ -2289,7 +2291,7 @@ static const struct kernel_param_ops export_borrow_slots_ops = {
 module_param_cb(export_borrow_slots, &export_borrow_slots_ops,
 		&export_borrow_slots, 0644);
 MODULE_PARM_DESC(export_borrow_slots,
-		 "Exports each nfsd thread caches for NFSv3 (0 to 64, 0 disables; read as a thread starts)");
+		 "Exports each nfsd thread caches for NFSv3 and NFSv4 (0 to 64, 0 disables; read as a thread starts)");
 
 /*
  * The file handle borrow.  A slot also keeps the dentries of the file
@@ -2343,7 +2345,7 @@ static const struct kernel_param_ops fh_borrow_slots_ops = {
 };
 module_param_cb(fh_borrow_slots, &fh_borrow_slots_ops, &fh_borrow_slots, 0644);
 MODULE_PARM_DESC(fh_borrow_slots,
-		 "Decoded NFSv3 file handles each nfsd thread keeps (0 to 1024, 0 disables; read as a thread starts)");
+		 "Decoded NFSv3 and NFSv4 file handles each nfsd thread keeps (0 to 1024, 0 disables; read as a thread starts)");
 
 static unsigned int fh_borrow_ttl = 2;
 module_param(fh_borrow_ttl, uint, 0644);
@@ -2621,7 +2623,7 @@ nfsd_exp_ent_match(const struct nfsd_exp_slot_ent *e, struct net *net,
  * @fsidv: file handle fsid
  * @slotp: set to the slot when an export is returned; NULL otherwise
  *
- * Only an NFSv3 request on an nfsd thread whose rq_client svcauth_unix set
+ * Only an NFSv3 or NFSv4 request on an nfsd thread whose rq_client svcauth_unix set
  * (AUTH_SYS or AUTH_NULL, no gss client) is eligible.  On a key match with
  * fresh entries that entry's export is lent without a lookup or a
  * reference; otherwise an entry is filled with rqst_exp_find()'s own
@@ -2652,8 +2654,9 @@ struct svc_export *nfsd_exp_borrow(struct svc_rqst *rqstp, struct net *net,
 	time64_t now;
 
 	*slotp = NULL;
-	/* not NFSv3: not counted, so skip measures NFSv3 engagement */
-	if (!rqstp || rqstp->rq_prog != NFS_PROGRAM || rqstp->rq_vers != 3)
+	/* not NFSv3 or NFSv4: not counted, so skip measures their engagement */
+	if (!rqstp || rqstp->rq_prog != NFS_PROGRAM ||
+	    (rqstp->rq_vers != 3 && rqstp->rq_vers != 4))
 		return NULL;
 	ntli = rqstp->rq_private;
 	if (!client || gssclient || !ntli || !ntli->ntli_exp_slot.enabled ||
