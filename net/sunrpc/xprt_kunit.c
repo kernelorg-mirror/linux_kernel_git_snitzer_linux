@@ -457,6 +457,15 @@ static void xk_serve(struct kunit *test, struct xk_ctx *ctx, unsigned int n)
 }
 
 /*
+ * Tasks waiting for the send lock: asleep on ->sending, or parked on
+ * ->pending by xprt_lock_write() (nothing else sleeps there in these tests)
+ */
+static unsigned int xk_lock_waiters(struct rpc_xprt *xprt)
+{
+	return READ_ONCE(xprt->sending.qlen) + READ_ONCE(xprt->pending.qlen);
+}
+
+/*
  * Queue @n requests behind a send lock the test holds, one at a time so
  * the first becomes the holder and its request leads the queue, then
  * release the lock and wait until @want_sess lock holds have ended in all.
@@ -475,7 +484,7 @@ static void xk_queue(struct kunit *test, struct xk_ctx *ctx, unsigned int n,
 	for (i = 0; i < n; i++) {
 		if (xk_start(ctx, args ? XK_PROC_PAGES : XK_PROC_NULL,
 			     args ? &args[i] : NULL) ||
-		    !xk_wait_for(READ_ONCE(xprt->sending.qlen) == i + 1)) {
+		    !xk_wait_for(xk_lock_waiters(xprt) == i + 1)) {
 			KUNIT_FAIL(test, "request %u did not queue", i);
 			break;
 		}
@@ -919,80 +928,146 @@ static void xk_tcp_reply_early(struct kunit *test)
 }
 
 /*
- * The reply to a request the send lock holder sent for another task must
- * not land between xprt_request_sleep_receive()'s RPC_TASK_NEED_RECV test
- * and its move of that task from xprt->sending to xprt->pending: the
- * reply's wake would find the task on xprt->sending and do nothing, and
- * the moved task would wait for the reply timer (10 s here, past
- * XK_WAIT_MS).  The test and the move run under xprt->recv_lock, which the
- * reply path holds to clear the bit and wake.  A probe at
- * rpc_sleep_move_timeout() entry completes the first moved task's reply
- * whenever it can take xprt->recv_lock there; the peer is held until all
- * requests are queued, so nothing else holds it, and the reply can land
- * only if the move runs without it.
+ * Parking (xprt_lock_write() waits on xprt->pending, not ->sending).  It
+ * needs xprt_release_xprt, so these cases drop the xk_release_xprt()
+ * wrapper (no session records).  The reply timer is 10 s; every case
+ * bounds the sends by XK_WAIT_MS, so a lost kick fails instead of riding
+ * the timer.
  */
-static atomic_t xk_move_hits;
-static atomic_t xk_move_replies;	/* replies completed inside the move */
-
-static int xk_move_pre(struct kprobe *p, struct pt_regs *regs)
+static bool xk_parked(const struct rpc_xprt *xprt, const struct rpc_task *task)
 {
-	struct rpc_task *task =
-		(struct rpc_task *)regs_get_kernel_argument(regs, 2);
-	struct xk_ctx *ctx = READ_ONCE(xk_cur);
-	struct rpc_rqst *req = task->tk_rqstp;
-	struct rpc_xprt *xprt = req->rq_xprt;
-	__be32 *r = req->rq_private_buf.head[0].iov_base;
-
-	if (task->tk_client != ctx->clnt || atomic_inc_return(&xk_move_hits) != 1)
-		return 0;
-	if (!spin_trylock(&xprt->recv_lock))
-		return 0;
-	atomic_inc(&xk_move_replies);
-	ctx->skip = true;
-	ctx->skip_xid = be32_to_cpu(req->rq_xid);
-	r[0] = req->rq_xid;
-	r[1] = cpu_to_be32(RPC_REPLY);
-	r[2] = cpu_to_be32(RPC_MSG_ACCEPTED);
-	r[3] = cpu_to_be32(RPC_AUTH_NULL);
-	r[4] = 0;
-	r[5] = cpu_to_be32(RPC_SUCCESS);
-	xprt_complete_rqst(task, 24);
-	spin_unlock(&xprt->recv_lock);
-	return 0;
+	return test_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate) &&
+	       RPC_IS_QUEUED(task) &&
+	       READ_ONCE(task->tk_waitqueue) == &xprt->pending;
 }
 
-static struct kprobe xk_move_probe = {
-	.symbol_name	= "rpc_sleep_move_timeout",
-	.pre_handler	= xk_move_pre,
-};
-
-static void xk_unregister_move_probe(void *unused)
+/*
+ * Take the send lock and start @n calls behind it, one at a time, each
+ * waiting until it is parked.  The caller releases the lock.
+ */
+static void xk_park(struct kunit *test, struct xk_ctx *ctx, unsigned int n)
 {
-	unregister_kprobe(&xk_move_probe);
-}
-
-static void xk_tcp_reply_before_move(struct kunit *test)
-{
-	struct xk_ctx *ctx = test->priv;
+	struct rpc_xprt *xprt = ctx->xprt;
 	unsigned int i;
 
-	atomic_set(&xk_move_hits, 0);
-	atomic_set(&xk_move_replies, 0);
-	KUNIT_ASSERT_EQ_MSG(test, register_kprobe(&xk_move_probe), 0,
-			    "kprobe rpc_sleep_move_timeout");
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-				xk_unregister_move_probe, NULL), 0);
-	xk_batch(test, ctx, 3, NULL, 1);
-	xk_serve(test, ctx, 3);
-	for (i = 0; i < ctx->ntask; i++)
-		KUNIT_EXPECT_TRUE_MSG(test,
-				      xk_wait_for(!RPC_IS_ACTIVATED(ctx->task[i])),
-				      "task %u waited for the reply timer", i);
+	ctx->ops.release_xprt = ctx->real->release_xprt;
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(!test_and_set_bit(XPRT_LOCKED,
+							      &xprt->state)));
+	xprt->snd_task = NULL;
+	for (i = 0; i < n; i++) {
+		if (xk_start(ctx, XK_PROC_NULL, NULL) ||
+		    !xk_wait_for(READ_ONCE(xprt->pending.qlen) == i + 1 &&
+				 xk_parked(xprt, ctx->task[i]))) {
+			KUNIT_FAIL(test, "request %u did not park", i);
+			break;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(xprt->sending.qlen), 0U);
+}
+
+/* Release the test's send lock, then wait for @n sends and serve them */
+static void xk_park_release(struct kunit *test, struct xk_ctx *ctx,
+			    unsigned int n)
+{
+	xprt_release_xprt(ctx->xprt, NULL);
+	KUNIT_EXPECT_TRUE_MSG(test, xk_wait_for(READ_ONCE(ctx->nsend) >= n),
+			      "%u of %u sent: a kick was lost", ctx->nsend, n);
+	xk_serve(test, ctx, n);
 	xk_finish(test, ctx);
+}
+
+/* (a) Contended waiters park on ->pending; the release sends them all */
+static void xk_tcp_park(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	xk_park(test, ctx, 3);
+	xk_park_release(test, ctx, 3);
 	xk_expect_status(test, ctx, 0);
-	KUNIT_EXPECT_GE(test, atomic_read(&xk_move_hits), 1);
-	KUNIT_EXPECT_EQ_MSG(test, atomic_read(&xk_move_replies), 0,
-			    "a reply landed inside the move: it ran without xprt->recv_lock");
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 3U);
+}
+
+/* At the first send after the release: who holds the lock, who is parked */
+static struct rpc_task *xk_kick_holder;
+static unsigned int xk_kick_parked;
+
+static void xk_note_kick(struct xk_ctx *ctx, struct rpc_rqst *req)
+{
+	unsigned int i;
+
+	if (ctx->ncall != 1)
+		return;
+	xk_kick_holder = ctx->xprt->snd_task;
+	for (i = 0; i < ctx->ntask; i++)
+		xk_kick_parked += xk_parked(ctx->xprt, ctx->task[i]);
+}
+
+/*
+ * (b) The release kicks exactly one parked waiter, the oldest: it takes
+ * the lock and sends while the others stay parked, and it sends theirs.
+ */
+static void xk_tcp_park_kick_one(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	xk_kick_holder = NULL;
+	xk_kick_parked = 0;
+	xk_park(test, ctx, 4);
+	ctx->after_send = xk_note_kick;
+	xk_park_release(test, ctx, 4);
+	ctx->after_send = NULL;
+	xk_expect_status(test, ctx, 0);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 4U);
+	KUNIT_EXPECT_PTR_EQ(test, xk_kick_holder, ctx->task[0]);
+	KUNIT_EXPECT_EQ(test, xk_kick_parked, 3U);
+}
+
+/*
+ * (c) The kicked task exits without trying the lock: its major timeout
+ * has passed, so the rpc_check_timeout() in call_transmit_status() ends
+ * it (soft).  Its xprt_release() must pass the kick on, or the others
+ * wait for their reply timer with the lock free.
+ */
+static void xk_tcp_park_kick_exit(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+
+	xk_park(test, ctx, 3);
+	/* The parked task's timer is armed; only its next check sees this */
+	WRITE_ONCE(ctx->task[0]->tk_rqstp->rq_majortimeo, jiffies - 1);
+	xk_park_release(test, ctx, 2);
+	KUNIT_EXPECT_LT(test, ctx->status[0], 0);
+	xk_expect_status(test, ctx, 1);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 2U);
+}
+
+/*
+ * (d) A parked, unsent waiter's reply timer fires: the same wake as
+ * __rpc_queue_timer_fn() (-ETIMEDOUT, then the xprt_timer callback).  It
+ * takes the timeout path, tries the lock again (which discharges the kick
+ * the unsent wake gave it), parks again and is sent once on the release.
+ */
+static void xk_tcp_park_timeout(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct rpc_xprt *xprt = ctx->xprt;
+	unsigned int i;
+
+	xk_park(test, ctx, 2);
+	rpc_wake_up_status(&xprt->pending, -ETIMEDOUT);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      xk_wait_for(xk_parked(xprt, ctx->task[i])),
+				      "task %u did not park again", i);
+		KUNIT_EXPECT_FALSE(test, test_bit(RPC_TASK_XMIT_KICKED,
+						  &ctx->task[i]->tk_runstate));
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->nsend), 0U);
+	xk_park_release(test, ctx, 2);
+	xk_expect_status(test, ctx, 0);
+	KUNIT_EXPECT_EQ(test, ctx->nsend, 2U);
 }
 
 /* Where a task's post-reply leg (rpc_call_done) ran */
@@ -1936,7 +2011,7 @@ static void xk_tcp_nowait_foreign(struct kunit *test)
 							      &xprt->state)));
 	xprt->snd_task = NULL;
 	ferr = xk_start(ctx, XK_PROC_NULL, NULL);
-	queued = !ferr && xk_wait_for(READ_ONCE(xprt->sending.qlen) == 1);
+	queued = !ferr && xk_wait_for(xk_lock_waiters(xprt) == 1);
 	/* Free the lock without waking it, so the leg takes the lock */
 	smp_mb__before_atomic();
 	clear_bit(XPRT_LOCKED, &xprt->state);
@@ -2497,7 +2572,10 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_tls),
 	KUNIT_CASE(xk_tcp_successor_signalled),
 	KUNIT_CASE(xk_tcp_reply_early),
-	KUNIT_CASE(xk_tcp_reply_before_move),
+	KUNIT_CASE(xk_tcp_park),
+	KUNIT_CASE(xk_tcp_park_kick_one),
+	KUNIT_CASE(xk_tcp_park_kick_exit),
+	KUNIT_CASE(xk_tcp_park_timeout),
 	KUNIT_CASE(xk_tcp_reply_leg_worker),
 	KUNIT_CASE(xk_tcp_deferred_wake),
 	KUNIT_CASE(xk_tcp_inline_release),
