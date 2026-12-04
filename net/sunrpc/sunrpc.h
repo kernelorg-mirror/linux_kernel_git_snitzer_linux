@@ -60,4 +60,8 @@ void xprt_mark_matching_reqs_disconnect_on_release(struct rpc_xprt *xprt,
 								   const void *),
 						   const void *data);
 void svc_thread_return_handoff(struct svc_rqst *rqstp);
+struct rpc_stat;
+struct rpc_program;
+void rpc_stat_alloc_version(struct rpc_stat *statp,
+			    const struct rpc_program *program, u32 vers);
 #endif /* _NET_SUNRPC_SUNRPC_H */

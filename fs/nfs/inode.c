@@ -1488,6 +1488,7 @@ void put_nfs_open_context_async(struct nfs_open_context *ctx)
 	INIT_WORK(&ctx->free_work, nfs_free_open_context_work);
 	queue_work(nfsiod_workqueue, &ctx->free_work);
 }
+EXPORT_SYMBOL_GPL(put_nfs_open_context_async);
 
 static void put_nfs_open_context_sync(struct nfs_open_context *ctx)
 {
@@ -1950,7 +1951,34 @@ static int nfs_check_inode_attributes(struct inode *inode, struct nfs_fattr *fat
 	return 0;
 }
 
-static atomic_long_t nfs_attr_generation_counter;
+#if BITS_PER_LONG == 64
+/*
+ * The attribute generation is the monotonic clock: an RPC started after
+ * a barrier reads a later time than the barrier, and a barrier set after
+ * an RPC started reads a later time than the RPC, as a shared counter
+ * would give, but without a cache line every CPU writes for every RPC.
+ * Two readings of the same nanosecond compare as not newer.
+ */
+static unsigned long nfs_read_attr_generation_counter(void)
+{
+	return ktime_get_ns();
+}
+
+unsigned long nfs_inc_attr_generation_counter(void)
+{
+	return ktime_get_ns();
+}
+#else
+/*
+ * In 32 bits the nanoseconds wrap every 4.3 seconds, and a reply that
+ * comes more than half of that after a newer one would compare newer.
+ * Count instead: the counter wraps only after 2^32 generations.
+ *
+ * Written by every attribute update on every CPU: on a line of its own,
+ * so that the read-mostly data beside it (nfsiod_workqueue, read on
+ * every I/O) is not taken from each CPU with it.
+ */
+static atomic_long_t nfs_attr_generation_counter ____cacheline_aligned_in_smp;
 
 static unsigned long nfs_read_attr_generation_counter(void)
 {
@@ -1961,6 +1989,7 @@ unsigned long nfs_inc_attr_generation_counter(void)
 {
 	return atomic_long_inc_return(&nfs_attr_generation_counter);
 }
+#endif
 EXPORT_SYMBOL_GPL(nfs_inc_attr_generation_counter);
 
 void nfs_fattr_init(struct nfs_fattr *fattr)
@@ -3022,6 +3051,10 @@ static int nfs_net_init(struct net *net)
 
 	nfs_clients_init(net);
 
+	err = rpc_stat_alloc_counts(&nn->rpcstats);
+	if (err)
+		goto err_counts;
+
 	if (!rpc_proc_register(net, &nn->rpcstats)) {
 		err = -ENOMEM;
 		goto err_proc_rpc;
@@ -3036,6 +3069,8 @@ static int nfs_net_init(struct net *net)
 err_proc_nfs:
 	rpc_proc_unregister(net, "nfs");
 err_proc_rpc:
+	rpc_stat_free_counts(&nn->rpcstats);
+err_counts:
 	nfs_clients_exit(net);
 	nfs_exit_keyring(nn);
 	return err;
@@ -3048,6 +3083,7 @@ static void nfs_net_exit(struct net *net)
 	rpc_proc_unregister(net, "nfs");
 	nfs_fs_proc_net_exit(net);
 	nfs_clients_exit(net);
+	rpc_stat_free_counts(&nn->rpcstats);
 	nfs_exit_keyring(nn);
 }
 
