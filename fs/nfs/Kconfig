@@ -319,3 +319,15 @@ config NFS_FSYNC_DELEG_TIME_KUNIT_TEST
 	  without that delegation never push.  These tests need no server.
 
 	  If unsure, say N.
+
+config NFS_DIRECT_WCC_KUNIT_TEST
+	tristate "KUnit tests for the attributes of an NFS O_DIRECT WRITE reply" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that the post-op attributes of an O_DIRECT WRITE reply
+	  are not applied to the inode, which only marks the change attribute,
+	  times and block count stale, while a buffered WRITE reply's
+	  attributes are applied.  These tests need no server.
+
+	  If unsure, say N.
