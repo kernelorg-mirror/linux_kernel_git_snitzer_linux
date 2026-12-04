@@ -1084,7 +1084,7 @@ static void nfsd4_free_async_copy_stid(struct nfs4_stid *stid)
 	if (copy->copy_task)
 		put_task_struct(copy->copy_task);
 	kfree(copy->cp_copy.cp_src);
-	kmem_cache_free(async_copy_slab, copy);
+	kfree_rcu(copy, cp_stid.sc_rcu);	/* find_stateid_rcu() may read it */
 }
 
 /*
@@ -1225,7 +1225,7 @@ static void nfs4_free_deleg(struct nfs4_stid *stid)
 	WARN_ON_ONCE(!list_empty(&dp->dl_recall_lru));
 	/* The list outlives one recall, so ->release() cannot free it. */
 	nfsd41_cb_destroy_referring_call_list(&dp->dl_recall);
-	kmem_cache_free(deleg_slab, stid);
+	kfree_rcu(dp, dl_stid.sc_rcu);	/* find_stateid_rcu() may read it */
 	atomic_long_dec(&num_delegations);
 	atomic_long_dec(&nn->nfsd_delegations);
 }
@@ -1586,10 +1586,10 @@ hash_delegation_locked(struct nfs4_delegation *dp, struct nfs4_file *fp)
 	if (nfs4_delegation_exists(clp, fp))
 		return -EEXIST;
 	refcount_inc(&dp->dl_stid.sc_count);
-	dp->dl_stid.sc_type = SC_TYPE_DELEG;
 	list_add(&dp->dl_perfile, &fp->fi_delegations);
 	list_add(&dp->dl_perclnt, &clp->cl_delegations);
 	clp->cl_deleg_count++;
+	smp_store_release(&dp->dl_stid.sc_type, SC_TYPE_DELEG);
 	return 0;
 }
 
@@ -1833,7 +1833,7 @@ static void nfs4_free_ol_stateid(struct nfs4_stid *stid)
 		nfs4_put_stateowner(stp->st_stateowner);
 	if (!list_empty(&stid->sc_cp_list))
 		nfs4_free_cpntf_statelist(stid->sc_client->net, stid);
-	kmem_cache_free(stateid_slab, stid);
+	kfree_rcu(stp, st_stid.sc_rcu);	/* find_stateid_rcu() may read it */
 }
 
 static void nfs4_free_lock_stateid(struct nfs4_stid *stid)
@@ -3418,12 +3418,58 @@ find_stateid_locked(struct nfs4_client *cl, stateid_t *t)
 	return ret;
 }
 
+/*
+ * find_stateid_by_type() without cl_lock.  A stid's memory outlives an RCU
+ * grace period after idr_remove() (every sc_free frees it with kfree_rcu()),
+ * and idr_remove() runs only after sc_count reached zero under cl_lock, so a
+ * successful increment pins a stid still in the idr.  Only a stid whose
+ * published sc_type matches is pinned.  The status is checked again after the
+ * increment: move_to_close_lru() sets SC_STATUS_CLOSED, issues smp_mb() and
+ * then reads sc_count, so one of the two sees the other.  NULL is not final:
+ * the caller looks again under cl_lock.
+ */
+static struct nfs4_stid *
+find_stateid_rcu(struct nfs4_client *cl, stateid_t *t,
+		 unsigned short typemask, unsigned short ok_states)
+{
+	struct nfs4_stid *s;
+	unsigned short type;
+
+	rcu_read_lock();
+	s = idr_find(&cl->cl_stateids, t->si_opaque.so_id);
+	type = s ? smp_load_acquire(&s->sc_type) : 0;
+	if (!type || type == SC_TYPE_COPY || !(typemask & type) ||
+	    (READ_ONCE(s->sc_status) & ~ok_states))
+		s = NULL;
+	nfsd4_kunit_park(NFSD4_KUNIT_PARK_STID);
+	if (s && !refcount_inc_not_zero(&s->sc_count))
+		s = NULL;
+	rcu_read_unlock();
+	if (!s)
+		return NULL;
+	smp_mb__after_atomic();	/* the increment before the status read */
+	nfsd4_kunit_park(NFSD4_KUNIT_PARK_STID_REF);
+	if (s->sc_client == cl &&
+	    s->sc_stateid.si_opaque.so_id == t->si_opaque.so_id &&
+	    !(READ_ONCE(s->sc_status) & ~ok_states))
+		return s;
+	/* Undo; only the sole holder puts, as no one else changes the stid. */
+	if (refcount_dec_not_one(&s->sc_count))
+		wake_up_all(&close_wq);
+	else
+		nfs4_put_stid(s);
+	return NULL;
+}
+
 static struct nfs4_stid *
 find_stateid_by_type(struct nfs4_client *cl, stateid_t *t,
 		     unsigned short typemask, unsigned short ok_states)
 {
 	struct nfs4_stid *s;
 
+	s = find_stateid_rcu(cl, t, typemask, ok_states);
+	if (s)
+		return s;
 	spin_lock(&cl->cl_lock);
 	s = find_stateid_locked(cl, t);
 	if (s != NULL) {
@@ -6689,7 +6735,6 @@ retry:
 
 	open->op_stp = NULL;
 	refcount_inc(&stp->st_stid.sc_count);
-	stp->st_stid.sc_type = SC_TYPE_OPEN;
 	INIT_LIST_HEAD(&stp->st_locks);
 	stp->st_stateowner = nfs4_get_stateowner(&oo->oo_owner);
 	get_nfs4_file(fp);
@@ -6699,6 +6744,7 @@ retry:
 	stp->st_openstp = NULL;
 	list_add(&stp->st_perstateowner, &oo->oo_owner.so_stateids);
 	list_add(&stp->st_perfile, &fp->fi_stateids);
+	smp_store_release(&stp->st_stid.sc_type, SC_TYPE_OPEN);
 
 out_unlock:
 	spin_unlock(&fp->fi_lock);
@@ -6736,13 +6782,16 @@ move_to_close_lru(struct nfs4_ol_stateid *s, struct net *net)
 	 * "persistent" reference for the client. If the refcount is higher
 	 * than 2, then there are still calls in progress that are using this
 	 * stateid. We can't put the sc_file reference until they are finished.
-	 * Wait for the refcount to drop to 2. Since it has been unhashed,
-	 * there should be no danger of the refcount going back up again at
-	 * this point.
+	 * Wait for the refcount to drop to 2. A lockless
+	 * find_stateid_rcu() may still take a transient reference: it
+	 * rereads sc_status after its increment and drops the reference
+	 * when it sees SC_STATUS_CLOSED, and the smp_mb() below pairs with
+	 * its smp_mb__after_atomic(), so one side sees the other's store.
 	 * Some threads with a reference might be waiting for rp_locked,
 	 * so tell them to stop waiting.
 	 */
 	store_release_wake_up(&oo->oo_owner.so_replay.rp_locked, RP_UNHASHED);
+	smp_mb();	/* SC_STATUS_CLOSED before the sc_count reads */
 	wait_event(close_wq, refcount_read(&s->st_stid.sc_count) == 2);
 
 	release_all_access(s);
@@ -10039,7 +10088,6 @@ retry:
 	if (retstp)
 		goto out_found;
 	refcount_inc(&stp->st_stid.sc_count);
-	stp->st_stid.sc_type = SC_TYPE_LOCK;
 	stp->st_stateowner = nfs4_get_stateowner(&lo->lo_owner);
 	get_nfs4_file(fp);
 	stp->st_stid.sc_file = fp;
@@ -10054,6 +10102,7 @@ retry:
 	list_add(&stp->st_locks, &open_stp->st_locks);
 	list_add(&stp->st_perstateowner, &lo->lo_owner.so_stateids);
 	list_add(&stp->st_perfile, &fp->fi_stateids);
+	smp_store_release(&stp->st_stid.sc_type, SC_TYPE_LOCK);
 	spin_unlock(&fp->fi_lock);
 	spin_unlock(&clp->cl_lock);
 	return stp;
@@ -11884,6 +11933,29 @@ unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reap_clients);
 
+/* A published open-type stid of @clp's with nothing attached; put it to free */
+struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp)
+{
+	struct nfs4_stid *s;
+
+	s = nfs4_alloc_stid(clp, stateid_slab, nfs4_free_ol_stateid);
+	if (!s)
+		return NULL;
+	spin_lock(&clp->cl_lock);
+	smp_store_release(&s->sc_type, SC_TYPE_OPEN);
+	spin_unlock(&clp->cl_lock);
+	return s;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_stid);
+
+struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
+					unsigned short typemask,
+					unsigned short ok_states)
+{
+	return find_stateid_by_type(clp, t, typemask, ok_states);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid);
+
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
 /*
  * The slot suites hold growth off (0) or small; their exits restore the
@@ -11896,8 +11968,8 @@ EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_slot_ceiling);
  * One thread parks at the armed point until the case releases it.  It
  * spins: at NFSD4_KUNIT_PARK_SLOT, NFSD4_KUNIT_PARK_CLIENT,
  * NFSD4_KUNIT_PARK_SLOW and NFSD4_KUNIT_PARK_CONN a SEQUENCE is inside an RCU
- * read-side section; at NFSD4_KUNIT_PARK_COURTESY the laundromat holds
- * client_lock.
+ * read-side section, as a stateid lookup is at NFSD4_KUNIT_PARK_STID; at
+ * NFSD4_KUNIT_PARK_COURTESY the laundromat holds client_lock.
  */
 static atomic_t nfsd4_kunit_park_point = ATOMIC_INIT(NFSD4_KUNIT_PARK_NONE);
 static atomic_t nfsd4_kunit_parked;

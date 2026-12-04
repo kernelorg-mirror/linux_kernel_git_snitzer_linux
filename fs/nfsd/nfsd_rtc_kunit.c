@@ -8374,6 +8374,138 @@ static void nfsd_rtc_v4_slot_conn_first_race(struct kunit *test)
 	rtcs_expect_lockdep_clean(test);
 }
 
+/*
+ * Site 2 (S2): find_stateid_by_type() looks a stid up under RCU and pins it
+ * with refcount_inc_not_zero(); only a miss takes cl_lock.  A kthread runs
+ * the lookup so the case can hold cl_lock or free the stid under it.
+ */
+struct rtcs_stid {
+	struct nfs4_client	*clp;
+	stateid_t		st;
+	struct nfs4_stid	*found;
+	struct task_struct	*task;
+	struct completion	done;
+};
+
+static int rtcs_stid_task(void *data)
+{
+	struct rtcs_stid *f = data;
+
+	f->found = nfsd4_kunit_find_stid(f->clp, &f->st, SC_TYPE_OPEN, 0);
+	complete(&f->done);
+	return 0;
+}
+
+/* @f's lookup of @s, on a thread not yet woken */
+static void rtcs_stid_start(struct kunit *test, struct rtcs_stid *f,
+			    struct nfs4_client *clp, struct nfs4_stid *s)
+{
+	f->clp = clp;
+	f->st = s->sc_stateid;
+	init_completion(&f->done);
+	f->task = rtcs_kthread(test, rtcs_stid_task, f, "rtcs-stid");
+	if (IS_ERR(f->task))
+		KUNIT_FAIL_AND_ABORT(test, RTCS_NO_KTHREAD);
+}
+
+/* S2-1: a live open stid is found and pinned while the case holds cl_lock */
+static void nfsd_rtc_v4_stid_hit(struct kunit *test)
+{
+	struct rtcs_stid f = {};
+	struct nfs4_client *clp;
+	struct nfs4_stid *s;
+	unsigned long end;
+	bool done;
+
+	rtcs_need_smp(test);
+	clp = rtcs_setup(test)->ses->se_client;
+	s = nfsd4_kunit_new_stid(clp);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	rtcs_stid_start(test, &f, clp, s);
+	spin_lock(&clp->cl_lock);
+	wake_up_process(f.task);
+	end = jiffies + RTCS_WAIT;
+	while (!completion_done(&f.done) && time_before(jiffies, end))
+		cpu_relax();
+	done = completion_done(&f.done);
+	spin_unlock(&clp->cl_lock);
+	wait_for_completion(&f.done);
+	KUNIT_EXPECT_TRUE(test, done);
+	KUNIT_EXPECT_PTR_EQ(test, f.found, s);
+	KUNIT_EXPECT_EQ(test, refcount_read(&s->sc_count), 2);
+	if (f.found)
+		nfs4_put_stid(f.found);
+	nfs4_put_stid(s);
+	rtcs_expect_lockdep_clean(test);
+}
+
+/*
+ * S2-2: an unknown id, a wrong type, an untyped stid and a status outside
+ * ok_states are misses on both paths, and leave the count as it was.
+ */
+static void nfsd_rtc_v4_stid_miss(struct kunit *test)
+{
+	struct nfs4_client *clp = rtcs_setup(test)->ses->se_client;
+	struct nfs4_stid *s = nfsd4_kunit_new_stid(clp);
+	struct nfs4_stid *got;
+	stateid_t t;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = s->sc_stateid;
+	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_LOCK, 0));
+
+	spin_lock(&clp->cl_lock);
+	s->sc_status |= SC_STATUS_CLOSED;
+	spin_unlock(&clp->cl_lock);
+	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, 0));
+	got = nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, SC_STATUS_CLOSED);
+	KUNIT_EXPECT_PTR_EQ(test, got, s);
+	if (got)
+		nfs4_put_stid(got);
+	spin_lock(&clp->cl_lock);
+	s->sc_status &= ~SC_STATUS_CLOSED;
+	/* As nfs4_alloc_stid() publishes it, before its type is set */
+	WRITE_ONCE(s->sc_type, 0);
+	spin_unlock(&clp->cl_lock);
+	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, 0));
+	spin_lock(&clp->cl_lock);
+	smp_store_release(&s->sc_type, SC_TYPE_OPEN);
+	spin_unlock(&clp->cl_lock);
+
+	t.si_opaque.so_id = U32_MAX;
+	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, 0));
+	KUNIT_EXPECT_EQ(test, refcount_read(&s->sc_count), 1);
+	nfs4_put_stid(s);
+}
+
+/*
+ * S2-3: a lookup that has the stid from the idr but no reference yet, while
+ * the last put removes and frees it, misses; the memory it still reads is
+ * kept for its RCU section (KASAN is the oracle).
+ */
+static void nfsd_rtc_v4_stid_freed(struct kunit *test)
+{
+	struct rtcs_stid f = {};
+	struct nfs4_client *clp;
+	struct nfs4_stid *s;
+	bool parked;
+
+	rtcs_need_smp(test);
+	clp = rtcs_setup(test)->ses->se_client;
+	s = nfsd4_kunit_new_stid(clp);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	rtcs_stid_start(test, &f, clp, s);
+	nfsd4_kunit_park_arm(NFSD4_KUNIT_PARK_STID);
+	wake_up_process(f.task);
+	parked = nfsd4_kunit_park_wait(jiffies + RTCS_WAIT);
+	nfs4_put_stid(s);
+	nfsd4_kunit_park_release();
+	wait_for_completion(&f.done);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_NULL(test, f.found);
+	rtcs_expect_lockdep_clean(test);
+}
+
 static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_carry),
 	KUNIT_CASE(nfsd_rtc_v4_slot_release),
@@ -8440,6 +8572,9 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_bind_conn_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_destroy_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_first_race),
+	KUNIT_CASE(nfsd_rtc_v4_stid_hit),
+	KUNIT_CASE(nfsd_rtc_v4_stid_miss),
+	KUNIT_CASE(nfsd_rtc_v4_stid_freed),
 	{}
 };
 

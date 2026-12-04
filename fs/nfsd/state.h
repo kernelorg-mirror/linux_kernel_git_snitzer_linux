@@ -136,7 +136,9 @@ struct nfs4_stid {
 	/* A new stateid is added to the cl_stateids idr early before it
 	 * is fully initialised.  Its sc_type is then zero.  After
 	 * initialisation the sc_type it set under cl_lock, and then
-	 * never changes.
+	 * never changes.  It is set with smp_store_release() as the last
+	 * store of that cl_lock section, so a lockless reader that loads it
+	 * with smp_load_acquire() sees the stateid initialised.
 	 */
 #define SC_TYPE_OPEN		BIT(0)
 #define SC_TYPE_LOCK		BIT(1)
@@ -165,7 +167,12 @@ struct nfs4_stid {
 #define SC_STATUS_FREED		BIT(4)
 	unsigned short		sc_status;
 
-	struct list_head	sc_cp_list;
+	union {
+		struct list_head	sc_cp_list;
+		/* sc_free frees the memory after a grace period: an
+		 * RCU find_stateid_by_type() may still read it. */
+		struct rcu_head		sc_rcu;
+	};
 	stateid_t		sc_stateid;
 	spinlock_t		sc_lock;
 	struct nfs4_client	*sc_client;
@@ -1131,6 +1138,10 @@ __be32 nfsd4_kunit_mark_client_expired(struct nfs4_client *clp);
 void nfsd4_kunit_expire_client(struct nfs4_client *clp);
 void nfsd4_kunit_force_expire_client(struct nfs4_client *clp);
 unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff);
+struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp);
+struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
+					unsigned short typemask,
+					unsigned short ok_states);
 #endif
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
@@ -1143,6 +1154,8 @@ enum nfsd4_kunit_park_at {
 	NFSD4_KUNIT_PARK_STORE,		/* done path, before the cache stores */
 	NFSD4_KUNIT_PARK_COURTESY,	/* laundromat: COURTESY decided, not stored */
 	NFSD4_KUNIT_PARK_CONN,		/* connection check, on a conn of the walk */
+	NFSD4_KUNIT_PARK_STID,		/* stateid lookup: typed, not yet pinned */
+	NFSD4_KUNIT_PARK_STID_REF,	/* stateid lookup: pinned, not rechecked */
 };
 void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
 void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at);

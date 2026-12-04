@@ -254,7 +254,7 @@ nfsd4_free_layout_stateid(struct nfs4_stid *stid)
 	if (ls->ls_recalled)
 		atomic_dec(&ls->ls_stid.sc_file->fi_lo_recalls);
 
-	kmem_cache_free(nfs4_layout_stateid_cache, ls);
+	kfree_rcu(ls, ls_stid.sc_rcu);	/* find_stateid_rcu() may read it */
 }
 
 static int
@@ -342,8 +342,8 @@ nfsd4_alloc_layout_stateid(struct nfsd4_compound_state *cstate,
 	}
 
 	spin_lock(&clp->cl_lock);
-	stp->sc_type = SC_TYPE_LAYOUT;
 	list_add(&ls->ls_perclnt, &clp->cl_lo_states);
+	smp_store_release(&stp->sc_type, SC_TYPE_LAYOUT);
 	spin_unlock(&clp->cl_lock);
 
 	spin_lock(&fp->fi_lock);
