@@ -229,6 +229,10 @@ void export_stats_shutdown(struct nfsd_net *nn);
 bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl);
 unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl);
 unsigned int nfsd_fh_borrow_kunit_slots(unsigned int nr);
+struct svc_fh;
+#if IS_ENABLED(CONFIG_NFSD_V4)
+void nfsd4_fh_dup2_kunit(struct svc_fh *dst, struct svc_fh *src);
+#endif
 #endif
 
 #endif /* NFSD_EXPORT_H */

@@ -4969,6 +4969,14 @@ static const struct svc_procedure nfsd_procedures4[2] = {
 	},
 };
 
+#if IS_ENABLED(CONFIG_NFSD_EXPORT_BORROW_KUNIT_TEST)
+/* The export borrow suite checks that fh_dup2() copies no borrow. */
+void nfsd4_fh_dup2_kunit(struct svc_fh *dst, struct svc_fh *src)
+{
+	fh_dup2(dst, src);
+}
+#endif
+
 #if IS_ENABLED(CONFIG_KUNIT)
 const struct svc_procedure *
 nfsd4_procedure(unsigned int procedure)

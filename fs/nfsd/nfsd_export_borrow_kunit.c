@@ -1979,6 +1979,200 @@ static void ebt_fh_slots_set(struct kunit *test)
 	nfsd_exp_slot_exit(b);
 }
 
+/* v4 1: an NFSv4 request fills, then hits, and no refcount moves. */
+static void ebt_v4_hit_fill(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	unsigned int bek, bexp;
+	struct svc_fh fh;
+	struct ebt_delta d;
+
+	ebt_install(t);
+	bek = ebt_ref(&t->ek->h);
+	bexp = ebt_ref(&t->exp->h);
+	t->rqstp->rq_vers = 4;
+	ebt_mark(&d);
+	KUNIT_EXPECT_PTR_EQ(test, ebt_miss(t), t->exp);
+	EBT_EXPECT_DELTA(test, &d, skip, 0);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek + 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+	KUNIT_EXPECT_PTR_EQ(test, ebt_hit_once(t), t->exp);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek + 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+
+	/* PUTFH's verify: lent for the life of the handle, then returned */
+	ebt_fh(t, &fh, FILEID_ROOT);
+	ebt_mark(&d);
+	KUNIT_ASSERT_EQ(test, fh_verify(t->rqstp, &fh, 0, NFSD_MAY_NOP),
+			nfs_ok);
+	KUNIT_EXPECT_PTR_EQ(test, fh.fh_exp_slot, EBT_SLOT(t));
+	KUNIT_EXPECT_PTR_EQ(test, fh.fh_export, t->exp);
+	KUNIT_EXPECT_TRUE(test, EBT_SLOT(t)->borrowed);
+	EBT_EXPECT_DELTA(test, &d, hit, 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+	fh_put(&fh);
+	KUNIT_EXPECT_FALSE(test, EBT_SLOT(t)->borrowed);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek + 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+	EBT_EXPECT_DELTA(test, &d, bad_return, 0);
+	t->rqstp->rq_vers = 3;
+}
+
+/*
+ * v4 2: a borrow while the slot is lent (a second handle of the compound)
+ * takes the plain path and counts a skip; the slot is returned once.
+ */
+static void ebt_v4_borrow_while_lent(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_exp_slot *s = EBT_SLOT(t), *slot;
+	unsigned int bek, bexp;
+	struct svc_fh fh;
+	struct ebt_delta d;
+
+	ebt_install(t);
+	t->rqstp->rq_vers = 4;
+	ebt_miss(t);
+	bek = ebt_ref(&t->ek->h);
+	bexp = ebt_ref(&t->exp->h);
+	ebt_fh(t, &fh, FILEID_ROOT);
+	KUNIT_ASSERT_EQ(test, fh_verify(t->rqstp, &fh, 0, NFSD_MAY_NOP),
+			nfs_ok);
+	KUNIT_ASSERT_PTR_EQ(test, fh.fh_exp_slot, s);
+
+	ebt_mark(&d);
+	KUNIT_EXPECT_NULL(test, ebt_borrow(t, &slot));
+	KUNIT_EXPECT_NULL(test, slot);
+	EBT_EXPECT_DELTA(test, &d, skip, 1);
+	EBT_EXPECT_DELTA(test, &d, hit, 0);
+	EBT_EXPECT_DELTA(test, &d, fill, 0);
+	KUNIT_EXPECT_TRUE(test, s->borrowed);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp);
+
+	fh_put(&fh);
+	KUNIT_EXPECT_FALSE(test, s->borrowed);
+	EBT_EXPECT_DELTA(test, &d, bad_return, 0);
+	KUNIT_EXPECT_PTR_EQ(test, ebt_hit_once(t), t->exp);
+	t->rqstp->rq_vers = 3;
+}
+
+#if IS_ENABLED(CONFIG_NFSD_V4)
+/*
+ * v4 3: fh_dup2() (SAVEFH, RESTOREFH) from a lent handle: the copy holds
+ * its own export and dentry references and no borrow, and the two puts
+ * balance in either order.
+ */
+static void ebt_v4_dup2_from_lent(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_exp_slot *s = EBT_SLOT(t);
+	unsigned int bek, bexp, order;
+	struct dentry *dentry;
+	struct ebt_delta d;
+	struct svc_fh src, dst;
+
+	ebt_fh_inode(t, S_IFREG | 0644);
+	ebt_install(t);
+	t->rqstp->rq_vers = 4;
+	dentry = ebt_fh_verify(t, 0x5a, nfs_ok);
+	KUNIT_ASSERT_NOT_NULL(test, dentry);
+	bek = ebt_ref(&t->ek->h);
+	bexp = ebt_ref(&t->exp->h);
+	ebt_mark(&d);
+
+	for (order = 0; order < 2; order++) {
+		ebt_fh(t, &src, FILEID_INO32_GEN);
+		KUNIT_ASSERT_EQ(test,
+				fh_verify(t->rqstp, &src, 0, NFSD_MAY_NOP),
+				nfs_ok);
+		KUNIT_ASSERT_TRUE(test, src.fh_dentry_lent);
+		KUNIT_ASSERT_PTR_EQ(test, src.fh_exp_slot, s);
+		KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+		KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp);
+
+		fh_init(&dst, NFSD_FHSIZE_UNSPEC);
+		nfsd4_fh_dup2_kunit(&dst, &src);
+		KUNIT_EXPECT_PTR_EQ(test, dst.fh_dentry, dentry);
+		KUNIT_EXPECT_PTR_EQ(test, dst.fh_export, t->exp);
+		KUNIT_EXPECT_NULL(test, dst.fh_exp_slot);
+		KUNIT_EXPECT_FALSE(test, dst.fh_dentry_lent);
+		KUNIT_EXPECT_FALSE(test, dst.fh_file_lent);
+		/* the source still holds the lent slot */
+		KUNIT_EXPECT_PTR_EQ(test, src.fh_exp_slot, s);
+		KUNIT_EXPECT_TRUE(test, src.fh_dentry_lent);
+		KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+		KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+
+		if (order) {
+			fh_put(&dst);
+			fh_put(&src);
+		} else {
+			fh_put(&src);
+			KUNIT_EXPECT_FALSE(test, s->borrowed);
+			KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+			KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+			fh_put(&dst);
+		}
+		KUNIT_EXPECT_FALSE(test, s->borrowed);
+		KUNIT_EXPECT_NULL(test, dst.fh_exp_slot);
+		KUNIT_EXPECT_NULL(test, dst.fh_dentry);
+		KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+		KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek);
+		KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp);
+	}
+	EBT_EXPECT_DELTA(test, &d, bad_return, 0);
+	t->rqstp->rq_vers = 3;
+}
+#endif
+
+/*
+ * v4 4: a drain while a v4 handle is lent only marks the slot dead; the
+ * handle's put returns it, drops its entries and counts no bad return.
+ */
+static void ebt_v4_drain_while_lent(struct kunit *test)
+{
+	struct ebt *t = test->priv;
+	struct nfsd_exp_slot *s = EBT_SLOT(t);
+	unsigned int bek, bexp;
+	struct dentry *dentry;
+	struct ebt_delta d;
+	struct svc_fh fh;
+
+	ebt_fh_inode(t, S_IFREG | 0644);
+	ebt_install(t);
+	bek = ebt_ref(&t->ek->h);
+	bexp = ebt_ref(&t->exp->h);
+	t->rqstp->rq_vers = 4;
+	dentry = ebt_fh_verify(t, 0x5a, nfs_ok);
+	KUNIT_ASSERT_NOT_NULL(test, dentry);
+	/* the case's own reference, so the dentry can be read after */
+	dget(dentry);
+
+	ebt_fh(t, &fh, FILEID_INO32_GEN);
+	ebt_mark(&d);
+	KUNIT_ASSERT_EQ(test, fh_verify(t->rqstp, &fh, 0, NFSD_MAY_NOP),
+			nfs_ok);
+	KUNIT_ASSERT_TRUE(test, fh.fh_dentry_lent);
+	nfsd_exp_slots_drain();
+	KUNIT_EXPECT_TRUE(test, s->borrowed);
+	KUNIT_EXPECT_TRUE(test, s->dead);
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp + 1);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 2);
+	fh_put(&fh);
+	ebt_expect_idle_empty(test, t);
+	KUNIT_EXPECT_EQ(test, ebt_fh_kept(t), 0);
+	KUNIT_EXPECT_EQ(test, d_count(dentry), 1);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->ek->h), bek);
+	KUNIT_EXPECT_EQ(test, ebt_ref(&t->exp->h), bexp);
+	EBT_EXPECT_DELTA(test, &d, bad_return, 0);
+	dput(dentry);
+	/* the slot works again */
+	KUNIT_EXPECT_PTR_EQ(test, ebt_miss(t), t->exp);
+	t->rqstp->rq_vers = 3;
+}
+
 static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_hit_no_refcount),
 	KUNIT_CASE(ebt_export_replaced),
@@ -2028,6 +2222,12 @@ static struct kunit_case nfsd_export_borrow_cases[] = {
 	KUNIT_CASE(ebt_fh_lent_drain),
 	KUNIT_CASE(ebt_fh_slots_default),
 	KUNIT_CASE(ebt_fh_slots_set),
+	KUNIT_CASE(ebt_v4_hit_fill),
+	KUNIT_CASE(ebt_v4_borrow_while_lent),
+#if IS_ENABLED(CONFIG_NFSD_V4)
+	KUNIT_CASE(ebt_v4_dup2_from_lent),
+#endif
+	KUNIT_CASE(ebt_v4_drain_while_lent),
 	{}
 };
 

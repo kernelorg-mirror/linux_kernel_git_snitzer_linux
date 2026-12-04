@@ -2218,9 +2218,8 @@ gss:
  * while no other handle of the compound is lent, otherwise looks up the
  * one svc_expkey and the one svc_export that serve it (exp_find_key() and
  * exp_get_by_name()) and drops the export reference again at fh_put(), so
- * every nfsd thread
- * walks two hash chains and writes the same two refcounts of each export
- * it serves.  Instead each nfsd thread keeps up to export_borrow_slots
+ * every nfsd thread walks two hash chains and writes the same two
+ * refcounts of each export it serves.  Instead each nfsd thread keeps up to export_borrow_slots
  * (expkey, export) pairs in its nfsd_thread_local_info slot, with its own
  * reference on each, and a request whose (net, auth_domain, fsid type,
  * fsid) match an entry whose two cache entries are still fresh borrows

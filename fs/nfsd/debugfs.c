@@ -137,8 +137,8 @@ DEFINE_SHOW_ATTRIBUTE(nfsd_rtc_stats);
 /*
  * /sys/kernel/debug/nfsd/export_borrow
  *
- * Per-thread export borrow counters, summed over CPUs: NFSv3 file handles
- * served from one of the thread's cached exports (hit), lookups whose key
+ * Per-thread export borrow counters, summed over CPUs: NFSv3 and NFSv4
+ * file handles served from one of the thread's cached exports (hit), lookups whose key
  * was the entry used last (mru, stale ones included), entries filled on
  * a miss (fill), fills that dropped a live entry to make room (evict),
  * requests that took the plain lookup (skip), slot drains, and returns

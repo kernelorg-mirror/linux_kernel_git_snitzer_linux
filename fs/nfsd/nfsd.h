@@ -135,8 +135,8 @@ struct nfsd_fh_slot_ent {
 };
 
 /*
- * The exports an nfsd thread has cached, for NFSv3 requests from an
- * AUTH_SYS or AUTH_NULL client: up to @nr entries, the least recently
+ * The exports an nfsd thread has cached, for NFSv3 and NFSv4 requests
+ * from an AUTH_SYS or AUTH_NULL client: up to @nr entries, the least recently
  * used replaced on a miss.  A request whose key matches one borrows that
  * export for the life of its svc_fh instead of looking it up and taking
  * and dropping shared references.
