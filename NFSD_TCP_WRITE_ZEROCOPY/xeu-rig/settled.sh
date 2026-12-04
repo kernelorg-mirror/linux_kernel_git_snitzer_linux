@@ -745,7 +745,10 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # December, late, round 259's (nfs 1CE3, H259: O_DIRECT WRITEs batched
 # into one header by RPC; the client 49.0 us a 256 KiB WRITE against
 # 90.1), and zc-nfs.conf also sets nfs.direct_write_batching=1, audited
-# at Y.  Nothing here writes to the client, so the
+# at Y.  Since 4 December, rounds 264 and 265's (nfs 9836, H265: an
+# O_DIRECT READ, and a flexfiles DS READ, completed without a trip to
+# nfsiod; IOPS +2.1%, the client 3.0% less a READ), the parameters the
+# same.  Nothing here writes to the client, so the
 # audit reads it: a loaded module without the parameter (559's own nfs)
 # is BAD, not "not loaded".
 CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
