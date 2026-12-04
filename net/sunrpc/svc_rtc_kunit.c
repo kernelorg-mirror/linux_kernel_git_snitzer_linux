@@ -3250,6 +3250,49 @@ static void rtc_pc_give_on(struct svc_rtc_rqst *r, int cpu)
 	work_on_cpu(cpu, rtc_pc_give_fn, &op);
 }
 
+/* Whether @r is on @pool's free list for shard @i (the list is put back). */
+static bool rtc_pc_shard_holds(struct svc_rtc_pool *pool, unsigned int i,
+			       struct svc_rtc_rqst *r)
+{
+	struct llist_node *n = lwq_dequeue_all(&pool->shard[i].free);
+	struct svc_rtc_rqst *x;
+	bool found = false;
+
+	llist_for_each_entry(x, n, qnode.node)
+		found |= x == r;
+	if (n)
+		lwq_enqueue_batch(n, &pool->shard[i].free);
+	return found;
+}
+
+/*
+ * A rqst taken on CPU b and released on CPU a (a call handed to a thread
+ * there) goes back to b's free list, not a's: otherwise the free rqsts
+ * collect on the thread CPUs' lists and every receiving CPU takes them
+ * from there.  b is never CPU 0, so a rqst whose home the take did not
+ * set (0, as allocated) is not on b's list either.
+ */
+static void rtc_pc_free_goes_home(struct kunit *test)
+{
+	struct svc_rtc_pool *pool;
+	struct svc_rtc_rqst *r;
+	struct rtc_e2e *e;
+	int a, b;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two online CPUs");
+	e = rtc_e2e_new(test, RTC_PROC_FAST);
+	pool = e->serv->sv_rtc_pool;
+	a = cpumask_first(cpu_online_mask);
+	b = cpumask_next(a, cpu_online_mask);
+	r = rtc_pc_take_on(e->serv, b);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	rtc_pc_give_on(r, a);
+	KUNIT_EXPECT_TRUE(test, rtc_pc_shard_holds(pool, b % pool->nshard, r));
+	KUNIT_EXPECT_FALSE(test, rtc_pc_shard_holds(pool, a % pool->nshard, r));
+	rtc_e2e_done(test, e);
+}
+
 /*
  * svc_rtc_unregister() in a kthread bound to @cpu, so the test can watch
  * it.  The thread completes @done once, then exits; a deferred action
@@ -3625,6 +3668,7 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_pc_serv_counts_independent),
 	KUNIT_CASE(rtc_pc_unregister_transfer),
 	KUNIT_CASE(rtc_pc_fast_after_kill_falls_back),
+	KUNIT_CASE(rtc_pc_free_goes_home),
 	KUNIT_CASE(rtc_serv_maxthreads_tracks),
 	KUNIT_CASE(rtc_serv_maxthreads_after_set_num_threads),
 	KUNIT_CASE(rtc_serv_maxthreads_after_per_pool_publish),

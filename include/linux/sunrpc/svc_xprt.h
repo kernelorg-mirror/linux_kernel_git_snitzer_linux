@@ -355,15 +355,18 @@ struct svc_rtc_rqst {
 	bool			queued;	/* reply on the send FIFO */
 	bool			parked;	/* counted in conn and pool ->parked */
 	unsigned int		promised;	/* in conn->parked_bytes */
+	unsigned int		home;	/* pool shard it was taken from */
 };
 
 /*
  * One CPU's free rqsts, on a line of their own: the CPU's calls take
- * their rqst from it and its releases put it back, and neighbouring
- * CPUs' lists would otherwise share a line and take it from each other.
+ * their rqst from it and the rqst goes back to it when released, on
+ * whichever CPU (a release on another CPU writes this line once), and
+ * neighbouring CPUs' lists would otherwise share a line and take it from
+ * each other.
  * @parked is the pool's parked count as this CPU moved it: a call parks
  * on the CPU that took its rqst and unparks on the one that puts it
- * back, so both write a line that CPU is about to write or just wrote.
+ * back, and each writes only its own shard's count.
  * @handed is the same for calls handed to threads whose rqsts are still
  * held.  One CPU's count can go below 0; the pool's is their sum.
  */

@@ -4375,12 +4375,18 @@ static unsigned int svc_rtc_parked_max(const struct svc_serv *serv)
 	       max_t(unsigned int, svc_serv_maxthreads(serv), 1);
 }
 
-/* Free rqsts go back to the releasing CPU's own list. */
+/*
+ * A free rqst goes back to the list it was taken from (r->home, set by
+ * svc_rtc_pool_get_live()), not to the releasing CPU's.  A call takes its
+ * rqst on its connection's CPU, but a call handed to a thread is released
+ * on the thread's CPU: releasing there moved the free rqsts onto the few
+ * thread CPUs' lists, and every receiving CPU then took them from those
+ * lists' locks.  Going home keeps each list to its own CPU.
+ */
 static void svc_rtc_pool_free_local(struct svc_rtc_pool *pool,
 				    struct svc_rtc_rqst *r)
 {
-	lwq_enqueue(&r->qnode,
-		    &pool->shard[raw_smp_processor_id() % pool->nshard].free);
+	lwq_enqueue(&r->qnode, &pool->shard[r->home].free);
 }
 
 /*
@@ -4439,6 +4445,8 @@ static struct svc_rtc_rqst *svc_rtc_pool_get_live(struct svc_serv *serv,
 	*stopping = false;
 	if (!r)
 		return NULL;
+	/* Taken here, so back here: a rqst taken from another list moves. */
+	r->home = raw_smp_processor_id() % pool->nshard;
 	if (!percpu_ref_tryget_live(&serv->sv_rtc_ref)) {
 		svc_rtc_pool_free_local(pool, r);
 		*stopping = true;
@@ -4894,7 +4902,7 @@ VISIBLE_IF_KUNIT struct svc_rtc_rqst *svc_rtc_pool_take(struct svc_serv *serv,
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_take);
 
-/* KUnit: return @r on this CPU as a released call does. */
+/* KUnit: release @r on this CPU as a finished call does. */
 VISIBLE_IF_KUNIT void svc_rtc_pool_give(struct svc_rtc_rqst *r)
 {
 	svc_rtc_pool_put(r);
