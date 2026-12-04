@@ -708,3 +708,44 @@ way.
 
 **H265 is not installed; 106 stays on H259.**  The READ pass is a
 regression until shown otherwise.
+
+### After 3 hours' rest: the H259 pass and the profiled A/B (02:30 to 02:57)
+
+`restab264.sh` (Mike: "let the drives rest 2 hours, then run H259
+READ pass and then the A/B", then "switch A/B so it starts with
+H265"): the drives idle from 23:21, then a READ pass on H259, then
+`prof-read.sh` passes N B B N.  Its first start held its 2 hours in
+`REST`, which `read-check.sh` and `twoport.sh` read for their own rest,
+so t2-r2224 slept 2 hours more from 01:21; stopped in that sleep (no
+mount made) and run again at 02:30 with the chain's rest renamed
+`RESTAB` (`99d2d0379956d`).  So the drives rested 3 h 10 min.
+
+| run | stack | GB/s | drives a / b | client busy | client us a READ | kworker | idle CPUs' irqs |
+|---|---|---|---|---|---|---|---|
+| t2-r2224 | B H259 (read-check) | 78.70 FAIL | 9.7-9.8 / 10.0-10.1 | 50% | | | |
+| t2-r2225 | N H265 | 78.60 | 9.9-10.0 / 9.4-9.5 | 48% | 81.57 | 61.79 | 10.31 |
+| t2-r2226 | B H259 | 81.61 | 10.0-10.2 / 10.3-10.4 | 53% | 84.95 | 66.81 | 8.28 |
+| t2-r2227 | B H259 | 77.13 | 9.3 / 9.8-9.9 | 49% | 84.19 | 63.54 | 10.95 |
+| t2-r2228 | N H265 | 77.87 | 9.5-9.6 / 10.0-10.1 | 49% | 82.55 | 62.49 | 10.51 |
+
+(Client us a READ at 3.6 GHz from counted cycles, a "READ" being one
+256 KiB READ; fio 1.54 to 1.77 and other 7.94 to 8.08 in each.)
+
+- **Rest does not bring H259's READ pass back.**  After 3 hours it
+  read 78.70, then 81.61 and 77.13: H259 alone spans 77.13 to 81.61
+  in 25 minutes, on drives reading 9.3 to 10.4 GB/s each, against
+  84.32 this morning (t2-r2189).  The rate moves with the drives, by
+  pass, on either stack.
+- **H265 against H259 in the rate: 78.24 against 79.37 (mean of two
+  each), inside H259's own spread of 4.5 GB/s.**  Not a regression
+  this A/B can show; nor a gain.
+- **H265 costs the client less a READ: 81.57 and 82.55 us against
+  84.95 and 84.19, 2.5 us (3.0%) fewer**, nearly all in the kworkers
+  (62.1 against 65.2 us): the nfsiod trip gone, as the trip count
+  (0.000 a READ) and IOPS (+2.1%) said.  The hypothesis above, that
+  the release in place slows the worker's next reply enough to cost
+  the rate, finds nothing here: the client is 48 to 53% busy either
+  way and the in-place release costs less in total.
+
+The client is left on H259 (`settled.sh audit rest`: the settled
+setting).  Whether H265 goes into 106's `updates/` is Mike's.
