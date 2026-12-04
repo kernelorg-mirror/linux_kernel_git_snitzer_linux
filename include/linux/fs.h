@@ -383,6 +383,11 @@ struct readahead_control;
 #define IOCB_AIO_RW		(1 << 23)
 /* With IOCB_DONTCACHE: the caller writes the range back itself, no kick */
 #define IOCB_DONTCACHE_NOKICK	(1 << 24)
+/*
+ * With IOCB_DONTCACHE: briefly keep a folio that a write only partially
+ * writes, so that a subsequent write need not read it back.
+ */
+#define IOCB_DONTCACHE_DELAYED	(1 << 25)
 
 /* for use in trace events */
 #define TRACE_IOCB_STRINGS \
@@ -400,7 +405,8 @@ struct readahead_control;
 	{ IOCB_NOIO,		"NOIO" }, \
 	{ IOCB_ALLOC_CACHE,	"ALLOC_CACHE" }, \
 	{ IOCB_DIO_CALLER_COMP,	"CALLER_COMP" }, \
-	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }
+	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }, \
+	{ IOCB_DONTCACHE_DELAYED, "DONTCACHE_DELAYED" }
 
 struct kiocb {
 	struct file		*ki_filp;
