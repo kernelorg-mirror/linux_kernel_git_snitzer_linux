@@ -1988,6 +1988,38 @@ static bool nfs_direct_write_nowait_refused(struct kiocb *iocb,
 	       ((iocb->ki_pos | (iocb->ki_pos + count)) & (align - 1));
 }
 
+/*
+ * Wait for a synchronous write's WRITEs (an aio write returns -EIOCBQUEUED)
+ * and sync it as O_DSYNC/O_SYNC ask.  As in generic_file_write_iter(), a
+ * failed sync fails the write; ki_pos still moves past the bytes written, so
+ * the caller reverts only the rest of @iter.
+ */
+VISIBLE_IF_KUNIT ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
+					       struct kiocb *iocb, loff_t pos)
+{
+	ssize_t result = nfs_direct_wait(dreq);
+
+	if (result > 0) {
+		iocb->ki_pos = pos + result;
+		/*
+		 * O_DSYNC alone needs no barrier on other direct I/O: see
+		 * nfs_file_fsync_direct().
+		 */
+		if ((iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) == IOCB_DSYNC &&
+		    !IS_SYNC(file_inode(iocb->ki_filp))) {
+			int err = nfs_file_fsync_direct(iocb->ki_filp, pos,
+							iocb->ki_pos - 1);
+
+			if (err < 0)
+				result = err;
+		} else {
+			result = generic_write_sync(iocb, result);
+		}
+	}
+	return result;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_wait);
+
 /**
  * nfs_file_direct_write - file direct write operation for NFS files
  * @iocb: target I/O control block
@@ -2112,26 +2144,10 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	}
 
 	if (requested > 0) {
-		result = nfs_direct_wait(dreq);
-		if (result > 0) {
-			requested -= result;
-			iocb->ki_pos = pos + result;
-			/*
-			 * XXX: should check the sync's retval.  O_DSYNC
-			 * alone needs no barrier on other direct I/O: see
-			 * nfs_file_fsync_direct().
-			 */
-			if ((iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) ==
-			    IOCB_DSYNC && !IS_SYNC(inode))
-				nfs_file_fsync_direct(file,
-						      iocb->ki_pos - result,
-						      iocb->ki_pos - 1);
-			else
-				generic_write_sync(iocb, result);
-		}
+		result = nfs_direct_write_wait(dreq, iocb, pos);
 		/* See nfs_file_direct_read(): @iter may be gone by now */
 		if (result != -EIOCBQUEUED)
-			iov_iter_revert(iter, requested);
+			iov_iter_revert(iter, requested - (iocb->ki_pos - pos));
 	} else {
 		result = requested;
 	}
