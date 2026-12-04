@@ -2567,6 +2567,7 @@ static struct nfsd4_session *alloc_session(struct nfsd4_channel_attrs *fattrs,
 	fattrs->maxreqs = i;
 	memcpy(&new->se_fchannel, fattrs, sizeof(struct nfsd4_channel_attrs));
 	new->se_target_maxslots = i;
+	new->se_slot_hiwater_stamp = jiffies;
 	atomic_add(i, &nfsd_total_target_slots);
 	new->se_cb_slot_avail = ~0U;
 	new->se_cb_highest_slot = min(battrs->maxreqs - 1,
@@ -2699,6 +2700,42 @@ static void free_session(struct nfsd4_session *ses)
 	__free_session(ses);
 }
 
+/*
+ * Does @ses hold target slots it has not used for a lease period?
+ *
+ * Reclaim calls the slot shrinker for page cache pressure too, which a busy
+ * READ load creates by itself.  Taking the target below the slots the client
+ * is using gains no memory (the client keeps the slots until it acknowledges,
+ * and the next SEQUENCE on the top slot grows the table again) and makes
+ * every reply announce a different target.  So the shrinker takes only the
+ * slots above the highest slot used in the current interval and in the one
+ * before it: at least one lease period without use, at most two.  An idle
+ * session still gives back all but slot 0, and RFC 8881 2.10.6.1 holds as
+ * before (the target only ever stays higher, never above the held table).
+ *
+ * The intervals rotate here, under nfsd_session_list_lock.  nfsd4_sequence()
+ * raises se_slot_hiwater without a lock: a raise lost to a concurrent raise
+ * or to the rotation's reset is made again by the session's next request on
+ * a slot that high, and the previous interval's mark covers the window.
+ * The unlocked target load is safe: only this shrinker lowers a target
+ * (free_session_slots() does so only on the last session put).
+ */
+static bool nfsd4_session_slots_idle(struct nfsd4_session *ses)
+{
+	struct nfsd_net *nn = net_generic(ses->se_client->net, nfsd_net_id);
+	u32 busy;
+
+	lockdep_assert_held(&nfsd_session_list_lock);
+	if (time_after(jiffies, ses->se_slot_hiwater_stamp +
+				(unsigned long)nn->nfsd4_lease * HZ)) {
+		ses->se_slot_hiwater_prev = READ_ONCE(ses->se_slot_hiwater);
+		WRITE_ONCE(ses->se_slot_hiwater, 0);
+		ses->se_slot_hiwater_stamp = jiffies;
+	}
+	busy = max(ses->se_slot_hiwater_prev, READ_ONCE(ses->se_slot_hiwater));
+	return READ_ONCE(ses->se_target_maxslots) > busy + 1;
+}
+
 /**
  * nfsd_slot_shrinker_count - report reclaimable DRC slots
  * @s: shrinker descriptor (unused)
@@ -2716,6 +2753,9 @@ nfsd_slot_shrinker_count(struct shrinker *s, struct shrink_control *sc)
 	 * To prevent session deadlock, one slot of each session (slot 0)
 	 * is not reclaimable while the session is active. Thus the number
 	 * of sessions is subtracted from the total number of target slots.
+	 * This is an upper bound: slots in recent use are not reclaimable
+	 * either (nfsd4_session_slots_idle()), and a scan that finds only
+	 * those returns SHRINK_STOP.
 	 */
 	count = atomic_read(&nfsd_total_target_slots) -
 		atomic_read(&nfsd_total_sessions);
@@ -2755,7 +2795,8 @@ nfsd_slot_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 	 */
 	spin_lock(&nfsd_session_list_lock);
 	list_for_each_entry(ses, &nfsd_session_list, se_all_sessions) {
-		freed += reduce_session_slots(ses, 1);
+		if (nfsd4_session_slots_idle(ses))
+			freed += reduce_session_slots(ses, 1);
 		scanned += 1;
 		if (scanned >= sc->nr_to_scan) {
 			/* Move starting point for next scan */
@@ -5731,6 +5772,9 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	/* P5: the generation stamped below is no newer than the target sent. */
 	gen = smp_load_acquire(&session->se_slot_gen);
 	target = nfsd4_construct_sequence_response(session, seq);
+	/* Slots in use are not the shrinker's (nfsd4_session_slots_idle()). */
+	if (seq->slotid > READ_ONCE(session->se_slot_hiwater))
+		WRITE_ONCE(session->se_slot_hiwater, seq->slotid);
 
 	if (carried) {
 		/*
@@ -5897,6 +5941,13 @@ claim:
 				break;
 			}
 		}
+		/*
+		 * The session grows because it is using its top slot; count
+		 * the new slots as in use for this interval, or the shrinker
+		 * takes them straight back and the target flaps.
+		 */
+		if (s > seq->slotid + 1)
+			WRITE_ONCE(session->se_slot_hiwater, s - 1);
 		if (locked)
 			spin_unlock(&nn->client_lock);
 	}

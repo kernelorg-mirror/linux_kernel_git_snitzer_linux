@@ -531,6 +531,14 @@ struct nfsd4_session {
 	u16			se_slot_gen;
 	bool			se_dead;
 	u32			se_target_maxslots;
+	/*
+	 * The highest slot a SEQUENCE used in the current shrinker interval
+	 * and in the one before, and the start of the current one.  The slot
+	 * shrinker leaves the target above both (nfsd4_session_slots_idle()).
+	 */
+	u32			se_slot_hiwater;
+	u32			se_slot_hiwater_prev;
+	unsigned long		se_slot_hiwater_stamp;
 	struct rcu_head		rcu_head;
 };
 
