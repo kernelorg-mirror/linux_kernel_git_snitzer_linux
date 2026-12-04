@@ -794,3 +794,18 @@ Mike: "run the READ, WRITE and IOPS passes on H265 from updates/".
 pass (each once more on RERUN), then IOPS twice, with the client on
 H265 as `modprobe` loads it.  Marks: READ 81.0, WRITE 77.6; IOPS
 against H265's 4.66 M and H259's 4.56 M in the A/B above.
+
+| run | pass | result | drives a / b, GB/s each | client busy |
+|---|---|---|---|---|
+| t2-r2229 | READ | 80.94, RERUN | 9.8 / 10.4-10.5 | 51% |
+| t2-r2230 | READ | 80.78, RERUN | 9.9-10.0 / 10.2-10.3 | 52% |
+| t2-r2231 | WRITE | **78.90, PASS**, no drive stepped down | writing 9.9 / 9.8-9.9 | 29% |
+| t2-r2232 | IOPS | **4.67 M** (2.33 / 2.34), p99 2.74 / 2.70 ms | | 89% |
+| t2-r2233 | IOPS | **4.51 M** (2.24 / 2.27), p99 2.87 / 2.90 ms | | 87% |
+
+No new kernel warning in any.  **WRITE passes; IOPS 4.67 and 4.51 M,
+mean 4.59, as in the A/B (H265 4.66, H259 4.56).  READ 80.94 and
+80.78: below 81.0 twice, which the READ rule counts as a regression
+unless Mike decides**, both within 0.22 GB/s of the mark and above the
+10 passes of 3 and 4 December on either stack (76.06 to 81.61; H259's
+own 77.13 to 81.61), the pass's spread being the mesh's (above).
