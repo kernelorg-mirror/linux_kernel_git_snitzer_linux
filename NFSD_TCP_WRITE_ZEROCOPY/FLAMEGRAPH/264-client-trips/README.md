@@ -814,3 +814,11 @@ own 77.13 to 81.61), the pass's spread being the mesh's (above).
 on H265"): 79.52 GB/s, FAIL**, drives a 9.4 to 9.5, b 10.4 to 10.6 GB/s
 each, client 50% busy, no new kernel warning.  H265's READ passes from
 `updates/`: 80.94, 80.78, 79.52.
+
+**t2-r2235, READ once more on H259 (Mike: "run the READ pass on H259
+once more"), 16:00: PASS, 83.69 GB/s**, drives a 10.3 to 10.5, b 10.5
+to 10.6 GB/s each, client 54% busy, no new kernel warning.  The client
+swapped to `/root/zc-ckern/H259/root/` for it (nfs 1CE3) and back to
+H265 from `updates/` after; the server as at t2-r2189 (sunrpc FEAD,
+nfsd 1549, xeu 472A; H259 and H265 are client stacks only).  H265's
+three passes from `updates/` today: 80.94, 80.78, 79.52.
