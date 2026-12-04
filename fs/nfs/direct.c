@@ -69,14 +69,16 @@
 #include "fscache.h"
 #include "nfstrace.h"
 
+#include <kunit/visibility.h>
+
 #define NFSDBG_FACILITY		NFSDBG_VFS
 
 static struct kmem_cache *nfs_direct_cachep;
 
 static const struct nfs_pgio_completion_ops nfs_direct_write_completion_ops;
 static const struct nfs_commit_completion_ops nfs_direct_commit_completion_ops;
-static void nfs_direct_write_complete(struct nfs_direct_req *dreq);
-static void nfs_direct_write_schedule_work(struct work_struct *work);
+VISIBLE_IF_KUNIT void nfs_direct_write_complete(struct nfs_direct_req *dreq);
+VISIBLE_IF_KUNIT void nfs_direct_write_schedule_work(struct work_struct *work);
 
 static inline void get_dreq(struct nfs_direct_req *dreq)
 {
@@ -1418,7 +1420,7 @@ static void nfs_direct_write_sync(struct nfs_direct_req *dreq)
 	}
 }
 
-static void nfs_direct_write_schedule_work(struct work_struct *work)
+VISIBLE_IF_KUNIT void nfs_direct_write_schedule_work(struct work_struct *work)
 {
 	struct nfs_direct_req *dreq = container_of(work, struct nfs_direct_req, work);
 	int flags = dreq->flags;
@@ -1438,6 +1440,7 @@ static void nfs_direct_write_schedule_work(struct work_struct *work)
 			nfs_direct_write_finish(dreq);
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_schedule_work);
 
 /*
  * Called by whoever drops the last I/O reference on the dreq.
@@ -1456,7 +1459,7 @@ static void nfs_direct_write_schedule_work(struct work_struct *work)
  * has been dropped; nfs_direct_complete() drops the I/O side's kref
  * exactly as the nfsiod path did.
  */
-static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
+VISIBLE_IF_KUNIT void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 {
 	bool optimized = nfs_localio_optimized_completion_enabled();
 
@@ -1479,6 +1482,7 @@ static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 	}
 	queue_work(nfsiod_workqueue, &dreq->work); /* Calls nfs_direct_write_schedule_work */
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_complete);
 
 static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 {

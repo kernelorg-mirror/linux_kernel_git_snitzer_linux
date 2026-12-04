@@ -1722,6 +1722,12 @@ struct nfs_direct_req {
 };
 
 /* O_DSYNC without __O_SYNC asks for data integrity only (RFC 1813 3.3.7). */
+#if IS_ENABLED(CONFIG_KUNIT)
+/* direct.c, visible to the KUnit suite only */
+void nfs_direct_write_complete(struct nfs_direct_req *dreq);
+void nfs_direct_write_schedule_work(struct work_struct *work);
+#endif
+
 static inline bool nfs_direct_iocb_datasync(int ki_flags)
 {
 	return (ki_flags & (IOCB_DSYNC | IOCB_SYNC)) == IOCB_DSYNC;
