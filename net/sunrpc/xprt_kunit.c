@@ -51,8 +51,10 @@
 
 #include "sunrpc.h"
 
-#define XK_MAX_TASKS	(XPRT_XMIT_BATCH_REQS + 4)
-#define XK_MAX_SENDS	32
+/* A worker holder's batch cap after its own request, xprt_transmit() */
+#define XK_WORKER_BATCH_REQS	64
+#define XK_MAX_TASKS	(XK_WORKER_BATCH_REQS + 4)
+#define XK_MAX_SENDS	XK_MAX_TASKS
 #define XK_RUN		8	/* XS_RECV_RUN_MAX, xprtsock.c */
 #define XK_MAX_SESS	8
 #define XK_WAIT_MS	5000
@@ -693,7 +695,7 @@ static int xk_init(struct kunit *test)
 	return 0;
 }
 
-static const unsigned int xk_queue_rows[] = { 1, 2, 4, 20 };
+static const unsigned int xk_queue_rows[] = { 1, 2, 4, 20, 66 };
 
 static void xk_queue_desc(const unsigned int *n, char *desc)
 {
@@ -703,14 +705,16 @@ static void xk_queue_desc(const unsigned int *n, char *desc)
 KUNIT_ARRAY_PARAM(xk_queue, xk_queue_rows, xk_queue_desc);
 
 /*
- * n requests queued.  The holder sends its own and at most
- * XPRT_XMIT_BATCH_REQS more, flushes once, and the next holder sends
- * the rest.
+ * n requests queued by async tasks, so the holder is an rpciod worker,
+ * not a NOWAIT leg.  It sends its own and at most XK_WORKER_BATCH_REQS
+ * more (NULL calls stay far below the 512 KiB byte cap), flushes once,
+ * and the next holder sends the rest: 20 is one session (above the
+ * 16-request leg cap), 66 is 65 then 1.
  */
 static void xk_tcp_queue(struct kunit *test)
 {
 	const unsigned int n = *(const unsigned int *)test->param_value;
-	const unsigned int first = min(n, 1U + XPRT_XMIT_BATCH_REQS);
+	const unsigned int first = min(n, 1U + XK_WORKER_BATCH_REQS);
 	const unsigned int want = n > first ? 2 : 1;
 	struct xk_ctx *ctx = test->priv;
 
