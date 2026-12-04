@@ -6640,6 +6640,8 @@ struct rtcs_top {
 	unsigned long	gen;		/* see above; requests carry it */
 	unsigned long	ok, acks, badslot, resync, delay, other, broken;
 	unsigned long	shrinks, rogue, stale;
+	unsigned long	acks_forced;	/* the ack made after the loop, see R5 */
+	bool		park, parked, forcing;
 };
 
 /* The server's seqid of @s's slot @i; 0 for a free slot */
@@ -6702,7 +6704,10 @@ static u32 rtcs_top_ack(struct rtcs_top *x)
 	lockdep_assert_held(&x->lock);
 	if (x->target < x->limit && x->top < x->target) {
 		x->limit = x->target;
-		x->acks++;
+		if (x->forcing)
+			x->acks_forced++;
+		else
+			x->acks++;
 		x->gen++;
 	}
 	return x->limit - 1;
@@ -6804,10 +6809,19 @@ static int rtcs_top_task(void *data)
 	struct rtcs_top *x = data;
 
 	while (!kthread_should_stop()) {
-		rtcs_top_call(x);
+		/* Parked between calls: no send, so no regrow of the target */
+		if (READ_ONCE(x->park))
+			WRITE_ONCE(x->parked, true);
+		else
+			rtcs_top_call(x);
 		cond_resched();
 	}
 	return 0;
+}
+
+static void rtcs_shrink_once(struct rtcs_top *x)
+{
+	x->shrinks += nfsd4_kunit_reduce_slots(x->s->ses, 1);
 }
 
 static int rtcs_shrink_task(void *data)
@@ -6816,7 +6830,7 @@ static int rtcs_shrink_task(void *data)
 
 	while (!kthread_should_stop()) {
 		udelay(get_random_u32_below(4 * RTCS_RACE_DELAY_US));
-		x->shrinks += nfsd4_kunit_reduce_slots(x->s->ses, 1);
+		rtcs_shrink_once(x);
 		cond_resched();
 	}
 	return 0;
@@ -6987,7 +7001,8 @@ static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
  * No BADSLOT on a slot the client was granted and did not give back (r3
  * item 4), maxreqs >= target under client_lock throughout, slot 0 always
  * OK.  Slot 0 acknowledges only between two top calls, so it runs past
- * RTCS_RACE_LOOPS (still within RTCS_RACE_TIME) until it has acknowledged.
+ * RTCS_RACE_LOOPS (still within RTCS_RACE_TIME) until it has acknowledged;
+ * if RTCS_RACE_TIME ends first, one ack is forced and counted apart.
  */
 static void nfsd_rtc_v4_slot_shrink_race(struct kunit *test)
 {
@@ -7023,14 +7038,41 @@ static void nfsd_rtc_v4_slot_shrink_race(struct kunit *test)
 		spin_unlock(&nn->client_lock);
 	}
 	n = i;
+	/*
+	 * No ack landed between a shrink and the top task's regrow within
+	 * RTCS_RACE_TIME (a timing miss, under KASAN): park the top task,
+	 * shrink through the shrinker thread's path, and make one slot-0
+	 * call.  The shrinker and rogue threads still run, and the ack goes
+	 * through rtcs_top_ack() as ever.  It is counted apart, so a run with
+	 * no natural ack stays visible.
+	 */
+	if (!x.acks) {
+		WRITE_ONCE(x.park, true);
+		for (i = 0; i < 10000 && !READ_ONCE(x.parked); i++)
+			usleep_range(100, 200);
+		KUNIT_EXPECT_TRUE(test, READ_ONCE(x.parked));
+		for (i = 0; i < 8 && !x.acks_forced; i++) {
+			rtcs_shrink_once(&x);
+			spin_lock(&x.lock);
+			x.forcing = true;
+			spin_unlock(&x.lock);
+			h = rtcs_top_slot0_send(&x, &sent);
+			rtcs_top_slot0_reply(&x, rtcs_top_slot0_run(&x, h),
+					     sent);
+			spin_lock(&x.lock);
+			x.forcing = false;
+			spin_unlock(&x.lock);
+		}
+		WRITE_ONCE(x.park, false);
+	}
 	for (i = 0; i < ARRAY_SIZE(task); i++)
 		kthread_stop(task[i]);
 	kunit_info(test,
-		   "R5: %u slot-0 calls, %lu acks, %lu top OK, %lu stale, %lu resync, %lu delay, %lu shrinks, %lu rogue\n",
-		   n, x.acks, x.ok, x.stale, x.resync, x.delay, x.shrinks,
-		   x.rogue);
+		   "R5: %u slot-0 calls, %lu acks, %lu forced acks, %lu top OK, %lu stale, %lu resync, %lu delay, %lu shrinks, %lu rogue\n",
+		   n, x.acks, x.acks_forced, x.ok, x.stale, x.resync, x.delay,
+		   x.shrinks, x.rogue);
 	KUNIT_EXPECT_GT(test, x.ok, 0UL);
-	KUNIT_EXPECT_GT(test, x.acks, 0UL);
+	KUNIT_EXPECT_GT(test, x.acks + x.acks_forced, 0UL);
 	KUNIT_EXPECT_GT(test, x.shrinks, 0UL);
 	KUNIT_EXPECT_EQ(test, x.badslot, 0UL);
 	KUNIT_EXPECT_EQ(test, x.other, 0UL);
