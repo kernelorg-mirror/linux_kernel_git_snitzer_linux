@@ -786,3 +786,11 @@ drives alone 104.58, the ports alone 98.31 with iperf3, both at once
 with no NFS between about 116 GB/s of DMA; the pass carries about 160.
 The pass moves from pass to pass with that congestion (round 256's
 conclusion), on either client stack.
+
+### The passes on H265 from `updates/` (4 December)
+
+Mike: "run the READ, WRITE and IOPS passes on H265 from updates/".
+[passes264.sh](passes264.sh) from t2-r2229: the READ pass, the WRITE
+pass (each once more on RERUN), then IOPS twice, with the client on
+H265 as `modprobe` loads it.  Marks: READ 81.0, WRITE 77.6; IOPS
+against H265's 4.66 M and H259's 4.56 M in the A/B above.
