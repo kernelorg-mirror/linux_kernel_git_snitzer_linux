@@ -822,3 +822,12 @@ swapped to `/root/zc-ckern/H259/root/` for it (nfs 1CE3) and back to
 H265 from `updates/` after; the server as at t2-r2189 (sunrpc FEAD,
 nfsd 1549, xeu 472A; H259 and H265 are client stacks only).  H265's
 three passes from `updates/` today: 80.94, 80.78, 79.52.
+
+### The interleaved READ A/B, H265 first (4 December)
+
+Mike: "run the interleaved READ A/B, H265 first".
+[readab264b.sh](readab264b.sh) from t2-r2236: eight READ passes back to
+back, N B N B N B N B (N: H265 from `updates/`; B: H259 from
+`/root/zc-ckern/H259/root/`), each pass's rate, drives and client load.
+What decides it: whether H265's passes sit below H259's pass for pass,
+across the mesh's spread.  The client is left on H265.
