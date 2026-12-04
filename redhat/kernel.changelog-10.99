@@ -1,3 +1,23 @@
+* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-20]
+- nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
+  outside of file_start_write()" as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-freeze-v1-1-447caf7af2ca@kernel.org/):
+  the completion of a short LOCALIO write restarts it in the same task,
+  which took sb_writers again and could block behind freeze_super()
+  forever; the topics built on it are rebased, and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge is rebuilt
+- Add nfsd-testing-canary: Jeff Layton's "LOCALIO: don't recall a
+  localio client's own delegations" series as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-deleg-v1-0-9dcb7d24e425@kernel.org/),
+  on nfsd-testing: a LOCALIO open runs in the NFS client's task, not an
+  nfsd thread, so NFSD recalled the client's own delegation on its first
+  LOCALIO read or write; the client now passes the NFSv4 client ID whose
+  open state covers the I/O, NFSD records it against the opening task,
+  and a lease break by that client's own LOCALIO open no longer recalls
+  its delegation; pNFS flexfiles passes it for a data server open.
+  nfsd-testing-canary-dontcache is rebased on it, and the topics built
+  on it are rebased, code unchanged
+
 * Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-19]
 - Add nfsd-7.4-1 and nfsd-7.4-2: Chuck Lever's two v7.4-rc fixes pulls,
   each commit cherry-picked with -xs, on net-7.4-rc1.misc: "nfsd: unlock
