@@ -1,3 +1,26 @@
+* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-19]
+- Add nfsd-7.4-1 and nfsd-7.4-2: Chuck Lever's two v7.4-rc fixes pulls,
+  each commit cherry-picked with -xs, on net-7.4-rc1.misc: "nfsd: unlock
+  the locked parent after crossing a mount in CREATE" and "NFSD: Check
+  the entered export on a mount crossing"; nfsd-next is rebased on
+  nfsd-7.4-2 without its copy of the first, and the topics built on it
+  are rebased, code unchanged
+- nfsd-testing-canary-dontcache is v13 of the series as posted
+  (https://lore.kernel.org/linux-fsdevel/cover.1796367526.git.snitzer@kernel.org/):
+  iomap keeps a folio that a DONTCACHE write covers only partially until
+  a write completes it: the write that finds the rest of the folio
+  uptodate and below EOF marks it dropbehind; IOCB_DONTCACHE_NOKICK
+  replaces IOCB_DONTCACHE_DEFER and filemap_dontcache_edge_complete(): a
+  writer that syncs the range itself skips the DONTCACHE writeback kick,
+  and NFSD sets it on the segments of a split FILE_SYNC or DATA_SYNC
+  WRITE rather than holding their shared pages until its fsync is done
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it: nfs_common
+  shares NFSD's direct I/O write split without the page hold helpers,
+  and LOCALIO sets IOCB_DONTCACHE_NOKICK on the segments of a
+  synchronous write it persists once, after all of them; its base merge
+  and the nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are
+  rebuilt
+
 * Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18]
 - baseline-reverts also reverts v7.3.7's "mm/shmem: honour F_SEAL_EXEC when
   an ACL is set", whose shmem_set_acl() takes the struct mnt_idmap that
