@@ -809,3 +809,8 @@ mean 4.59, as in the A/B (H265 4.66, H259 4.56).  READ 80.94 and
 unless Mike decides**, both within 0.22 GB/s of the mark and above the
 10 passes of 3 and 4 December on either stack (76.06 to 81.61; H259's
 own 77.13 to 81.61), the pass's spread being the mesh's (above).
+
+**t2-r2234, READ once more on H265 (Mike: "run the READ pass once more
+on H265"): 79.52 GB/s, FAIL**, drives a 9.4 to 9.5, b 10.4 to 10.6 GB/s
+each, client 50% busy, no new kernel warning.  H265's READ passes from
+`updates/`: 80.94, 80.78, 79.52.
