@@ -1629,7 +1629,13 @@ hash_delegation_locked(struct nfs4_delegation *dp, struct nfs4_file *fp)
 	if (nfs4_delegation_exists(clp, fp))
 		return -EEXIST;
 	refcount_inc(&dp->dl_stid.sc_count);
-	list_add(&dp->dl_perfile, &fp->fi_delegations);
+	/*
+	 * _rcu: nfsd4_file_mark_deleg_written() reads the first entry without
+	 * fi_lock; the release orders dp's initialisation (dl_type) before it.
+	 * Removal stays list_del_init(): that reader never follows dl_perfile,
+	 * and kfree_rcu() keeps dp valid for its read section.
+	 */
+	list_add_rcu(&dp->dl_perfile, &fp->fi_delegations);
 	list_add(&dp->dl_perclnt, &clp->cl_delegations);
 	clp->cl_deleg_count++;
 	smp_store_release(&dp->dl_stid.sc_type, SC_TYPE_DELEG);

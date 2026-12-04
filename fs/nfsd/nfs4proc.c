@@ -1535,14 +1535,36 @@ out_err:
 
 static void nfsd4_file_mark_deleg_written(struct nfs4_file *fi)
 {
-	spin_lock(&fi->fi_lock);
-	if (!list_empty(&fi->fi_delegations)) {
-		struct nfs4_delegation *dp = list_first_entry(&fi->fi_delegations,
-							      struct nfs4_delegation, dl_perfile);
+	struct nfs4_delegation *dp;
+	bool done;
 
-		if (dp->dl_type == OPEN_DELEGATE_WRITE_ATTRS_DELEG)
-			dp->dl_written = true;
-	}
+	/*
+	 * Lockless fast path: taking fi_lock on every WRITE to one file
+	 * serialises all nfsd threads on it.  Only the first delegation is
+	 * examined, as in the locked path, and there is nothing to do unless it
+	 * is a write-attrs delegation not yet marked written.  fi_delegations
+	 * changes only under fi_lock and a delegation is freed with kfree_rcu()
+	 * after it leaves the list, so the entry read here stays valid memory
+	 * until rcu_read_unlock(); dl_type is set before the delegation is
+	 * hashed by list_add_rcu() and never changes.  The read linearises
+	 * with the locked path taken at that instant.  A delegation this WRITE
+	 * could be covered by was hashed under fi_lock before it was granted,
+	 * i.e. before this request was sent, so it is visible here.
+	 */
+	rcu_read_lock();
+	dp = list_first_or_null_rcu(&fi->fi_delegations,
+				    struct nfs4_delegation, dl_perfile);
+	done = !dp || dp->dl_type != OPEN_DELEGATE_WRITE_ATTRS_DELEG ||
+	       READ_ONCE(dp->dl_written);
+	rcu_read_unlock();
+	if (done)
+		return;
+	spin_lock(&fi->fi_lock);
+	dp = list_first_entry_or_null(&fi->fi_delegations,
+				      struct nfs4_delegation, dl_perfile);
+	if (dp && dp->dl_type == OPEN_DELEGATE_WRITE_ATTRS_DELEG &&
+	    !dp->dl_written)
+		WRITE_ONCE(dp->dl_written, true);
 	spin_unlock(&fi->fi_lock);
 }
 
