@@ -749,3 +749,40 @@ mount made) and run again at 02:30 with the chain's rest renamed
 
 The client is left on H259 (`settled.sh audit rest`: the settled
 setting).  Whether H265 goes into 106's `updates/` is Mike's.
+
+### H265 installed; the READ pass is not the client's (03:00 to 03:30)
+
+Mike, 4 December: "yes, install H265 in the client's updates/ but this
+READ pass regression cannot stand".  H265 is in 106's `updates/` (nfs
+9836, sunrpc 4CA9; H259 kept in `/root/zc-ckern/updates-H259/`;
+`4747fc1397a48`).
+
+Where the READ pass's shortfall is, checked after t2-r2228 (77.87):
+
+- **Not the server's state after the loopback day:** nfsd is 558's own
+  (1549), sunrpc FEAD from `updates/`, xeu 472A, no NFS client module
+  loaded on tardis2, `settled.sh` the settled setting, and t2-r2224's
+  `apply.txt` identical to t2-r2189's (84.32).
+- **Not the drives:** `contrast.sh fio` (round 218's local read, 1 MiB,
+  16 deep a drive), `contrast-264a`: **104.67 GB/s, 13.03 to 13.11 a
+  drive**, as on 17 November (104.58) and 30 November (104.71).
+- **Not the files the pass reads, nor how they were written:** tonight's
+  passes read the files t2-r2216 filled fresh (t2-r2215's WRITE pass
+  found no valid marker after the IOPS runs and deleted them), where
+  this morning's 84.32 read files a WRITE pass had overwritten in place.
+  Those same files (`f-a.*`, `f-b.*`) read locally at the pass's 256 KiB,
+  16 deep a drive ([files264.fio](files264.fio)): **102.52 GB/s, 12.75
+  to 12.87 a drive.**  (The 25G against 17G in `geometry.txt` is `du`
+  counting other files; the fill job is byte for byte the same.)
+- **Not the client stack:** H259 alone read 77.13 to 81.61 tonight.
+
+These checks rule out a fault in the drives or the files; they do not
+say the NFS path holds the drives back.  A drive reads 12.8 GB/s alone
+because nothing else is moving; in the pass, the NVMe DMA and the
+network's run at once, and the CPU mesh is congested (Mike, 4 December:
+"Its the combination of NVMe and network all being pushed at the same
+time, and the cpu mesh having congestion").  Round 104's frame: the
+drives alone 104.58, the ports alone 98.31 with iperf3, both at once
+with no NFS between about 116 GB/s of DMA; the pass carries about 160.
+The pass moves from pass to pass with that congestion (round 256's
+conclusion), on either client stack.
