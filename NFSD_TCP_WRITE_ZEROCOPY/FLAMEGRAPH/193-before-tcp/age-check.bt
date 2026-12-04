@@ -1,0 +1,122 @@
+/*
+ * age-check.bt: FLAMEGRAPH round 193, round 192's age.bt with each reply's
+ * pages stamped again at its svc_tcp_sendto_batch() (the first four
+ * replies of a batch), so an skb's frag gives both its age from the
+ * drive's completion and its time from the reply's sendmsg.  If the age
+ * at sendmsg is round 193's 30 us, the completion stamps are right and
+ * the rest of the age is between sendmsg and xmit.
+ *
+ * age.bt: FLAMEGRAPH round 192, how old a READ reply's data is when the
+ * NIC reads it.  Each page of an rtc READ is stamped at the drive's
+ * completion (nfsd_rtc_read_complete() gives the bytes read, then its
+ * svc_rtc_complete(): the pages are rq_res.pages from page_len on); an nfsd
+ * skb's first stamped frag gives its age at xeu_start_xmit() and at its
+ * tcp_wfree().  The NIC reads the skb between the two.  One skb in four
+ * is sampled (by address).  Ages over 5 ms are a page stamped by an
+ * earlier READ and sent by another path, counted apart.
+ */
+config = { max_map_keys = 262144 }
+
+kprobe:nfsd_rtc_read_complete
+{
+	@res[tid] = arg1;
+}
+
+kprobe:svc_rtc_complete
+/@res[tid]/
+{
+	$r = (struct svc_rqst *)arg0;
+	$res = (uint64)@res[tid];
+	delete(@res[tid]);
+	if ($res > 1 << 30) { return; }		/* an error */
+	$n = ($res + 16383) / 16384 + 1;
+	$base = (uint64)$r->rq_res.pages + (uint64)($r->rq_res.page_len >> 14) * 8;
+	for $i : 0..18 {
+		if ((uint64)$i < $n) {
+			$pg = *(uint64 *)($base + (uint64)$i * 8);
+			if ($pg) { @done[$pg] = nsecs; }
+		}
+	}
+	@completes = count();
+	@read_kb = hist($res / 1024);
+}
+
+kprobe:svc_tcp_sendto_batch
+{
+	$n = (uint64)arg2;
+	$a = (uint64)arg1;
+	for $i : 0..4 {
+		if ((uint64)$i < $n) {
+			$r = (struct svc_rqst *)*(uint64 *)($a + (uint64)$i * 8);
+			$base = (uint64)$r->rq_res.pages;
+			$np = ((uint64)$r->rq_res.page_len + (uint64)$r->rq_res.page_base + 16383) / 16384;
+			$first = *(uint64 *)$base;
+			if (@done[$first]) {
+				@age_send_us = hist((uint64)(nsecs - @done[$first]) / 1000);
+				@as_sum += nsecs - @done[$first]; @as_n++;
+			} else {
+				@send_nostamp = count();
+			}
+			@send_pages = hist($np);
+			for $j : 0..18 {
+				if ((uint64)$j < $np) {
+					$pg = *(uint64 *)($base + (uint64)$j * 8);
+					if ($pg) { @sent[$pg] = nsecs; }
+				}
+			}
+		}
+	}
+}
+
+kprobe:xeu_start_xmit
+/((struct sk_buff *)arg0)->sk &&
+ ((struct sk_buff *)arg0)->sk->__sk_common.skc_num == 2049 &&
+ ((arg0 >> 8) & 3) == 0/
+{
+	$skb = (struct sk_buff *)arg0;
+	$sh = (struct skb_shared_info *)($skb->head + $skb->end);
+	$nf = (uint64)$sh->nr_frags;
+	$t = (uint64)0;
+	$ts = (uint64)0;
+	for $i : 0..8 {
+		if ($t == 0 && (uint64)$i < $nf) {
+			$pg = (uint64)$sh->frags[$i].netmem & ~(uint64)3;
+			if (@done[$pg]) { $t = @done[$pg]; $ts = @sent[$pg]; }
+		}
+	}
+	if ($ts && $ts > $t) {
+		@send_to_xmit_us = hist((uint64)(nsecs - $ts) / 1000);
+		@sx_sum += nsecs - $ts; @sx_n++;
+	} else if ($t) {
+		@xmit_unsent_stamp = count();
+	}
+	@frags = hist($nf);
+	if ($t == 0) { @xmit_nostamp = count(); return; }
+	$age = (uint64)(nsecs - $t);
+	if ($age > 5000000) { @xmit_stale = count(); return; }
+	@age_xmit_us = hist($age / 1000);
+	@ax_sum += $age; @ax_n++;
+	@xa[arg0] = $t;
+}
+
+kprobe:tcp_wfree
+/@xa[arg0]/
+{
+	$age = (uint64)(nsecs - @xa[arg0]);
+	@age_wfree_us = hist($age / 1000);
+	@aw_sum += $age; @aw_n++;
+	delete(@xa[arg0]);
+}
+
+END
+{
+	printf("mean us: age at send %d (n %d), send to xmit %d (n %d)\n",
+	       @as_n ? (uint64)@as_sum / (uint64)@as_n / 1000 : 0, @as_n,
+	       @sx_n ? (uint64)@sx_sum / (uint64)@sx_n / 1000 : 0, @sx_n);
+	printf("mean age us: at xmit %d (n %d), at wfree %d (n %d)\n",
+	       @ax_n ? (uint64)@ax_sum / (uint64)@ax_n / 1000 : 0, @ax_n,
+	       @aw_n ? (uint64)@aw_sum / (uint64)@aw_n / 1000 : 0, @aw_n);
+	clear(@done); clear(@xa); clear(@res); clear(@sent);
+	clear(@as_sum); clear(@as_n); clear(@sx_sum); clear(@sx_n);
+	clear(@ax_sum); clear(@ax_n); clear(@aw_sum); clear(@aw_n);
+}

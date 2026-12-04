@@ -1,0 +1,25 @@
+// d2c.bt: FLAMEGRAPH round 201, step 5: each NVMe READ command's time on
+// the drive, from block_rq_issue (handed to the driver) to
+// block_rq_complete, over all, by device, and by size; with the
+// drive's commands in flight at each issue.
+tracepoint:block:block_rq_issue
+/args.rwbs[0] == 82/
+{
+	@s[args.dev, args.sector] = nsecs;
+	@q[args.dev]++;
+	@inflight_at_issue = lhist(@q[args.dev], 0, 64, 2);
+}
+
+tracepoint:block:block_rq_complete
+/@s[args.dev, args.sector]/
+{
+	$us = (nsecs - @s[args.dev, args.sector]) / 1000;
+	@d2c_us = hist($us);
+	@d2c = stats($us);
+	@d2c_by_dev[args.dev] = stats($us);
+	@kib = lhist(args.nr_sector / 2, 0, 513, 64);
+	@q[args.dev]--;
+	delete(@s[args.dev, args.sector]);
+}
+
+END { clear(@s); clear(@q); }

@@ -1,0 +1,15 @@
+// batch263.bt: FLAMEGRAPH round 263, on the client during an IOPS run:
+// does a 4 KiB O_DIRECT READ take the batch path (rounds 250 to 259)?
+kprobe:nfs_direct_read_schedule_iovec
+{
+	@schedule = count();
+	@iter_bytes = lhist(((struct iov_iter *)arg1)->count, 0, 1048576, 4096);
+}
+kprobe:nfs_direct_read_batch { @read_batch_calls = count(); }
+kretprobe:nfs_direct_read_batch { @read_batch_ret[(int64)retval > 0 ? "sent" : ((int64)retval == 0 ? "declined" : "error")] = count(); }
+kprobe:nfs_direct_batch_pages { @batch_pages = count(); }
+kprobe:nfs_pgio_header_from_pages { @batched_headers = count(); }
+kprobe:nfs_direct_extract_pages { @extract_pages = count(); }
+kprobe:nfs_page_create_from_page { @nfs_page_create = count(); }
+kprobe:nfs_local_direct_pgio { @local_pgio = count(); }
+interval:s:8 { exit(); }

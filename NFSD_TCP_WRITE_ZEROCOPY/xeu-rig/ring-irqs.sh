@@ -9,6 +9,21 @@
 d=${1:?port}; c0=${2:?first cpu}
 pci=$(basename "$(readlink -f /sys/class/net/$d/device)")
 nr=$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')
+# EXP_RING_CPUS_A / EXP_RING_CPUS_B (port a, enp161s0f0 / port b): a CPU
+# list for the port's rings, Rx-i and Tx-i both on its i-th CPU, modulo
+# its length (FLAMEGRAPH round 166, rings on nfsd's CPUs).
+eval rc=\${EXP_RING_CPUS_$([ $d = enp164s0f0 ] && echo B || echo A):-}
+if [ -n "$rc" ]; then
+	cpus=($(echo $rc | tr ',' '\n' | awk -F- '{ for (c = $1; c <= ($2 == "" ? $1 : $2); c++) print c }'))
+	for i in $(ls /sys/bus/pci/devices/$pci/msi_irqs); do
+		n=$(awk -v i="$i:" '$1 == i {print $NF}' /proc/interrupts)
+		case "$n" in
+		$d-Rx-*|$d-Tx-*) echo ${cpus[$(( ${n##*-} % ${#cpus[@]} ))]} > /proc/irq/$i/smp_affinity_list ;;
+		esac
+	done
+	echo "$d ring interrupts: $(for i in $(ls /sys/bus/pci/devices/$pci/msi_irqs); do n=$(awk -v i="$i:" '$1 == i {print $NF}' /proc/interrupts); case "$n" in $d-[RT]x-*) echo "${n#$d-}:$(cat /proc/irq/$i/smp_affinity_list)";; esac; done | sort -V | tr '\n' ' ')"
+	exit 0
+fi
 # More than four rings: a ring's Rx and Tx share a CPU, Rx-i and Tx-i on
 # first + i, so that eight rings still keep to the eight CPUs.
 # PAIRED=1 keeps the four-ring layout for more rings, two to a CPU: Rx-i

@@ -9,6 +9,7 @@
 #define SUNRPC_SVC_XPRT_H
 
 #include <linux/sunrpc/svc.h>
+#include <linux/percpu_counter.h>
 #include <linux/llist.h>
 #include <linux/workqueue.h>
 
@@ -25,6 +26,16 @@ struct svc_xprt_ops {
 	int		(*xpo_sendto)(struct svc_rqst *);
 	/* xpo_sendto() for a caller that holds xpt_mutex (rtc send FIFO) */
 	int		(*xpo_sendto_locked)(struct svc_rqst *);
+	/*
+	 * Send several replies, in order, with xpt_mutex held, putting
+	 * each one's result (bytes sent or a negative errno) in the
+	 * array.  Optional: the rtc send FIFO otherwise sends each with
+	 * xpo_sendto_locked().
+	 */
+	void		(*xpo_sendto_batch)(struct svc_xprt *xprt,
+					    struct svc_rqst **rqstps,
+					    unsigned int n, bool more_on,
+					    bool more, int *status);
 	/*
 	 * Release xpt_mutex taken for xpo_sendto_locked().  A transport
 	 * whose other senders queue records for the mutex holder (TCP
@@ -56,9 +67,18 @@ struct svc_xprt_ops {
 	void		(*xpo_kill_temp_xprt)(struct svc_xprt *);
 	void		(*xpo_handshake)(struct svc_xprt *xprt);
 	/*
+	 * Let the transport's socket reuse the pages of sent replies once
+	 * the device has sent them (tcp_sock_set_tx_volatile()).  Returns
+	 * the socket, or NULL if it cannot.  May sleep.
+	 */
+	struct sock	*(*xpo_tx_volatile)(struct svc_xprt *xprt);
+	/*
 	 * Read the next call's program, version and procedure without
 	 * consuming it.  Called with XPT_BUSY held; must not sleep.
-	 * Returns 0, or -EAGAIN when the header is not at hand.
+	 * Returns 0; -ENODATA when a fresh record has not all of its
+	 * header in yet, with XPT_DATA cleared unless more data came since,
+	 * so that the arrival of the rest enqueues the transport again; or
+	 * -EAGAIN when the header is not at hand otherwise.
 	 */
 	int		(*xpo_peek_call)(struct svc_xprt *xprt, u32 *prog,
 					   u32 *vers, u32 *proc, u32 *flavor);
@@ -160,6 +180,7 @@ enum svc_rtc_reason {
 	SVC_RTC_FB_CONN_FULL,		/* SVC_RTC_CONN_PARKED calls parked */
 	SVC_RTC_FB_SERV_FULL,		/* svc_rtc_parked_max() calls parked */
 	SVC_RTC_FB_DIR_OFF,		/* its direction switched off after peek */
+	SVC_RTC_FB_PARTIAL,		/* header not all in: wait for the rest */
 	SVC_RTC_NR_REASONS
 };
 
@@ -168,6 +189,7 @@ enum svc_rtc_verdict {
 	SVC_RTC_IDLE,			/* nothing more to do */
 	SVC_RTC_REQUEUE,		/* budget used up: run again */
 	SVC_RTC_FAST,			/* serve the next call on a work item */
+	SVC_RTC_WAIT,			/* release; the rest's arrival enqueues */
 };
 
 struct svc_rtc_ops {
@@ -216,8 +238,18 @@ struct svc_rtc_send {
 #define SVC_RTC_SEND_BUDGET	8
 #define SVC_RTC_IO_WORK_BUDGET	64
 
+void svc_reply_tx_discard_mark(struct svc_rqst *rqstp);
+bool svc_reply_tx_discard_enabled(void);
+struct svc_reply_sent;
+
 struct svc_rtc_conn {
 	struct work_struct	work;
+	/*
+	 * A move to another CPU alternates between @work and @work_alt:
+	 * @active is the one kicks queue (svc_rtc_move()).
+	 */
+	struct work_struct	work_alt;
+	struct work_struct	*active;
 	struct svc_xprt		*xprt;
 	int			cpu;	/* work CPU, set by svc_rtc_place() */
 	unsigned long		flags;
@@ -230,11 +262,23 @@ struct svc_rtc_conn {
 	atomic_t		parked;
 	/* their replies' bytes (rq_reserved at park), for svc_rtc_send_max */
 	atomic_long_t		parked_bytes;
+	/*
+	 * svc_reply_tx_volatile: the socket, and its sent replies' pages in
+	 * the order they were released, each with the socket's write_seq at
+	 * its release, until tcp_tx_done_seq() passes it.
+	 */
+	struct sock		*tx_sk;
+	spinlock_t		sent_lock;
+	unsigned int		sent_head;
+	unsigned int		sent_count;
+	struct svc_reply_sent	*sent;
 };
 
 /*
- * Pool rqsts per service.  Once armed the pool holds one rqst per nfsd
- * thread.  It grows past that only for calls parked on async I/O: an
+ * Pool rqsts per service.  Once armed the pool holds half again as many
+ * rqsts as nfsd threads (nfsd threads + max(nfsd threads / 2,
+ * SVC_RTC_POOL_STEP)), so that each CPU keeps spare rqsts of its own.
+ * It grows past that only for calls parked on async I/O: an
  * RQ_RTC_ASYNC call is parked from its submit until its rqst is
  * released or handed to a thread.  Calls handed to threads never count:
  * a call that finds no free rqst while at least 3/4 of the pool is
@@ -271,11 +315,25 @@ struct svc_rtc_rqst {
 	unsigned int		promised;	/* in conn->parked_bytes */
 };
 
+/*
+ * One CPU's free rqsts, on a line of their own: the CPU's calls take
+ * their rqst from it and its releases put it back, and neighbouring
+ * CPUs' lists would otherwise share a line and take it from each other.
+ * @parked is the pool's parked count as this CPU moved it: a call parks
+ * on the CPU that took its rqst and unparks on the one that puts it
+ * back, so both write a line that CPU is about to write or just wrote.
+ * One CPU's count can go below 0; the pool's is their sum.
+ */
+struct svc_rtc_shard {
+	struct lwq		free;
+	atomic_t		parked;
+} ____cacheline_aligned_in_smp;
+
 struct svc_rtc_pool {
 	const struct svc_rtc_ops *ops;
 	struct lwq		free;
 	/* per-CPU free lists; the shared list serves fill and resize */
-	struct lwq		*shard;
+	struct svc_rtc_shard	*shard;
 	unsigned int		nshard;
 	struct list_head	all;
 	unsigned int		nr;
@@ -284,9 +342,12 @@ struct svc_rtc_pool {
 	struct svc_serv		*serv;
 	struct work_struct	fill;	/* svc_rtc_pool_arm() */
 	struct delayed_work	decay;	/* SVC_RTC_POOL_DECAY after growth */
-	/* Written by every async call: off the sizing fields' cacheline. */
-	atomic_t		parked ____cacheline_aligned_in_smp;
-	unsigned int		hw;	/* parked high water this period */
+	/* parked high water this period, taken at growth and decay */
+	unsigned int		hw;
+	/* svc_rtc_rebalance(): each CPU's busy ns at its last pass */
+	struct delayed_work	rebalance;
+	u64			*rb_busy;
+	u64			rb_when;	/* ktime_get_ns() then */
 };
 
 /* svc_rtc_pool.flags */
@@ -301,6 +362,8 @@ enum {
 	SVC_RTC_RECV,			/* work item owns XPT_BUSY */
 	SVC_RTC_STOPPING,		/* svc_rtc_xprt_stop() ran */
 	SVC_RTC_THREAD_CALLS,		/* its last call peeked was not served */
+	SVC_RTC_SEND_MORE,		/* the reply being sent has more after it */
+	SVC_RTC_AGAIN,			/* re-diverted from its own pass */
 };
 
 struct svc_rtc_stats {
