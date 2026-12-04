@@ -181,6 +181,8 @@ enum {
 	RPC_TASK_MSG_PIN_WAIT,
 	RPC_TASK_LEG_NOWAIT,	/* first leg admitted as RPC_INLINE_NOWAIT */
 	RPC_TASK_LEG_HANDOFF,	/* NOWAIT leg hit a would-block point */
+	RPC_TASK_XMIT_PARKED,	/* call_transmit waits on xprt->pending */
+	RPC_TASK_XMIT_KICKED,	/* woken unsent from the park: owes a lock try */
 };
 
 #define rpc_test_and_set_running(t) \
@@ -295,7 +297,7 @@ void		rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *,
 						 struct rpc_task **);
 bool		rpc_execute_deferred(struct rpc_task *, bool hold_free);
 void		rpc_free_task(struct rpc_task *);
-void		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
+bool		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);
 void		rpc_wake_up(struct rpc_wait_queue *);

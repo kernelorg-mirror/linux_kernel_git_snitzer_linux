@@ -645,63 +645,21 @@ rpc_wake_up_task_queue_set_status_locked(struct rpc_wait_queue *queue,
  * @status: integer error value
  *
  * If @task is queued on @queue, then it is woken up, and @task->tk_status is
- * set to the value of @status.
+ * set to the value of @status.  Returns true if @task was woken.
  */
-void
+bool
 rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *queue,
 		struct rpc_task *task, int status)
 {
-	if (!RPC_IS_QUEUED(task))
-		return;
-	spin_lock(&queue->lock);
-	rpc_wake_up_task_queue_set_status_locked(queue, task, status);
-	spin_unlock(&queue->lock);
-}
-
-/**
- * rpc_sleep_move_timeout - move a sleeping task to another wait queue
- * @from: wait queue @task is expected to sleep on
- * @to: wait queue @task is to sleep on instead
- * @task: task to move
- * @action: called with both queue locks held; returns false to refuse
- * @data: argument for @action
- * @callback: tk_callback to run when @task is woken from @to
- * @timeout: absolute timeout on @to, in jiffies
- *
- * Has the effect of waking a parked @task from @from and letting it
- * put itself back to sleep on @to, without running it.  Only a task that
- * has finished going to sleep (queued on @from and no longer running)
- * is moved.  Returns false, leaving @task untouched, otherwise.
- */
-bool rpc_sleep_move_timeout(struct rpc_wait_queue *from,
-		struct rpc_wait_queue *to, struct rpc_task *task,
-		bool (*action)(struct rpc_task *, void *), void *data,
-		rpc_action callback, unsigned long timeout)
-{
-	bool moved = false;
+	struct rpc_task *woken;
 
 	if (!RPC_IS_QUEUED(task))
 		return false;
-	spin_lock(&from->lock);
-	spin_lock_nested(&to->lock, SINGLE_DEPTH_NESTING);
-	if (RPC_IS_QUEUED(task) && task->tk_waitqueue == from &&
-	    !test_bit(RPC_TASK_RUNNING, &task->tk_runstate) &&
-	    !task->tk_callback && time_is_after_jiffies(timeout) &&
-	    READ_ONCE(task->tk_rpc_status) == 0 && action(task, data)) {
-		trace_rpc_task_wakeup(task, from);
-		__rpc_remove_wait_queue(from, task);
-		task->tk_callback = callback;
-		__rpc_do_sleep_on_priority(to, task, task->tk_priority);
-		__rpc_add_timer(to, task, timeout);
-		moved = true;
-		/* Pairs with rpc_task_set_rpc_status() in rpc_signal_task() */
-		smp_mb();
-		if (READ_ONCE(task->tk_rpc_status) != 0)
-			rpc_wake_up_task_queue_locked(to, task);
-	}
-	spin_unlock(&to->lock);
-	spin_unlock(&from->lock);
-	return moved;
+	spin_lock(&queue->lock);
+	woken = rpc_wake_up_task_on_wq_queue_action_locked(rpciod_workqueue,
+			queue, task, rpc_task_action_set_status, &status, NULL);
+	spin_unlock(&queue->lock);
+	return woken != NULL;
 }
 
 /*

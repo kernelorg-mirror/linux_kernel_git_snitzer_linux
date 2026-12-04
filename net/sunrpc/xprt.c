@@ -74,6 +74,8 @@ static __be32	xprt_alloc_xid(struct rpc_xprt *xprt);
 static void	xprt_destroy(struct rpc_xprt *xprt);
 static void	xprt_request_init(struct rpc_task *task);
 static int	xprt_request_prepare(struct rpc_rqst *req, struct xdr_buf *buf);
+static void	xprt_timer(struct rpc_task *task);
+static bool	xprt_request_retransmit_after_disconnect(struct rpc_task *task);
 
 static DEFINE_SPINLOCK(xprt_list_lock);
 static LIST_HEAD(xprt_list);
@@ -364,20 +366,79 @@ out_locked:
 }
 EXPORT_SYMBOL_GPL(xprt_reserve_xprt_cong);
 
+/*
+ * Wait for the write lock where @task waits for its reply anyway: on
+ * xprt->pending, with the reply timer, under recv_lock as in
+ * xprt_request_wait_receive().  The holder sends the request from
+ * xmit_queue and never touches a wait queue for it.  Returns false if the
+ * reply is already in (sleep on ->sending instead).
+ */
+static bool xprt_park_on_pending(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	struct rpc_rqst *req = task->tk_rqstp;
+	bool parked = false;
+
+	spin_lock(&xprt->recv_lock);
+	if (test_bit(RPC_TASK_NEED_RECV, &task->tk_runstate)) {
+		set_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+		task->tk_status = 0;
+		rpc_sleep_on_timeout(&xprt->pending, task, xprt_timer,
+				xprt_request_timeout(req));
+		parked = true;
+		/*
+		 * As in xprt_request_wait_receive(): if the holder already
+		 * sent the request on a connection that has since dropped.
+		 */
+		if (!test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate)) {
+			smp_rmb();
+			if (xprt_request_retransmit_after_disconnect(task))
+				rpc_wake_up_queued_task_set_status(
+					&xprt->pending, task, -ENOTCONN);
+		}
+	}
+	spin_unlock(&xprt->recv_lock);
+	return parked;
+}
+
 static inline int xprt_lock_write(struct rpc_xprt *xprt, struct rpc_task *task)
 {
 	int retval;
 
+	/*
+	 * This try discharges a kick @task owns (xprt_kick_parked()): it
+	 * takes the lock, and its release kicks, or finds it held, and the
+	 * holder's release kicks.
+	 */
+	if (unlikely(test_bit(RPC_TASK_XMIT_KICKED, &task->tk_runstate)))
+		clear_bit(RPC_TASK_XMIT_KICKED, &task->tk_runstate);
 	if (test_bit(XPRT_LOCKED, &xprt->state) && xprt->snd_task == task)
 		return 1;
 	/*
-	 * Held by another task: queue on ->sending without transport_lock.
-	 * Pairs with the clear, smp_mb(), qlen read in __xprt_lock_write_next():
-	 * either the releaser sees us queued or we see XPRT_LOCKED clear.
+	 * Held by another task, without transport_lock.  If the request is
+	 * on xmit_queue and awaits a reply, park on ->pending: the holder sends
+	 * it from xmit_queue and we sleep once, for the reply.  Store-buffer
+	 * pair with __xprt_lock_write_next(): we enqueue on ->pending, smp_mb(),
+	 * read XPRT_LOCKED; the releaser clears XPRT_LOCKED, smp_mb(), reads
+	 * xmit_queuelen and walks xmit_queue.  Otherwise queue on ->sending,
+	 * pairing with the clear, smp_mb(), qlen read there.  Either way the
+	 * releaser sees us queued or we see XPRT_LOCKED clear.
 	 */
 	if (test_bit(XPRT_LOCKED, &xprt->state) &&
 	    READ_ONCE(xprt->snd_task) != task &&
 	    xprt->ops->reserve_xprt == xprt_reserve_xprt) {
+		if (test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate) &&
+		    test_bit(RPC_TASK_NEED_RECV, &task->tk_runstate) &&
+		    xprt->ops->release_xprt == xprt_release_xprt &&
+		    xprt->ops->wait_for_reply_request ==
+				xprt_wait_for_reply_request_def &&
+		    rpc_task_transmit_may_park(task) &&
+		    xprt_park_on_pending(xprt, task)) {
+			smp_mb();
+			if (!test_bit(XPRT_LOCKED, &xprt->state))
+				rpc_wake_up_queued_task_set_status(&xprt->pending,
+						task, -EAGAIN);
+			return 0;
+		}
 		xprt_sleep_on_sending(xprt, task);
 		smp_mb();
 		if (!test_bit(XPRT_LOCKED, &xprt->state))
@@ -398,22 +459,67 @@ static bool __xprt_lock_write_func(struct rpc_task *task, void *data)
 	return true;
 }
 
+/*
+ * Wake the first task parked on ->pending by xprt_lock_write() whose
+ * request (top-level or chained on rq_xmit2) is still on xmit_queue, so
+ * that it retries the write lock.  The lock is free here.  Lock order:
+ * transport_lock -> queue_lock -> pending.lock.  A request on xmit_queue
+ * cannot be dequeued, nor its task released, while queue_lock is held.
+ *
+ * Invariant: while a parked task's request is on xmit_queue, the write
+ * lock is held or one task owns a kick.  The task woken here owns it
+ * (RPC_TASK_XMIT_PARKED until call_transmit_status(), then
+ * RPC_TASK_XMIT_KICKED) until its next xprt_lock_write(), which takes the
+ * lock or finds it held; a release then kicks again.  A task that is
+ * released first passes the kick on in xprt_release().
+ */
+static void xprt_kick_parked(struct rpc_xprt *xprt)
+{
+	struct rpc_rqst *req, *chained;
+
+	spin_lock(&xprt->queue_lock);
+	list_for_each_entry(req, &xprt->xmit_queue, rq_xmit) {
+		if (test_bit(RPC_TASK_XMIT_PARKED, &req->rq_task->tk_runstate) &&
+		    rpc_wake_up_queued_task_set_status(&xprt->pending,
+				req->rq_task, -EAGAIN))
+			break;
+		list_for_each_entry(chained, &req->rq_xmit2, rq_xmit2) {
+			if (test_bit(RPC_TASK_XMIT_PARKED,
+				     &chained->rq_task->tk_runstate) &&
+			    rpc_wake_up_queued_task_set_status(&xprt->pending,
+					chained->rq_task, -EAGAIN))
+				goto out;
+		}
+	}
+out:
+	spin_unlock(&xprt->queue_lock);
+}
+
 static void __xprt_lock_write_next(struct rpc_xprt *xprt)
 {
 retry:
 	if (test_and_set_bit(XPRT_LOCKED, &xprt->state))
 		return;
+	/*
+	 * No kick on this exit: a task parked meanwhile stays parked with
+	 * the lock free, and is kicked when XPRT_WRITE_SPACE is cleared,
+	 * which happens only in xprt_clear_write_space_locked() and re-enters
+	 * here under transport_lock.
+	 */
 	if (test_bit(XPRT_WRITE_SPACE, &xprt->state))
 		goto out_unlock;
 	if (rpc_wake_up_first_on_wq(xprtiod_workqueue, &xprt->sending,
 				__xprt_lock_write_func, xprt))
 		return;
 	xprt_clear_locked(xprt);
-	/* A lockless sleeper in xprt_lock_write() may have queued after the
-	 * scan and seen our transient XPRT_LOCKED: hand it the lock. */
+	/* A lockless sleeper in xprt_lock_write() may have queued on ->sending
+	 * after the scan and seen our transient XPRT_LOCKED: hand it the lock.
+	 * This smp_mb() also pairs with the one after the park on ->pending. */
 	smp_mb();
 	if (READ_ONCE(xprt->sending.qlen))
 		goto retry;
+	if (atomic_long_read(&xprt->xmit_queuelen))
+		xprt_kick_parked(xprt);
 	return;
 out_unlock:
 	xprt_clear_locked(xprt);
@@ -1761,8 +1867,10 @@ bool xprt_prepare_transmit(struct rpc_task *task)
 	struct rpc_xprt	*xprt = req->rq_xprt;
 
 	if (!xprt_lock_write(xprt, task)) {
-		/* Race breaker: someone may have transmitted us */
-		if (!test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate))
+		/* Race breaker: someone may have transmitted us.  A parked
+		 * task already waits for its reply on ->pending. */
+		if (!test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate) &&
+		    !test_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate))
 			rpc_wake_up_queued_task_set_status(&xprt->sending,
 					task, 0);
 		return false;
@@ -1780,43 +1888,6 @@ void xprt_end_transmit(struct rpc_task *task)
 
 	xprt_inject_disconnect(xprt);
 	xprt_release_write(xprt, task);
-}
-
-static bool xprt_request_sleep_receive_action(struct rpc_task *task,
-					      void *data)
-{
-	return rpc_task_set_transmit_done(task);
-}
-
-/*
- * @task, asleep on xprt->sending in call_transmit(), has just been sent
- * by the transmit lock holder.  Put it to sleep on xprt->pending as
- * call_transmit_status() and xprt_request_wait_receive() would, instead
- * of waking it to do so.  The request is pinned by xprt_transmit(), so
- * @task cannot be released under us.
- */
-static bool xprt_request_sleep_receive(struct rpc_task *task)
-{
-	struct rpc_rqst *req = task->tk_rqstp;
-	struct rpc_xprt *xprt = req->rq_xprt;
-	bool moved = false;
-
-	if (xprt->ops->wait_for_reply_request !=
-	    xprt_wait_for_reply_request_def)
-		return false;
-	spin_lock(&xprt->recv_lock);
-	if (test_bit(RPC_TASK_NEED_RECV, &task->tk_runstate) &&
-	    !xprt_request_retransmit_after_disconnect(task)) {
-		moved = rpc_sleep_move_timeout(&xprt->sending, &xprt->pending,
-				task, xprt_request_sleep_receive_action, NULL,
-				xprt_timer, xprt_request_timeout(req));
-		/* As in xprt_request_wait_receive() */
-		if (moved && xprt_request_retransmit_after_disconnect(task))
-			rpc_wake_up_queued_task_set_status(&xprt->pending,
-					task, -ENOTCONN);
-	}
-	spin_unlock(&xprt->recv_lock);
-	return moved;
 }
 
 /**
@@ -1893,10 +1964,18 @@ xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task)
 out_dequeue:
 	trace_xprt_transmit(req, status);
 	xprt_request_dequeue_transmit(task);
-	if (status == 0 && task != snd_task && !is_retrans &&
-	    xprt_request_sleep_receive(task))
-		return status;
-	rpc_wake_up_queued_task_set_status(&xprt->sending, task, status);
+	/*
+	 * Only a task asleep on ->sending needs this wake.  A task parked on
+	 * ->pending by xprt_lock_write() now waits for its reply there; a
+	 * signal or the reply wakes it.  The race breaker in
+	 * xprt_prepare_transmit() covers a ->sending sleeper not yet queued.
+	 * A sleeper whose tk_waitqueue store this misses (no full barrier on
+	 * the transport_lock path, as with RPC_TASK_QUEUED on main) is still
+	 * woken by the lock hand-off in __xprt_lock_write_next().
+	 */
+	if (READ_ONCE(task->tk_waitqueue) == &xprt->sending)
+		rpc_wake_up_queued_task_set_status(&xprt->sending, task,
+				status);
 	return status;
 }
 
@@ -2313,6 +2392,21 @@ void xprt_release(struct rpc_task *task)
 							   req->rq_connect_cookie);
 	}
 	xprt->ops->release_xprt(xprt, task);
+	/*
+	 * A task that owns a kick (xprt_kick_parked()) and exits without
+	 * trying the write lock (signal, soft timeout) passes it on.  A
+	 * parked task woken otherwise may pass one it does not own; the
+	 * extra kick only makes a parked task retry the lock.
+	 */
+	if (unlikely(READ_ONCE(task->tk_runstate) &
+		     (BIT(RPC_TASK_XMIT_PARKED) | BIT(RPC_TASK_XMIT_KICKED)))) {
+		clear_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+		clear_bit(RPC_TASK_XMIT_KICKED, &task->tk_runstate);
+		smp_mb();
+		if (!test_bit(XPRT_LOCKED, &xprt->state) &&
+		    atomic_long_read(&xprt->xmit_queuelen))
+			xprt_kick_parked(xprt);
+	}
 	if (xprt->ops->release_request)
 		xprt->ops->release_request(task);
 	xprt_schedule_autodisconnect(xprt);

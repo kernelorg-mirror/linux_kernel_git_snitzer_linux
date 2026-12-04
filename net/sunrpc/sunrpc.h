@@ -36,11 +36,7 @@ static inline int sock_is_loopback(struct sock *sk)
 	return loopback;
 }
 
-bool rpc_sleep_move_timeout(struct rpc_wait_queue *from,
-		struct rpc_wait_queue *to, struct rpc_task *task,
-		bool (*action)(struct rpc_task *, void *), void *data,
-		rpc_action callback, unsigned long timeout);
-bool rpc_task_set_transmit_done(struct rpc_task *task);
+bool rpc_task_transmit_may_park(const struct rpc_task *task);
 
 void rpc_pin_client(struct rpc_clnt *clnt);
 void rpc_unpin_client(struct rpc_clnt *clnt);

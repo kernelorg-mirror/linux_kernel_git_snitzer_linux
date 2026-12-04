@@ -2752,6 +2752,36 @@ call_transmit_status(struct rpc_task *task)
 	task->tk_action = call_status;
 
 	/*
+	 * Woken from xprt->pending, where xprt_lock_write() parked @task
+	 * with tk_status 0 instead of sleeping on xprt->sending.  If the
+	 * lock holder sent the request, @task is in the state
+	 * xprt_request_wait_receive() leaves: the wake is a reply, timeout
+	 * or disconnect for call_status(), unless it is the -EAGAIN retry
+	 * kick, which lost the race with the send.  If not sent, a reply
+	 * (to an earlier transmission) or the kick means "retry the lock".
+	 * A disconnect also wakes ->pending with -EAGAIN: a sent task then
+	 * re-sleeps and xprt_request_wait_receive() wakes it with -ENOTCONN
+	 * once the connection is gone (one extra wake, same outcome).
+	 *
+	 * Woken unsent, @task owns the kick (see xprt_kick_parked()) until
+	 * its next xprt_lock_write() or, if it exits first, xprt_release().
+	 */
+	if (test_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate)) {
+		if (rpc_task_transmitted(task)) {
+			clear_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+			if (task->tk_status != -EAGAIN)
+				return;
+			task->tk_status = 0;
+			xprt_request_wait_receive(task);
+			return;
+		}
+		set_bit(RPC_TASK_XMIT_KICKED, &task->tk_runstate);
+		clear_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+		if (task->tk_status == 0)
+			task->tk_status = -EAGAIN;
+	}
+
+	/*
 	 * Common case: success.  Force the compiler to put this
 	 * test first.
 	 */
@@ -2811,20 +2841,14 @@ call_transmit_status(struct rpc_task *task)
 }
 
 /*
- * The transmit lock holder sent @task's request while @task slept on
- * xprt->sending in call_transmit().  Give @task the state that
- * call_transmit_status() sets on success, so that it can be put to sleep
- * on xprt->pending without running.  Returns false if @task is not
- * waiting in call_transmit().
+ * True if @task is in call_transmit() (its next step is
+ * call_transmit_status()), the only caller of xprt_prepare_transmit()
+ * whose wait for the transport write lock may be parked on xprt->pending.
+ * call_bind(), call_connect() and the backchannel keep ->sending.
  */
-bool rpc_task_set_transmit_done(struct rpc_task *task)
+bool rpc_task_transmit_may_park(const struct rpc_task *task)
 {
-	if (task->tk_action != call_transmit_status ||
-	    !rpc_task_transmitted(task))
-		return false;
-	task->tk_status = 0;
-	task->tk_action = call_status;
-	return true;
+	return task->tk_action == call_transmit_status;
 }
 
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)
