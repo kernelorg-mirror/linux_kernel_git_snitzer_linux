@@ -9,6 +9,8 @@
 #define SUNRPC_SVC_XPRT_H
 
 #include <linux/sunrpc/svc.h>
+#include <linux/llist.h>
+#include <linux/workqueue.h>
 
 struct module;
 
@@ -21,14 +23,45 @@ struct svc_xprt_ops {
 	int		(*xpo_has_wspace)(struct svc_xprt *);
 	int		(*xpo_recvfrom)(struct svc_rqst *);
 	int		(*xpo_sendto)(struct svc_rqst *);
+	/* xpo_sendto() for a caller that holds xpt_mutex (rtc send FIFO) */
+	int		(*xpo_sendto_locked)(struct svc_rqst *);
+	/*
+	 * Release xpt_mutex taken for xpo_sendto_locked().  A transport
+	 * whose other senders queue records for the mutex holder (TCP
+	 * flat combining) sends none of them here: it hands the holder's
+	 * role to the oldest queued sender.  Optional: without it the
+	 * caller does mutex_unlock().
+	 */
+	void		(*xpo_send_unlock)(struct svc_xprt *);
 	int		(*xpo_result_payload)(struct svc_rqst *, unsigned int,
 					      unsigned int);
 	void		(*xpo_release_ctxt)(struct svc_xprt *xprt, void *ctxt);
 	void		(*xpo_release_payload)(struct svc_rqst *rqstp);
+	int		(*xpo_bounce_payload)(struct svc_rqst *rqstp,
+					      const struct xdr_buf *payload,
+					      unsigned int align,
+					      unsigned int mem_align,
+					      struct bio_vec *bvec,
+					      unsigned int bvec_size);
+	void		(*xpo_bounce_done)(struct svc_rqst *rqstp,
+					   struct bio_vec *bvec,
+					   unsigned int nvecs);
+	int		(*xpo_rx_region_read)(struct svc_rqst *rqstp,
+					      unsigned int pages);
+	void		(*xpo_rx_region_unconfine)(struct svc_rqst *rqstp,
+						   bool served);
+	void		(*xpo_rx_region_park_free)(struct svc_rx_region_park *park);
 	void		(*xpo_detach)(struct svc_xprt *);
 	void		(*xpo_free)(struct svc_xprt *);
 	void		(*xpo_kill_temp_xprt)(struct svc_xprt *);
 	void		(*xpo_handshake)(struct svc_xprt *xprt);
+	/*
+	 * Read the next call's program, version and procedure without
+	 * consuming it.  Called with XPT_BUSY held; must not sleep.
+	 * Returns 0, or -EAGAIN when the header is not at hand.
+	 */
+	int		(*xpo_peek_call)(struct svc_xprt *xprt, u32 *prog,
+					   u32 *vers, u32 *proc, u32 *flavor);
 };
 
 struct svc_xprt_class {
@@ -83,7 +116,246 @@ struct svc_xprt {
 	const struct cred	*xpt_cred;
 	struct rpc_xprt		*xpt_bc_xprt;	/* NFSv4.1 backchannel */
 	struct rpc_xprt_switch	*xpt_bc_xps;	/* NFSv4.1 backchannel */
+	struct svc_rtc_conn	*xpt_rtc;	/* run-to-completion work item */
 };
+
+/*
+ * Run-to-completion (rtc) offer hook.
+ *
+ * An upper layer (nfsd) may register one hook per svc_serv.  While it is
+ * registered, each connected TCP transport gets a per-connection work item
+ * that runs on the CPU that received its data.  svc_xprt_enqueue() queues
+ * that work item instead of waking a thread; the work item offers the
+ * transport to the hook and, when the hook declines, hands the transport to
+ * a thread exactly as svc_xprt_enqueue() would have.  A call the hook
+ * serves is received, decoded and submitted (lookup-only, IOCB_NOWAIT) on
+ * the work item; its reply is encoded on the work item after
+ * svc_rtc_complete() and sent through the per-connection FIFO, one
+ * xpt_mutex hold per batch.  A lookup miss or -EAGAIN hands the received
+ * call to an nfsd thread (svc_pool.sp_rtc_rqsts), which reruns it.
+ */
+enum svc_rtc_reason {
+	SVC_RTC_FB_NO_HOOK,		/* no hook registered */
+	SVC_RTC_FB_XPRT_STATE,		/* close, conn, handshake, deferred */
+	SVC_RTC_FB_STOPPING,		/* transport being torn down */
+	SVC_RTC_FB_DECLINED,		/* hook declined the transport */
+	SVC_RTC_FB_NO_PEEK,		/* call header not peekable (partial, TLS) */
+	SVC_RTC_FB_NOT_FAST,		/* hook does not serve this call */
+	SVC_RTC_FB_POOL_EMPTY,		/* every pool rqst is in use */
+	SVC_RTC_FB_NO_SLOT,		/* per-connection request limit */
+	SVC_RTC_FB_NO_MEM,		/* receive pages not allocated (GFP_NOWAIT) */
+	SVC_RTC_FB_AUTH,		/* peeked cred flavor not the hook's */
+	SVC_RTC_FB_MISS,		/* cache lookup would upcall or wait */
+	SVC_RTC_FB_FILE_MISS,		/* no open file in the file cache */
+	SVC_RTC_FB_UNALIGNED,		/* not a direct-I/O-able READ */
+	SVC_RTC_FB_EAGAIN_SUBMIT,	/* IOCB_NOWAIT submit said -EAGAIN */
+	SVC_RTC_FB_EAGAIN_COMPLETE,	/* async completion said -EAGAIN */
+	SVC_RTC_FB_REGION_PARK,		/* READ payload region would park */
+	SVC_RTC_FB_WRITE_MODE,		/* WRITE the thread path does differently */
+	SVC_RTC_FB_NOWAIT_ERR,		/* NOWAIT I/O error or short write */
+	SVC_RTC_FB_SB_FROZEN,		/* WRITE: sb_start_write_trylock() failed */
+	SVC_RTC_FB_NO_DIO_WQ,		/* no superblock DIO completion workqueue */
+	SVC_RTC_FB_STABLE,		/* WRITE: DATA_SYNC/FILE_SYNC (IOCB_DSYNC) */
+	SVC_RTC_FB_CONN_FULL,		/* SVC_RTC_CONN_PARKED calls parked */
+	SVC_RTC_FB_SERV_FULL,		/* svc_rtc_parked_max() calls parked */
+	SVC_RTC_FB_DIR_OFF,		/* its direction switched off after peek */
+	SVC_RTC_NR_REASONS
+};
+
+enum svc_rtc_verdict {
+	SVC_RTC_THREAD,			/* hand the transport to a thread */
+	SVC_RTC_IDLE,			/* nothing more to do */
+	SVC_RTC_REQUEUE,		/* budget used up: run again */
+	SVC_RTC_FAST,			/* serve the next call on a work item */
+};
+
+struct svc_rtc_ops {
+	/* RPC auth flavor the hook serves; others go to a thread unreceived */
+	u32	flavor;
+	/*
+	 * Called from svc_xprt_enqueue() (any context, under RCU) and again
+	 * on the work item with XPT_BUSY held, nothing read from the
+	 * transport either time.  Returns true to take the next record on
+	 * the fast path.  Must not sleep and must have no side effect.
+	 */
+	bool	(*want)(struct svc_xprt *xprt);
+	/*
+	 * Called after want() with the peeked call header.  Returns true
+	 * to receive and process the call on the work item.  Must not sleep.
+	 */
+	bool	(*want_call)(struct svc_xprt *xprt, u32 prog, u32 vers,
+			     u32 proc);
+	/* Set up / tear down a pool rqst's upper-layer state (may sleep). */
+	int	(*rqst_init)(struct svc_rqst *rqstp);
+	void	(*rqst_free)(struct svc_rqst *rqstp);
+	/* After processing on a work item or thread, before release. */
+	void	(*rqst_done)(struct svc_rqst *rqstp);
+	/*
+	 * On the work item, after svc_rtc_complete(): finish an
+	 * RQ_RTC_ASYNC call.  Returns the dispatch result (1 send, 0 drop),
+	 * or -EAGAIN to hand the call to a thread.
+	 */
+	int	(*complete)(struct svc_rqst *rqstp);
+};
+
+struct svc_rtc_send;
+typedef void (*svc_rtc_send_fn)(struct svc_xprt *xprt,
+				struct svc_rtc_send *send, bool dead);
+
+/*
+ * One queued reply.  @fn sends it with xpt_mutex held, checking
+ * svc_xprt_is_dead() under the mutex as svc_tcp_sendto() does, or, when
+ * @dead is true, releases it without sending (no mutex held).
+ */
+struct svc_rtc_send {
+	struct llist_node	node;
+	svc_rtc_send_fn		fn;
+};
+
+#define SVC_RTC_SEND_BUDGET	8
+#define SVC_RTC_IO_WORK_BUDGET	64
+
+struct svc_rtc_conn {
+	struct work_struct	work;
+	struct svc_xprt		*xprt;
+	int			cpu;	/* work CPU, set by svc_rtc_place() */
+	unsigned long		flags;
+	struct llist_head	sendq;
+	/* FIFO replies taken from @sendq not yet sent; work item only */
+	struct llist_node	*pending;
+	/* async calls completed (svc_rtc_complete(), any context) */
+	struct llist_head	done;
+	/* calls parked on async I/O; raised only by the work item */
+	atomic_t		parked;
+};
+
+/*
+ * Pool rqsts per service.  Once armed the pool holds one rqst per nfsd
+ * thread.  It grows past that only for calls parked on async I/O: an
+ * RQ_RTC_ASYNC call is parked from its submit until its rqst is
+ * released or handed to a thread.  Calls handed to threads never count:
+ * a call that finds no free rqst while at least 3/4 of the pool is
+ * parked lets the fill raise the target to
+ * parked + max(parked / 2, SVC_RTC_POOL_STEP).  Two ceilings send the
+ * next call to a thread unreceived instead: a connection parks at most
+ * SVC_RTC_CONN_PARKED calls (conn_full), and the service at most
+ *	svc_rtc_parked_max() = SVC_RTC_CONN_PARKED * max(nfsd threads, 1)
+ * (serv_full), as many as the threads would hold if each carried one
+ * connection's ceiling.  The target is capped at the same value, so an
+ * armed pool grows to at most SVC_RTC_CONN_PARKED * max(nfsd threads, 1)
+ * rqsts whatever the number of connections; after the thread count
+ * drops, idle rqsts above the new ceiling are freed at once and busy
+ * ones at a later resize or decay pass.  Growth allocates at most
+ * SVC_RTC_POOL_STEP rqsts per svc_rtc_mutex hold.  Every
+ * SVC_RTC_POOL_DECAY after a growth the target drops to the parked high
+ * water of the period just ended, and idle rqsts above it are freed.  A
+ * failed growth keeps what it allocated, lowers the target to it and
+ * does not grow again until the next decay pass.
+ */
+#define SVC_RTC_POOL_STEP	8
+#define SVC_RTC_CONN_PARKED	32
+#define SVC_RTC_POOL_DECAY	(5 * HZ)
+
+struct svc_rtc_rqst {
+	struct lwq_node		qnode;	/* pool free list or sp_rtc_rqsts */
+	struct llist_node	node;	/* conn->done */
+	struct svc_rtc_send	send;	/* reply on conn->sendq */
+	struct svc_rtc_conn	*conn;	/* while in use on a connection */
+	struct svc_rqst		*rqstp;
+	struct list_head	all;
+	bool			queued;	/* reply on the send FIFO */
+	bool			parked;	/* counted in conn and pool ->parked */
+};
+
+struct svc_rtc_pool {
+	const struct svc_rtc_ops *ops;
+	struct lwq		free;
+	/* per-CPU free lists; the shared list serves fill and resize */
+	struct lwq		*shard;
+	unsigned int		nshard;
+	struct list_head	all;
+	unsigned int		nr;
+	unsigned int		want;	/* target from parked calls */
+	unsigned long		flags;
+	struct svc_serv		*serv;
+	struct work_struct	fill;	/* svc_rtc_pool_arm() */
+	struct delayed_work	decay;	/* SVC_RTC_POOL_DECAY after growth */
+	/* Written by every async call: off the sizing fields' cacheline. */
+	atomic_t		parked ____cacheline_aligned_in_smp;
+	unsigned int		hw;	/* parked high water this period */
+};
+
+/* svc_rtc_pool.flags */
+enum {
+	SVC_RTC_POOL_ARMED,		/* a call wanted the fast path */
+	SVC_RTC_POOL_GROW,		/* a call found no free rqst */
+	SVC_RTC_POOL_NOGROW,		/* growth failed: wait for decay */
+};
+
+/* svc_rtc_conn.flags */
+enum {
+	SVC_RTC_RECV,			/* work item owns XPT_BUSY */
+	SVC_RTC_STOPPING,		/* svc_rtc_xprt_stop() ran */
+};
+
+struct svc_rtc_stats {
+	u64	diverted;
+	u64	runs;
+	u64	sends;
+	u64	send_batches;
+	u64	budget_exhausted;
+	u64	read_offered;	/* calls the hook wants (READ) */
+	u64	fast_completed;	/* replies sent from a work item */
+	u64	async_submitted;
+	u64	recv_empty;
+	u64	fallback[SVC_RTC_NR_REASONS];
+};
+
+int	svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops);
+void	svc_rtc_unregister(struct svc_serv *serv);
+void	svc_rtc_queue_send(struct svc_xprt *xprt, struct svc_rtc_send *send);
+void	svc_rtc_stats_sum(struct svc_rtc_stats *sum);
+void	svc_rtc_serv_destroy(struct svc_serv *serv);
+void	svc_rtc_complete(struct svc_rqst *rqstp);
+#if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
+extern void (*svc_rtc_kunit_published)(struct svc_xprt *xprt);
+extern bool svc_rtc_kunit_no_mem;	/* KUnit: fail the receive pages */
+extern bool svc_rtc_kunit_no_slot;	/* KUnit: fail the request slot */
+extern bool svc_rtc_kunit_no_grow;	/* KUnit: fail pool growth */
+extern unsigned int svc_rtc_kunit_no_grow_hits;	/* growths it failed */
+#endif
+void	svc_rtc_pool_resize(struct svc_serv *serv);
+struct seq_file;
+void	svc_rtc_stats_show(struct seq_file *m);
+#if IS_ENABLED(CONFIG_KUNIT)
+int	svc_rtc_serv_prepare(struct svc_serv *serv);
+int	svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp);
+void	svc_rtc_xprt_stop(struct svc_xprt *xprt);
+void	svc_rtc_xprt_detach(struct svc_xprt *xprt);
+bool	svc_rtc_should_divert(struct svc_xprt *xprt);
+enum svc_rtc_verdict svc_rtc_recv_step(struct svc_xprt *xprt,
+				       enum svc_rtc_reason *reason,
+				       const struct svc_rtc_ops **opsp);
+bool	svc_rtc_thread_serve(struct svc_rqst *rqstp, struct svc_xprt *xprt);
+unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn, bool dead);
+int	svc_rtc_pick_cpu(const void *key, int rx_cpu,
+			 const struct cpumask *node,
+			 const struct cpumask *rxcpus,
+			 const struct cpumask *online);
+int	svc_rtc_place(struct svc_serv *serv, struct svc_rtc_conn *conn,
+		      int rx_cpu, bool softirq);
+int	svc_rtc_pool_set(struct svc_serv *serv, unsigned int nr);
+bool	svc_rtc_thread_run(struct svc_rqst *thr);
+bool	svc_rtc_thread_steal(struct svc_rqst *thr);
+#endif
+
+/* Abandon the fast path for @rqstp: a thread reruns the call. */
+static inline void svc_rtc_miss(struct svc_rqst *rqstp,
+				enum svc_rtc_reason reason)
+{
+	if (!test_and_set_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		rqstp->rq_rtc_reason = reason;
+}
 
 /* flag bits for xpt_flags */
 enum {
@@ -190,6 +462,8 @@ int	svc_xprt_names(struct svc_serv *serv, char *buf, const int buflen);
 void	svc_add_new_perm_xprt(struct svc_serv *serv, struct svc_xprt *xprt);
 void	svc_age_temp_xprts_now(struct svc_serv *, struct sockaddr *);
 void	svc_xprt_deferred_close(struct svc_xprt *xprt);
+struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp);
+void	svc_revisit_rx_region(struct svc_deferred_req *dr);
 
 static inline void svc_xprt_get(struct svc_xprt *xprt)
 {
