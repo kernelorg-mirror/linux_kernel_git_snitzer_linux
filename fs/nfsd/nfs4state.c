@@ -2736,6 +2736,13 @@ static bool nfsd4_session_slots_idle(struct nfsd4_session *ses)
 	return READ_ONCE(ses->se_target_maxslots) > busy + 1;
 }
 
+/* One session's share of a shrinker scan: one slot, and none in recent use. */
+static int nfsd4_shrink_session(struct nfsd4_session *ses)
+{
+	lockdep_assert_held(&nfsd_session_list_lock);
+	return nfsd4_session_slots_idle(ses) ? reduce_session_slots(ses, 1) : 0;
+}
+
 /**
  * nfsd_slot_shrinker_count - report reclaimable DRC slots
  * @s: shrinker descriptor (unused)
@@ -2795,8 +2802,7 @@ nfsd_slot_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 	 */
 	spin_lock(&nfsd_session_list_lock);
 	list_for_each_entry(ses, &nfsd_session_list, se_all_sessions) {
-		if (nfsd4_session_slots_idle(ses))
-			freed += reduce_session_slots(ses, 1);
+		freed += nfsd4_shrink_session(ses);
 		scanned += 1;
 		if (scanned >= sc->nr_to_scan) {
 			/* Move starting point for next scan */
@@ -11946,7 +11952,30 @@ void nfsd4_kunit_put_session(struct nfsd4_session *ses)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_put_session);
 
-/* reduce_session_slots() as the slot shrinker runs it; the slots it took */
+/* What one slot shrinker scan does to @ses; the slots it took (0 or 1) */
+int nfsd4_kunit_shrink_session(struct nfsd4_session *ses)
+{
+	int freed;
+
+	spin_lock(&nfsd_session_list_lock);
+	freed = nfsd4_shrink_session(ses);
+	spin_unlock(&nfsd_session_list_lock);
+	return freed;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_shrink_session);
+
+/* Let one lease period pass for the shrinker's in-use interval of @ses */
+void nfsd4_kunit_age_slot_mark(struct nfsd4_session *ses)
+{
+	struct nfsd_net *nn = net_generic(ses->se_client->net, nfsd_net_id);
+
+	spin_lock(&nfsd_session_list_lock);
+	ses->se_slot_hiwater_stamp -= (unsigned long)nn->nfsd4_lease * HZ + 1;
+	spin_unlock(&nfsd_session_list_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_age_slot_mark);
+
+/* reduce_session_slots() alone, without the shrinker's in-use test; the slots it took */
 int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec)
 {
 	return reduce_session_slots(ses, dec);

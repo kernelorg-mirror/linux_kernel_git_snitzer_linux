@@ -1159,6 +1159,8 @@ struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
 					      struct nfs4_sessionid *sid);
 void nfsd4_kunit_put_session(struct nfsd4_session *ses);
 int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec);
+int nfsd4_kunit_shrink_session(struct nfsd4_session *ses);
+void nfsd4_kunit_age_slot_mark(struct nfsd4_session *ses);
 struct wait_queue_head *nfsd4_kunit_close_wq(void);
 void nfsd4_kunit_close_wq_wake(void);
 struct kunit;

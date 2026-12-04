@@ -5989,6 +5989,111 @@ static void nfsd_rtc_v4_slot_shrink_stop(struct kunit *test)
 }
 
 /*
+ * K10b-K10f: the slot shrinker's scan decision (nfsd4_session_slots_idle(),
+ * then one slot).  Reclaim also calls the shrinker for page cache pressure.
+ *
+ * K10b: pressure on an idle session takes every slot but slot 0, one per
+ * scan, and the client's acknowledgement frees the memory.
+ */
+static void nfsd_rtc_v4_slot_shrink_idle(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 4);
+	u16 gen = s->ses->se_slot_gen;
+	u32 n = s->seq, i;
+
+	for (i = 3; i >= 1; i--) {
+		KUNIT_ASSERT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);
+		KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, i);
+		KUNIT_EXPECT_EQ(test, s->ses->se_slot_gen, ++gen);
+	}
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 4U);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 0), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 1U);
+	for (i = 1; i <= 3; i++)
+		KUNIT_EXPECT_TRUE(test, xa_is_value(rtcs_slot(s, i)));
+	rtcs_expect_free(test, s, n, false);
+	s->seq = n;
+}
+
+/* K10c: a session using its top slot keeps its target under any number of scans. */
+static void nfsd_rtc_v4_slot_shrink_busy(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 4);
+	u16 gen = s->ses->se_slot_gen;
+	u32 n = s->seq, i;
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 3, 1, 3), nfs_ok);
+	for (i = 0; i < 100; i++)
+		KUNIT_ASSERT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 4U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_slot_gen, gen);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 0, ++n, 3), nfs_ok);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 4U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_fchannel.maxreqs, 4U);
+	s->seq = n;
+}
+
+/* K10d: a partly idle session is lowered to its highest used slot + 1, no further. */
+static void nfsd_rtc_v4_slot_shrink_partial(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 4);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 1, 1, 1), nfs_ok);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 2U);
+}
+
+/*
+ * K10e: use protects a slot for the interval it happened in and the next one.
+ * A use in the second interval starts the two again; with no use the session
+ * is lowered after two intervals, down to slot 0.
+ */
+static void nfsd_rtc_v4_slot_shrink_decay(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 4);
+
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 3, 1, 3), nfs_ok);
+	nfsd4_kunit_age_slot_mark(s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);	/* the interval before */
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 3, 2, 3), nfs_ok);
+	nfsd4_kunit_age_slot_mark(s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);	/* used again since */
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 4U);
+	nfsd4_kunit_age_slot_mark(s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);	/* two intervals idle */
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 3U);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 1U);
+}
+
+/* K10f: the slots a grow just granted are not taken back by the next scan. */
+static void nfsd_rtc_v4_slot_shrink_after_grow(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 2);
+
+	rtcs_set_ceiling(RTCS_CEILING);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_run(s, 1, 1, 1), nfs_ok);
+	KUNIT_ASSERT_EQ(test, s->ses->se_fchannel.maxreqs, 3U);
+	KUNIT_ASSERT_EQ(test, s->ses->se_target_maxslots, 3U);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 3U);
+	nfsd4_kunit_age_slot_mark(s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 0);
+	nfsd4_kunit_age_slot_mark(s->ses);
+	KUNIT_EXPECT_EQ(test, nfsd4_kunit_shrink_session(s->ses), 1);	/* never used: idle */
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 2U);
+}
+
+/*
  * K11: the slot table changes shape only under client_lock, taken by
  * trylock from inside the slot lock.  With the lock held elsewhere, a
  * SEQUENCE on the top slot below the growth ceiling and one acknowledging
@@ -9415,6 +9520,11 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_slot_paths),
 	KUNIT_CASE(nfsd_rtc_v4_slot_gen_order),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stop),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_idle),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_busy),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_partial),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_decay),
+	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_after_grow),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shape_trylock),
 	KUNIT_CASE(nfsd_rtc_v4_slot_grow_to_cap),
 	KUNIT_CASE(nfsd_rtc_v4_slot_create_to_cap),
