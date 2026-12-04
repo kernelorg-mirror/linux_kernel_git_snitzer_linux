@@ -674,11 +674,36 @@ find_writeable_file_locked(struct nfs4_file *f)
 	return ret;
 }
 
+/*
+ * fi_fds[] slots are set (smp_store_release) and cleared (WRITE_ONCE) under
+ * fi_lock, and a set slot owns one nf_ref, so a pointer read from a slot under
+ * rcu_read_lock() was in fi_fds[] after the read section began: its final
+ * nfsd_file_put() and nfsd_file_free() -> call_rcu() come after that, and the
+ * memory outlives the section.  nfsd_file_get() is refcount_inc_not_zero(), so
+ * a slot cleared and put to zero meanwhile is a miss.  A miss retries under
+ * fi_lock, which sees the slots at one instant as before.
+ */
+static struct nfsd_file *
+find_file_rcu(struct nfs4_file *f, int oflag)
+{
+	struct nfsd_file *ret;
+
+	rcu_read_lock();
+	ret = nfsd_file_get(READ_ONCE(f->fi_fds[oflag]));
+	if (!ret)
+		ret = nfsd_file_get(READ_ONCE(f->fi_fds[O_RDWR]));
+	rcu_read_unlock();
+	return ret;
+}
+
 static struct nfsd_file *
 find_writeable_file(struct nfs4_file *f)
 {
 	struct nfsd_file *ret;
 
+	ret = find_file_rcu(f, O_WRONLY);
+	if (likely(ret))
+		return ret;
 	spin_lock(&f->fi_lock);
 	ret = find_writeable_file_locked(f);
 	spin_unlock(&f->fi_lock);
@@ -704,6 +729,9 @@ find_readable_file(struct nfs4_file *f)
 {
 	struct nfsd_file *ret;
 
+	ret = find_file_rcu(f, O_RDONLY);
+	if (likely(ret))
+		return ret;
 	spin_lock(&f->fi_lock);
 	ret = find_readable_file_locked(f);
 	spin_unlock(&f->fi_lock);
@@ -883,9 +911,13 @@ static void __nfs4_file_put_access(struct nfs4_file *fp, int oflag)
 		struct nfsd_file *f1 = NULL;
 		struct nfsd_file *f2 = NULL;
 
-		swap(f1, fp->fi_fds[oflag]);
-		if (atomic_read(&fp->fi_access[1 - oflag]) == 0)
-			swap(f2, fp->fi_fds[O_RDWR]);
+		/* WRITE_ONCE: find_file_rcu() reads the slots without fi_lock */
+		f1 = fp->fi_fds[oflag];
+		WRITE_ONCE(fp->fi_fds[oflag], NULL);
+		if (atomic_read(&fp->fi_access[1 - oflag]) == 0) {
+			f2 = fp->fi_fds[O_RDWR];
+			WRITE_ONCE(fp->fi_fds[O_RDWR], NULL);
+		}
 		spin_unlock(&fp->fi_lock);
 		if (f1)
 			nfsd_file_put(f1);
@@ -1100,9 +1132,13 @@ struct nfsd4_async_copy *nfs4_alloc_copy_stid(struct nfs4_client *clp)
 	stid = nfs4_alloc_stid(clp, async_copy_slab, nfsd4_free_async_copy_stid);
 	if (!stid)
 		return NULL;
-	WRITE_ONCE(stid->sc_type, SC_TYPE_COPY);	/* read by find_stateid_rcu() */
 	/* RFC 7862 Section 4.8: a copy offload stateid's seqid MUST NOT be 0 */
 	stid->sc_stateid.si_generation = 1;
+	/*
+	 * The stid is already in cl_stateids: publish sc_type last, with
+	 * release, for find_stateid_rcu()'s acquire load (which rejects COPY).
+	 */
+	smp_store_release(&stid->sc_type, SC_TYPE_COPY);
 	return container_of(stid, struct nfsd4_async_copy, cp_stid);
 }
 
@@ -1458,10 +1494,17 @@ void
 nfs4_inc_and_copy_stateid(stateid_t *dst, struct nfs4_stid *stid)
 {
 	stateid_t *src = &stid->sc_stateid;
+	u32 gen;
 
+	/*
+	 * sc_lock serialises bumps.  Readers load si_generation once with
+	 * READ_ONCE() and no lock, so store it once and never store 0.
+	 */
 	spin_lock(&stid->sc_lock);
-	if (unlikely(++src->si_generation == 0))
-		src->si_generation = 1;
+	gen = src->si_generation + 1;
+	if (unlikely(gen == 0))
+		gen = 1;
+	WRITE_ONCE(src->si_generation, gen);
 	memcpy(dst, src, sizeof(*dst));
 	spin_unlock(&stid->sc_lock);
 }
@@ -3463,6 +3506,9 @@ find_stateid_by_type(struct nfs4_client *cl, stateid_t *t,
 {
 	struct nfs4_stid *s;
 
+	/* The rejecting nfs4_put_stid() in find_stateid_rcu() can be the
+	 * final put and sleep. */
+	might_sleep();
 	s = find_stateid_rcu(cl, t, typemask, ok_states);
 	if (s)
 		return s;
@@ -6615,13 +6661,14 @@ static void nfsd40_drop_revoked_stid(struct nfs4_client *cl,
 static __be32
 nfsd4_verify_open_stid(struct nfs4_stid *s)
 {
+	unsigned short status = READ_ONCE(s->sc_status);
 	__be32 ret = nfs_ok;
 
-	if (s->sc_status & SC_STATUS_ADMIN_REVOKED)
+	if (status & SC_STATUS_ADMIN_REVOKED)
 		ret = nfserr_admin_revoked;
-	else if (s->sc_status & SC_STATUS_REVOKED)
+	else if (status & SC_STATUS_REVOKED)
 		ret = nfserr_deleg_revoked;
-	else if (s->sc_status & SC_STATUS_CLOSED)
+	else if (status & SC_STATUS_CLOSED)
 		ret = nfserr_bad_stateid;
 	return ret;
 }
@@ -7480,7 +7527,8 @@ static __be32 nfs4_get_vfs_file(struct svc_rqst *rqstp, struct nfs4_file *fp,
 
 		spin_lock(&fp->fi_lock);
 		if (!fp->fi_fds[oflag]) {
-			fp->fi_fds[oflag] = nf;
+			/* release: find_file_rcu() reads without fi_lock */
+			smp_store_release(&fp->fi_fds[oflag], nf);
 			nf = NULL;
 		}
 	}
@@ -7965,7 +8013,8 @@ nfsd4_add_rdaccess_to_wrdeleg(struct svc_rqst *rqstp, struct nfsd4_open *open,
 		spin_lock(&fp->fi_lock);
 		if (!fp->fi_fds[O_RDONLY]) {
 			__nfs4_file_get_access(fp, NFS4_SHARE_ACCESS_READ);
-			fp->fi_fds[O_RDONLY] = nf;
+			/* release: find_file_rcu() reads without fi_lock */
+			smp_store_release(&fp->fi_fds[O_RDONLY], nf);
 			fp->fi_rdeleg_file = nfsd_file_get(fp->fi_fds[O_RDONLY]);
 			nf = NULL;
 		}
@@ -9003,6 +9052,9 @@ check_special_stateids(struct net *net, svc_fh *current_fh, stateid_t *stateid, 
 
 static __be32 check_stateid_generation(stateid_t *in, stateid_t *ref, bool has_session)
 {
+	/* One load: si_generation may be bumped concurrently (see below). */
+	stateid_t cur = { .si_generation = READ_ONCE(ref->si_generation) };
+
 	/*
 	 * When sessions are used the stateid generation number is ignored
 	 * when it is zero.
@@ -9010,11 +9062,11 @@ static __be32 check_stateid_generation(stateid_t *in, stateid_t *ref, bool has_s
 	if (has_session && in->si_generation == 0)
 		return nfs_ok;
 
-	if (in->si_generation == ref->si_generation)
+	if (in->si_generation == cur.si_generation)
 		return nfs_ok;
 
 	/* If the client sends us a stateid from the future, it's buggy: */
-	if (nfsd4_stateid_generation_after(in, ref))
+	if (nfsd4_stateid_generation_after(in, &cur))
 		return nfserr_bad_stateid;
 	/*
 	 * However, we could see a stateid from the past, even from a
@@ -9033,11 +9085,17 @@ static __be32 nfsd4_stid_check_stateid_generation(stateid_t *in, struct nfs4_sti
 {
 	__be32 ret;
 
-	spin_lock(&s->sc_lock);
+	/*
+	 * No sc_lock: it never made the status and generation reads atomic
+	 * with sc_status writers (cl_lock/deleg_lock), and against a racing
+	 * nfs4_inc_and_copy_stateid() the locked check was ordered before or
+	 * after the bump, i.e. it compared with the old or the new generation.
+	 * The single READ_ONCE() in check_stateid_generation() gives exactly
+	 * one of those two results.
+	 */
 	ret = nfsd4_verify_open_stid(s);
 	if (ret == nfs_ok)
 		ret = check_stateid_generation(in, &s->sc_stateid, has_session);
-	spin_unlock(&s->sc_lock);
 	if (ret == nfserr_admin_revoked)
 		nfsd40_drop_revoked_stid(s->sc_client,
 					&s->sc_stateid);

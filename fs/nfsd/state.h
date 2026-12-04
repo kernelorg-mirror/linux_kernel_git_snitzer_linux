@@ -131,14 +131,23 @@ struct nfsd4_callback_ops {
  * fields that are of general use to any stateid.
  */
 struct nfs4_stid {
-	refcount_t		sc_count;
+	/*
+	 * Read on every stateid-bearing READ/WRITE without a lock: sc_stateid
+	 * (si_generation by READ_ONCE; writers WRITE_ONCE under sc_lock),
+	 * sc_type, sc_status, sc_client, sc_file, sc_export, sc_free.  These
+	 * share the first cacheline; sc_count, which each such I/O writes
+	 * twice, starts the second.
+	 */
+	stateid_t		sc_stateid;
 
 	/* A new stateid is added to the cl_stateids idr early before it
 	 * is fully initialised.  Its sc_type is then zero.  After
 	 * initialisation the sc_type it set under cl_lock, and then
 	 * never changes.  It is set with smp_store_release() as the last
 	 * store of that cl_lock section, so a lockless reader that loads it
-	 * with smp_load_acquire() sees the stateid initialised.
+	 * with smp_load_acquire() sees the stateid initialised.  A COPY
+	 * stid sets it without cl_lock, also last and with release; the
+	 * lockless reader rejects SC_TYPE_COPY.
 	 */
 #define SC_TYPE_OPEN		BIT(0)
 #define SC_TYPE_LOCK		BIT(1)
@@ -152,7 +161,9 @@ struct nfs4_stid {
  * ->cl_lock protects the bits set as one is disposed of
  * (SC_STATUS_CLOSED, SC_STATUS_FREEABLE, SC_STATUS_FREED) and sc_status for
  * open, lock, and layout stateids. ->st_mutex also protects sc_status for
- * open stateids.
+ * open stateids.  These locks serialise writers only: find_stateid_by_type()
+ * and nfsd4_verify_open_stid() read sc_status with READ_ONCE() and no lock.
+ * Writers only set bits, so a lockless reader sees the old or the new value.
  */
 /*
  * For an open stateid kept around *only* to process close replays.
@@ -167,18 +178,20 @@ struct nfs4_stid {
 #define SC_STATUS_FREED		BIT(4)
 	unsigned short		sc_status;
 
+	struct nfs4_client	*sc_client;
+	struct nfs4_file	*sc_file;
+	struct svc_export	*sc_export;
+	void			(*sc_free)(struct nfs4_stid *);
+
+	refcount_t		sc_count ____cacheline_aligned_in_smp;
+	/* Serialises si_generation bumps; the I/O path does not take it. */
+	spinlock_t		sc_lock;
 	union {
 		struct list_head	sc_cp_list;
 		/* sc_free frees the memory after a grace period: an
 		 * RCU find_stateid_by_type() may still read it. */
 		struct rcu_head		sc_rcu;
 	};
-	stateid_t		sc_stateid;
-	spinlock_t		sc_lock;
-	struct nfs4_client	*sc_client;
-	struct nfs4_file	*sc_file;
-	struct svc_export	*sc_export;
-	void			(*sc_free)(struct nfs4_stid *);
 };
 
 /* Keep a list of stateids issued by the COPY_NOTIFY, associate it with the
