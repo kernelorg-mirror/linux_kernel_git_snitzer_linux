@@ -357,35 +357,6 @@ xs_alloc_sparse_pages(struct xdr_buf *buf, size_t want, gfp_t gfp)
 }
 
 static int
-xs_sock_process_cmsg(struct socket *sock, struct msghdr *msg,
-		     unsigned int *msg_flags, struct cmsghdr *cmsg, int ret)
-{
-	u8 content_type = tls_get_record_type(sock->sk, cmsg);
-	u8 level, description;
-
-	switch (content_type) {
-	case 0:
-		break;
-	case TLS_RECORD_TYPE_DATA:
-		/* TLS sets EOR at the end of each application data
-		 * record, even though there might be more frames
-		 * waiting to be decrypted.
-		 */
-		*msg_flags &= ~MSG_EOR;
-		break;
-	case TLS_RECORD_TYPE_ALERT:
-		tls_alert_recv(sock->sk, msg, &level, &description);
-		ret = (level == TLS_ALERT_LEVEL_FATAL) ?
-			-EACCES : -EAGAIN;
-		break;
-	default:
-		/* discard this record type */
-		ret = -EAGAIN;
-	}
-	return ret;
-}
-
-static int
 xs_sock_recv_cmsg(struct socket *sock, unsigned int *msg_flags, int flags)
 {
 	union {
@@ -402,16 +373,42 @@ xs_sock_recv_cmsg(struct socket *sock, unsigned int *msg_flags, int flags)
 		.msg_control = &u,
 		.msg_controllen = sizeof(u),
 	};
+	u8 level, description;
 	int ret;
 
 	iov_iter_kvec(&msg.msg_iter, ITER_DEST, &alert_kvec, 1,
 		      alert_kvec.iov_len);
 	ret = sock_recvmsg(sock, &msg, flags);
-	if (ret > 0) {
-		if (tls_get_record_type(sock->sk, &u.cmsg) == TLS_RECORD_TYPE_ALERT)
-			iov_iter_revert(&msg.msg_iter, ret);
-		ret = xs_sock_process_cmsg(sock, &msg, msg_flags, &u.cmsg,
-					   -EAGAIN);
+	/* put_cmsg() shrinks msg_controllen, so a short one means
+	 * kTLS filled in u.cmsg.
+	 */
+	if (ret >= 0 && msg.msg_controllen < sizeof(u)) {
+		if (tls_get_record_type(sock->sk, &u.cmsg) !=
+		    TLS_RECORD_TYPE_ALERT)
+			return -EAGAIN;
+		/* RFC 8446 Section 5.1: a record with an Alert type carries
+		 * exactly one message, and an alert is two octets.
+		 * tls_alert_recv() reads both without checking the length.
+		 * alert_kvec caps the count at two, so a longer record
+		 * fills it as well. kTLS sets MSG_EOR only once the
+		 * record has been drained.
+		 */
+		if (ret != sizeof(alert) || !(msg.msg_flags & MSG_EOR))
+			return -EACCES;
+		iov_iter_revert(&msg.msg_iter, ret);
+		tls_alert_recv(sock->sk, &msg, &level, &description);
+		/* RFC 8446 Section 6: every alert but a closure alert is
+		 * an error alert, whatever the legacy AlertLevel octet
+		 * says.
+		 */
+		switch (description) {
+		case TLS_ALERT_DESC_CLOSE_NOTIFY:
+		case TLS_ALERT_DESC_USER_CANCELED:
+			ret = -EAGAIN;
+			break;
+		default:
+			ret = -EACCES;
+		}
 	}
 	return ret;
 }
@@ -425,6 +422,10 @@ xs_sock_recvmsg(struct socket *sock, struct msghdr *msg, int flags, size_t seek)
 	ret = sock_recvmsg(sock, msg, flags);
 	/* Handle TLS inband control message lazily */
 	if (msg->msg_flags & MSG_CTRUNC) {
+		/* TLS sets EOR at the end of each application data
+		 * record, even though there might be more frames
+		 * waiting to be decrypted.
+		 */
 		msg->msg_flags &= ~(MSG_CTRUNC | MSG_EOR);
 		if (ret == 0 || ret == -EIO)
 			ret = xs_sock_recv_cmsg(sock, &msg->msg_flags, flags);
@@ -544,20 +545,24 @@ sock_err:
 	goto out;
 }
 
-static void
-xs_read_header(struct sock_xprt *transport, struct xdr_buf *buf)
+/* Every RPC message starts with its XID and call direction */
+#define XS_RPC_HDRLEN sizeof_field(struct sock_xprt, recv.rpchdr)
+
+/*
+ * xs_read_stream() has already consumed the XID and call direction into
+ * transport->recv. Copy them to the front of @buf until data that follows
+ * them has been received. Repeating the copy is harmless, and it fills in
+ * a buffer that was reset after only these bytes had been delivered.
+ */
+static void xs_read_header(struct sock_xprt *transport, struct xdr_buf *buf)
 {
-	if (!transport->recv.copied) {
-		if (buf->head[0].iov_len >= transport->recv.offset)
-			memcpy(buf->head[0].iov_base,
-					&transport->recv.xid,
-					transport->recv.offset);
-		transport->recv.copied = transport->recv.offset;
-	}
+	if (transport->recv.copied == XS_RPC_HDRLEN &&
+	    buf->head[0].iov_len >= XS_RPC_HDRLEN)
+		memcpy(buf->head[0].iov_base, &transport->recv.rpchdr,
+		       XS_RPC_HDRLEN);
 }
 
-static bool
-xs_read_stream_request_done(struct sock_xprt *transport)
+static bool xs_read_stream_request_done(struct sock_xprt *transport)
 {
 	return transport->recv.fraghdr & cpu_to_be32(RPC_LAST_STREAM_FRAGMENT);
 }
@@ -609,17 +614,9 @@ xs_read_stream_request(struct sock_xprt *transport, struct msghdr *msg,
 	return ret < 0 ? ret : read;
 }
 
-static size_t
-xs_read_stream_headersize(bool isfrag)
-{
-	if (isfrag)
-		return sizeof(__be32);
-	return 3 * sizeof(__be32);
-}
-
-static ssize_t
-xs_read_stream_header(struct sock_xprt *transport, struct msghdr *msg,
-		int flags, size_t want, size_t seek)
+static ssize_t xs_read_stream_header(struct sock_xprt *transport,
+				     struct msghdr *msg, int flags, size_t want,
+				     size_t seek)
 {
 	struct kvec kvec = {
 		.iov_base = &transport->recv.fraghdr,
@@ -628,9 +625,86 @@ xs_read_stream_header(struct sock_xprt *transport, struct msghdr *msg,
 	return xs_read_kvec(transport->sock, msg, flags, &kvec, want, seek);
 }
 
+/*
+ * Parse @n bytes that were read while the XID and call direction of the
+ * current record were still incomplete. RFC 5531, Section 11 allows a
+ * record fragment to carry anywhere from zero to 2^31 - 1 bytes, so these
+ * bytes may also contain further record markers, and even the end of a
+ * record too short to be an RPC message. Such a record is dropped.
+ *
+ * xs_read_stream_rpchdr() never reads more than the rest of one record
+ * marker plus the rest of the XID and call direction, so they can only
+ * be completed by the last of the @n bytes.
+ */
+static void xs_parse_stream_rpchdr(struct sock_xprt *transport, const u8 *p,
+				   size_t n)
+{
+	const size_t fraglen = sizeof(transport->recv.fraghdr);
+	u8 *fraghdr = (u8 *)&transport->recv.fraghdr;
+	u8 *rpchdr = (u8 *)&transport->recv.rpchdr;
+	size_t k;
+
+	while (n) {
+		if (transport->recv.len == 0) {
+			k = min_t(size_t, n, fraglen - transport->recv.offset);
+			memcpy(fraghdr + transport->recv.offset, p, k);
+			transport->recv.offset += k;
+			p += k;
+			n -= k;
+			if (transport->recv.offset < fraglen)
+				return;
+			transport->recv.len =
+				be32_to_cpu(transport->recv.fraghdr) &
+				RPC_FRAGMENT_SIZE_MASK;
+			transport->recv.offset = 0;
+		}
+
+		k = min_t(size_t, n,
+			  transport->recv.len - transport->recv.offset);
+		memcpy(rpchdr + transport->recv.copied, p, k);
+		transport->recv.offset += k;
+		transport->recv.copied += k;
+		p += k;
+		n -= k;
+		if (transport->recv.offset < transport->recv.len ||
+		    transport->recv.copied == XS_RPC_HDRLEN)
+			return;
+
+		/* This fragment ended before the XID and call direction did */
+		if (xs_read_stream_request_done(transport))
+			transport->recv.copied = 0;
+		transport->recv.offset = 0;
+		transport->recv.len = 0;
+	}
+}
+
+/*
+ * Read the rest of the current record's XID and call direction, along with
+ * the rest of the record marker if that is incomplete. Normally the
+ * fragment is long enough, so a new record needs just one 12-byte read.
+ */
+static ssize_t xs_read_stream_rpchdr(struct sock_xprt *transport,
+				     struct msghdr *msg, int flags)
+{
+	u8 buf[sizeof(transport->recv.fraghdr) + XS_RPC_HDRLEN];
+	struct kvec kvec = {
+		.iov_base = buf,
+		.iov_len = XS_RPC_HDRLEN - transport->recv.copied,
+	};
+	ssize_t ret;
+
+	if (transport->recv.len == 0)
+		kvec.iov_len += sizeof(transport->recv.fraghdr) -
+				transport->recv.offset;
+	ret = xs_read_kvec(transport->sock, msg, flags, &kvec, kvec.iov_len, 0);
+	if (ret > 0)
+		xs_parse_stream_rpchdr(transport, buf, ret);
+	return ret;
+}
+
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)
-static ssize_t
-xs_read_stream_call(struct sock_xprt *transport, struct msghdr *msg, int flags)
+static ssize_t xs_read_stream_call(struct sock_xprt *transport,
+				   struct msghdr *msg, int flags)
 {
 	struct rpc_xprt *xprt = &transport->xprt;
 	struct rpc_rqst *req;
@@ -646,7 +720,7 @@ xs_read_stream_call(struct sock_xprt *transport, struct msghdr *msg, int flags)
 		printk(KERN_WARNING "Callback slot table overflowed\n");
 		return -ESHUTDOWN;
 	}
-	if (transport->recv.copied && !req->rq_private_buf.len)
+	if (transport->recv.copied > XS_RPC_HDRLEN && !req->rq_private_buf.len)
 		return -ESHUTDOWN;
 
 	ret = xs_read_stream_request(transport, msg, flags, req);
@@ -673,25 +747,26 @@ xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags)
 	ssize_t ret = 0;
 
 	/* Look up and lock the request corresponding to the given XID */
-	spin_lock(&xprt->queue_lock);
+	spin_lock(&xprt->recv_lock);
 	req = xprt_lookup_rqst(xprt, transport->recv.xid);
-	if (!req || (transport->recv.copied && !req->rq_private_buf.len)) {
+	if (!req || (transport->recv.copied > XS_RPC_HDRLEN &&
+		     !req->rq_private_buf.len)) {
 		msg->msg_flags |= MSG_TRUNC;
 		goto out;
 	}
 	xprt_pin_rqst(req);
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 
 	ret = xs_read_stream_request(transport, msg, flags, req);
 
-	spin_lock(&xprt->queue_lock);
+	spin_lock(&xprt->recv_lock);
 	if (msg->msg_flags & (MSG_EOR|MSG_TRUNC))
 		xprt_complete_rqst(req->rq_task, transport->recv.copied);
 	else
 		req->rq_private_buf.len = transport->recv.copied;
 	xprt_unpin_rqst(req);
 out:
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 	return ret;
 }
 
@@ -702,10 +777,17 @@ xs_read_stream(struct sock_xprt *transport, int flags)
 	size_t want, read = 0;
 	ssize_t ret = 0;
 
-	if (transport->recv.len == 0) {
-		want = xs_read_stream_headersize(transport->recv.copied != 0);
+	if (transport->recv.copied < XS_RPC_HDRLEN) {
+		ret = xs_read_stream_rpchdr(transport, &msg, flags);
+		if (ret <= 0)
+			goto out_err;
+		if (transport->recv.copied < XS_RPC_HDRLEN)
+			return ret;
+		read = ret;
+	} else if (transport->recv.len == 0) {
+		want = sizeof(transport->recv.fraghdr);
 		ret = xs_read_stream_header(transport, &msg, flags, want,
-				transport->recv.offset);
+					    transport->recv.offset);
 		if (ret <= 0)
 			goto out_err;
 		transport->recv.offset = ret;
@@ -1135,6 +1217,15 @@ static int xs_tcp_send_request(struct rpc_rqst *req)
 
 	xs_set_srcport(transport, transport->sock);
 
+	/* Splice the pages of a first transmission into the socket: TCP
+	 * delivers them before the server can reply, and the reply is
+	 * what releases them.  A retransmission is copied, since the
+	 * reply to the first transmission may complete the call and
+	 * release the pages while the socket still holds them.
+	 */
+	if (!RPC_WAS_SENT(req->rq_task))
+		msg.msg_flags |= MSG_SPLICE_PAGES;
+
 	/* Continue transmitting the packet/record. We must be careful
 	 * to cope with writespace callbacks arriving _after_ we have
 	 * called sendmsg(). */
@@ -1398,13 +1489,13 @@ static void xs_udp_data_read_skb(struct rpc_xprt *xprt,
 		return;
 
 	/* Look up and lock the request corresponding to the given XID */
-	spin_lock(&xprt->queue_lock);
+	spin_lock(&xprt->recv_lock);
 	rovr = xprt_lookup_rqst(xprt, *xp);
 	if (!rovr)
 		goto out_unlock;
 	xprt_pin_rqst(rovr);
 	xprt_update_rtt(rovr->rq_task);
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 	task = rovr->rq_task;
 
 	if ((copied = rovr->rq_private_buf.buflen) > repsize)
@@ -1412,7 +1503,7 @@ static void xs_udp_data_read_skb(struct rpc_xprt *xprt,
 
 	/* Suck it into the iovec, verify checksum if not done by hw. */
 	if (csum_partial_copy_to_xdr(&rovr->rq_private_buf, skb)) {
-		spin_lock(&xprt->queue_lock);
+		spin_lock(&xprt->recv_lock);
 		__UDPX_INC_STATS(sk, UDP_MIB_INERRORS);
 		goto out_unpin;
 	}
@@ -1421,13 +1512,13 @@ static void xs_udp_data_read_skb(struct rpc_xprt *xprt,
 	spin_lock(&xprt->transport_lock);
 	xprt_adjust_cwnd(xprt, task, copied);
 	spin_unlock(&xprt->transport_lock);
-	spin_lock(&xprt->queue_lock);
+	spin_lock(&xprt->recv_lock);
 	xprt_complete_rqst(task, copied);
 	__UDPX_INC_STATS(sk, UDP_MIB_INDATAGRAMS);
 out_unpin:
 	xprt_unpin_rqst(rovr);
  out_unlock:
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 }
 
 static void xs_udp_data_receive(struct sock_xprt *transport)
@@ -2636,6 +2727,7 @@ static int xs_tls_handshake_sync(struct rpc_xprt *lower_xprt, struct xprtsec_par
 			goto out_put_xprt;
 		break;
 	case RPC_XPRTSEC_TLS_X509:
+		args.ta_keyring = xprtsec->keyring_serial;
 		args.ta_my_cert = xprtsec->cert_serial;
 		args.ta_my_privkey = xprtsec->privkey_serial;
 		rc = tls_client_hello_x509(&args, GFP_KERNEL);
@@ -2969,15 +3061,17 @@ static void xs_tcp_print_stats(struct rpc_xprt *xprt, struct seq_file *seq)
 static int bc_malloc(struct rpc_task *task)
 {
 	struct rpc_rqst *rqst = task->tk_rqstp;
-	size_t size = rqst->rq_callsize;
+	size_t capacity = PAGE_SIZE - sizeof(struct rpc_buffer);
 	struct page *page;
 	struct rpc_buffer *buf;
 
-	if (size > PAGE_SIZE - sizeof(struct rpc_buffer)) {
+	if (rqst->rq_callsize > capacity) {
 		WARN_ONCE(1, "xprtsock: large bc buffer request (size %zu)\n",
-			  size);
+			  rqst->rq_callsize);
 		return -EINVAL;
 	}
+	if (rqst->rq_rcvsize > capacity - rqst->rq_callsize)
+		return -EINVAL;
 
 	page = alloc_page(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
 	if (!page)
@@ -3499,7 +3593,7 @@ static struct rpc_xprt *xs_setup_tcp_tls(struct xprt_create *args)
 	transport = container_of(xprt, struct sock_xprt, xprt);
 
 	xprt->prot = IPPROTO_TCP;
-	xprt->xprt_class = &xs_tcp_transport;
+	xprt->xprt_class = &xs_tcp_tls_transport;
 	xprt->max_payload = RPC_MAX_FRAGMENT_SIZE;
 
 	xprt->bind_timeout = XS_BIND_TO;
