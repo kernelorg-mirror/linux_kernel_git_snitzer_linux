@@ -30,8 +30,10 @@
  * We use this value to determine the number of hash buckets from the max
  * cache size, the idea being that when the cache is at its maximum number
  * of entries, then this should be the average number of entries per bucket.
+ * At 10M calls/s the cache is far larger than the LLC and every rb-tree
+ * node a lookup visits is a cache miss, so the trees are kept at about 2.
  */
-#define TARGET_BUCKET_SIZE	8
+#define TARGET_BUCKET_SIZE	2
 
 struct nfsd_drc_bucket {
 	struct rb_root rb_head;
@@ -80,7 +82,7 @@ nfsd_cache_size_limit(void)
 	unsigned long low_pages = totalram_pages() - totalhigh_pages();
 
 	if (limit)
-		return clamp(limit, TARGET_BUCKET_SIZE, 256 * 1024);
+		return clamp(limit, 2 * TARGET_BUCKET_SIZE, 256 * 1024);
 	limit = (16 * int_sqrt(low_pages)) << (PAGE_SHIFT-10);
 	return min_t(unsigned int, limit, 256*1024);
 }

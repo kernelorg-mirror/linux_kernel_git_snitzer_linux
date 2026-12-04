@@ -1721,6 +1721,26 @@ static void rtcn_drc_cleanup(void *ctx)
 	mutex_unlock(&nn->nfsd_mutex);
 }
 
+/*
+ * At its entry limit the DRC holds at most two entries per bucket, so a
+ * lookup walks an rb-tree of about two nodes (TARGET_BUCKET_SIZE).
+ */
+static void nfsd_rtc_drc_hash_size(struct kunit *test)
+{
+	struct nfsd_net *nn = nfsd_cache_kunit_nn(&init_net);
+
+	if (nn->drc_hashtbl)
+		kunit_skip(test, "init_net DRC already in use");
+	KUNIT_ASSERT_EQ(test, rtcn_drc_init(nn), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, rtcn_drc_cleanup,
+							nn), 0);
+	kunit_info(test, "max entries %u, buckets %u\n", nn->max_drc_entries,
+		   nn->drc_hashsize);
+	KUNIT_EXPECT_EQ(test, nn->drc_hashsize, 1U << nn->maskbits);
+	KUNIT_EXPECT_LE(test, nn->drc_hashsize, nn->max_drc_entries);
+	KUNIT_EXPECT_LE(test, nn->max_drc_entries / 2, nn->drc_hashsize);
+}
+
 /* The next xid after @xid whose DRC bucket is @xid's. */
 static u32 rtcn_drc_same_bucket(struct nfsd_net *nn, u32 xid)
 {
@@ -2824,6 +2844,7 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_write_alloc_learns),
 	KUNIT_CASE(nfsd_rtc_write_drc),
 	KUNIT_CASE(nfsd_rtc_drc_count),
+	KUNIT_CASE(nfsd_rtc_drc_hash_size),
 	KUNIT_CASE(nfsd_rtc_write_unaligned),
 	KUNIT_CASE(nfsd_rtc_read_nowait_errors),
 	KUNIT_CASE(nfsd_rtc_write_nowait_err_submit),
