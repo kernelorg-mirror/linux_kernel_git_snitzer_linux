@@ -8267,12 +8267,13 @@ static void nfsd_rtc_v4_slot_conn_session_free(struct kunit *test)
 
 /*
  * KC8 (MC9): the teardown mark.  The last put of a destroyed session
- * unlinks a conn with list_del_init() and drops cl_lock before it
+ * unlinks a conn with list_del_rcu() and drops cl_lock before it
  * unregisters the conn's user; the user's transport closes in that gap and
- * nfsd4_conn_lost() runs on the conn.  It must see the conn unlinked and do
- * nothing; a poisoned entry (list_del_rcu() there) would be unlinked and
- * freed a second time.  The test holds the transport's xpt_lock to hold the
- * put in the gap, then does what call_xpt_users() does.
+ * nfsd4_conn_lost() runs on the conn.  It must see the conn unlinked
+ * (nfsd4_conn_unlinked(): list_empty() stays false after list_del_rcu())
+ * and do nothing; a conn it took as linked would be unlinked and freed a
+ * second time.  The test holds the transport's xpt_lock to hold the put in
+ * the gap, then does what call_xpt_users() does.
  */
 static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 {
@@ -8311,7 +8312,8 @@ static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 	if (gap && !list_empty(&zx->xpt_users)) {
 		u = list_first_entry(&zx->xpt_users, struct svc_xpt_user, list);
 		c = container_of(u, struct nfsd4_conn, cn_xpt_user);
-		unlinked = list_empty(&c->cn_persession);
+		/* seqpin: list_del_rcu() poisons ->prev; gap: off se_conns */
+		unlinked = nfsd4_conn_unlinked(c);
 		list_del_init(&u->list);
 		/* A mutant's callback would oops: only a conn as it must be is lost. */
 		if (unlinked)

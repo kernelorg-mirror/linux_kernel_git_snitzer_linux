@@ -63,6 +63,8 @@ struct nfsd4_compound_state {
 	int			data_offset;
 	bool                    spo_must_allowed;
 	bool			slot_owned;
+	/* session/client references held; false: the in-use slot pins them */
+	bool			counted;
 	size_t			iovlen;
 	u32			minorversion;
 	__be32			status;

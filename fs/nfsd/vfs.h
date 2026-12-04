@@ -370,6 +370,8 @@ struct nfsd_rtc_ctx {
 	 */
 	struct nfsd4_session	*v4_ses;
 	struct nfsd4_slot	*v4_slot;
+	/* v4_ses carries references; false: the in-use slot pins it */
+	bool			v4_counted;
 	/* The slot before the attempt's claim, which a release restores */
 	u32			v4_pre_seqid;
 	u16			v4_pre_generation;

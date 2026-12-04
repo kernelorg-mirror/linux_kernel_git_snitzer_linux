@@ -502,6 +502,16 @@ struct nfsd4_conn {
 	unsigned char cn_flags;
 };
 
+/*
+ * Both unlinkers (nfsd4_del_conns(), nfsd4_conn_lost()) use list_del_rcu(),
+ * which keeps ->next for RCU readers and poisons ->prev: that is the mark,
+ * since list_empty() never becomes true.  Read under cl_lock.
+ */
+static inline bool nfsd4_conn_unlinked(const struct nfsd4_conn *c)
+{
+	return c->cn_persession.prev == LIST_POISON2;
+}
+
 /* Maximum number of slots that nfsd will use in the backchannel */
 #define NFSD_BC_SLOT_TABLE_SIZE		(sizeof(u32) * 8)
 
@@ -699,6 +709,11 @@ struct nfs4_client {
 	atomic_t		cl_cb_inflight;	/* Outstanding callbacks */
 
 	unsigned int		cl_state;
+	/*
+	 * Last release of a slot-pinned SEQUENCE (nfsd4_sequence_done()),
+	 * which does not renew cl_time; the laundromat renews from it.
+	 */
+	time64_t		cl_seq_time;
 	atomic_t		cl_delegs_in_recall;
 	/* Length of cl_delegations, updated under nn->deleg_lock */
 	unsigned int		cl_deleg_count;
