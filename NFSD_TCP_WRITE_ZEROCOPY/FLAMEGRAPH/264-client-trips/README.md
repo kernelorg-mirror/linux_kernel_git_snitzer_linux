@@ -831,3 +831,15 @@ back, N B N B N B N B (N: H265 from `updates/`; B: H259 from
 `/root/zc-ckern/H259/root/`), each pass's rate, drives and client load.
 What decides it: whether H265's passes sit below H259's pass for pass,
 across the mesh's spread.  The client is left on H265.
+
+Stopped after two passes (Mike: "stop after the t2-r2237 test
+(H259)"; the loop stopped during t2-r2237, which ran to its end):
+
+| run | stack | GB/s | drives a / b, GB/s each | client busy |
+|---|---|---|---|---|
+| t2-r2236 | N H265 | 80.87 RERUN | 9.9 / 10.4-10.5 | 52% |
+| t2-r2237 | B H259 | 79.06 FAIL | 9.9-10.0 / 10.0 | 52% |
+
+No new kernel warning.  H259 read 79.06 ten minutes after its 83.69
+(t2-r2235), below H265's 80.87 beside it.  The client back on H265
+from `updates/`; `settled.sh audit rest`: the settled setting.
