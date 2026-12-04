@@ -128,6 +128,12 @@ enum layoutdriver_policy_flags {
 	 * ->prepare_layoutcommit() (flexfiles).
 	 */
 	PNFS_LAYOUTCOMMIT_IN_CLOSE	= 1 << 4,
+	/*
+	 * The MDS learns the size a data-server write extends the file to
+	 * only from LAYOUTCOMMIT, so a datasync sends an outstanding one
+	 * (flexfiles).
+	 */
+	PNFS_LAYOUTCOMMIT_ON_DATASYNC	= 1 << 5,
 };
 
 enum pnfs_layout_destroy_mode {
@@ -747,6 +753,19 @@ pnfs_layoutcommit_outstanding(struct inode *inode)
 		test_bit(NFS_INO_LAYOUTCOMMITTING, &nfsi->flags) != 0;
 }
 
+/*
+ * A LAYOUTCOMMIT is pending or in flight, and the layout driver sends it on
+ * a datasync (O_DSYNC write, fdatasync).
+ */
+static inline bool
+pnfs_ld_layoutcommit_on_datasync(struct inode *inode)
+{
+	return pnfs_enabled_sb(NFS_SERVER(inode)) &&
+		pnfs_layoutcommit_outstanding(inode) &&
+		NFS_SERVER(inode)->pnfs_curr_ld->flags &
+		PNFS_LAYOUTCOMMIT_ON_DATASYNC;
+}
+
 static inline int pnfs_return_layout(struct inode *ino)
 {
 	struct nfs_inode *nfsi = NFS_I(ino);
@@ -915,6 +934,12 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
 
 static inline bool
 pnfs_layoutcommit_outstanding(struct inode *inode)
+{
+	return false;
+}
+
+static inline bool
+pnfs_ld_layoutcommit_on_datasync(struct inode *inode)
 {
 	return false;
 }

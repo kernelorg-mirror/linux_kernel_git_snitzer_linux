@@ -1391,6 +1391,33 @@ static void nfs_direct_write_finish(struct nfs_direct_req *dreq)
 	nfs_direct_complete(dreq);
 }
 
+/*
+ * An aio O_DSYNC or O_SYNC write gets no generic_write_sync() after it, so
+ * a LAYOUTCOMMIT that the layout driver owes a datasync (a flexfiles DS
+ * write that extended the file) is sent here, from nfsiod, before
+ * ki_complete.  A synchronous write sends it from generic_write_sync().
+ * Such an aio write on these layouts therefore always finishes from nfsiod
+ * and holds that worker for one LAYOUTCOMMIT round trip.
+ */
+static bool nfs_direct_write_needs_sync(struct nfs_direct_req *dreq)
+{
+	return dreq->iocb && iocb_is_dsync(dreq->iocb) &&
+	       pnfs_ld_layoutcommit_on_datasync(dreq->inode);
+}
+
+static void nfs_direct_write_sync(struct nfs_direct_req *dreq)
+{
+	int err = pnfs_sync_inode(dreq->inode,
+				  !(dreq->iocb->ki_flags & IOCB_SYNC));
+
+	/* As generic_write_sync(): a failed sync fails the write. */
+	if (err < 0) {
+		if (!dreq->error)
+			dreq->error = err;
+		dreq->count = 0;
+	}
+}
+
 static void nfs_direct_write_schedule_work(struct work_struct *work)
 {
 	struct nfs_direct_req *dreq = container_of(work, struct nfs_direct_req, work);
@@ -1406,6 +1433,8 @@ static void nfs_direct_write_schedule_work(struct work_struct *work)
 			nfs_direct_write_reschedule(dreq);
 			break;
 		default:
+			if (nfs_direct_write_needs_sync(dreq))
+				nfs_direct_write_sync(dreq);
 			nfs_direct_write_finish(dreq);
 	}
 }
@@ -1437,7 +1466,8 @@ static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 	case NFS_ODIRECT_RESCHED_WRITES:
 		break;
 	default:
-		if (!atomic_long_read(&dreq->mds_cinfo.ncommit)) {
+		if (!atomic_long_read(&dreq->mds_cinfo.ncommit) &&
+		    !nfs_direct_write_needs_sync(dreq)) {
 			if (!optimized || (!IS_ENABLED(CONFIG_PREEMPT_RT) &&
 			    preemptible() && !rcu_preempt_depth() &&
 			    task_is_running(current) && !is_idle_task(current))) {
