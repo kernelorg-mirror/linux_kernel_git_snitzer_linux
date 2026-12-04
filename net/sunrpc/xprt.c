@@ -1915,6 +1915,9 @@ xprt_transmit(struct rpc_task *task)
 	struct rpc_rqst *next, *req = task->tk_rqstp;
 	struct rpc_xprt	*xprt = req->rq_xprt;
 	unsigned int batch_reqs = 0, batch_bytes = 0;
+	bool leg = rpc_task_in_nowait_leg(task);
+	unsigned int max_reqs = leg ? XPRT_XMIT_BATCH_REQS : 64;
+	unsigned int max_bytes = leg ? XPRT_XMIT_BATCH_BYTES : 512 << 10;
 	int status;
 
 	spin_lock(&xprt->queue_lock);
@@ -1925,8 +1928,8 @@ xprt_transmit(struct rpc_task *task)
 			break;
 		/* Bound what one holder sends for others after its own */
 		if (!test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate)) {
-			if (batch_reqs >= XPRT_XMIT_BATCH_REQS ||
-			    batch_bytes >= XPRT_XMIT_BATCH_BYTES)
+			if (batch_reqs >= max_reqs ||
+			    batch_bytes >= max_bytes)
 				break;
 			batch_reqs++;
 			batch_bytes += next->rq_slen;
