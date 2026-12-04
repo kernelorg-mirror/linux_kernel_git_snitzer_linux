@@ -1536,6 +1536,17 @@ void nfs_writeback_update_inode(struct nfs_pgio_header *hdr)
 		return;
 	}
 
+	/*
+	 * NFSv4 asks for no attributes with an O_DIRECT WRITE
+	 * (nfs4_write_need_cache_consistency_data()); NFSv3 always gets
+	 * wcc_data, so do the same by ignoring it.  The change attribute,
+	 * times and block count are only marked stale, to be revalidated when
+	 * next needed; growth of the file is applied by the direct I/O
+	 * completion (nfs_direct_file_adjust_size_locked()).
+	 */
+	if (hdr->dreq)
+		fattr->valid = 0;
+
 	if (nfs_writeback_update_is_noop(hdr)) {
 		/* As nfs_post_op_update_inode_force_wcc_locked() would */
 		fattr->valid &= ~(NFS_ATTR_FATTR_PRECHANGE
