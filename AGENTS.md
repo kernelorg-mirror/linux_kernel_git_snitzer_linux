@@ -763,7 +763,21 @@ the client's WRITE path on build 541, which waits on IOPS (Mike: "I
 don't want to take the time to do that at the expense of IOPS right
 now").
 
-**The client's build 559 runs FLAMEGRAPH round 259's NFS client stack
+**The client's build 559 runs FLAMEGRAPH rounds 264 and 265's NFS
+client stack, H265, from its `updates/` since 4 December, 03:15 (Mike:
+"yes, install H265 in the client's updates/"):** H259's stack below
+with `588beb43ebe51` (an O_DIRECT READ completed where its reply is
+handled, without a trip to nfsiod) and `016ddafa7e7eb` (a flexfiles DS
+READ the same), built with `cbuild136.sh` in the client's
+`/root/zc-ckern/H265`: nfs `9836D769B05FA5F3ED6705B`, sunrpc 4CA9 as
+H259's, `zc-nfs.conf` as below.  Round 264: IOPS 4.66 M against 4.56,
+WRITE pass t2-r2215 78.90, the client 2.5 us (3.0%) less a 256 KiB
+READ; its READ passes read 77.87 to 78.60 beside H259's 77.13 to 81.61
+on drives in their slow state (t2-r2224 to r2228).  H259 is kept in
+the client's `/root/zc-ckern/updates-H259/`: to go back, its modules,
+`COMMIT` and `README` into `updates/`, `depmod -a`, `cswap131.sh stock`.
+
+**Before H265, the client's build 559 ran FLAMEGRAPH round 259's NFS client stack
 from its `updates/` since 3 December, 02:30 (Mike: "keep FILE_SYNC;
 keep it and install H259 in the client's updates/"):** the 17 modules
 built with `cbuild136.sh` in the client's `/root/zc-ckern/H259` from 559's own

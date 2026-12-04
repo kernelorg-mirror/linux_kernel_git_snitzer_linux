@@ -246,18 +246,16 @@ Misaligned WRITE:
     it just wrote.
 
     The page holding a start or end segment is shared with the other
-    WRITE that covers the rest of the page, which may arrive before,
-    after or at the same time, from any client. So that the second WRITE
-    to such a page does not have to read it back from disk, the page
-    cache keeps a page a DONTCACHE write covers only partially,
-    unmarked, for the write that completes it. NFSD asks, immediately
-    before writing a start or end segment, whether the other WRITE has
-    already written its part; if it has, NFSD marks the page DONTCACHE
-    once its own WRITE, including its fsync, is complete, and the page
-    is dropped. A page that no other WRITE completes, or that the other
-    WRITE writes at the same time, stays cached until it is reclaimed.
+    WRITEs that cover the rest of the page, which may arrive before,
+    after or at the same time, from any client. So that the later WRITEs
+    to such a page do not have to read it back from disk, the page cache
+    keeps a page that a DONTCACHE write covers only partially until a
+    write completes it, and drops it once it is written back. A page
+    that no other WRITE completes stays cached until it is reclaimed.
     The first and last pages of a WRITE that is not split are handled
-    the same way.
+    the same way. A split FILE_SYNC or DATA_SYNC WRITE does not kick
+    DONTCACHE writeback for its buffered segments: its own sync writes
+    them back.
 
     None of this applies when the start and end segments are normal
     buffered IO, or for a filesystem that does not use iomap for

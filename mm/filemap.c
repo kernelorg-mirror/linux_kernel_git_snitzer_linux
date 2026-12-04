@@ -1663,7 +1663,7 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  * is already counted as dirty, which with the i_pages lock held means both
  * PG_dirty and the dirty tag are set, add it to WB_DONTCACHE_DIRTY so that
  * the clean that subtracts it leaves the counter balanced.  A mapped folio
- * is left unmarked.
+ * is left unmarked: a page table can dirty it without the folio lock.
  */
 void folio_mark_dropbehind(struct folio *folio)
 {
@@ -1674,13 +1674,6 @@ void folio_mark_dropbehind(struct folio *folio)
 
 	if (folio_test_dropbehind(folio))
 		return;
-	/*
-	 * Through its page table, a mapped folio can be dirtied without the
-	 * folio lock, and PG_dirty set before the folio is counted: with a
-	 * stale dirty tag it would be counted twice.  The folio lock keeps
-	 * an unmapped folio unmapped.  filemap_end_dropbehind() does not drop
-	 * a mapped folio either.
-	 */
 	if (folio_mapped(folio))
 		return;
 	if (!mapping || !mapping_can_writeback(mapping)) {
@@ -1696,123 +1689,6 @@ void folio_mark_dropbehind(struct folio *folio)
 	xa_unlock_irqrestore(&mapping->i_pages, flags);
 }
 EXPORT_SYMBOL_GPL(folio_mark_dropbehind);
-
-/* The unit two writes share is the smallest folio the mapping allows. */
-static bool filemap_dontcache_edge_unit(struct address_space *mapping,
-					struct folio *folio)
-{
-	return folio_nr_pages(folio) == mapping_min_folio_nrpages(mapping);
-}
-
-/**
- * folio_dontcache_edge_written - has another write written the rest?
- * @folio: locked edge folio
- * @pos: file offset of the first byte this write covers in @folio
- * @len: bytes this write covers in @folio
- *
- * Return: true if @folio is an edge unit that is uptodate, or whose blocks
- * that this write does not cover in full are uptodate.
- */
-bool folio_dontcache_edge_written(struct folio *folio, loff_t pos, size_t len)
-{
-	struct address_space *mapping = folio->mapping;
-	size_t size = folio_size(folio);
-	size_t from, to, bs;
-
-	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
-
-	if (!mapping || !filemap_dontcache_edge_unit(mapping, folio))
-		return false;
-	if (folio_test_uptodate(folio))
-		return true;
-	if (!mapping->a_ops->is_partially_uptodate)
-		return false;
-
-	/* The blocks this write covers in full are [from, to). */
-	bs = i_blocksize(mapping->host);
-	from = offset_in_folio(folio, pos);
-	to = min(from + len, size);
-	from = round_up(from, bs);
-	to = round_down(to, bs);
-	if (from && !mapping->a_ops->is_partially_uptodate(folio, 0, from))
-		return false;
-	if (to < size &&
-	    !mapping->a_ops->is_partially_uptodate(folio, to, size - to))
-		return false;
-	return true;
-}
-EXPORT_SYMBOL_GPL(folio_dontcache_edge_written);
-
-/**
- * filemap_dontcache_edge_completes - will this write complete a shared folio?
- * @mapping: the file's mapping
- * @pos: file offset of the first byte the write covers in the folio
- * @len: bytes the write covers in the folio
- *
- * For an IOCB_DONTCACHE_DEFER write: call right before the write.
- *
- * Return: true if the caller must call filemap_dontcache_edge_complete() once
- * the write, and any sync of it, is done.
- */
-bool filemap_dontcache_edge_completes(struct address_space *mapping,
-				      loff_t pos, size_t len)
-{
-	struct folio *folio;
-	bool ret;
-
-	/* FGP_DONTCACHE keeps a mark, FGP_LOCK guards the block state. */
-	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
-				    FGP_LOCK | FGP_DONTCACHE, 0);
-	if (IS_ERR(folio))
-		return false;
-	ret = folio_dontcache_edge_written(folio, pos, len);
-	folio_unlock(folio);
-	folio_put(folio);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(filemap_dontcache_edge_completes);
-
-/**
- * filemap_dontcache_edge_complete - drop a folio both writes have written
- * @mapping: the file's mapping
- * @pos: any byte offset within the folio
- *
- * Call once the write, and any sync of it, is done.  A dirty folio is marked
- * for the writeback that cleans it, and a clean folio is dropped now.  A
- * mapped folio stays cached, as folio_mark_dropbehind() leaves it.
- */
-void filemap_dontcache_edge_complete(struct address_space *mapping, loff_t pos)
-{
-	struct folio *folio;
-	bool kick = false;
-
-	folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
-				    FGP_LOCK | FGP_DONTCACHE, 0);
-	if (IS_ERR(folio))
-		return;
-	if (!filemap_dontcache_edge_unit(mapping, folio))
-		goto out;
-	/* Writeback in flight was submitted unmarked and would not drop it. */
-	folio_wait_writeback(folio);
-	if (folio_mapped(folio))
-		goto out;
-	if (folio_test_dirty(folio)) {
-		folio_mark_dropbehind(folio);
-		kick = true;
-	} else {
-		/*
-		 * Drop it now, unmarked: a mark cleared outside the i_pages
-		 * lock could miss a store that counts the folio.
-		 */
-		folio_unmap_invalidate(mapping, folio, 0);
-	}
-out:
-	folio_unlock(folio);
-	folio_put(folio);
-	if (kick)
-		filemap_dontcache_kick_writeback(mapping);
-}
-EXPORT_SYMBOL_GPL(filemap_dontcache_edge_complete);
 
 /**
  * folio_end_writeback_no_dropbehind - End writeback against a folio.
@@ -2122,7 +1998,7 @@ static void filemap_clear_dropbehind(struct address_space *mapping,
 	if (folio_test_clear_dropbehind(folio) && folio_test_dirty(folio) &&
 	    xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
 		wb_stat_mod(inode_to_wb(mapping->host), WB_DONTCACHE_DIRTY,
-			    -folio_nr_pages(folio));
+			    -(long)folio_nr_pages(folio));
 	xa_unlock_irqrestore(&mapping->i_pages, flags);
 out:
 	if (!locked)
@@ -2187,15 +2063,6 @@ repeat:
 
 	if (fgp_flags & FGP_STABLE)
 		folio_wait_stable(folio);
-
-	/*
-	 * An uptodate edge holds the part of the other write, so this write
-	 * completes it.
-	 */
-	if ((fgp_flags & FGP_DONTCACHE) && (fgp_flags & FGP_DONTCACHE_EDGE) &&
-	    !(fgp_flags & FGP_DONTCACHE_DEFER) && (fgp_flags & FGP_LOCK) &&
-	    folio_test_uptodate(folio) && filemap_dontcache_edge_unit(mapping, folio))
-		folio_mark_dropbehind(folio);
 no_page:
 	if (!folio && (fgp_flags & FGP_CREAT)) {
 		unsigned int min_order = mapping_min_folio_order(mapping);
@@ -2233,9 +2100,7 @@ no_page:
 			/* Init accessed so avoid atomic mark_page_accessed later */
 			if (fgp_flags & FGP_ACCESSED)
 				__folio_set_referenced(folio);
-			/* A new edge waits for the write that completes it. */
-			if ((fgp_flags & FGP_DONTCACHE) &&
-			    !(fgp_flags & FGP_DONTCACHE_EDGE))
+			if (fgp_flags & FGP_DONTCACHE)
 				__folio_set_dropbehind(folio);
 
 			err = filemap_add_folio(mapping, folio, index, gfp);

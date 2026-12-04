@@ -321,7 +321,6 @@ struct nfsd_rtc_ctx {
 	/* WRITE: the thread path's nfsd_vfs_write() state across the I/O */
 	unsigned long		cnt;
 	errseq_t		since;
-	struct nfs_dio_seg_hold	hold;
 	/* the split's trace fields, for the one trace event on a hit */
 	size_t			dio_prefix, dio_middle, dio_suffix;
 	u32			dio_mem_offset;

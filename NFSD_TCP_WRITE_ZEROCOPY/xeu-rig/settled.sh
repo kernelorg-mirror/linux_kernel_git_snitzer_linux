@@ -259,6 +259,8 @@ MAX_BLOCK_SIZE=1048576
 # rig makes is vers=3, but nfsd had v4 on, so nfs-server started nfsdcld,
 # the NFSv4 client tracking daemon; it spun all day on a broken pipe
 # after an nfs-server restart (FLAMEGRAPH round 109).  The drop-in
+# EXP_NFSD_V4=on holds one run to an nfsd serving NFSv4 too (FLAMEGRAPH
+# round 264's NFSv4.2 arm, v42-264.sh, which puts NFSv3 only back).
 # V3ONLY_CONF turns v4 off for nfsdctl at each start (apply restarts
 # nfs-server when /proc/fs/nfsd/versions still has it), and
 # nfsdcld.service is masked and stopped, so nfs-server's Wants= of it
@@ -709,6 +711,9 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # GB/s against 77.8 on 469 (WRITE.md).  twoport.sh holds xprtiod strict
 # (and leaves it so), and for a run sets the workqueue scope to numa and
 # stops irqbalance, putting both back after: at rest they read as below.
+# AUDIT_CLIENT=0 leaves the client out, for a run on tardis2 alone (by
+# loopback, FLAMEGRAPH round 264: Mike lent 106 to a coworker for the day
+# on 3 December, booted into another kernel, and it is not to be touched).
 # EXP_CLI_KERNEL holds a run to another client kernel, and EXP_CLI_WQ
 # ("rpciod/per_cpu=0 ...") its workqueues to what that kernel has
 # (build 469's rpciod is not per-CPU: FLAMEGRAPH round 136).
@@ -740,7 +745,10 @@ declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
 # December, late, round 259's (nfs 1CE3, H259: O_DIRECT WRITEs batched
 # into one header by RPC; the client 49.0 us a 256 KiB WRITE against
 # 90.1), and zc-nfs.conf also sets nfs.direct_write_batching=1, audited
-# at Y.  Nothing here writes to the client, so the
+# at Y.  Since 4 December, rounds 264 and 265's (nfs 9836, H265: an
+# O_DIRECT READ, and a flexfiles DS READ, completed without a trip to
+# nfsiod; IOPS +2.1%, the client 3.0% less a READ), the parameters the
+# same.  Nothing here writes to the client, so the
 # audit reads it: a loaded module without the parameter (559's own nfs)
 # is BAD, not "not loaded".
 CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
@@ -1023,7 +1031,7 @@ audit_nfsd() {
 		fi
 	done
 	want "nfsd max_block_size" "$(cat /proc/fs/nfsd/max_block_size 2>/dev/null)" "${EXP_MAX_BLOCK_SIZE:-$MAX_BLOCK_SIZE}"
-	want "nfsd NFSv4" "$(nfsd_v4)" off
+	want "nfsd NFSv4" "$(nfsd_v4)" "${EXP_NFSD_V4:-off}"
 	want "nfsdcld" "$(nfsdcld_state)" "masked, not running"
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES}
 	if [ -e $DRC ]; then
@@ -1213,7 +1221,11 @@ audit() {
 	audit_wq
 	audit_netfilter
 	audit_sysctl
-	audit_client
+	if [ "${AUDIT_CLIENT:-1}" = 0 ]; then
+		printf '  --   %-34s %s\n' "client" "not audited (AUDIT_CLIENT=0)"
+	else
+		audit_client
+	fi
 	for k in $PORTS; do audit_port $k; done
 	for k in $(printf '%s\n' "${!EXPECT[@]}" | sort); do
 		if [ ! -e $SUNRPC/$k ] && [ -n "${GONE_LATER[$k]:-}${NEW_LATER[$k]:-}" ]; then
@@ -1333,8 +1345,11 @@ drc_live() { awk -F: '/^max entries/ {print $2 + 0}' /proc/fs/nfsd/reply_cache_s
 sizes() {
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES} stk=${EXP_RX_REGION_STACK:-$RX_REGION_STACK} p
 	local idle; [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] && idle=1
-	# NFSv3 only, nfsdcld masked and stopped (above, V3ONLY_CONF)
-	if [ ! -s $V3ONLY_CONF ]; then
+	# NFSv3 only, nfsdcld masked and stopped (above, V3ONLY_CONF), but
+	# for a run held to NFSv4 (EXP_NFSD_V4=on), whose v4 is left on
+	if [ "${EXP_NFSD_V4:-off}" = on ]; then
+		echo "nfsd's NFSv4 left on for this run (EXP_NFSD_V4=on)"
+	elif [ ! -s $V3ONLY_CONF ]; then
 		mkdir -p ${V3ONLY_CONF%/*} && printf '[nfsd]\nvers4=n\nvers4.0=n\nvers4.1=n\nvers4.2=n\n' > $V3ONLY_CONF || return 1
 		echo "NFSv4 off at nfs-server's next start: $V3ONLY_CONF"
 	fi
@@ -1343,7 +1358,7 @@ sizes() {
 		systemctl mask nfsdcld > /dev/null 2>&1 || return 1
 	fi
 	pgrep -x nfsdcld > /dev/null && { echo "nfsdcld: stopped"; systemctl stop nfsdcld; pkill -x nfsdcld; }
-	if [ "$(nfsd_v4)" = on ]; then
+	if [ "$(nfsd_v4)" = on ] && [ "${EXP_NFSD_V4:-off}" != on ]; then
 		if [ -n "${idle:-}" ]; then
 			echo "nfsd has NFSv4 on: restarting nfs-server, v3 only"
 			systemctl restart nfs-server || return 1

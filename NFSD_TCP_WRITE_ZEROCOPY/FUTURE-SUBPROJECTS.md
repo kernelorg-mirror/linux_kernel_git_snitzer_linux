@@ -210,6 +210,80 @@ elsewhere keeps its count.  `nfs_pgio_header_from_pages()` refuses
 `pg_mirror_count != 1` today, so this is new code wherever mirrors
 are batched.
 
+## A flexfiles data server READ's release, split
+
+**Implemented and run on loopback: `016ddafa7e7eb` ("pNFS/flexfiles:
+Complete an O_DIRECT READ from a DS without nfsiod"), FLAMEGRAPH round
+265
+([`FLAMEGRAPH/265-flexfiles-release/`](FLAMEGRAPH/265-flexfiles-release/README.md)).**
+Mike, 3 December: "so wait, this change doesn't benefit flexfiles?",
+"scope the flexfiles split release as a follow-up", then "implement
+the \"flexfiles data-server READs\"".
+
+**Why.**  FLAMEGRAPH round 264 releases an O_DIRECT READ's RPC task
+where its reply is handled instead of on nfsiod (`588beb43ebe51`, "NFS:
+Complete an O_DIRECT READ without a trip to nfsiod"): on loopback 8.0%
+fewer cycles a 4 KiB READ over the whole host, the host 6 points less
+busy (`ab264r.sh`).  It left out a layout driver's READs to a data
+server, so under flexfiles, nearly all of the I/O, every READ still
+took the trip to nfsiod, because `ff_layout_read_release()` may resend
+the READ through another mirror or the MDS and wait for a LAYOUTGET
+(`42f86b44a4d35`), and drops the data server's client, the device node
+and the layout segment, whose last puts must not run on rpciod.
+
+**What was done, as scoped:**
+
+- **Decided after the reply.**  `ff_layout_read_call_done()` calls
+  `ff_layout_read_choose_release()` once the generic `rpc_call_done`
+  has run (and with it `ff_layout_read_done_cb()`, which sets the
+  resend bits): an O_DIRECT READ that is done (`tk_action` NULL), has
+  succeeded, has no resend or REDO bit, is not swap and is a real RPC
+  task (`tk_client`, which a header LOCALIO took has not) gets
+  `NFS_IOHDR_RELEASE_IN_PLACE` and no workqueue; everything else keeps
+  `nfs_initiate_pgio()`'s nfsiod.
+- **The puts made safe in place.**  `ff_layout_read_release_in_place()`
+  drops the data server's client (`refcount_dec_not_one()`), the device
+  node (`pnfs_put_ds_dev_not_last()`, new in `pnfs.h`, which leaves a
+  node that may not be cached at 2, the put that would unhash it) and
+  the layout segment (`pnfs_put_lseg_not_last()`) only when not the
+  last; if one would be, it and the rest of the release go to nfsiod
+  through the task's own work item, as `rpc_final_put_task()` does.
+- **The open context** as the MDS path: held across the completion,
+  dropped with `put_nfs_open_context_async()` (now exported).
+- **Reviewed** by an independent Opus reader before the commit: no
+  correctness bug; its four points taken (the NOCACHE device nodes, a
+  stale comment, a branch that cannot run, `WRITE_ONCE`).
+
+**Run (round 265, `ff265.sh`):** 558's own nfsd built with
+`CONFIG_NFSD_FLEXFILELAYOUT` and swapped in for the run, knfsd its own
+NFSv3 data server, the client on NFSv4.2: every read verified on four
+engines at 4 KiB and 256 KiB, every DS READ released in place and
+never asleep, no last put of a context, DS client, device or segment
+on an RPC worker, readers killed mid-READ clean, nfsiod's release 0.91
+a READ before and 0.00 after; 12.5% fewer cycles a READ, but on that
+one-connection, latency-bound load IOPS 4% lower and the p99 11%
+longer.
+
+**Kept** (Mike, 3 December: "ok, keep this flexfiles change and
+further testing will need to be done using a proper MDS").
+
+**Still to do, on a proper MDS** (not knfsd on loopback):
+
+- **The A/B on a product geometry**, the data servers reached with the
+  connections a flexfiles mount has there, to say whether the 4% is the
+  loopback load's or the change's.
+- **The fallback and the resends exercised:** a release finding a last
+  put (never happened on loopback: the layout and device stayed
+  cached), and a data server failing mid-READ, with their release seen
+  on nfsiod.
+- **Whether a product MDS's device nodes are cached.**  A node the
+  server would not have the client cache stops the in-place release at
+  a reference count of 2 rather than 1; the trip counts on a real
+  flexfiles mount show how often it falls back.
+- **The files layout** (`filelayout_read_release`) is not changed.
+- **WRITEs**, flexfiles and MDS alike, only after their own release is
+  looked at: a WRITE's completion takes the inode's `commit_mutex`.
+
 ## Computing the E1's RSS hash: Toeplitz's linearity
 
 **Why.**  `twoport.sh` places each connection on a ring through the

@@ -1,4 +1,4 @@
-* Wed Dec 02 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18.canary]
+* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-20.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.7-18: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.7-20: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -183,9 +183,11 @@
   verifier changed, both batch paths also take a NOWAIT READ from a
   bvec, gather a bvec's pages across its segments, take a bvec's or
   kvec's pages without a reference, their issuer holding them, and leave
-  an I/O of one page to the usual path, and a request awaiting its reply
-  is found by its XID's low bits in a table of 256 slots before the
-  rb-tree.  With them come the project's notes and rig scripts
+  an I/O of one page to the usual path, an O_DIRECT READ, from the MDS
+  or a flexfiles data server, completes without a trip to nfsiod, and a
+  request awaiting its reply is found by its XID's low bits in a table
+  of 256 slots before the rb-tree.  With them come the project's notes
+  and rig scripts
 - Add nfs-client-transport-percpu-with-nconnect, built on
   NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS: the per-CPU nconnect
   transports of hs-gitlab's kernel-7.3/canary-WIP, from David Flynn,
@@ -200,42 +202,69 @@
   transport on a core of the NUMA node of the NIC its route leaves by, a
   switch's transports on distinct cores, and xprtrdma interrupts a homed
   transport's completions on its home core
-- The topics are adapted to 7.3.7-18 where it changed under them, each
-  such commit saying so: nfs-localio-performance-canary's per-CPU
-  admission is rebuilt on "nfs/localio: pin UUIDs during global
-  invalidation", whose temporary UUID references and sequence-bounded
-  invalidation sweep own the client UUID's lifetime while the per-CPU
-  io_ref owns its admission, and io_ref keeps uuid->dom alive in place
-  of the auth-domain reference "nfs/localio: hold auth domain while
-  opening a local filehandle" takes per I/O; the confined and
-  run-to-completion READs use the READ page cursor of "nfsd: locate the
-  READ sink page from the reply buffer" and take the export's read_io=
-  mode, nfsd_iter_read()'s dio_ok and the export's storage-read count,
-  pass nfsd_direct_read_ok() their first reply page, as "NFSD: Refuse a
-  direct READ whose aligned range exceeds the reply pages" requires, and
-  a run-to-completion READ misses when the export does not read direct;
-  the per-CPU nconnect transports drop the switch queue-length decrement
-  "SUNRPC: Balance switch queue length on transport removal" adds, since
-  the switch's length is summed from its transports; __vfs_unlink() and
-  vfs_unlink_shared() take a const struct mnt_idmap.  On nfsd-next's
-  xdrgen NFSv3 code, the run-to-completion NFSv3 READ and WRITE fill the
-  xdrgen reply and put the file handle as nfsd3_proc_read() and
-  nfsd3_proc_write() do, at completion or on a miss; the receive-bvec
-  WRITE, the WRITE's filesystem target, the post-op attributes without
-  the direct I/O alignment, the ID-mapping shortcut, the READ region
-  pages and the KUnit suites are ported onto it, and the suites take
-  nn->nfsd_mutex.  On trond-nfs-next, the per-CPU rpciod takes its
-  wq_flags (WQ_SYSFS from "SUNRPC: Set WQ_SYSFS on rpciod and xprtiod",
-  WQ_FREEZABLE), the sharded rpc_clnt task list keeps the request-scoped
-  disconnects when cancelling tasks, and the reply page recycle starts
-  after the PM notifier.  On v7.3.7's stable fixes, the async DIO middle
-  and NOWAIT admission keep the rejected bio's iterator restore (and
-  restore @prepared with it), the aligned bounce write, the NOWAIT block
-  device read and the iomap hole and tail-zeroing fixes; nvmet keeps the
-  integrity-failure plug finish, the range-error completion, the bounded
-  accept loop and the port-disable ordering; svc_create_pooled() keeps
-  sv_net; and localio.rst follows the localio_O_DIRECT_semantics
-  documentation removal
+- The topics are adapted to 7.3.7-20 where it changed under them, each
+  such commit saying so.  On v13 of the DONTCACHE series, which drops
+  the per-segment shared-page holds and replaces IOCB_DONTCACHE_DEFER
+  with IOCB_DONTCACHE_NOKICK, the async DIO middle, LOCALIO's IOLOCK
+  release, NOWAIT admission and per-CPU admission, the geometry
+  refusal's buffered retry and the run-to-completion WRITE hold and
+  release no pages, IOCB_NOSERIAL takes bit 25 beside
+  IOCB_DONTCACHE_NOKICK, a refused retry returns its error from the
+  loop, the direct-write bounce is returned on every path through a
+  single exit again, and the receive-bvec KUnit suite checks neither a
+  claim nor IOCB_DONTCACHE_DEFER.  On nfsd-testing-canary's LOCALIO
+  delegation fix, nfs_open_local_fh() passes the NFSv4 client ID through
+  per-CPU admission to nfsd_open_local_fh(), dropping it unless its
+  client talks to the admitted server, and each LOCALIO open the canary
+  adds passes its own client.  nfs-testing-canary's "NFS/localio:
+  complete a write outside of file_start_write()" is kept: the
+  submitter token's completion runs after file_end_write(), and once
+  freeze protection lasts until completion, nfs_local_write_iocb_done()
+  drops it before it can restart a short write; the write worker
+  restores its flags with memalloc_flags_restore() after that completion
+* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-20]
+- nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
+  outside of file_start_write()" as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-freeze-v1-1-447caf7af2ca@kernel.org/):
+  the completion of a short LOCALIO write restarts it in the same task,
+  which took sb_writers again and could block behind freeze_super()
+  forever; the topics built on it are rebased, and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge is rebuilt
+- Add nfsd-testing-canary: Jeff Layton's "LOCALIO: don't recall a
+  localio client's own delegations" series as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-deleg-v1-0-9dcb7d24e425@kernel.org/),
+  on nfsd-testing: a LOCALIO open runs in the NFS client's task, not an
+  nfsd thread, so NFSD recalled the client's own delegation on its first
+  LOCALIO read or write; the client now passes the NFSv4 client ID whose
+  open state covers the I/O, NFSD records it against the opening task,
+  and a lease break by that client's own LOCALIO open no longer recalls
+  its delegation; pNFS flexfiles passes it for a data server open.
+  nfsd-testing-canary-dontcache is rebased on it, and the topics built
+  on it are rebased, code unchanged
+
+* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-19]
+- Add nfsd-7.4-1 and nfsd-7.4-2: Chuck Lever's two v7.4-rc fixes pulls,
+  each commit cherry-picked with -xs, on net-7.4-rc1.misc: "nfsd: unlock
+  the locked parent after crossing a mount in CREATE" and "NFSD: Check
+  the entered export on a mount crossing"; nfsd-next is rebased on
+  nfsd-7.4-2 without its copy of the first, and the topics built on it
+  are rebased, code unchanged
+- nfsd-testing-canary-dontcache is v13 of the series as posted
+  (https://lore.kernel.org/linux-fsdevel/cover.1796367526.git.snitzer@kernel.org/):
+  iomap keeps a folio that a DONTCACHE write covers only partially until
+  a write completes it: the write that finds the rest of the folio
+  uptodate and below EOF marks it dropbehind; IOCB_DONTCACHE_NOKICK
+  replaces IOCB_DONTCACHE_DEFER and filemap_dontcache_edge_complete(): a
+  writer that syncs the range itself skips the DONTCACHE writeback kick,
+  and NFSD sets it on the segments of a split FILE_SYNC or DATA_SYNC
+  WRITE rather than holding their shared pages until its fsync is done
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it: nfs_common
+  shares NFSD's direct I/O write split without the page hold helpers,
+  and LOCALIO sets IOCB_DONTCACHE_NOKICK on the segments of a
+  synchronous write it persists once, after all of them; its base merge
+  and the nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are
+  rebuilt
+
 * Mon Nov 30 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-18]
 - baseline-reverts also reverts v7.3.7's "mm/shmem: honour F_SEAL_EXEC when
   an ACL is set", whose shmem_set_acl() takes the struct mnt_idmap that

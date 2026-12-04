@@ -994,23 +994,6 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 		if (nsegs != test_case->expected_nsegs)
 			continue;
 
-		/*
-		 * With DONTCACHE in effect, a buffered segment claims the
-		 * pages it shares with the neighbouring writes
-		 * (nfs_dio_seg_hold()), split or not: a split WRITE's
-		 * ends are cut at page boundaries, so its prefix
-		 * and suffix always can.  The direct middle never does.
-		 */
-		for (segment_index = 0; segment_index < nsegs;
-		     segment_index++) {
-			bool buffered_dontcache =
-				!(segments[segment_index].flags & IOCB_DIRECT) &&
-				(test_case->fop_flags & FOP_DONTCACHE);
-
-			KUNIT_EXPECT_EQ(test, segments[segment_index].claim,
-					buffered_dontcache);
-		}
-
 		consumed = 0;
 		for (segment_index = 0; segment_index < nsegs;
 		     segment_index++) {
@@ -1035,19 +1018,15 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 					     BIT(segment_index);
 			KUNIT_EXPECT_EQ(test, dontcache, expected_dontcache);
 			/*
-			 * A buffered segment that claims its shared pages
-			 * completes them itself (IOCB_DONTCACHE_DEFER), and
-			 * the buffered ends of a split write need no
+			 * The buffered ends of a split write need no
 			 * serialisation beyond the folio lock
-			 * (IOCB_NOSERIAL); the direct middle has neither,
-			 * nor does a write issued as one buffered segment.
+			 * (IOCB_NOSERIAL); the direct middle does not have
+			 * it, nor does a write issued as one buffered segment.
 			 */
 			base_flags = segments[segment_index].flags &
 				     ~(IOCB_DIRECT | IOCB_DONTCACHE);
 			KUNIT_EXPECT_EQ(test, base_flags,
 					IOCB_DSYNC |
-					(!direct && dontcache ?
-					 IOCB_DONTCACHE_DEFER : 0) |
 					(!direct && nsegs > 1 ?
 					 IOCB_NOSERIAL : 0));
 			copied = copy_from_iter(actual, expected, &iter);

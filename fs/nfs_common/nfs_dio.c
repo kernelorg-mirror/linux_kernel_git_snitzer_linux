@@ -6,11 +6,9 @@
  * Where the file system advertises direct I/O alignment, the aligned middle
  * of a misaligned write goes to the device as O_DIRECT and only the
  * misaligned start and end are buffered.  Those buffered pages may be marked
- * DONTCACHE so they are dropped once written back, but each is shared with
- * the other write that covers the rest of it and must not be dropped before
- * both have written it.  The page cache keeps it for the write that
- * completes it; that write marks it here once complete.  This is that
- * logic, once, for both callers.
+ * DONTCACHE so they are dropped once written back; the page cache keeps a
+ * page that such a write covers only partially until a write completes it.
+ * This is that split, once, for both callers.
  */
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -30,7 +28,6 @@ nfs_dio_seg_init(struct nfs_dio_seg *seg, unsigned int direction,
 		iov_iter_advance(&seg->iter, start);
 	iov_iter_truncate(&seg->iter, len);
 	seg->flags = iocb_flags;
-	seg->claim = false;
 }
 
 /*
@@ -116,93 +113,6 @@ static u32 nfs_dio_seg_mask(const struct nfs_dio_policy *policy)
 }
 
 /**
- * nfs_dio_seg_hold - note the units a segment shares, right before writing it
- * @file: the file being written
- * @seg: the segment about to be written
- * @pos: file offset the segment starts at
- * @len: bytes the segment will write
- * @hold: filled in for nfs_dio_seg_release()
- *
- * The unit two writes share is the smallest folio the mapping allows: a
- * page, or a block where the block is larger than a page.  A segment shares
- * its first unit with the previous write if it does not start on a unit
- * boundary, and its last unit with the next one if it does not end on one; a
- * unit it covers entirely is its own.  A segment within one unit may share it
- * with both.  Such a unit is shared by exactly two writes, which may arrive
- * in either order, from different clients, at the same time.  The page cache
- * keeps it, unmarked, for the write that completes it; the segment is issued
- * IOCB_DONTCACHE_DEFER so that this write, not the page cache, marks it, and
- * only once the whole write, its sync included, is complete
- * (nfs_dio_seg_release()).
- *
- * Ask whether the other write has written its part immediately before
- * writing the unit, not when the write is split: asking earlier would give
- * the other write the time a direct middle takes to write its part and find
- * this write's part missing.  Nothing is held across the write.
- */
-void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
-		      loff_t pos, size_t len, struct nfs_dio_seg_hold *hold)
-{
-	struct address_space *mapping = file->f_mapping;
-	size_t unit, last_len;
-	loff_t mask, last_unit;
-	bool one_unit, head, tail;
-
-	hold->first = pos;
-	hold->last = pos + len - 1;
-	hold->complete_first = false;
-	hold->complete_last = false;
-	if (!seg->claim || !len)
-		return;
-
-	unit = mapping_min_folio_nrbytes(mapping);
-	mask = ~(loff_t)(unit - 1);
-	one_unit = (hold->first & mask) == (hold->last & mask);
-	head = hold->first & (unit - 1);
-	tail = (hold->last + 1) & (unit - 1);
-	last_unit = hold->last & mask;
-	last_len = (hold->last & (unit - 1)) + 1;
-
-	hold->first_len = min_t(size_t, len,
-				unit - (hold->first & (unit - 1)));
-	if (head || (one_unit && tail))
-		hold->complete_first =
-			filemap_dontcache_edge_completes(mapping, hold->first,
-							 hold->first_len);
-	if (!one_unit && tail)
-		hold->complete_last =
-			filemap_dontcache_edge_completes(mapping, last_unit,
-							 last_len);
-}
-EXPORT_SYMBOL_GPL(nfs_dio_seg_hold);
-
-/**
- * nfs_dio_seg_release - mark the units a written segment shares
- * @file: the file being written
- * @hold: what nfs_dio_seg_hold() took
- * @written: bytes the segment's write wrote
- *
- * Call once the whole write the segment belongs to is complete, including
- * its fsync if it has one: a unit marked while still dirty is counted as
- * DONTCACHE dirty and wakes the DONTCACHE writeback kick.  Units whose other
- * write wrote its part first are marked for dropping.  A short write that
- * stopped inside the segment's first unit has not written
- * its part of that edge, and one that did not reach the last unit has not
- * written its part of that one; such an edge is left alone.
- */
-void nfs_dio_seg_release(struct file *file, const struct nfs_dio_seg_hold *hold,
-			 size_t written)
-{
-	struct address_space *mapping = file->f_mapping;
-
-	if (hold->complete_first && written >= hold->first_len)
-		filemap_dontcache_edge_complete(mapping, hold->first);
-	if (hold->complete_last && written == hold->last - hold->first + 1)
-		filemap_dontcache_edge_complete(mapping, hold->last);
-}
-EXPORT_SYMBOL_GPL(nfs_dio_seg_release);
-
-/**
  * nfs_dio_split - split a write into direct and buffered segments
  * @file: the file being written
  * @policy: the alignments and the caller's choices
@@ -224,11 +134,10 @@ EXPORT_SYMBOL_GPL(nfs_dio_seg_release);
  * so it must not share a folio with a buffered segment.  An end that is
  * already an @offset_align multiple needs no buffered segment.  A misaligned
  * end is cut at a multiple of the larger of @offset_align and the smallest
- * folio the mapping allows.  The prefix and suffix of a write hold the pages
- * they share.
+ * folio the mapping allows.
  *
  * A direct read invalidates nothing, so a read is cut at @offset_align
- * multiples, no segment is DONTCACHE and none holds a page.
+ * multiples, and no segment is DONTCACHE.
  */
 void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 		   unsigned int direction, struct bio_vec *bvec,
@@ -250,13 +159,9 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	if (direction == ITER_SOURCE &&
 	    file->f_op->fop_flags & FOP_DONTCACHE)
 		dontcache_flags = IOCB_DONTCACHE;
-	/*
-	 * Buffered segments follow the policy; the direct middle does not.
-	 * Their shared pages are completed here (IOCB_DONTCACHE_DEFER), after
-	 * the write's sync, rather than by the page cache while still dirty.
-	 */
-	if (policy->dontcache && dontcache_flags)
-		buffered_flags = dontcache_flags | IOCB_DONTCACHE_DEFER;
+	/* Buffered segments follow the policy; the direct middle does not. */
+	if (policy->dontcache)
+		buffered_flags = dontcache_flags;
 	/*
 	 * A misaligned end of a write needs no serialisation beyond the folio
 	 * lock: a file system may write it under a shared inode lock where it
@@ -323,18 +228,14 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 
 	/*
 	 * The prefix and suffix are buffered I/O by definition.  Each shares
-	 * its page with the other write that covers the rest of it; see
-	 * nfs_dio_seg_hold(), which the caller uses right before issuing each
-	 * of them, for how the page is held for the other write and dropped
-	 * once both have written it.
-	 * Without DONTCACHE both are plain cached I/Os and nothing is held or
-	 * dropped: the pages stay until reclaim.
+	 * its page with the other writes that cover the rest of it; the page
+	 * cache keeps a DONTCACHE one until a write completes it.  Without
+	 * DONTCACHE both are plain cached I/Os: the pages stay until reclaim.
 	 */
 	if (prefix) {
 		nfs_dio_seg_init(&split->segs[nsegs], direction, bvec, nvecs,
 				 total, 0, prefix, iocb_flags);
-		split->segs[nsegs].flags |= edge_flags;
-		split->segs[nsegs++].claim = !!buffered_flags;
+		split->segs[nsegs++].flags |= edge_flags;
 	}
 
 	nfs_dio_seg_init(&split->segs[nsegs], direction, bvec, nvecs, total,
@@ -364,8 +265,7 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	if (suffix) {
 		nfs_dio_seg_init(&split->segs[nsegs], direction, bvec, nvecs,
 				 total, prefix + middle, suffix, iocb_flags);
-		split->segs[nsegs].flags |= edge_flags;
-		split->segs[nsegs++].claim = !!buffered_flags;
+		split->segs[nsegs++].flags |= edge_flags;
 	}
 	goto out;
 
@@ -373,13 +273,11 @@ no_dio:
 	/*
 	 * No direct I/O possible: pack into a single buffered segment.  Where
 	 * it does not start or end on a page boundary, its first and last
-	 * pages are shared with other writes like a prefix or suffix and are
-	 * held the same way (nfs_dio_seg_hold()).
+	 * pages are shared with other writes like a prefix or suffix.
 	 */
 	nfs_dio_seg_init(&split->segs[0], direction, bvec, nvecs, total, 0,
 			 total, iocb_flags);
 	split->segs[0].flags |= buffered_flags;
-	split->segs[0].claim = !!buffered_flags;
 	nsegs = 1;
 out:
 	split->nsegs = nsegs;

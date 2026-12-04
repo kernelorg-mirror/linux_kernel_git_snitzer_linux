@@ -64,10 +64,6 @@ struct nfs_local_kiocb {
 	bool			datasync;
 	bool			bvec_is_inline;
 	bool			write_hold;
-	/* Shared pages claimed per segment, marked once the write completes */
-	struct nfs_dio_seg_hold	holds[NFS_DIO_MAX_SEGS];
-	size_t			written[NFS_DIO_MAX_SEGS];
-	unsigned int		nheld;
 	/* For nfs_local_count_io(): bytes moved, and why any were copied */
 	bool			moved;
 	u8			copy_causes;
@@ -634,6 +630,23 @@ static void nfs_local_probe_all(void)
 }
 
 /*
+ * The NFSv4 client ID of @state_clp, so that nfsd doesn't recall that
+ * client's own delegations, or 0 if there is none. nfs_open_local_fh()
+ * only passes it on if @state_clp talks to the server it opens the file
+ * on, since client IDs are only unique within one server.
+ */
+static u64 nfs_local_clientid(const struct nfs_client *state_clp)
+{
+#if IS_ENABLED(CONFIG_NFS_V4)
+	if (!state_clp || state_clp->rpc_ops->version != 4)
+		return 0;
+	return state_clp->cl_clientid;
+#else
+	return 0;
+#endif
+}
+
+/*
  * __nfs_local_open_fh - open a local filehandle in terms of nfsd_file.
  *
  * Returns a pointer to a struct nfsd_file or ERR_PTR.
@@ -641,16 +654,18 @@ static void nfs_local_probe_all(void)
  * nfs_release_local_fh().
  */
 static struct nfsd_file *
-__nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
-		    struct nfs_fh *fh, struct nfs_file_localio *nfl,
-		    struct nfsd_file __rcu **pnf,
+__nfs_local_open_fh(struct nfs_client *clp, const struct nfs_client *state_clp,
+		    const struct cred *cred, struct nfs_fh *fh,
+		    struct nfs_file_localio *nfl, struct nfsd_file __rcu **pnf,
 		    const fmode_t mode)
 {
 	int status = 0;
 	struct nfsd_file *localio;
 
 	localio = nfs_open_local_fh(&clp->cl_uuid, clp->cl_rpcclient,
-				    cred, fh, nfl, pnf, mode);
+				    cred, fh, nfl, pnf, mode,
+				    state_clp ? &state_clp->cl_uuid : NULL,
+				    nfs_local_clientid(state_clp));
 	if (IS_ERR(localio)) {
 		status = PTR_ERR(localio);
 		switch (status) {
@@ -671,12 +686,16 @@ __nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
  * First checking if the open nfsd_file is already cached, otherwise
  * must __nfs_local_open_fh and insert the nfsd_file in nfs_file_localio.
  *
+ * @clp is the client the I/O is done through. @state_clp is the NFSv4
+ * client whose open state covers it, if any: the same client for NFSv4
+ * I/O, the metadata server's client for pNFS I/O to a data server.
+ *
  * Returns a pointer to a struct nfsd_file or NULL.
  */
 struct nfsd_file *
-nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
-		  struct nfs_fh *fh, struct nfs_file_localio *nfl,
-		  const fmode_t mode)
+nfs_local_open_fh(struct nfs_client *clp, const struct nfs_client *state_clp,
+		  const struct cred *cred, struct nfs_fh *fh,
+		  struct nfs_file_localio *nfl, const fmode_t mode)
 {
 	struct nfsd_file *nf, __rcu **pnf;
 
@@ -690,7 +709,7 @@ nfs_local_open_fh(struct nfs_client *clp, const struct cred *cred,
 	else
 		pnf = &nfl->ro_file;
 
-	nf = __nfs_local_open_fh(clp, cred, fh, nfl, pnf, mode);
+	nf = __nfs_local_open_fh(clp, state_clp, cred, fh, nfl, pnf, mode);
 	if (IS_ERR(nf))
 		return NULL;
 	return nf;
@@ -745,7 +764,7 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 			return 0;
 		localio = NULL;
 	} else {
-		localio = nfs_local_open_fh(clp, ctx->cred, NFS_FH(inode),
+		localio = nfs_local_open_fh(clp, clp, ctx->cred, NFS_FH(inode),
 					    &ctx->nfl, ctx->mode);
 		if (!localio)
 			return 0;
@@ -824,10 +843,11 @@ void nfs_local_open_prepare(struct file *file)
 {
 	struct inode *inode = file_inode(file);
 	struct nfs_open_context *ctx = nfs_file_open_context(file);
+	struct nfs_client *clp = NFS_SERVER(inode)->nfs_client;
 	struct nfsd_file *localio;
 
-	localio = nfs_local_open_fh(NFS_SERVER(inode)->nfs_client,
-				  ctx->cred, NFS_FH(inode), &ctx->nfl, ctx->mode);
+	localio = nfs_local_open_fh(clp, clp, ctx->cred, NFS_FH(inode),
+				    &ctx->nfl, ctx->mode);
 	if (localio) {
 		struct file *backing = nfs_to->nfsd_file_file(localio);
 
@@ -1013,7 +1033,6 @@ split:
 	/* Buffered I/O: one segment, as the caller asked for it */
 	iov_iter_bvec(&seg->iter, rw, iocb->bvec, v, len);
 	seg->flags = iocb->kiocb.ki_flags;
-	seg->claim = false;
 	iocb->split.nsegs = 1;
 	atomic_set(&iocb->n_iters,
 		   test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) ? 1 : 2);
@@ -1079,7 +1098,6 @@ static void nfs_local_pgio_restart(struct nfs_local_kiocb *iocb,
 	clear_bit(NFS_IOHDR_NOWAIT, &hdr->flags);
 	iocb->kiocb.ki_complete = NULL;
 	iocb->aio_complete = NULL;
-	iocb->nheld = 0;
 
 	switch (hdr->rw_mode) {
 	case FMODE_READ:
@@ -1505,26 +1523,9 @@ static void nfs_local_write_done(struct nfs_local_kiocb *iocb)
 		nfs_reset_boot_verifier(hdr->inode);
 }
 
-/*
- * Mark the pages this write shares with other writes for dropping, once the
- * write is complete, including its fsync if it has one: a page marked
- * while still dirty is counted as DONTCACHE dirty and wakes the DONTCACHE
- * writeback kick.  A restarted write claims its pages again.
- */
-static void nfs_local_write_release_holds(struct nfs_local_kiocb *iocb)
-{
-	struct file *filp = iocb->kiocb.ki_filp;
-	unsigned int i;
-
-	for (i = 0; i < iocb->nheld; i++)
-		nfs_dio_seg_release(filp, &iocb->holds[i], iocb->written[i]);
-	iocb->nheld = 0;
-}
-
 static inline void nfs_local_write_iocb_done(struct nfs_local_kiocb *iocb)
 {
 	nfs_local_write_sync(iocb);
-	nfs_local_write_release_holds(iocb);
 	nfs_local_write_done(iocb);
 	if (test_bit(NFS_IOHDR_ODIRECT, &iocb->hdr->flags))
 		iocb->hdr->fattr.valid = 0;
@@ -1642,7 +1643,9 @@ static void nfs_local_call_write(struct work_struct *work)
 	 * persisted once, after all of its segments, by
 	 * nfs_local_write_sync(), rather than by generic_write_sync() after
 	 * each of them: one cache flush and log force instead of up to three.
-	 * An unsplit write keeps its stability flags, see nfs_dio_sync_flags().
+	 * That sync writes back the buffered DONTCACHE segments, so they do
+	 * not kick DONTCACHE writeback.  An unsplit write keeps its stability
+	 * flags, see nfs_dio_sync_flags().
 	 */
 	stable = iocb->kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
 	/* Capture the segment count before a callback can consume its token. */
@@ -1651,12 +1654,13 @@ static void nfs_local_call_write(struct work_struct *work)
 	iocb->datasync = !(stable & IOCB_SYNC);
 	for (int i = 0; i < n_iters ; i++) {
 		struct nfs_dio_seg *seg = &iocb->split.segs[i];
-		struct nfs_dio_seg_hold hold;
 		bool wait_async = false;
 		size_t expected;
 
 		iocb->kiocb.ki_flags = seg->flags & ~(IOCB_DSYNC | IOCB_SYNC);
-		if (!iocb->sync)
+		if (iocb->sync)
+			iocb->kiocb.ki_flags |= IOCB_DONTCACHE_NOKICK;
+		else
 			iocb->kiocb.ki_flags |= stable;
 		/* write_iter() advances the iterator: measure it beforehand */
 		expected = iov_iter_count(&seg->iter);
@@ -1686,14 +1690,6 @@ static void nfs_local_call_write(struct work_struct *work)
 			wait_async = true;
 		}
 
-		/*
-		 * A buffered segment shares its end page(s) with the other
-		 * write that covers the rest of each; hold them across this
-		 * write so the other write does not lose them, see
-		 * nfs_dio_seg_hold().  Only a direct segment completes through
-		 * AIO, and it holds nothing.
-		 */
-		nfs_dio_seg_hold(filp, seg, iocb->kiocb.ki_pos, expected, &hold);
 		if (wait_async)
 			status = nfs_local_dio_write_wait(filp, &iocb->kiocb,
 							  &seg->iter);
@@ -1708,11 +1704,6 @@ static void nfs_local_call_write(struct work_struct *work)
 			break;
 		}
 		nfs_local_count_seg(iocb, seg, status);
-		if (status >= 0 &&
-		    !WARN_ON_ONCE(iocb->nheld >= ARRAY_SIZE(iocb->holds))) {
-			iocb->holds[iocb->nheld] = hold;
-			iocb->written[iocb->nheld++] = status;
-		}
 		/* The submitter token prevents synchronous terminal release. */
 		BUG_ON(nfs_local_pgio_done(iocb, status));
 		if (status < 0 || (size_t)status < expected) {
@@ -1727,6 +1718,10 @@ static void nfs_local_call_write(struct work_struct *work)
 			break;
 		}
 	}
+	/*
+	 * Completion drops the freeze protection before it restarts a short
+	 * write, which calls back into this function in this same task.
+	 */
 	if (atomic_dec_and_test(&iocb->n_iters)) {
 		if (queued)
 			nfs_local_pgio_aio_complete(iocb);

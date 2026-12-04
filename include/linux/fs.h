@@ -357,8 +357,8 @@ struct readahead_control;
 /* kiocb is a read or write operation submitted by fs/aio.c. */
 #define IOCB_AIO_RW		(1 << 22)
 #define IOCB_HAS_METADATA	(1 << 23)
-/* With IOCB_DONTCACHE: see filemap_dontcache_edge_complete() */
-#define IOCB_DONTCACHE_DEFER	(1 << 24)
+/* With IOCB_DONTCACHE: the caller writes the range back itself, no kick */
+#define IOCB_DONTCACHE_NOKICK	(1 << 24)
 /*
  * The caller does not need this write serialised against other writes and
  * reads of the file beyond what the folio lock gives: the file system may
@@ -385,7 +385,7 @@ struct readahead_control;
 	{ IOCB_ALLOC_CACHE,	"ALLOC_CACHE" }, \
 	{ IOCB_AIO_RW,		"AIO_RW" }, \
 	{ IOCB_HAS_METADATA,	"AIO_HAS_METADATA" }, \
-	{ IOCB_DONTCACHE_DEFER,	"DONTCACHE_DEFER" }, \
+	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }, \
 	{ IOCB_NOSERIAL,	"NOSERIAL" }
 
 struct kiocb {
@@ -2780,7 +2780,8 @@ static inline ssize_t generic_write_sync(struct kiocb *iocb, ssize_t count)
 				(iocb->ki_flags & IOCB_SYNC) ? 0 : 1);
 		if (ret)
 			return ret;
-	} else if (iocb->ki_flags & IOCB_DONTCACHE) {
+	} else if ((iocb->ki_flags & (IOCB_DONTCACHE | IOCB_DONTCACHE_NOKICK)) ==
+		   IOCB_DONTCACHE) {
 		filemap_dontcache_kick_writeback(iocb->ki_filp->f_mapping);
 	}
 
