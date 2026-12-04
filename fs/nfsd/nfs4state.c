@@ -1100,7 +1100,7 @@ struct nfsd4_async_copy *nfs4_alloc_copy_stid(struct nfs4_client *clp)
 	stid = nfs4_alloc_stid(clp, async_copy_slab, nfsd4_free_async_copy_stid);
 	if (!stid)
 		return NULL;
-	stid->sc_type = SC_TYPE_COPY;
+	WRITE_ONCE(stid->sc_type, SC_TYPE_COPY);	/* read by find_stateid_rcu() */
 	/* RFC 7862 Section 4.8: a copy offload stateid's seqid MUST NOT be 0 */
 	stid->sc_stateid.si_generation = 1;
 	return container_of(stid, struct nfsd4_async_copy, cp_stid);
@@ -1613,7 +1613,7 @@ unhash_delegation_locked(struct nfs4_delegation *dp, unsigned short statusmask)
 	if (statusmask == SC_STATUS_REVOKED &&
 	    dp->dl_stid.sc_client->cl_minorversion == 0)
 		statusmask = SC_STATUS_CLOSED;
-	dp->dl_stid.sc_status |= statusmask;
+	WRITE_ONCE(dp->dl_stid.sc_status, dp->dl_stid.sc_status | statusmask);
 	if (statusmask & SC_STATUS_ADMIN_REVOKED)
 		atomic_inc(&dp->dl_stid.sc_client->cl_admin_revoked);
 
@@ -1682,14 +1682,14 @@ static void revoke_delegation(struct nfs4_delegation *dp)
 		 * FREE_STATEID bail out rather than drop this reference
 		 * too. The put releases what cl_revoked would have held.
 		 */
-		dp->dl_stid.sc_status |= SC_STATUS_CLOSED;
+		WRITE_ONCE(dp->dl_stid.sc_status, dp->dl_stid.sc_status | SC_STATUS_CLOSED);
 		spin_unlock(&clp->cl_lock);
 		nfs4_put_stid(&dp->dl_stid);
 		destroy_unhashed_deleg(dp);
 		return;
 	}
 	list_add(&dp->dl_recall_lru, &clp->cl_revoked);
-	dp->dl_stid.sc_status |= SC_STATUS_FREEABLE;
+	WRITE_ONCE(dp->dl_stid.sc_status, dp->dl_stid.sc_status | SC_STATUS_FREEABLE);
 out:
 	spin_unlock(&clp->cl_lock);
 	destroy_unhashed_deleg(dp);
@@ -1887,7 +1887,7 @@ static bool unhash_lock_stateid(struct nfs4_ol_stateid *stp)
 	if (!unhash_ol_stateid(stp))
 		return false;
 	list_del_init(&stp->st_locks);
-	stp->st_stid.sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(stp->st_stid.sc_status, stp->st_stid.sc_status | SC_STATUS_CLOSED);
 	return true;
 }
 
@@ -1970,7 +1970,7 @@ static void release_open_stateid(struct nfs4_ol_stateid *stp)
 	LIST_HEAD(reaplist);
 
 	spin_lock(&stp->st_stid.sc_client->cl_lock);
-	stp->st_stid.sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(stp->st_stid.sc_status, stp->st_stid.sc_status | SC_STATUS_CLOSED);
 	if (unhash_open_stateid(stp, &reaplist))
 		put_ol_stateid_locked(stp, &reaplist);
 	spin_unlock(&stp->st_stid.sc_client->cl_lock);
@@ -2080,7 +2080,7 @@ static void revoke_ol_stid(struct nfs4_client *clp,
 	lockdep_assert_held(&stp->st_mutex);
 	spin_lock(&clp->cl_lock);
 	if (stid->sc_status == 0) {
-		stid->sc_status |= SC_STATUS_ADMIN_REVOKED;
+		WRITE_ONCE(stid->sc_status, stid->sc_status | SC_STATUS_ADMIN_REVOKED);
 		atomic_inc(&clp->cl_admin_revoked);
 		spin_unlock(&clp->cl_lock);
 		if (stid->sc_type == SC_TYPE_LOCK) {
@@ -2139,7 +2139,7 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 	case SC_TYPE_LAYOUT:
 		spin_lock(&clp->cl_lock);
 		if (stid->sc_status == 0) {
-			stid->sc_status |= SC_STATUS_ADMIN_REVOKED;
+			WRITE_ONCE(stid->sc_status, stid->sc_status | SC_STATUS_ADMIN_REVOKED);
 			atomic_inc(&clp->cl_admin_revoked);
 		}
 		spin_unlock(&clp->cl_lock);
@@ -3453,11 +3453,7 @@ find_stateid_rcu(struct nfs4_client *cl, stateid_t *t,
 	    s->sc_stateid.si_opaque.so_id == t->si_opaque.so_id &&
 	    !(READ_ONCE(s->sc_status) & ~ok_states))
 		return s;
-	/* Undo; only the sole holder puts, as no one else changes the stid. */
-	if (refcount_dec_not_one(&s->sc_count))
-		wake_up_all(&close_wq);
-	else
-		nfs4_put_stid(s);
+	nfs4_put_stid(s);	/* undo; wakes a v4.0 CLOSE waiting on sc_count */
 	return NULL;
 }
 
@@ -6546,7 +6542,7 @@ static void nfsd4_drop_revoked_stid(struct nfs4_stid *s)
 		spin_unlock(&cl->cl_lock);
 		return;
 	}
-	s->sc_status |= SC_STATUS_FREED;
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_FREED);
 
 	switch (s->sc_type) {
 	case SC_TYPE_OPEN:
@@ -6571,7 +6567,7 @@ static void nfsd4_drop_revoked_stid(struct nfs4_stid *s)
 		break;
 	case SC_TYPE_LAYOUT:
 		ls = layoutstateid(s);
-		s->sc_status |= SC_STATUS_CLOSED;
+		WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
 		/*
 		 * The IDR holds no reference on a layout stateid. Take one to
 		 * keep ls alive while the fence worker and the segments drain.
@@ -7067,7 +7063,7 @@ static void nfsd4_deleg_recall_rejected(struct nfs4_delegation *dp)
 		return;
 	}
 	if (dp->dl_stid.sc_status & SC_STATUS_FREEABLE) {
-		dp->dl_stid.sc_status |= SC_STATUS_CLOSED;
+		WRITE_ONCE(dp->dl_stid.sc_status, dp->dl_stid.sc_status | SC_STATUS_CLOSED);
 		/* this function drops ->cl_lock */
 		nfsd4_drop_revoked_stid(&dp->dl_stid);
 		return;
@@ -9471,12 +9467,12 @@ nfsd4_free_stateid(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	switch (s->sc_type) {
 	case SC_TYPE_DELEG:
 		if (s->sc_status & SC_STATUS_REVOKED) {
-			s->sc_status |= SC_STATUS_CLOSED;
+			WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
 			spin_unlock(&s->sc_lock);
 			dp = delegstateid(s);
 			if (s->sc_status & SC_STATUS_FREEABLE)
 				list_del_init(&dp->dl_recall_lru);
-			s->sc_status |= SC_STATUS_FREED;
+			WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_FREED);
 			spin_unlock(&cl->cl_lock);
 			nfs4_put_stid(s);
 			ret = nfs_ok;
@@ -9761,7 +9757,7 @@ nfsd4_close(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		goto out;
 
 	spin_lock(&stp->st_stid.sc_client->cl_lock);
-	stp->st_stid.sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(stp->st_stid.sc_status, stp->st_stid.sc_status | SC_STATUS_CLOSED);
 	spin_unlock(&stp->st_stid.sc_client->cl_lock);
 
 	/*
@@ -12003,12 +11999,6 @@ struct nfs4_stid *nfsd4_kunit_new_typed_stid(struct nfs4_client *clp,
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_typed_stid);
 
-struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp)
-{
-	return nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
-}
-EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_stid);
-
 /*
  * What a v4.0 CLOSE does to open stid @s once nfs4_preprocess_seqid_op()
  * returned it: closed, unhashed, move_to_close_lru(), then the put of the
@@ -12022,7 +12012,7 @@ void nfsd4_kunit_close40(struct nfs4_stid *s)
 	bool unhashed;
 
 	spin_lock(&clp->cl_lock);
-	s->sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
 	unhashed = unhash_open_stateid(stp, &reaplist);
 	spin_unlock(&clp->cl_lock);
 	free_ol_stateid_reaplist(&reaplist);
@@ -12032,13 +12022,6 @@ void nfsd4_kunit_close40(struct nfs4_stid *s)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_close40);
 
-/* What nfs4_put_stid() does for a put that is not the last */
-void nfsd4_kunit_wake_close(void)
-{
-	wake_up_all(&close_wq);
-}
-EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_wake_close);
-
 struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 					unsigned short typemask,
 					unsigned short ok_states)
@@ -12046,16 +12029,6 @@ struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 	return find_stateid_by_type(clp, t, typemask, ok_states);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid);
-
-/* The lookup without its cl_lock retry, for a case that holds cl_lock parked */
-struct nfs4_stid *nfsd4_kunit_find_stid_rcu(struct nfs4_client *clp,
-					    stateid_t *t,
-					    unsigned short typemask,
-					    unsigned short ok_states)
-{
-	return find_stateid_rcu(clp, t, typemask, ok_states);
-}
-EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid_rcu);
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
 /*
@@ -12104,6 +12077,16 @@ stateid_t nfsd4_kunit_parked_stateid(void)
 	return nfsd4_kunit_parked_sid;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_parked_stateid);
+
+/* The lookup without its cl_lock retry, for a case that holds cl_lock parked */
+struct nfs4_stid *nfsd4_kunit_find_stid_rcu(struct nfs4_client *clp,
+					    stateid_t *t,
+					    unsigned short typemask,
+					    unsigned short ok_states)
+{
+	return find_stateid_rcu(clp, t, typemask, ok_states);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid_rcu);
 
 /* The next thread to reach @at parks there. */
 void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at)

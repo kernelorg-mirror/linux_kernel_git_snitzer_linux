@@ -672,7 +672,7 @@ nfsd4_return_file_layouts(struct svc_rqst *rqstp,
 	if (!lrp->lrs_present) {
 		/* ls_mutex prevents a LAYOUTGET from adding another segment. */
 		spin_lock(&ls->ls_stid.sc_client->cl_lock);
-		ls->ls_stid.sc_status |= SC_STATUS_CLOSED;
+		WRITE_ONCE(ls->ls_stid.sc_status, ls->ls_stid.sc_status | SC_STATUS_CLOSED);
 		spin_unlock(&ls->ls_stid.sc_client->cl_lock);
 		trace_nfsd_layoutstate_unhash(&ls->ls_stid.sc_stateid);
 	}
@@ -1324,7 +1324,10 @@ nfsd4_exit_pnfs(void)
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
-/* A published layout stid of @clp on @fp, with no layout and no lease; put it to free. */
+/*
+ * A published layout stid of @clp on @fp, with no layout, no lease and its
+ * fence work initialised but not queued; put it to free.
+ */
 struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
 					      struct nfs4_file *fp)
 {
@@ -1340,8 +1343,11 @@ struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
 	ls = layoutstateid(stp);
 	INIT_LIST_HEAD(&ls->ls_perclnt);
 	INIT_LIST_HEAD(&ls->ls_perfile);
-	ls->ls_file = NULL;
-	ls->ls_recalled = false;
+	spin_lock_init(&ls->ls_lock);
+	INIT_LIST_HEAD(&ls->ls_layouts);
+	mutex_init(&ls->ls_mutex);
+	mutex_init(&ls->ls_fence_mutex);
+	INIT_DELAYED_WORK(&ls->ls_fence_work, nfsd4_layout_fence_worker);
 	spin_lock(&clp->cl_lock);
 	smp_store_release(&stp->sc_type, SC_TYPE_LAYOUT);
 	spin_unlock(&clp->cl_lock);

@@ -75,6 +75,7 @@
 #include "nfserr.h"
 #include "nfs4ctl.h"
 #include "nfsd_kunit_svc.h"
+#include "pnfs.h"
 
 enum { RTCN_SYNC, RTCN_ASYNC, RTCN_EAGAIN };
 
@@ -8423,7 +8424,7 @@ static void nfsd_rtc_v4_stid_hit(struct kunit *test)
 
 	rtcs_need_smp(test);
 	clp = rtcs_setup(test)->ses->se_client;
-	s = nfsd4_kunit_new_stid(clp);
+	s = nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	rtcs_stid_start(test, &f, clp, s);
 	spin_lock(&clp->cl_lock);
@@ -8450,7 +8451,7 @@ static void nfsd_rtc_v4_stid_hit(struct kunit *test)
 static void nfsd_rtc_v4_stid_miss(struct kunit *test)
 {
 	struct nfs4_client *clp = rtcs_setup(test)->ses->se_client;
-	struct nfs4_stid *s = nfsd4_kunit_new_stid(clp);
+	struct nfs4_stid *s = nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
 	struct nfs4_stid *got;
 	stateid_t t;
 
@@ -8459,7 +8460,7 @@ static void nfsd_rtc_v4_stid_miss(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_LOCK, 0));
 
 	spin_lock(&clp->cl_lock);
-	s->sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
 	spin_unlock(&clp->cl_lock);
 	KUNIT_EXPECT_NULL(test, nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, 0));
 	got = nfsd4_kunit_find_stid(clp, &t, SC_TYPE_OPEN, SC_STATUS_CLOSED);
@@ -8467,7 +8468,7 @@ static void nfsd_rtc_v4_stid_miss(struct kunit *test)
 	if (got)
 		nfs4_put_stid(got);
 	spin_lock(&clp->cl_lock);
-	s->sc_status &= ~SC_STATUS_CLOSED;
+	WRITE_ONCE(s->sc_status, s->sc_status & ~SC_STATUS_CLOSED);
 	/* As nfs4_alloc_stid() publishes it, before its type is set */
 	WRITE_ONCE(s->sc_type, 0);
 	spin_unlock(&clp->cl_lock);
@@ -8496,7 +8497,7 @@ static void nfsd_rtc_v4_stid_freed(struct kunit *test)
 
 	rtcs_need_smp(test);
 	clp = rtcs_setup(test)->ses->se_client;
-	s = nfsd4_kunit_new_stid(clp);
+	s = nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	rtcs_stid_start(test, &f, clp, s);
 	nfsd4_kunit_park_arm(NFSD4_KUNIT_PARK_STID);
@@ -8590,7 +8591,7 @@ static void rtcs_stid_flip(struct kunit *test, struct nfs4_client *clp,
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	parked = rtcs_stid_park(test, &f, clp, s, NFSD4_KUNIT_PARK_STID);
 	spin_lock(&clp->cl_lock);
-	s->sc_status |= status;
+	WRITE_ONCE(s->sc_status, s->sc_status | status);
 	spin_unlock(&clp->cl_lock);
 	nfsd4_kunit_park_release();
 	wait_for_completion(&f.done);
@@ -8604,7 +8605,7 @@ static void rtcs_stid_flip(struct kunit *test, struct nfs4_client *clp,
 	if (got)
 		nfs4_put_stid(got);
 	spin_lock(&clp->cl_lock);
-	s->sc_status &= ~status;	/* no cl_admin_revoked count to drop */
+	WRITE_ONCE(s->sc_status, s->sc_status & ~status);	/* no cl_admin_revoked count to drop */
 	spin_unlock(&clp->cl_lock);
 	nfs4_put_stid(s);
 }
@@ -8680,7 +8681,7 @@ static void nfsd_rtc_v4_stid_close40(struct kunit *test)
 	done = wait_for_completion_timeout(&c.done, RTCS_WAIT);
 	if (!done) {
 		/* An undo that did not wake it: let the closer finish */
-		nfsd4_kunit_wake_close();
+		nfsd4_kunit_close_wq_wake();
 		wait_for_completion(&c.done);
 	}
 	KUNIT_EXPECT_TRUE(test, parked);
@@ -8715,13 +8716,13 @@ static void nfsd_rtc_v4_stid_last_holder(struct kunit *test)
 
 	rtcs_need_smp(test);
 	clp = rtcs_setup(test)->ses->se_client;
-	s = nfsd4_kunit_new_stid(clp);
+	s = nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	id = s->sc_stateid.si_opaque.so_id;
 	frees = atomic_read(&nfsd4_kunit_stid_frees);
 	parked = rtcs_stid_park(test, &f, clp, s, NFSD4_KUNIT_PARK_STID_REF);
 	spin_lock(&clp->cl_lock);
-	s->sc_status |= SC_STATUS_CLOSED;
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
 	spin_unlock(&clp->cl_lock);
 	nfs4_put_stid(s);
 	held = atomic_read(&nfsd4_kunit_stid_frees) - frees;
@@ -8920,8 +8921,9 @@ static void nfsd_rtc_v4_stid_init_race(struct kunit *test)
 /*
  * S2-9: the same churn with closed stids pinnable too, so lookups overlap
  * FREE_STATEID and CLOSE; KASAN, lockdep and PROVE_RCU are the oracles.
- * DELEGRETURN and LAYOUTRETURN need a granted delegation (a callback
- * channel) and a layout (CONFIG_NFSD_PNFS), neither of which this suite has.
+ * An OPEN here grants no delegation (no callback channel) and no export
+ * here hands out layouts, so DELEGRETURN and LAYOUTRETURN are S2-9a and
+ * S2-9b, which run each op's stid steps on a stid made for the case.
  */
 static void nfsd_rtc_v4_stid_op_race(struct kunit *test)
 {
@@ -9078,40 +9080,63 @@ static void nfsd_rtc_v4_stid_client_destroy(struct kunit *test)
 }
 
 /*
- * S2-11: as S2-4 for the layout slab: a lookup parked with the layout stid
- * from the idr, the last put frees it (nfsd4_free_layout_stateid, kfree_rcu),
- * and new layout stids are made before the lookup resumes: none reuses the
- * parked memory, the lookup misses (KASAN is the oracle).
+ * The open stid of an io fixture, held: a layout stid is made on its file.
+ * Put it when done.
  */
-static void nfsd_rtc_v4_stid_layout_fence(struct kunit *test)
+static struct nfs4_stid *rtcs_layout_parent(struct kunit *test,
+					    struct nfs4_client **clpp)
 {
-	struct rtcs_stid f = { .typemask = SC_TYPE_LAYOUT };
-	struct nfs4_stid *s, *o, *n[RTCS_STID_REUSE];
-	struct nfs4_client *clp;
-	struct nfs4_file *fp;
-	bool parked, reused = false;
+	struct nfs4_stid *o;
 	struct rtcs *r;
-	int i, made;
 
 	if (!IS_ENABLED(CONFIG_NFSD_PNFS))
 		kunit_skip(test, "needs CONFIG_NFSD_PNFS");
 	rtcs_need_smp(test);
 	r = rtcs_io_setup(test);
-	clp = r->ses->se_client;
-	o = nfsd4_kunit_find_stid(clp, &r->sid, SC_TYPE_OPEN, 0);
+	*clpp = r->ses->se_client;
+	o = nfsd4_kunit_find_stid(*clpp, &r->sid, SC_TYPE_OPEN, 0);
 	KUNIT_ASSERT_NOT_NULL(test, o);
-	fp = o->sc_file;
-	if (!fp)
+	if (!o->sc_file) {
 		nfs4_put_stid(o);
-	KUNIT_ASSERT_NOT_NULL(test, fp);
-	s = nfsd4_kunit_new_layout_stid(clp, fp);
-	if (!s)
+		KUNIT_FAIL_AND_ABORT(test, "open stid has no file");
+	}
+	return o;
+}
+
+/* A layout stid on @o's file; @o is put if there is none */
+static struct nfs4_stid *rtcs_layout_stid(struct kunit *test,
+					  struct nfs4_client *clp,
+					  struct nfs4_stid *o)
+{
+	struct nfs4_stid *s = nfsd4_kunit_new_layout_stid(clp, o->sc_file);
+
+	if (!s) {
 		nfs4_put_stid(o);
-	KUNIT_ASSERT_NOT_NULL(test, s);
+		KUNIT_FAIL_AND_ABORT(test, "no layout stid");
+	}
+	return s;
+}
+
+/*
+ * S2-4 for the layout slab: a lookup parked with the layout stid from the
+ * idr, the last put frees it (nfsd4_free_layout_stateid, kfree_rcu), and
+ * new layout stids are made before the lookup resumes: none reuses the
+ * parked memory, the lookup misses (KASAN is the oracle).
+ */
+static void nfsd_rtc_v4_stid_layout_reused(struct kunit *test)
+{
+	struct rtcs_stid f = { .typemask = SC_TYPE_LAYOUT };
+	struct nfs4_stid *s, *o, *n[RTCS_STID_REUSE];
+	struct nfs4_client *clp;
+	bool parked, reused = false;
+	int i, made;
+
+	o = rtcs_layout_parent(test, &clp);
+	s = rtcs_layout_stid(test, clp, o);
 	parked = rtcs_stid_park(test, &f, clp, s, NFSD4_KUNIT_PARK_STID);
 	nfs4_put_stid(s);
 	for (made = 0; made < RTCS_STID_REUSE; made++) {
-		n[made] = nfsd4_kunit_new_layout_stid(clp, fp);
+		n[made] = nfsd4_kunit_new_layout_stid(clp, o->sc_file);
 		if (!n[made])
 			break;
 		reused |= n[made] == s;
@@ -9127,6 +9152,180 @@ static void nfsd_rtc_v4_stid_layout_fence(struct kunit *test)
 	for (i = 0; i < made; i++) {
 		KUNIT_EXPECT_EQ(test, refcount_read(&n[i]->sc_count), 1);
 		nfs4_put_stid(n[i]);
+	}
+	nfs4_put_stid(o);
+	rtcs_expect_lockdep_clean(test);
+}
+
+static void *rtcs_stid_slot(struct nfs4_client *clp, u32 id)
+{
+	void *slot;
+
+	spin_lock(&clp->cl_lock);
+	slot = idr_find(&clp->cl_stateids, id);
+	spin_unlock(&clp->cl_lock);
+	return slot;
+}
+
+/*
+ * S2-9a/S2-9b: a return op runs to completion while a lookup holds its pin
+ * on the stid, not yet rechecked.  @ret is what the op does once its own
+ * lookup returned the stid: it closes it and drops the op's reference and
+ * the stid's own.  The op does not wait on the lookup's reference; the
+ * lookup misses and its undo is the final put: the idr slot (emptied by
+ * the final put just before sc_free) is held until then.
+ */
+static void rtcs_stid_return(struct kunit *test, struct nfs4_client *clp,
+			     struct nfs4_stid *s,
+			     void (*ret)(struct nfs4_stid *s))
+{
+	struct rtcs_stid f = { .typemask = s->sc_type };
+	u32 id = s->sc_stateid.si_opaque.so_id;
+	struct nfs4_stid *op;
+	unsigned int refs;
+	bool parked, done;
+	void *held;
+
+	op = nfsd4_kunit_find_stid(clp, &s->sc_stateid, s->sc_type, 0);
+	if (op != s) {
+		if (op)
+			nfs4_put_stid(op);
+		nfs4_put_stid(s);
+		KUNIT_FAIL_AND_ABORT(test, "the op's lookup missed");
+	}
+	parked = rtcs_stid_park(test, &f, clp, s, NFSD4_KUNIT_PARK_STID_REF);
+	ret(op);
+	held = rtcs_stid_slot(clp, id);
+	refs = held == s ? refcount_read(&s->sc_count) : 0;
+	nfsd4_kunit_park_release();
+	done = wait_for_completion_timeout(&f.done, RTCS_WAIT);
+	if (!done)
+		wait_for_completion(&f.done);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_PTR_EQ(test, held, s);
+	KUNIT_EXPECT_EQ(test, refs, 1);
+	KUNIT_EXPECT_TRUE(test, done);
+	KUNIT_EXPECT_NULL(test, f.found);
+	if (f.found)
+		nfs4_put_stid(f.found);
+	KUNIT_EXPECT_NULL(test, rtcs_stid_slot(clp, id));
+}
+
+/*
+ * nfsd4_delegreturn() after its lookup, as destroy_delegation() does it to
+ * a hashed delegation's stid: closed under deleg_lock, the hash reference
+ * put (destroy_unhashed_deleg()), then the op's.
+ */
+static void rtcs_delegreturn(struct nfs4_stid *s)
+{
+	struct nfsd_net *nn = net_generic(s->sc_client->net, nfsd_net_id);
+
+	spin_lock(&nn->deleg_lock);
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
+	spin_unlock(&nn->deleg_lock);
+	nfs4_put_stid(s);
+	nfs4_put_stid(s);
+}
+
+/* S2-9a: DELEGRETURN against a pinned lookup */
+static void nfsd_rtc_v4_stid_delegreturn(struct kunit *test)
+{
+	struct nfs4_client *clp;
+	struct nfs4_stid *s;
+
+	rtcs_need_smp(test);
+	clp = rtcs_setup(test)->ses->se_client;
+	s = nfsd4_kunit_new_typed_stid(clp, SC_TYPE_DELEG);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	rtcs_stid_return(test, clp, s, rtcs_delegreturn);
+	rtcs_expect_lockdep_clean(test);
+}
+
+/*
+ * nfsd4_return_file_layouts() after its lookup, returning the last layout:
+ * closed under ls_lock, the op's put, then the layout's
+ * (nfsd4_free_layouts()).
+ */
+static void rtcs_layoutreturn(struct nfs4_stid *s)
+{
+	struct nfs4_layout_stateid *ls = layoutstateid(s);
+
+	spin_lock(&ls->ls_lock);
+	WRITE_ONCE(s->sc_status, s->sc_status | SC_STATUS_CLOSED);
+	spin_unlock(&ls->ls_lock);
+	nfs4_put_stid(s);
+	nfs4_put_stid(s);
+}
+
+/* S2-9b: LAYOUTRETURN against a pinned lookup */
+static void nfsd_rtc_v4_stid_layoutreturn(struct kunit *test)
+{
+	struct nfs4_client *clp;
+	struct nfs4_stid *o;
+
+	o = rtcs_layout_parent(test, &clp);
+	rtcs_stid_return(test, clp, rtcs_layout_stid(test, clp, o),
+			 rtcs_layoutreturn);
+	nfs4_put_stid(o);
+	rtcs_expect_lockdep_clean(test);
+}
+
+#define RTCS_FENCE_DELAY	(3600 * HZ)	/* queued, never run: cancelled */
+
+/*
+ * S2-11: a layout stid with its fence work queued, holding a reference as
+ * nfsd4_layout_lm_breaker_timedout() takes it, and a lookup parked with its
+ * pin, not yet rechecked.  nfsd4_stop_layout_fence() cancels the work and
+ * drops the work's reference without waiting on the lookup's; the lookup
+ * then returns the stid, and the final put frees it with the work idle.
+ */
+static void nfsd_rtc_v4_stid_layout_fence(struct kunit *test)
+{
+	struct rtcs_stid f = { .typemask = SC_TYPE_LAYOUT };
+	unsigned int refs_queued, refs_stopped, refs;
+	bool parked, queued, pending, inflight, stopped;
+	struct nfs4_layout_stateid *ls;
+	struct nfs4_client *clp;
+	struct nfs4_stid *o, *s;
+	u32 id;
+
+	o = rtcs_layout_parent(test, &clp);
+	s = rtcs_layout_stid(test, clp, o);
+	ls = layoutstateid(s);
+	id = s->sc_stateid.si_opaque.so_id;
+	spin_lock(&ls->ls_lock);
+	queued = refcount_inc_not_zero(&s->sc_count);
+	ls->ls_fence_inflight = queued;
+	if (queued)
+		mod_delayed_work(system_dfl_wq, &ls->ls_fence_work,
+				 RTCS_FENCE_DELAY);
+	spin_unlock(&ls->ls_lock);
+	parked = rtcs_stid_park(test, &f, clp, s, NFSD4_KUNIT_PARK_STID_REF);
+	refs_queued = refcount_read(&s->sc_count);
+	nfsd4_stop_layout_fence(ls);
+	spin_lock(&ls->ls_lock);
+	pending = delayed_work_pending(&ls->ls_fence_work);
+	inflight = ls->ls_fence_inflight;
+	stopped = ls->ls_fence_stopped;
+	spin_unlock(&ls->ls_lock);
+	refs_stopped = refcount_read(&s->sc_count);
+	nfsd4_kunit_park_release();
+	wait_for_completion(&f.done);
+	KUNIT_EXPECT_TRUE(test, parked);
+	KUNIT_EXPECT_TRUE(test, queued);
+	KUNIT_EXPECT_EQ(test, refs_queued, 3);	/* own, work, lookup */
+	KUNIT_EXPECT_FALSE(test, pending);
+	KUNIT_EXPECT_FALSE(test, inflight);
+	KUNIT_EXPECT_TRUE(test, stopped);	/* no work is queued again */
+	KUNIT_EXPECT_EQ(test, refs_stopped, 2);	/* own, lookup */
+	KUNIT_EXPECT_PTR_EQ(test, f.found, s);
+	if (f.found)
+		nfs4_put_stid(f.found);
+	refs = refcount_read(&s->sc_count);
+	KUNIT_EXPECT_EQ(test, refs, 1);
+	if (refs == 1) {
+		nfs4_put_stid(s);
+		KUNIT_EXPECT_NULL(test, rtcs_stid_slot(clp, id));
 	}
 	nfs4_put_stid(o);
 	rtcs_expect_lockdep_clean(test);
@@ -9209,6 +9408,9 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_stid_op_race),
 	KUNIT_CASE(nfsd_rtc_v4_stid_init_park),
 	KUNIT_CASE(nfsd_rtc_v4_stid_client_destroy),
+	KUNIT_CASE(nfsd_rtc_v4_stid_layout_reused),
+	KUNIT_CASE(nfsd_rtc_v4_stid_delegreturn),
+	KUNIT_CASE(nfsd_rtc_v4_stid_layoutreturn),
 	KUNIT_CASE(nfsd_rtc_v4_stid_layout_fence),
 	{}
 };

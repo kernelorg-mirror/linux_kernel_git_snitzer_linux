@@ -1141,7 +1141,6 @@ unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff);
 extern atomic_t nfsd4_kunit_stid_frees;
 struct nfs4_stid *nfsd4_kunit_new_typed_stid(struct nfs4_client *clp,
 					     unsigned short type);
-struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp);
 #if IS_ENABLED(CONFIG_NFSD_PNFS)
 struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
 					      struct nfs4_file *fp);
@@ -1153,7 +1152,6 @@ nfsd4_kunit_new_layout_stid(struct nfs4_client *clp, struct nfs4_file *fp)
 }
 #endif
 void nfsd4_kunit_close40(struct nfs4_stid *s);
-void nfsd4_kunit_wake_close(void);
 struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 					unsigned short typemask,
 					unsigned short ok_states);
