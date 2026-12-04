@@ -59,4 +59,5 @@ void xprt_mark_matching_reqs_disconnect_on_release(struct rpc_xprt *xprt,
 						   bool (*fnmatch)(const struct rpc_task *,
 								   const void *),
 						   const void *data);
+void svc_thread_return_handoff(struct svc_rqst *rqstp);
 #endif /* _NET_SUNRPC_SUNRPC_H */

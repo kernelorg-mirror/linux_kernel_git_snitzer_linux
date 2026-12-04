@@ -14,6 +14,13 @@
 struct nfsd_net;
 
 /*
+ * A cached reply of at most this many bytes is kept in its entry, with
+ * no allocation of its own: an NFSv3 WRITE's reply (ST+WC+4 words, 136
+ * bytes) fits.
+ */
+#define NFSD_CACHE_INLINE_REPLY	144
+
+/*
  * Representation of a reply cache entry.
  *
  * Note that we use a sockaddr_in6 to hold the address instead of the more
@@ -21,7 +28,7 @@ struct nfsd_net;
  * is much larger than a sockaddr_in6.
  */
 struct nfsd_cacherep {
-	struct {
+	struct nfsd_cache_key {
 		/* Keep often-read xid, csum in the same cache line: */
 		__be32			k_xid;
 		__wsum			k_csum;
@@ -43,6 +50,7 @@ struct nfsd_cacherep {
 		struct kvec	u_vec;
 		__be32		u_status;
 	}			c_u;
+	__be32			c_inline[NFSD_CACHE_INLINE_REPLY / sizeof(__be32)];
 };
 
 #define c_replvec		c_u.u_vec
