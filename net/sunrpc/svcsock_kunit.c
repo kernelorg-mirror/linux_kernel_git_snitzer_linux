@@ -7372,9 +7372,19 @@ static struct svc_deferred_req *svcsock_region_replay(struct kunit *test,
 static void svcsock_region_free_dr(struct svcsock_region *r,
 				   struct svc_deferred_req *dr)
 {
-	if (r->fx->rqstp->rq_deferred == dr)
-		r->fx->rqstp->rq_deferred = NULL;
+	struct svc_rqst *rqstp = r->fx->rqstp;
 	struct page *page, *next;
+
+	if (rqstp->rq_deferred == dr)
+		rqstp->rq_deferred = NULL;
+	/* As svc_alloc_arg() does before the next call: no rq_arg in dr. */
+	if (rqstp->rq_arg.head[0].iov_base == dr->args) {
+		rqstp->rq_arg.head[0].iov_base = r->args;
+		rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+		rqstp->rq_arg.tail[0].iov_len = 0;
+		rqstp->rq_arg.page_len = 0;
+		rqstp->rq_arg.len = sizeof(r->args);
+	}
 
 	svc_tcp_release_ctxt(&r->fx->svsk->sk_xprt, dr->xprt_ctxt);
 	dr->xprt_ctxt = NULL;
@@ -7924,6 +7934,8 @@ static void svcsock_rx_region_share_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 4);
 	svc_tcp_rx_region_unconfine(rqstp);
 	svcsock_region_free_dr(r, dr);
+	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_arg.head[0].iov_base,
+			    (void *)r->args);
 
 	/*
 	 * At the share the connection takes no new request, but it still
