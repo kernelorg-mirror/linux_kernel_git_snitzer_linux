@@ -14,6 +14,10 @@
 #include "netns.h"
 #include "trace.h"
 
+#if IS_ENABLED(CONFIG_KUNIT)
+#include <kunit/visibility.h>
+#endif
+
 #define NFSDDBG_FACILITY                NFSDDBG_PNFS
 
 struct nfs4_layout {
@@ -1318,3 +1322,30 @@ nfsd4_exit_pnfs(void)
 			kfree(map);
 	}
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* A published layout stid of @clp on @fp, with no layout and no lease; put it to free. */
+struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
+					      struct nfs4_file *fp)
+{
+	struct nfs4_layout_stateid *ls;
+	struct nfs4_stid *stp;
+
+	stp = nfs4_alloc_stid(clp, nfs4_layout_stateid_cache,
+			      nfsd4_free_layout_stateid);
+	if (!stp)
+		return NULL;
+	get_nfs4_file(fp);
+	stp->sc_file = fp;
+	ls = layoutstateid(stp);
+	INIT_LIST_HEAD(&ls->ls_perclnt);
+	INIT_LIST_HEAD(&ls->ls_perfile);
+	ls->ls_file = NULL;
+	ls->ls_recalled = false;
+	spin_lock(&clp->cl_lock);
+	smp_store_release(&stp->sc_type, SC_TYPE_LAYOUT);
+	spin_unlock(&clp->cl_lock);
+	return stp;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_layout_stid);
+#endif

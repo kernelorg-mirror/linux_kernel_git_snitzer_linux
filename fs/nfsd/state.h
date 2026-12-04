@@ -1138,7 +1138,22 @@ __be32 nfsd4_kunit_mark_client_expired(struct nfs4_client *clp);
 void nfsd4_kunit_expire_client(struct nfs4_client *clp);
 void nfsd4_kunit_force_expire_client(struct nfs4_client *clp);
 unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff);
+extern atomic_t nfsd4_kunit_stid_frees;
+struct nfs4_stid *nfsd4_kunit_new_typed_stid(struct nfs4_client *clp,
+					     unsigned short type);
 struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp);
+#if IS_ENABLED(CONFIG_NFSD_PNFS)
+struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
+					      struct nfs4_file *fp);
+#else
+static inline struct nfs4_stid *
+nfsd4_kunit_new_layout_stid(struct nfs4_client *clp, struct nfs4_file *fp)
+{
+	return NULL;
+}
+#endif
+void nfsd4_kunit_close40(struct nfs4_stid *s);
+void nfsd4_kunit_wake_close(void);
 struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 					unsigned short typemask,
 					unsigned short ok_states);
@@ -1156,8 +1171,15 @@ enum nfsd4_kunit_park_at {
 	NFSD4_KUNIT_PARK_CONN,		/* connection check, on a conn of the walk */
 	NFSD4_KUNIT_PARK_STID,		/* stateid lookup: typed, not yet pinned */
 	NFSD4_KUNIT_PARK_STID_REF,	/* stateid lookup: pinned, not rechecked */
+	NFSD4_KUNIT_PARK_INIT,		/* open/lock stid init: in the idr, not yet built */
 };
 void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
+void nfsd4_kunit_park_init(struct nfs4_stid *s);
+stateid_t nfsd4_kunit_parked_stateid(void);
+struct nfs4_stid *nfsd4_kunit_find_stid_rcu(struct nfs4_client *clp,
+					    stateid_t *t,
+					    unsigned short typemask,
+					    unsigned short ok_states);
 void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at);
 bool nfsd4_kunit_park_wait(unsigned long end);
 void nfsd4_kunit_park_release(void);
@@ -1167,5 +1189,6 @@ extern int nfsd4_kunit_slot_ceiling;
 #else
 #define nfsd4_kunit_park(at)	do { } while (0)
 #define NFSD4_SLOT_CEILING	NFSD_MAX_SLOTS_PER_SESSION
+#define nfsd4_kunit_park_init(s)	do { } while (0)
 #endif
 #endif   /* NFSD4_STATE_H */

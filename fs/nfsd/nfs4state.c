@@ -6736,6 +6736,7 @@ retry:
 	open->op_stp = NULL;
 	refcount_inc(&stp->st_stid.sc_count);
 	INIT_LIST_HEAD(&stp->st_locks);
+	nfsd4_kunit_park_init(&stp->st_stid);
 	stp->st_stateowner = nfs4_get_stateowner(&oo->oo_owner);
 	get_nfs4_file(fp);
 	stp->st_stid.sc_file = fp;
@@ -10088,6 +10089,7 @@ retry:
 	if (retstp)
 		goto out_found;
 	refcount_inc(&stp->st_stid.sc_count);
+	nfsd4_kunit_park_init(&stp->st_stid);
 	stp->st_stateowner = nfs4_get_stateowner(&lo->lo_owner);
 	get_nfs4_file(fp);
 	stp->st_stid.sc_file = fp;
@@ -11933,20 +11935,109 @@ unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff)
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_reap_clients);
 
-/* A published open-type stid of @clp's with nothing attached; put it to free */
-struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp)
+/* sc_free calls of the stids nfsd4_kunit_new_typed_stid() made */
+atomic_t nfsd4_kunit_stid_frees = ATOMIC_INIT(0);
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_stid_frees);
+
+static void nfsd4_kunit_free_ol_stateid(struct nfs4_stid *stid)
 {
+	atomic_inc(&nfsd4_kunit_stid_frees);
+	nfs4_free_ol_stateid(stid);
+}
+
+static void nfsd4_kunit_free_deleg(struct nfs4_stid *stid)
+{
+	atomic_inc(&nfsd4_kunit_stid_frees);
+	nfs4_free_deleg(stid);
+}
+
+static void nfsd4_kunit_free_copy(struct nfs4_stid *stid)
+{
+	atomic_inc(&nfsd4_kunit_stid_frees);
+	nfsd4_free_async_copy_stid(stid);
+}
+
+/*
+ * A published stid of @clp's of @type (OPEN, DELEG or COPY), from that type's
+ * slab and freed by that type's sc_free, with nothing attached; put it to
+ * free.
+ */
+struct nfs4_stid *nfsd4_kunit_new_typed_stid(struct nfs4_client *clp,
+					     unsigned short type)
+{
+	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
+	struct nfs4_delegation *dp;
 	struct nfs4_stid *s;
 
-	s = nfs4_alloc_stid(clp, stateid_slab, nfs4_free_ol_stateid);
+	switch (type) {
+	case SC_TYPE_OPEN:
+		s = nfs4_alloc_stid(clp, stateid_slab,
+				    nfsd4_kunit_free_ol_stateid);
+		break;
+	case SC_TYPE_DELEG:
+		s = nfs4_alloc_stid(clp, deleg_slab, nfsd4_kunit_free_deleg);
+		if (!s)
+			break;
+		/* As __alloc_init_deleg(), without a file */
+		atomic_long_inc(&num_delegations);
+		atomic_long_inc(&nn->nfsd_delegations);
+		dp = delegstateid(s);
+		INIT_LIST_HEAD(&dp->dl_perfile);
+		INIT_LIST_HEAD(&dp->dl_perclnt);
+		INIT_LIST_HEAD(&dp->dl_recall_lru);
+		nfsd4_init_cb(&dp->dl_recall, clp, &nfsd4_cb_recall_ops,
+			      NFSPROC4_CLNT_CB_RECALL);
+		break;
+	case SC_TYPE_COPY:
+		s = nfs4_alloc_stid(clp, async_copy_slab, nfsd4_kunit_free_copy);
+		break;
+	default:
+		return NULL;
+	}
 	if (!s)
 		return NULL;
 	spin_lock(&clp->cl_lock);
-	smp_store_release(&s->sc_type, SC_TYPE_OPEN);
+	smp_store_release(&s->sc_type, type);
 	spin_unlock(&clp->cl_lock);
 	return s;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_typed_stid);
+
+struct nfs4_stid *nfsd4_kunit_new_stid(struct nfs4_client *clp)
+{
+	return nfsd4_kunit_new_typed_stid(clp, SC_TYPE_OPEN);
+}
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_stid);
+
+/*
+ * What a v4.0 CLOSE does to open stid @s once nfs4_preprocess_seqid_op()
+ * returned it: closed, unhashed, move_to_close_lru(), then the put of the
+ * caller's reference.
+ */
+void nfsd4_kunit_close40(struct nfs4_stid *s)
+{
+	struct nfs4_ol_stateid *stp = openlockstateid(s);
+	struct nfs4_client *clp = s->sc_client;
+	LIST_HEAD(reaplist);
+	bool unhashed;
+
+	spin_lock(&clp->cl_lock);
+	s->sc_status |= SC_STATUS_CLOSED;
+	unhashed = unhash_open_stateid(stp, &reaplist);
+	spin_unlock(&clp->cl_lock);
+	free_ol_stateid_reaplist(&reaplist);
+	if (unhashed)
+		move_to_close_lru(stp, clp->net);
+	nfs4_put_stid(s);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_close40);
+
+/* What nfs4_put_stid() does for a put that is not the last */
+void nfsd4_kunit_wake_close(void)
+{
+	wake_up_all(&close_wq);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_wake_close);
 
 struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 					unsigned short typemask,
@@ -11955,6 +12046,16 @@ struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
 	return find_stateid_by_type(clp, t, typemask, ok_states);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid);
+
+/* The lookup without its cl_lock retry, for a case that holds cl_lock parked */
+struct nfs4_stid *nfsd4_kunit_find_stid_rcu(struct nfs4_client *clp,
+					    stateid_t *t,
+					    unsigned short typemask,
+					    unsigned short ok_states)
+{
+	return find_stateid_rcu(clp, t, typemask, ok_states);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_find_stid_rcu);
 
 #if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
 /*
@@ -11983,6 +12084,26 @@ void nfsd4_kunit_park(enum nfsd4_kunit_park_at at)
 	while (atomic_read_acquire(&nfsd4_kunit_parked))
 		cpu_relax();
 }
+
+/*
+ * An open or lock stid in the idr and not yet built (sc_type 0), under
+ * cl_lock and fi_lock: its stateid is kept for the case.
+ */
+static stateid_t nfsd4_kunit_parked_sid;
+
+void nfsd4_kunit_park_init(struct nfs4_stid *s)
+{
+	if (atomic_read(&nfsd4_kunit_park_point) != NFSD4_KUNIT_PARK_INIT)
+		return;
+	nfsd4_kunit_parked_sid = s->sc_stateid;
+	nfsd4_kunit_park(NFSD4_KUNIT_PARK_INIT);
+}
+
+stateid_t nfsd4_kunit_parked_stateid(void)
+{
+	return nfsd4_kunit_parked_sid;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_parked_stateid);
 
 /* The next thread to reach @at parks there. */
 void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at)
