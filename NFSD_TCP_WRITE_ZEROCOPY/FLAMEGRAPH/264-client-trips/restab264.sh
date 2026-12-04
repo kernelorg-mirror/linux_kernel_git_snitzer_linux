@@ -30,9 +30,11 @@ arm() {
 }
 drives() { local f=$L/t2-r$1/run/summary.txt; echo "drives $(grep -h 'drives of a' $f | grep -o 'reading [0-9.]* to [0-9.]*'), $(grep -h 'drives of b' $f | grep -o 'reading [0-9.]* to [0-9.]*') | $(grep -h 'client CPUs busy' $f)"; }
 arm B || exit 1
-# REST: seconds of rest left (the 2 hours counted from the first start).
-say "the drives rest $((${REST:-7200} / 60)) min more"
-sleep ${REST:-7200}
+# RESTAB: seconds of rest left (the 2 hours counted from the first
+# start).  Not REST: read-check.sh and twoport.sh read REST for their
+# own rest, and the 2 hours leaked into t2-r2224's first start.
+say "the drives rest $((${RESTAB:-7200} / 60)) min more"
+sleep ${RESTAB:-7200}
 ./read-check.sh $n > $G/read-$n.log 2>&1
 say "B (1CE3) $(grep -E 'PASS|RERUN|FAIL' $G/read-$n.log | tail -1 | sed 's/^[0-9:]* //' | cut -c1-110) | $(drives $n)"
 n=$((n + 1))
