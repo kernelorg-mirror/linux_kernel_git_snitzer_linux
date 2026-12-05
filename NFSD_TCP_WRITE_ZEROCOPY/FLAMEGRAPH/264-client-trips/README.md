@@ -903,3 +903,11 @@ stays on build 559 with H265 from its `updates/` (nfs 9836).
   warning, no drive stepped down; port a 42.20 GB/s, its drives 10.5 to
   10.7 GB/s each; port b 40.13, its drives 10.1 to 10.2; the busiest
   100% busy on both.
+- **t2-r2242, WRITE pass on build 564 with H265 (Mike: "yes, run the
+  WRITE pass"), for 564's xfs and nfs_common changes to the write path:
+  78.97 GB/s, PASS**, no new kernel warning, no drive stepped down;
+  port a 39.47 GB/s and port b 39.50 (wire 39.85 and 39.87), the
+  drives 9.8 to 9.9 GB/s each, the busiest 99% busy; ring drops 61 and
+  68, as build 558's passes (t2-r2186 to r2188: 56 to 84).  Beside 558
+  with FEAD from `updates/` (t2-r2186 to r2188, 78.75 to 78.98; H265's
+  t2-r2215 and r2231, 78.90 each), the same.
