@@ -911,3 +911,10 @@ stays on build 559 with H265 from its `updates/` (nfs 9836).
   68, as build 558's passes (t2-r2186 to r2188: 56 to 84).  Beside 558
   with FEAD from `updates/` (t2-r2186 to r2188, 78.75 to 78.98; H265's
   t2-r2215 and r2231, 78.90 each), the same.
+- **t2-r2243, build 564 with H265 again (Mike: "run the READ pass
+  again"), after the WRITE pass: 81.73 GB/s, PASS**, no new kernel
+  warning, no drive stepped down; port a 40.32 GB/s, its drives 10.1 to
+  10.2 GB/s each; port b 41.41, its drives 10.3 to 10.4; the busiest
+  100% busy on both.  0.6 GB/s below t2-r2241, the loss on port a's
+  drives this time (port b's gained 0.2 each); on 558 the second pass
+  of three had fallen 0.85 (t2-r2238, r2239).
