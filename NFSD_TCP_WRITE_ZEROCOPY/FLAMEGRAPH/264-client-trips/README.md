@@ -952,3 +952,12 @@ stays on build 559 with H265 from its `updates/` (nfs 9836).
   apply` ended in the settled setting.  `common.sh` now finds each
   data drive by its serial (`5ef4b0faf003`; Mike: the passes keep
   using 665W), not by filesystem UUID, which the framework changes.
+- **t2-r2246, build 564 with H265, `/hs/nvme6` and `/hs/nvme7` on
+  their own drives again (Mike: "run the READ pass again"): 78.72
+  GB/s, FAIL**, no new kernel warning, no drive stepped down; port a
+  38.69 GB/s, its drives 9.6 to 9.7 GB/s each; port b 40.03, its drives
+  10.0 to 10.2 (against 10.6 to 10.8 in t2-r2245); the busiest 98 and
+  99% busy, rings 25%, no ring or FIFO drops.  Nothing in the kernel,
+  sunrpc, client or setting changed since t2-r2245 (81.38): port b's
+  drives gave up 0.6 GB/s each, as in the falls of back-to-back passes
+  before the reset (81.68, 80.83, 79.05, t2-r2238 to r2240).
