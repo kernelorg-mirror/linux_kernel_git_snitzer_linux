@@ -1486,22 +1486,27 @@ struct xfs_noserial_range {
 };
 
 /*
- * For A/B testing: N makes any entry on the other list count as an
- * overlap, so that a synchronous direct write anywhere in the file sends
- * every IOCB_NOSERIAL buffered write exclusive, and waits for all of them.
- * Either value catches every real overlap, so it may change at any time.
+ * For A/B testing, xfs.noserial_mode:
+ *  0  serial: IOCB_NOSERIAL buffered writes to a file run one at a time,
+ *     under i_noserial_serial, as under i_noserial_lock before commit
+ *     a61a8d24aac03, and the sync direct write check is file-wide;
+ *  1  wide: they run beside each other; the sync direct write check is
+ *     file-wide, as in commit a61a8d24aac03;
+ *  2  range (default): the check covers overlapping ranges only.
+ * Each mode catches every real overlap.  A buffered write reads the mode
+ * once, so the mode may change while writes are in flight.
  */
-static bool xfs_noserial_range = true;
-module_param_named(noserial_range, xfs_noserial_range, bool, 0644);
-MODULE_PARM_DESC(noserial_range,
-	"IOCB_NOSERIAL buffered writes wait only for overlapping sync direct writes (default Y)");
+static unsigned int xfs_noserial_mode = 2;
+module_param_named(noserial_mode, xfs_noserial_mode, uint, 0644);
+MODULE_PARM_DESC(noserial_mode,
+	"IOCB_NOSERIAL buffered writes: 0 serial, 1 file-wide sync DIO check, 2 range check (default)");
 
 static bool xfs_noserial_overlaps(struct list_head *head, loff_t start,
 				  loff_t end)
 {
 	struct xfs_noserial_range *r;
 
-	if (!READ_ONCE(xfs_noserial_range))
+	if (READ_ONCE(xfs_noserial_mode) < 2)
 		return !list_empty(head);
 	list_for_each_entry(r, head, list)
 		if (r->start < end && start < r->end)
@@ -1682,7 +1687,7 @@ xfs_file_buffered_write(
 	ssize_t			ret;
 	bool			cleared_space = false;
 	struct xfs_noserial_range br;
-	bool			noserial, excl = false;
+	bool			noserial, serial = false, excl = false;
 	unsigned int		iolock;
 
 write_retry:
@@ -1729,6 +1734,17 @@ write_retry:
 
 		br.start = round_down(iocb->ki_pos, fmax);
 		br.end = round_up(iocb->ki_pos + iov_iter_count(from), fmax);
+		serial = READ_ONCE(xfs_noserial_mode) == 0;
+		if (serial) {
+			if (iocb->ki_flags & IOCB_NOWAIT) {
+				if (!mutex_trylock(&ip->i_noserial_serial)) {
+					ret = -EAGAIN;
+					goto out;
+				}
+			} else {
+				mutex_lock(&ip->i_noserial_serial);
+			}
+		}
 		spin_lock(&ip->i_noserial_lock);
 		if (xfs_noserial_overlaps(&ip->i_noserial_dios, br.start,
 					  br.end)) {
@@ -1737,6 +1753,9 @@ write_retry:
 			 * this folio.  The exclusive IOLOCK waits for it.
 			 */
 			spin_unlock(&ip->i_noserial_lock);
+			if (serial)
+				mutex_unlock(&ip->i_noserial_serial);
+			serial = false;
 			xfs_iunlock(ip, iolock);
 			excl = true;
 			goto write_retry;
@@ -1762,6 +1781,8 @@ write_retry:
 		 */
 		xfs_noserial_del(ip, &br);
 		wake_up_var(&ip->i_noserial_bws);
+		if (serial)
+			mutex_unlock(&ip->i_noserial_serial);
 	}
 
 	/*
