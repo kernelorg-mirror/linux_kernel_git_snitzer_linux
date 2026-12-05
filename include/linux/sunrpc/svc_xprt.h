@@ -113,10 +113,9 @@ struct svc_call_peek {
 #define SVC_TCP_PEEK_HDR_WORDS	8
 #define SVC_TCP_PEEK_WORDS	64
 
-#if IS_ENABLED(CONFIG_KUNIT)
+/* Also classifies a call a thread received (svc_rtc_note_call()) */
 int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
 		       struct svc_call_peek *pk);
-#endif
 
 struct svc_xprt_class {
 	const char		*xcl_name;
@@ -480,6 +479,7 @@ int	svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp);
 void	svc_rtc_xprt_stop(struct svc_xprt *xprt);
 void	svc_rtc_xprt_detach(struct svc_xprt *xprt);
 bool	svc_rtc_should_divert(struct svc_xprt *xprt);
+void	svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt);
 enum svc_rtc_verdict svc_rtc_recv_step(struct svc_xprt *xprt,
 				       enum svc_rtc_reason *reason,
 				       const struct svc_rtc_ops **opsp);

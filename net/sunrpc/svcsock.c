@@ -7890,8 +7890,8 @@ static bool svc_tcp_peek_skip(const __be32 *w, unsigned int end,
  *       header's SVC_TCP_PEEK_HDR_WORDS: peek its opnums' window
  *   %-EAGAIN: the bytes do not start a whole single-fragment call header
  */
-VISIBLE_IF_KUNIT int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
-					struct svc_call_peek *pk)
+int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
+		       struct svc_call_peek *pk)
 {
 	unsigned int i = 8, end;
 	u32 marker;

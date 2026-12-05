@@ -4391,32 +4391,31 @@ static void svc_add_new_temp_xprt(struct svc_serv *serv, struct svc_xprt *newxpt
  * A thread received @rqstp's call on a connection whose calls go to
  * threads (SVC_RTC_THREAD_CALLS): if the hook would serve this one, as a
  * READ with only READs served, let the connection's next receive take the
- * work item again.  The flavor is not checked: a connection that sends
- * another flavor is marked again by the next peek.
+ * work item again.  The call is classified as the peek classifies it
+ * (svc_tcp_peek_parse()), so an NFSv4 COMPOUND is judged by its opnums
+ * as an NFSv3 call is by its procedure.  The flavor is not checked: a
+ * connection that sends another flavor is marked again by the next peek.
  */
-static void svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
+VISIBLE_IF_KUNIT void svc_rtc_note_call(struct svc_rqst *rqstp,
+					struct svc_xprt *xprt)
 {
 	struct svc_rtc_conn *conn = smp_load_acquire(&xprt->xpt_rtc);
 	const struct svc_rtc_ops *ops;
 	struct svc_call_peek pk;
-	const __be32 *p;
+	__be32 w[SVC_TCP_PEEK_WORDS];
+	unsigned int n;
 	bool want;
 
 	if (likely(!conn) || !test_bit(SVC_RTC_THREAD_CALLS, &conn->flags) ||
 	    rqstp->rq_deferred || test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
 		return;
-	/* xid, type, rpcvers, prog, vers, proc */
-	if (rqstp->rq_arg.head[0].iov_len < 6 * sizeof(__be32))
+	/* The head's first words from the xid on, behind their record marker */
+	n = min_t(unsigned int, rqstp->rq_arg.head[0].iov_len / sizeof(*w),
+		  ARRAY_SIZE(w) - 1);
+	w[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | (n * sizeof(*w)));
+	memcpy(&w[1], rqstp->rq_arg.head[0].iov_base, n * sizeof(*w));
+	if (svc_tcp_peek_parse(w, (n + 1) * sizeof(*w), &pk) < 0)
 		return;
-	p = rqstp->rq_arg.head[0].iov_base;
-	if (p[1] != rpc_call || be32_to_cpu(p[2]) != RPC_VERSION)
-		return;
-	/* No opnums are read: an NFSv4 COMPOUND is not served from here */
-	pk = (struct svc_call_peek){
-		.prog	= be32_to_cpu(p[3]),
-		.vers	= be32_to_cpu(p[4]),
-		.proc	= be32_to_cpu(p[5]),
-	};
 	rcu_read_lock();
 	ops = rcu_dereference(xprt->xpt_server->sv_rtc);
 	want = ops && ops->want_call && ops->want_call(xprt, &pk);
@@ -4424,6 +4423,7 @@ static void svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 	if (want)
 		clear_bit(SVC_RTC_THREAD_CALLS, &conn->flags);
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_note_call);
 
 static int svc_xprt_recv_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 {
