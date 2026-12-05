@@ -41,12 +41,13 @@ typedef struct xfs_inode {
 	struct xfs_inode_log_item *i_itemp;	/* logging information */
 	struct rw_semaphore	i_lock;		/* inode lock */
 	/*
-	 * Serialises IOCB_NOSERIAL buffered writes, which hold the IOLOCK
-	 * shared, against each other.  Taken after the IOLOCK and before the
-	 * folio lock and the ILOCK; a synchronous direct write takes and drops
-	 * it, holding nothing, to wait out such a write.
+	 * IOCB_NOSERIAL buffered writes in progress under the shared IOLOCK,
+	 * and synchronous direct writes in flight.  Each side counts itself
+	 * and then looks at the other: a buffered write that finds a sync
+	 * direct write takes the IOLOCK exclusive instead, and a sync direct
+	 * write waits, holding nothing, for i_noserial_bw to drain.
 	 */
-	struct mutex		i_noserial_lock;
+	atomic_t		i_noserial_bw;	/* NOSERIAL buffered writes */
 	atomic_t		i_noserial_dio;	/* sync direct writes in flight */
 	atomic_t		i_pincount;	/* inode pin count */
 	struct llist_node	i_gclist;	/* deferred inactivation list */
