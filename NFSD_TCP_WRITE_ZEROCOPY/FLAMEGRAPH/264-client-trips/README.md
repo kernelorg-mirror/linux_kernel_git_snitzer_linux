@@ -918,3 +918,20 @@ stays on build 559 with H265 from its `updates/` (nfs 9836).
   100% busy on both.  0.6 GB/s below t2-r2241, the loss on port a's
   drives this time (port b's gained 0.2 each); on 558 the second pass
   of three had fallen 0.85 (t2-r2238, r2239).
+- **After a power reset (5 December, 15:46), build 564 again with
+  H265: both ports answered 3 of 3 both ways before `bringup.sh`.  The
+  boot numbered the NVMe drives differently: the Micron root drive is
+  now `nvme7n1` (`nvme8n1` before) and the eighth data drive
+  `nvme8n1`, so `bringup.sh 32768 256` left `/hs/nvme7` unmounted and
+  the first READ pass, t2-r2244, stopped before fio on "/hs/nvme7 is
+  not mounted".  Its end audit's two BAD client items (workqueue scope
+  numa, irqbalance inactive) were read before twoport.sh had put the
+  client back; the client was at rest ten seconds later.  With
+  `nvme8n1` (the only unmounted data XFS, holding `zcbudget` as the
+  others) mounted `noatime,lazytime` at `/hs/nvme7` and `settled.sh
+  apply` ending in "the settled setting":**
+- **t2-r2245, build 564 with H265 after the reset: 81.38 GB/s, PASS**,
+  no new kernel warning, no drive stepped down; port a 38.70 GB/s, its
+  drives 9.4 to 9.5 GB/s each; port b 42.68, its drives 10.6 to 10.8;
+  the busiest 98% and 100% busy.  Beside t2-r2241 and r2243 (82.33,
+  81.73), the same within the run-to-run spread.
