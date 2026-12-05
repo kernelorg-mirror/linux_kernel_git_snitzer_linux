@@ -1485,11 +1485,24 @@ struct xfs_noserial_range {
 	loff_t			end;		/* exclusive */
 };
 
+/*
+ * For A/B testing: N makes any entry on the other list count as an
+ * overlap, so that a synchronous direct write anywhere in the file sends
+ * every IOCB_NOSERIAL buffered write exclusive, and waits for all of them.
+ * Either value catches every real overlap, so it may change at any time.
+ */
+static bool xfs_noserial_range = true;
+module_param_named(noserial_range, xfs_noserial_range, bool, 0644);
+MODULE_PARM_DESC(noserial_range,
+	"IOCB_NOSERIAL buffered writes wait only for overlapping sync direct writes (default Y)");
+
 static bool xfs_noserial_overlaps(struct list_head *head, loff_t start,
 				  loff_t end)
 {
 	struct xfs_noserial_range *r;
 
+	if (!READ_ONCE(xfs_noserial_range))
+		return !list_empty(head);
 	list_for_each_entry(r, head, list)
 		if (r->start < end && start < r->end)
 			return true;
