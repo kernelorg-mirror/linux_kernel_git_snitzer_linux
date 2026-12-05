@@ -864,6 +864,16 @@ from its `updates/` (nfs 9836).
   drives 9.4 to 9.5 GB/s each, port b's 10.7 to 10.8, the busiest 98
   and 100% busy.  Port a's drives gave up 0.2 GB/s each against
   t2-r2238, port b's held.
+- **t2-r2240, H265 once more (Mike: "run the READ pass once more"):
+  79.05 GB/s, FAIL**, no new kernel warning, no drive stepped down;
+  port a's drives 9.7 to 9.8 GB/s each, port b's 10.0 to 10.1, the
+  busiest 98 and 99% busy.  This time port a's drives gained and port
+  b's gave up 0.7 GB/s each.
+
+The three passes ran back to back, five minutes apart, with nothing
+changed: 81.68, 80.83, 79.05.  Each lower than the one before, as
+H259's 83.69 then 79.06 (t2-r2235, r2237), and the loss moved from one
+port's drives to the other's between passes.
 
 Beside round 264's passes on H265 (77.87 to 80.94, t2-r2225 to
 r2236) and H259's (77.13 to 83.69), it is in the same spread: the mesh
