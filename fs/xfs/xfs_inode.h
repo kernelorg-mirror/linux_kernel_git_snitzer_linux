@@ -51,6 +51,7 @@ typedef struct xfs_inode {
 	spinlock_t		i_noserial_lock;
 	struct list_head	i_noserial_bws;	/* NOSERIAL buffered writes */
 	struct list_head	i_noserial_dios; /* sync direct writes */
+	struct mutex		i_noserial_serial; /* TEST: noserial_mode=0 */
 	atomic_t		i_pincount;	/* inode pin count */
 	struct llist_node	i_gclist;	/* deferred inactivation list */
 
