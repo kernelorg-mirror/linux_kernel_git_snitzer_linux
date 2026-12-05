@@ -790,8 +790,9 @@ xfs_fs_inode_init_once(
 	atomic_set(&ip->i_pincount, 0);
 	spin_lock_init(&ip->i_flags_lock);
 	init_rwsem(&ip->i_lock);
-	atomic_set(&ip->i_noserial_bw, 0);
-	atomic_set(&ip->i_noserial_dio, 0);
+	spin_lock_init(&ip->i_noserial_lock);
+	INIT_LIST_HEAD(&ip->i_noserial_bws);
+	INIT_LIST_HEAD(&ip->i_noserial_dios);
 }
 
 /*
