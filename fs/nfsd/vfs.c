@@ -1357,14 +1357,12 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		  struct nfsd_file *nf, unsigned int nvecs,
 		  unsigned long *cnt, struct kiocb *kiocb)
 {
-	struct nfs_dio_seg_hold holds[NFS_DIO_MAX_SEGS];
-	size_t written[NFS_DIO_MAX_SEGS];
 	struct nfs_dio_split split;
 	struct file *file = nf->nf_file;
 	loff_t start = kiocb->ki_pos;
-	unsigned int nsegs, nheld = 0, i;
+	unsigned int nsegs, i;
 	int sync_flags;
-	ssize_t host_err = 0;
+	ssize_t host_err;
 	size_t expected;
 
 	nsegs = nfsd_write_dio_iters_init(rqstp, fhp, nf, rqstp->rq_bvec,
@@ -1374,7 +1372,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * Sync a split WRITE once, after its last segment, instead of after
 	 * each segment that carries IOCB_DSYNC. A single segment keeps the
 	 * flag so a direct overwrite can complete with FUA instead of a cache
-	 * flush.
+	 * flush. The sync writes back the buffered DONTCACHE segments, so
+	 * they do not kick DONTCACHE writeback.
 	 */
 	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
@@ -1383,6 +1382,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		struct nfs_dio_seg *seg = &split.segs[i];
 
 		kiocb->ki_flags = seg->flags & ~sync_flags;
+		if (sync_flags)
+			kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
@@ -1391,26 +1392,23 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					seg->iter.count, kiocb->ki_flags);
 
 		expected = iov_iter_count(&seg->iter);
-		nfs_dio_seg_hold(file, seg, kiocb->ki_pos, expected,
-				 &holds[nheld]);
+
 		host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
 		if (host_err < 0)
-			break;
-		written[nheld++] = host_err;
+			return host_err;
 		*cnt += host_err;
 		if (host_err < (ssize_t)expected)
 			break;	/* partial write */
 	}
 
-	if (host_err >= 0 && sync_flags && *cnt)
+	if (sync_flags && *cnt) {
 		host_err = vfs_fsync_range(file, start, start + *cnt - 1,
 					   !(sync_flags & IOCB_SYNC));
+		if (host_err < 0)
+			return host_err;
+	}
 
-	/* Complete the shared units once the WRITE and its fsync are done. */
-	for (i = 0; i < nheld; i++)
-		nfs_dio_seg_release(file, &holds[i], written[i]);
-
-	return host_err < 0 ? host_err : 0;
+	return 0;
 }
 
 /**

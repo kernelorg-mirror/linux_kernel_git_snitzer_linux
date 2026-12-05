@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Direct I/O helpers shared by NFSD and the NFS client's LOCALIO path:
- * splitting a misaligned write into direct and buffered segments, and
- * holding the page a buffered boundary segment shares with another write.
+ * splitting a misaligned write into direct and buffered segments.
  */
 #ifndef _LINUX_NFS_DIO_H
 #define _LINUX_NFS_DIO_H
@@ -35,9 +34,10 @@ struct nfs_dio_policy {
 	unsigned int	min_middle_bytes;
 	/*
 	 * Buffered segments carry IOCB_DONTCACHE, when the file system
-	 * supports it, and hold the page each shares with the other write
-	 * that covers the rest of it; see nfs_dio_seg_hold().  Otherwise they
-	 * are ordinary cached writes and their pages stay until reclaim.
+	 * supports it; the page cache keeps the page each shares with the
+	 * other writes that cover the rest of it until a write completes it.
+	 * Otherwise they are ordinary cached writes and their pages stay
+	 * until reclaim.
 	 */
 	bool		dontcache;
 };
@@ -47,7 +47,6 @@ struct nfs_dio_policy {
 struct nfs_dio_seg {
 	struct iov_iter	iter;
 	int		flags;		/* IOCB_* flags for this segment */
-	bool		claim;		/* hold the pages it shares, see nfs_dio_seg_hold() */
 };
 
 struct nfs_dio_split {
@@ -66,17 +65,6 @@ struct nfs_dio_split {
 	u32			mem_offset;
 };
 
-/*
- * The units a segment holds for the other write across its own; filled in
- * by nfs_dio_seg_hold() before the write, consumed by nfs_dio_seg_release()
- * after it.
- */
-struct nfs_dio_seg_hold {
-	loff_t	first, last;
-	size_t	first_len;	/* the segment's bytes in its first unit */
-	bool	complete_first, complete_last;
-};
-
 /**
  * nfs_dio_sync_flags - the stability flags to persist a split write with once
  * @split: how the write was split
@@ -84,10 +72,11 @@ struct nfs_dio_seg_hold {
  *
  * A synchronous write that was split is persisted once, after all of its
  * segments, rather than by each one: the caller strips the returned flags
- * from every segment and syncs the bytes written afterwards.  An unsplit
- * write keeps its flags: its one segment, direct or buffered, is persisted
- * exactly once by the write itself, and a direct one can still complete a
- * DATA_SYNC overwrite with FUA writes.
+ * from every segment, marks each IOCB_DONTCACHE_NOKICK since its own sync
+ * writes the buffered DONTCACHE segments back, and syncs the bytes written
+ * afterwards.  An unsplit write keeps its flags: its one segment, direct or
+ * buffered, is persisted exactly once by the write itself, and a direct one
+ * can still complete a DATA_SYNC overwrite with FUA writes.
  *
  * Return: IOCB_DSYNC and IOCB_SYNC as set in @iocb_flags for a split write,
  * 0 for an unsplit one.
@@ -125,9 +114,5 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 		   unsigned int direction, struct bio_vec *bvec,
 		   unsigned int nvecs, loff_t pos, unsigned long total,
 		   int iocb_flags, struct nfs_dio_split *split);
-void nfs_dio_seg_hold(struct file *file, const struct nfs_dio_seg *seg,
-		      loff_t pos, size_t len, struct nfs_dio_seg_hold *hold);
-void nfs_dio_seg_release(struct file *file, const struct nfs_dio_seg_hold *hold,
-			 size_t written);
 
 #endif /* _LINUX_NFS_DIO_H */

@@ -1,3 +1,40 @@
+* Sat Dec 05 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-7]
+- nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
+  outside of file_start_write()" as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-freeze-v1-1-447caf7af2ca@kernel.org/),
+  as 7.3.7-20 does: the completion of a short LOCALIO write restarts it
+  in the same task, which took sb_writers again and could block behind
+  freeze_super() forever; the base merge of
+  nfsd-testing-canary-dontcache-LOCALIO is rebuilt on it
+- nfsd-testing-canary adds Jeff Layton's "LOCALIO: don't recall a
+  localio client's own delegations" series as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-deleg-v1-0-9dcb7d24e425@kernel.org/),
+  as 7.3.7-20 does, on the 6.12-only svcrdma commits: a LOCALIO open runs
+  in the NFS client's task, not an nfsd thread, so NFSD recalled the
+  client's own delegation on its first LOCALIO read or write; the client
+  now passes the NFSv4 client ID whose open state covers the I/O, NFSD
+  records it against the opening task, and a lease break by that
+  client's own LOCALIO open no longer recalls its delegation; pNFS
+  flexfiles passes it for a data server open
+- nfsd-testing-canary-dontcache is rebased on it and carries v13 of the
+  series as posted
+  (https://lore.kernel.org/linux-fsdevel/cover.1796367526.git.snitzer@kernel.org/),
+  as 7.3.7-19 does, its 6.12 notes kept: iomap keeps a folio that a
+  DONTCACHE write covers only partially until a write completes it: the
+  write that finds the rest of the folio uptodate and below EOF marks it
+  dropbehind; IOCB_DONTCACHE_NOKICK replaces IOCB_DONTCACHE_DEFER and
+  filemap_dontcache_edge_complete(): a writer that syncs the range itself
+  skips the DONTCACHE writeback kick, and NFSD sets it on the segments of
+  a split FILE_SYNC or DATA_SYNC WRITE rather than holding their shared
+  pages until its fsync is done; on 6.12, which advances an iomap
+  iterator only once a mapping is written, iomap counts the bytes a
+  write has left from each folio, so the last folio of a write that
+  spans several is kept too
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it, as in
+  7.3.7-19: nfs_common shares NFSD's direct I/O write split without the
+  page hold helpers, and LOCALIO sets IOCB_DONTCACHE_NOKICK on the
+  segments of a synchronous write it persists once, after all of them
+
 * Thu Nov 12 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-6]
 - nfsd-testing takes "NFSD: Refuse a direct READ whose aligned range
   exceeds the reply pages" from cel/nfsd-testing, as 7.3.3-16 does: with
