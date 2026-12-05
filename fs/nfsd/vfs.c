@@ -1606,8 +1606,15 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
 		kiocb->ki_flags = segments[i].flags & ~sync_flags;
-		if (sync_flags && (kiocb->ki_flags & IOCB_DONTCACHE))
-			kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+		if (kiocb->ki_flags & IOCB_DONTCACHE) {
+			/*
+			 * Briefly keep a page this segment may share with a
+			 * subsequent WRITE, so that WRITE need not read it back.
+			 */
+			kiocb->ki_flags |= IOCB_DONTCACHE_DELAYED;
+			if (sync_flags)
+				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+		}
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					segments[i].iter.count,
 					kiocb->ki_flags);
