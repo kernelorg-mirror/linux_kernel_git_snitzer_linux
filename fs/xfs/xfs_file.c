@@ -1470,9 +1470,11 @@ static ssize_t xfs_file_dio_write_dispatch(struct kiocb *iocb,
  * its writeback stores over the direct write's data what the buffered write
  * read before it.  A synchronous direct write holds the IOLOCK across the
  * I/O: count it in i_noserial_dio for xfs_file_buffered_write(), which then
- * takes the IOLOCK exclusive, and wait out a buffered write already under
- * i_noserial_lock.  An asynchronous one drops the IOLOCK once queued, and
- * any buffered write can then reach its folio.
+ * takes the IOLOCK exclusive, and wait for the IOCB_NOSERIAL buffered writes
+ * already in progress (i_noserial_bw) to finish.  Both sides count
+ * themselves before looking at the other, with a full barrier between, so
+ * at least one of them sees the other.  An asynchronous one drops the
+ * IOLOCK once queued, and any buffered write can then reach its folio.
  */
 static ssize_t xfs_file_dio_write(struct kiocb *iocb, struct iov_iter *from)
 {
@@ -1482,8 +1484,9 @@ static ssize_t xfs_file_dio_write(struct kiocb *iocb, struct iov_iter *from)
 
 	if (sync) {
 		atomic_inc(&ip->i_noserial_dio);
-		mutex_lock(&ip->i_noserial_lock);
-		mutex_unlock(&ip->i_noserial_lock);
+		smp_mb__after_atomic();
+		wait_var_event(&ip->i_noserial_bw,
+			       !atomic_read(&ip->i_noserial_bw));
 	}
 	ret = xfs_file_dio_write_dispatch(iocb, from);
 	if (sync)
@@ -1639,27 +1642,25 @@ write_retry:
 		goto out;
 
 	/*
-	 * Under the shared IOLOCK, buffered writes still run one at a time
-	 * against each other, as under the exclusive one: only direct writes
-	 * run beside them.
+	 * Under the shared IOLOCK, IOCB_NOSERIAL buffered writes run beside
+	 * each other and beside direct writes.  Each lies within one folio and
+	 * within EOF, on a file with an extent size hint: the folio lock keeps
+	 * two of them in one folio apart, the mapping is the direct write's
+	 * (ILOCK), there is no delalloc to punch after a short write, and
+	 * i_size does not move.  Count this write in i_noserial_bw before
+	 * looking for a synchronous direct write, see xfs_file_dio_write().
 	 */
 	noserial = iolock == XFS_IOLOCK_SHARED;
 	if (noserial) {
-		if (iocb->ki_flags & IOCB_NOWAIT) {
-			if (!mutex_trylock(&ip->i_noserial_lock)) {
-				ret = -EAGAIN;
-				goto out;
-			}
-		} else {
-			mutex_lock(&ip->i_noserial_lock);
-		}
+		atomic_inc(&ip->i_noserial_bw);
+		smp_mb__after_atomic();
 		/*
 		 * A synchronous direct write in flight may be writing this
-		 * folio, see xfs_file_dio_write().  The exclusive IOLOCK waits
-		 * for it.
+		 * folio.  The exclusive IOLOCK waits for it.
 		 */
 		if (atomic_read(&ip->i_noserial_dio)) {
-			mutex_unlock(&ip->i_noserial_lock);
+			if (atomic_dec_and_test(&ip->i_noserial_bw))
+				wake_up_var(&ip->i_noserial_bw);
 			xfs_iunlock(ip, iolock);
 			excl = true;
 			goto write_retry;
@@ -1673,8 +1674,8 @@ write_retry:
 		ret = iomap_file_buffered_write(iocb, from,
 				&xfs_buffered_write_iomap_ops,
 				&xfs_iomap_write_ops, NULL);
-	if (noserial)
-		mutex_unlock(&ip->i_noserial_lock);
+	if (noserial && atomic_dec_and_test(&ip->i_noserial_bw))
+		wake_up_var(&ip->i_noserial_bw);
 
 	/*
 	 * If we hit a space limit, try to free up some lingering preallocated
