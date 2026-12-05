@@ -96,6 +96,10 @@ For more context on DONTCACHE, please see these Linux commit headers:
 NFSD_IO_DONTCACHE will fall back to NFSD_IO_BUFFERED if the underlying
 filesystem doesn't indicate support by setting FOP_DONTCACHE.
 
+If the filesystem does its buffered writes through iomap, as XFS does,
+a page that an NFSD_IO_DONTCACHE WRITE shares with a subsequent WRITE is
+kept briefly, so that WRITE need not read it back.
+
 NFSD DIRECT
 ===========
 
@@ -196,6 +200,11 @@ Misaligned WRITE:
     controls the DONTCACHE marking of the buffered segments described
     above. Set it to N for a workload that reads back or rewrites what
     it just wrote.
+
+    If the buffered segments are DONTCACHE and the filesystem does its
+    buffered writes through iomap, as XFS does, a page that a start or
+    end segment shares with a subsequent WRITE is kept briefly, so that
+    WRITE need not read it back.
 
     A split FILE_SYNC or DATA_SYNC WRITE does not kick DONTCACHE
     writeback: its own sync writes the segments back.
