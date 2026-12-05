@@ -2591,6 +2591,20 @@ out_free:
 	return NULL;
 }
 
+/*
+ * Conn generations, one sequence for all sessions, so that a stale
+ * xpt_nfsd4_conn_gen never matches a reused session: see nfsd4_conn_bound().
+ * Zero is never a generation, so a new transport caches no hit.
+ */
+static atomic64_t nfsd4_conn_gen = ATOMIC64_INIT(0);
+
+/* After a conn leaves @s's se_conns (under cl_lock): drop cached hits on @s */
+static void nfsd4_conns_unlinked(struct nfsd4_session *s)
+{
+	atomic64_set_release(&s->se_conn_gen,
+			     atomic64_inc_return(&nfsd4_conn_gen));
+}
+
 static void free_conn(struct nfsd4_conn *c)
 {
 	svc_xprt_put(c->cn_xprt);
@@ -2607,6 +2621,7 @@ static void nfsd4_conn_lost(struct svc_xpt_user *u)
 	spin_lock(&clp->cl_lock);
 	if (!nfsd4_conn_unlinked(c)) {
 		list_del_rcu(&c->cn_persession);
+		nfsd4_conns_unlinked(c->cn_session);
 		free_conn(c);
 	}
 	nfsd4_probe_callback(clp);
@@ -2689,6 +2704,7 @@ static void nfsd4_del_conns(struct nfsd4_session *s)
 	while (!list_empty(&s->se_conns)) {
 		c = list_first_entry(&s->se_conns, struct nfsd4_conn, cn_persession);
 		list_del_rcu(&c->cn_persession);	/* race D */
+		nfsd4_conns_unlinked(s);
 		spin_unlock(&clp->cl_lock);
 
 		unregister_xpt_user(c->cn_xprt, &c->cn_xpt_user);
@@ -2853,6 +2869,7 @@ static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
 	gen_sessionid(new, sessionid_rand);
 
 	INIT_LIST_HEAD(&new->se_conns);
+	atomic64_set(&new->se_conn_gen, atomic64_inc_return(&nfsd4_conn_gen));
 
 	atomic_set(&new->se_ref, 1);	/* the table reference */
 	new->se_dead = false;
@@ -5383,22 +5400,39 @@ static struct nfsd4_conn *__nfsd4_find_conn(struct svc_xprt *xpt, struct nfsd4_s
 }
 
 /*
- * Whether @xpt has a conn on @s's session, by pointer value only: @xpt is
- * not dereferenced, so no reference on it is needed.  The caller holds a
- * session reference or, on the lockless path, an in-use slot of @s, which
- * holds no count: nfsd4_del_conns() may then run beside this walk (race D).
- * It and nfsd4_conn_lost() unlink with list_del_rcu(), and free_conn()
- * frees after a grace period.
+ * Whether @xpt has a conn on @s's session.  @xpt's cached generation word
+ * is read and written, so the caller holds a reference on @xpt.  The caller
+ * holds a session reference or, on the lockless path, an in-use slot of @s,
+ * which holds no count: nfsd4_del_conns() may then run beside this walk
+ * (race D).  It and nfsd4_conn_lost() unlink with list_del_rcu(), and
+ * free_conn() frees after a grace period.
  * A hit is final: a conn lost meanwhile is a connection that was bound when
  * this check began.  A miss is only a hint for the thread path, which
  * nfsd4_sequence_check_conn() then decides under cl_lock; for the rtc
  * attempt a miss is the answer (it retries on a thread).
+ *
+ * A hit is cached in @xpt as @s's conn generation, which every unlink from
+ * se_conns replaces with a fresh global value (nfsd4_conns_unlinked()), so
+ * the cached hit holds only until a conn leaves the session.  Ordering: the
+ * unlinker's list_del_rcu() is ordered before its release store of the new
+ * generation; this reader's acquire load of the generation comes before its
+ * walk.  So a walk that read generation g sees every unlink made before g
+ * was stored, and an unlink after that stores g' != g: a hit cached as g
+ * matches only while no conn has left since a walk under g found @xpt.  g is
+ * read before the walk so a racing unlink leaves the cached g unmatched.
+ * The hit path is two loads; @xpt's word is written only when it changes.
+ * One word per transport assumes one session per transport (as Linux
+ * nconnect does): a transport used alternately by two sessions misses and
+ * rewrites the word on every SEQUENCE.
  */
 static bool nfsd4_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *s)
 {
+	s64 g = atomic64_read_acquire(&s->se_conn_gen);
 	struct nfsd4_conn *c;
 	bool bound = false;
 
+	if (atomic64_read(&xpt->xpt_nfsd4_conn_gen) == g)
+		return true;
 	rcu_read_lock();
 	list_for_each_entry_rcu(c, &s->se_conns, cn_persession) {
 		nfsd4_kunit_park(NFSD4_KUNIT_PARK_CONN);
@@ -5408,6 +5442,8 @@ static bool nfsd4_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *s)
 		}
 	}
 	rcu_read_unlock();
+	if (bound && atomic64_read(&xpt->xpt_nfsd4_conn_gen) != g)
+		atomic64_set(&xpt->xpt_nfsd4_conn_gen, g);
 	return bound;
 }
 
@@ -12203,6 +12239,23 @@ void nfsd4_kunit_put_session(struct nfsd4_session *ses)
 	nfsd4_put_session(ses);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_put_session);
+
+bool nfsd4_kunit_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *ses)
+{
+	return nfsd4_conn_bound(xpt, ses);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_conn_bound);
+
+/* Drop every transport's cached hit on @ses, as an unlink does */
+void nfsd4_kunit_uncache_conns(struct nfsd4_session *ses)
+{
+	struct nfs4_client *clp = ses->se_client;
+
+	spin_lock(&clp->cl_lock);
+	nfsd4_conns_unlinked(ses);
+	spin_unlock(&clp->cl_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_uncache_conns);
 
 /* What one slot shrinker scan does to @ses; the slots it took (0 or 1) */
 int nfsd4_kunit_shrink_session(struct nfsd4_session *ses)

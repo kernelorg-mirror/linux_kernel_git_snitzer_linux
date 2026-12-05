@@ -4310,6 +4310,8 @@ static void nfsd_rtc_v4_slot_conn_unbound(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, other);
 	memcpy(other, xprt, sizeof(*other));
+	/* a real transport starts uncached (svc_xprt_init() zeroes it) */
+	atomic64_set(&other->xpt_nfsd4_conn_gen, 0);
 	s->r->rq_xprt = other;
 	KUNIT_EXPECT_TRUE(test, rtcs_run(s, len, true));
 	s->r->rq_xprt = xprt;
@@ -8153,6 +8155,7 @@ static void nfsd_rtc_v4_slot_conn_lost_reader(struct kunit *test)
 	KUNIT_ASSERT_PTR_EQ(test, a->cn_xprt, p.s->r->rq_xprt);
 
 	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	nfsd4_kunit_uncache_conns(s->ses);	/* walk, not a cached hit */
 	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CONN);
 	rtcs_xp_lose(y);
 	if (parked) {
@@ -8201,17 +8204,49 @@ static void nfsd_rtc_v4_slot_conn_lost_own(struct kunit *test)
 	rtcs_xp_use(x, p.s->r);
 
 	p.len = rtcs_seq(p.s, 1, 1, 1, true);
+	nfsd4_kunit_uncache_conns(s->ses);	/* walk, not a cached hit */
 	parked = rtcs_park(test, &p, NFSD4_KUNIT_PARK_CONN);
 	rtcs_xp_lose(x);
 	rtcs_unpark(&p);
 	KUNIT_EXPECT_TRUE(test, parked);
 	RTCS_EXPECT_STATUS(test, rtcs_status(p.s), nfs_ok);
 	KUNIT_EXPECT_EQ(test, rtcs_conns(s, x->held), 0U);
+	/* the parked walk read the generation before the loss: no cached hit */
+	KUNIT_EXPECT_FALSE(test, nfsd4_kunit_conn_bound(x->held, s->ses));
 
 	RTCS_EXPECT_STATUS(test, rtcs_seq_on(p.s, x->held, 1, 2, 1), nfs_ok);
 	KUNIT_EXPECT_EQ(test, rtcs_conns(s, x->held), 0U);
 	KUNIT_EXPECT_EQ(test, rtcs_conns(s, NULL), 1U);
 	rtcs_xp_home(x);
+}
+
+/*
+ * KC5c: a transport's cached hit does not outlive its conn.  The check on a
+ * bound transport walks and caches, the next one hits from the cache; once
+ * the conn is lost the check on that transport misses.
+ */
+static void nfsd_rtc_v4_slot_conn_cache_lost(struct kunit *test)
+{
+	struct rtcs_xp *x;
+	struct rtcs *s;
+
+	s = rtcs_setup_slots(test, 2);
+	x = rtcs_xp_new(test);
+	RTCS_EXPECT_STATUS(test, rtcs_seq_on(s, x->xprt, 0, s->seq + 1, 0),
+			   nfs_ok);
+	s->seq++;
+	KUNIT_ASSERT_EQ(test, rtcs_conns(s, x->xprt), 1U);
+	x->held = x->xprt;
+	svc_xprt_get(x->held);
+
+	KUNIT_EXPECT_TRUE(test, nfsd4_kunit_conn_bound(x->held, s->ses));
+	KUNIT_EXPECT_EQ(test, atomic64_read(&x->held->xpt_nfsd4_conn_gen),
+			atomic64_read(&s->ses->se_conn_gen));
+	KUNIT_EXPECT_TRUE(test, nfsd4_kunit_conn_bound(x->held, s->ses));
+
+	rtcs_xp_lose(x);
+	KUNIT_ASSERT_EQ(test, rtcs_conns(s, x->held), 0U);
+	KUNIT_EXPECT_FALSE(test, nfsd4_kunit_conn_bound(x->held, s->ses));
 }
 
 /*
@@ -8278,11 +8313,15 @@ static void nfsd_rtc_v4_slot_conn_session_free(struct kunit *test)
  * (nfsd4_conn_unlinked(): list_empty() stays false after list_del_rcu())
  * and do nothing; a conn it took as linked would be unlinked and freed a
  * second time.  The test holds the transport's xpt_lock to hold the put in
- * the gap, then does what call_xpt_users() does.
+ * the gap, then does what call_xpt_users() does.  The unlink in the put
+ * (nfsd4_del_conns()) must also replace se_conn_gen: a transport's cached
+ * hit would otherwise outlive its conn.
  */
 static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 {
+	bool gen_moved = false;
 	struct rtcs_put p = {};
+	s64 gen;
 	struct nfsd4_conn *c = NULL;
 	struct svc_xpt_user *u;
 	struct nfs4_client *clp;
@@ -8301,6 +8340,7 @@ static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 	s->seq++;
 	KUNIT_ASSERT_EQ(test, rtcs_users(zx), 1U);
 	rtcs_destroy_to_last(test, s);
+	gen = atomic64_read(&s->ses->se_conn_gen);
 
 	p.s = s;
 	p.ses = s->ses;
@@ -8314,6 +8354,9 @@ static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 	end = jiffies + RTCS_WAIT;
 	while (!(gap = rtcs_conns(s, zx) == 0) && time_before(jiffies, end))
 		cpu_relax();
+	/* The put holds the session while it waits on xpt_lock. */
+	if (gap)
+		gen_moved = atomic64_read(&p.ses->se_conn_gen) != gen;
 	if (gap && !list_empty(&zx->xpt_users)) {
 		u = list_first_entry(&zx->xpt_users, struct svc_xpt_user, list);
 		c = container_of(u, struct nfsd4_conn, cn_xpt_user);
@@ -8328,6 +8371,7 @@ static void nfsd_rtc_v4_slot_conn_del_lost(struct kunit *test)
 	wait_for_completion(&p.done);
 	s->session_live = false;
 	KUNIT_EXPECT_TRUE(test, gap);
+	KUNIT_EXPECT_TRUE(test, gen_moved);
 	KUNIT_EXPECT_NOT_NULL(test, c);
 	KUNIT_EXPECT_TRUE(test, unlinked);
 	KUNIT_EXPECT_EQ(test, rtcs_users(zx), 0U);
@@ -9829,6 +9873,7 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_first_binds),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_lost_reader),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_lost_own),
+	KUNIT_CASE(nfsd_rtc_v4_slot_conn_cache_lost),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_bind_race),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_session_free),
 	KUNIT_CASE(nfsd_rtc_v4_slot_conn_del_lost),

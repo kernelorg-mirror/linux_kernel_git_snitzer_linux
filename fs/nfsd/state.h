@@ -536,6 +536,7 @@ struct nfsd4_session {
 	struct nfsd4_channel_attrs se_fchannel;
 	struct nfsd4_cb_sec	se_cb_sec;
 	struct list_head	se_conns;
+	atomic64_t		se_conn_gen;	/* replaced on each unlink */
 	u32			se_cb_seq_nr[NFSD_BC_SLOT_TABLE_SIZE];
 	struct xarray		se_slots;	/* forward channel slots */
 	u16			se_slot_gen;
@@ -1173,6 +1174,8 @@ time64_t nfsd4_next_boot_time(struct nfsd_net *nn);
 struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
 					      struct nfs4_sessionid *sid);
 void nfsd4_kunit_put_session(struct nfsd4_session *ses);
+bool nfsd4_kunit_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *ses);
+void nfsd4_kunit_uncache_conns(struct nfsd4_session *ses);
 int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec);
 int nfsd4_kunit_shrink_session(struct nfsd4_session *ses);
 void nfsd4_kunit_age_slot_mark(struct nfsd4_session *ses);
