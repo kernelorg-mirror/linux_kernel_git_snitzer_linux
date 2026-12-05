@@ -197,6 +197,9 @@ Misaligned WRITE:
     above. Set it to N for a workload that reads back or rewrites what
     it just wrote.
 
+    A split FILE_SYNC or DATA_SYNC WRITE does not kick DONTCACHE
+    writeback: its own sync writes the segments back.
+
 Tracing:
     The nfsd_read_direct trace event marks a READ that NFSD issues as
     O_DIRECT. It records the offset and length the client requested.
