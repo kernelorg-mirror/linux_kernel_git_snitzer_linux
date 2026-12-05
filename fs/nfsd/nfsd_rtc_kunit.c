@@ -3736,6 +3736,92 @@ static void nfsd_rtc_v4_peek_decline(struct kunit *test)
 	svc_rtc_xprt_detach(x);
 }
 
+/*
+ * A thread receives @len bytes of @w (a record, marker first) on @x, as
+ * svc_xprt_recv_call() leaves it: rq_arg's head from the xid on.
+ */
+static void rtcv4_note(struct kunit *test, struct svc_xprt *x,
+		       const __be32 *w, unsigned int len)
+{
+	struct svc_rqst *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->rq_arg.head[0].iov_base = (void *)(w + 1);
+	r->rq_arg.head[0].iov_len = len - 4;
+	svc_rtc_note_call(r, x);
+}
+
+/*
+ * The thread path re-arms an NFSv4 connection (MO-014471): a non-READ
+ * COMPOUND the peek declines sends the connection's calls to threads
+ * (SVC_RTC_THREAD_CALLS, not diverted); a thread's receive of another
+ * non-READ COMPOUND keeps them there, of SEQUENCE, PUTFH, READ diverts its
+ * next receive again.  An NFSv3 READ re-arms as before.
+ */
+static void nfsd_rtc_v4_rearm(struct kunit *test)
+{
+	static const struct rtcv4_call read = {
+		"seq-putfh-read", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ },
+		{ 0, 0 }, RTCV4_SID_OPEN, true, 0 };
+	struct rtcn *t = test->priv;
+	struct svc_xprt *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	__be32 *w = kunit_kzalloc(test, RTCV4_WORDS * 4, GFP_KERNEL);
+	enum svc_rtc_reason reason;
+	unsigned int args, len;
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(t->serv, &nfsd3_rtc_ops), 0);
+	kref_init(&x->xpt_ref);
+	mutex_init(&x->xpt_mutex);
+	x->xpt_server = t->serv;
+	x->xpt_ops = &rtcv4_xprt_ops;
+	x->xpt_net = &init_net;
+	set_bit(XPT_TEMP, &x->xpt_flags);
+	set_bit(XPT_DATA, &x->xpt_flags);
+	set_bit(XPT_BUSY, &x->xpt_flags);
+	KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(x, GFP_KERNEL), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
+
+	/* SEQUENCE, PUTFH, GETATTR: declined at the peek, calls to threads */
+	rtcv4_cur_wire = w;
+	rtcv4_cur_len = len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	reason = SVC_RTC_NR_REASONS;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NOT_FAST);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_THREAD_CALLS,
+					 &x->xpt_rtc->flags));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(x));
+
+	/* A thread receives another non-READ COMPOUND: still threads */
+	rtcv4_note(test, x, w, len);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(x));
+	/* ... and SEQUENCE, PUTFH, READ: the next receive diverts */
+	len = rtcv4_wire(w, &read, 40, &args);
+	rtcv4_note(test, x, w, len);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_THREAD_CALLS,
+					  &x->xpt_rtc->flags));
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
+
+	/* NFSv3: GETATTR marks the connection, a received READ re-arms it */
+	len = rtcv4_wire(w, &rtcv4_calls[0], 40, &args);
+	w[5] = cpu_to_be32(3);
+	w[6] = cpu_to_be32(NFSPROC3_GETATTR);
+	rtcv4_cur_len = len;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(x));
+	w[6] = cpu_to_be32(NFSPROC3_READ);
+	rtcv4_note(test, x, w, len);
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(x));
+
+	svc_rtc_unregister(t->serv);
+	svc_rtc_xprt_stop(x);
+	KUNIT_EXPECT_EQ(test, kref_read(&x->xpt_ref), 1);
+	svc_rtc_xprt_detach(x);
+}
+
 /* The READ decoder sizes its reply by the transport's class. */
 static struct svc_xprt_class rtcv4_class = {
 	.xcl_name		= "rtcv4",
@@ -3834,6 +3920,7 @@ static void nfsd_rtc_v4_shape(struct kunit *test)
 static struct kunit_case nfsd_rtc_v4_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_peek_parse),
 	KUNIT_CASE(nfsd_rtc_v4_peek_decline),
+	KUNIT_CASE(nfsd_rtc_v4_rearm),
 	KUNIT_CASE(nfsd_rtc_v4_shape),
 	{}
 };
