@@ -42,12 +42,18 @@ kdump_armed || exit 1
 # (Mike, 16 November).  Then run every risky step through step.sh.
 "$RIG/crashlog.sh" || { echo "crashlog.sh failed: no record would survive a hang"; exit 1; }
 # The drives are not in /etc/fstab, and place below needs nfsd's threads (on
-# tardis1 hammerspace-nfsd-tuning starts them).  data_drives names a drive
-# here only while nothing is mounted on /hs/nvmeN.
-for dv in $(data_drives); do
-	mp=/hs/${dv%n1}
-	mountpoint -q $mp || mount -o noatime,lazytime /dev/$dv $mp || { echo "cannot mount $dv on $mp"; exit 1; }
+# tardis1 hammerspace-nfsd-tuning starts them).  Each /hs/nvmeN gets the
+# drive holding its filesystem's UUID (common.sh's data_drive), whatever
+# the boot numbered it.
+for n in $DATA_DRIVES; do
+	mp=/hs/nvme$n
+	mountpoint -q $mp && continue
+	dv=$(data_drive $n)
+	[ -n "$dv" ] || { echo "WARNING: no drive for $mp${DATA_UUID[$n]:+ (UUID ${DATA_UUID[$n]})}: left unmounted"; continue; }
+	mount -o noatime,lazytime /dev/$dv $mp || { echo "cannot mount $dv on $mp"; exit 1; }
+	echo "$dv mounted on $mp"
 done
+data_drives > /dev/null || exit 1
 if ! systemctl cat hammerspace-nfsd-tuning.service > /dev/null 2>&1; then
 	systemctl start nfs-server || { echo "nfs-server did not start"; exit 1; }
 fi

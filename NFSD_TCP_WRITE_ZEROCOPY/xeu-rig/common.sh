@@ -8,7 +8,8 @@ D=${D:-enp161s0f0}
 # tardis1: the card, eight data drives nvme0 to nvme7, .211 on each port.
 # tardis2: the same card and CPUs, eight data drives (from 2026-11-02:
 # nvme0 to nvme7 all DapuStor DPRP5 15.36 TB with SGLs; the boot drive, a
-# Micron, is nvme8), .213 on each port, and both ports cabled.
+# Micron, nvme7 or nvme8 as the boot numbers it: DATA_UUID below), .213
+# on each port, and both ports cabled.
 HOST=$(hostname -s)
 case $HOST in
 tardis2) SRVHOST=213; DATA_DRIVES="0 1 2 3 4 5 6 7"; PORTS=${PORTS:-a b} ;;
@@ -82,18 +83,50 @@ which_ok() {
 # nvmeNn1 is left out if it is absent or in use, as it is after a boot that
 # found fewer drives (tardis2 on 2 November: two SN8100s gone, the DPRP5s
 # nvme2 to nvme5 mounted at /hs/nvme4 to 7, and the Micron nvme6).
+# The data drives' XFS UUIDs, /hs/nvme0 to /hs/nvme7 (Mike, 5 December):
+# the drive for /hs/nvmeN is found by its filesystem, not its name, since
+# a boot can number the drives differently (tardis2 on 5 December: the
+# Micron came up as nvme7 and the eighth DPRP5 as nvme8, and bringup.sh
+# left /hs/nvme7 unmounted).  A host with no UUIDs here (tardis1) keeps
+# nvmeNn1.
+declare -A DATA_UUID=()
+case $HOST in
+tardis2) DATA_UUID=([0]=0bb73b0c-5007-4d6d-a640-9d32c5caf9f8
+		[1]=858648ee-be00-41d4-8cf0-914f0eeab5ee
+		[2]=defb2579-7e19-488d-875c-c762856a9b8d
+		[3]=c3dafb30-9526-4f58-8d7d-eaf21fd044f9
+		[4]=38e1396a-255a-4a67-926b-9a37e191bd36
+		[5]=8dbbf6b0-6820-4722-aae1-5d2e006e378c
+		[6]=4e2322dd-53f2-4169-954e-21c718065604
+		[7]=982a77ca-51ae-4cca-9c5b-2a9b595c9c3d) ;;
+esac
+# data_drive <N>: the block device of /hs/nvmeN while nothing is mounted
+# there: the one holding DATA_UUID[N], or nvmeNn1 on a host with no UUID
+# for it; nothing if that drive is absent or anything of it is mounted.
+data_drive() {
+	local n=$1 d u=${DATA_UUID[$1]:-}
+	if [ -n "$u" ]; then
+		[ -e /dev/disk/by-uuid/$u ] || return 0
+		d=$(basename "$(readlink -f /dev/disk/by-uuid/$u)")
+	else
+		d=nvme${n}n1
+	fi
+	[ -b /dev/$d ] || return 0
+	lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -q . && return 0
+	echo $d
+}
 data_drives() {
 	local n d
 	for n in $DATA_DRIVES; do
 		d=$(findmnt -rno SOURCE -M /hs/nvme$n 2>/dev/null | head -1)
 		if [ -z "$d" ]; then
-			d=nvme${n}n1
-			[ -b /dev/$d ] || continue
-			lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -q . && continue
-			echo $d
+			data_drive $n
 			continue
 		fi
 		d=${d#/dev/}
+		[ -n "${DATA_UUID[$n]:-}" ] &&
+			[ "$(blkid -s UUID -o value /dev/$d 2>/dev/null)" != "${DATA_UUID[$n]}" ] &&
+			{ echo "$d on /hs/nvme$n is not the filesystem ${DATA_UUID[$n]}" >&2; return 1; }
 		findmnt -rno TARGET -S /dev/$d 2>/dev/null | grep -qvx "/hs/nvme$n" &&
 			{ echo "$d is mounted outside /hs/nvme$n: not a data drive" >&2; return 1; }
 		lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -qE '^/(boot.*)?$' &&
