@@ -843,3 +843,24 @@ Stopped after two passes (Mike: "stop after the t2-r2237 test
 No new kernel warning.  H259 read 79.06 ten minutes after its 83.69
 (t2-r2235), below H265's 80.87 beside it.  The client back on H265
 from `updates/`; `settled.sh audit rest`: the settled setting.
+
+### One more READ pass on H265 before tardis2's reboot (5 December)
+
+Mike, 5 December: "nvme7 was reused for a different test framework.
+please re-run READ pass using H265 before I reboot shortly".  The
+drives had been unmounted and nfs-server stopped the day before;
+nvme7 now holds that framework's files at its root (8.1 GB of `f.*`,
+left alone: the pass writes only `zcbudget/`), and no `zcbudget/` of
+its own, so the pass refilled every drive.  The eight drives mounted
+again (`noatime,lazytime`), nfs-server started, both ports pinged,
+`settled.sh apply` ended in the settled setting; the client on H265
+from its `updates/` (nfs 9836).
+
+- **t2-r2238, H265: 81.68 GB/s, PASS**, no new kernel warning, no
+  drive stepped down; port a's drives 9.6 to 9.7 GB/s each, port b's
+  10.6 to 10.7, the busiest 99 and 100% busy.
+
+Beside round 264's passes on H265 (77.87 to 80.94, t2-r2225 to
+r2236) and H259's (77.13 to 83.69), it is in the same spread: the mesh
+carrying NVMe and network DMA at once, not the client's stack, decides
+where a pass lands.
