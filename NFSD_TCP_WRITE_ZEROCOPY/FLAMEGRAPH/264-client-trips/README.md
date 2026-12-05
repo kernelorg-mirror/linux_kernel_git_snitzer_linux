@@ -886,7 +886,15 @@ Mike, 5 December: "system is back up after reboot, see if ports are
 up, and if so do full bringup and a READ pass".  tardis2 came up on
 build 564 (`7.3.7-20.hs.564.canary.el10.aarch64+16k`), its own
 sunrpc (`1C5FB3C91D182CDB1D122B9`) and nfsd, nothing in `updates/`,
-xeu 472A from kmod-xsight.  Both ports pinged; `bringup.sh 32768 256`
+xeu 472A from kmod-xsight.  Its source is the tree through
+`94fa98495a538` (Mike: "all of 564's changes are reflected in the tree
+through commit 94fa98495a538"), which carries FEAD's prefetch
+(`5b5f5b991513`), A70F's discard-mark skip (`22b9e7f87e9b`) and the rtc
+pool's floor (`089ff2626632`), so 564's own sunrpc is the stack 558
+ran from `updates/`; beyond it, the xfs IOCB_NOSERIAL commits
+(`a61a8d24aac0`, `6cde00265b7c`, the A/B knob `noserial_mode`, at its
+default 2, range) and `30055414a5b4` (nfs_common: a direct write's
+middle on block boundaries).  Both ports pinged; `bringup.sh 32768 256`
 armed kdump (1 GiB) and mounted the eight drives; `settled.sh apply`
 ended in the settled setting; `fstrim.timer` disabled.  The client
 stays on build 559 with H265 from its `updates/` (nfs 9836).
