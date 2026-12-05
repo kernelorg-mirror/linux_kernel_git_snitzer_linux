@@ -935,3 +935,20 @@ stays on build 559 with H265 from its `updates/` (nfs 9836).
   drives 9.4 to 9.5 GB/s each; port b 42.68, its drives 10.6 to 10.8;
   the busiest 98% and 100% busy.  Beside t2-r2241 and r2243 (82.33,
   81.73), the same within the run-to-run spread.
+- **Correction (Mike: "in previous runs it was nvme7"): t2-r2245 ran
+  with `/hs/nvme6` and `/hs/nvme7` swapped.**  The reset renumbered
+  three drives, not two: the Micron became `nvme7n1`, `/hs/nvme6`'s
+  drive (serial RS6U68B25600669Q, XFS `982a77ca`) `nvme8n1`, and
+  `/hs/nvme7`'s (RS6U68B25600665W, the drive the other test framework
+  also uses; its last XFS of 76 on 5 December, `4e2322dd`, made at
+  05:43 and holding its 8.1 GB `f`) `nvme6n1`.  `bringup.sh` mounted
+  `nvme6n1` on `/hs/nvme6`, and the drive "only unmounted" above was
+  `/hs/nvme6`'s, mounted on `/hs/nvme7`.  Both are port b's, so
+  t2-r2245 read the same four drives a port, and its figure stands;
+  t2-r2244 and r2245 left a 4.1 GB `zcbudget/` beside the framework's
+  `f` on 665W (`f` left alone).  With nfs-server stopped and no NFS
+  connection, the two were mounted again as in every boot before the
+  reset (669Q on `/hs/nvme6`, 665W on `/hs/nvme7`), and `settled.sh
+  apply` ended in the settled setting.  `common.sh` now finds each
+  data drive by its serial (`5ef4b0faf003`; Mike: the passes keep
+  using 665W), not by filesystem UUID, which the framework changes.
