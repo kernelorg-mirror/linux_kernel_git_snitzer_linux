@@ -43,13 +43,13 @@ kdump_armed || exit 1
 "$RIG/crashlog.sh" || { echo "crashlog.sh failed: no record would survive a hang"; exit 1; }
 # The drives are not in /etc/fstab, and place below needs nfsd's threads (on
 # tardis1 hammerspace-nfsd-tuning starts them).  Each /hs/nvmeN gets the
-# drive holding its filesystem's UUID (common.sh's data_drive), whatever
-# the boot numbered it.
+# drive with its serial (common.sh's data_drive), whatever the boot
+# numbered it.
 for n in $DATA_DRIVES; do
 	mp=/hs/nvme$n
 	mountpoint -q $mp && continue
 	dv=$(data_drive $n)
-	[ -n "$dv" ] || { echo "WARNING: no drive for $mp${DATA_UUID[$n]:+ (UUID ${DATA_UUID[$n]})}: left unmounted"; continue; }
+	[ -n "$dv" ] || { echo "WARNING: no drive for $mp${DATA_SERIAL[$n]:+ (serial ${DATA_SERIAL[$n]})}: left unmounted"; continue; }
 	mount -o noatime,lazytime /dev/$dv $mp || { echo "cannot mount $dv on $mp"; exit 1; }
 	echo "$dv mounted on $mp"
 done
