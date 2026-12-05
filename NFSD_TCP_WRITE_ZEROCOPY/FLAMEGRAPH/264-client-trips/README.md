@@ -859,6 +859,11 @@ from its `updates/` (nfs 9836).
 - **t2-r2238, H265: 81.68 GB/s, PASS**, no new kernel warning, no
   drive stepped down; port a's drives 9.6 to 9.7 GB/s each, port b's
   10.6 to 10.7, the busiest 99 and 100% busy.
+- **t2-r2239, H265 again (Mike: "run the READ pass again"): 80.83
+  GB/s, RERUN**, no new kernel warning, no drive stepped down; port a's
+  drives 9.4 to 9.5 GB/s each, port b's 10.7 to 10.8, the busiest 98
+  and 100% busy.  Port a's drives gave up 0.2 GB/s each against
+  t2-r2238, port b's held.
 
 Beside round 264's passes on H265 (77.87 to 80.94, t2-r2225 to
 r2236) and H259's (77.13 to 83.69), it is in the same spread: the mesh
