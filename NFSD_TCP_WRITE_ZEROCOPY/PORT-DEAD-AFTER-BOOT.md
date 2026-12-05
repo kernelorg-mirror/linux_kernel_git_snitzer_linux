@@ -140,6 +140,7 @@ the reset when the boot is into a test kernel: `bootctl set-oneshot
 | 27 Nov, 21:31 | tardis2, build 552, third boot (after the power reset of 21:25) | none: both ports answer 3 of 3 before `bringup.sh`, from the server and from the client on each, both neighbours REACHABLE, and again after `bringup.sh 32768 256` and `settled.sh apply` | | nothing needed |
 | 28 Nov, 15:28 | tardis2, build 553 (`7.3.3-16.hs.553.canary`, gitlab, from the tip with `938e97d2f1c1d`), first boot | none: both ports answer 3 of 3 before `bringup.sh`, and again after `bringup.sh 32768 256` and `settled.sh apply` | | nothing needed |
 | 1 Dec, 19:52 | tardis2, build 558 (`7.3.7-18.hs.558.canary`, gitlab, rebased onto 7.3-stable v7.3.7), first boot | none: both ports answer 3 of 3 before `bringup.sh`, from the server and from the client on each, and again after `bringup.sh 32768 256` and `settled.sh apply` | | nothing needed |
+| 5 Dec, 15:46 | tardis2, build 564 (`7.3.7-20.hs.564.canary`), the boot after a power reset | none: both ports answer 3 of 3 before `bringup.sh`, from the server and from the client on each, both neighbours REACHABLE, no xeu error in dmesg; kdump armed (`crashkernel=1G`, a copy of 564 in `/var/lib/kdump/boot/`) | | nothing needed |
 
 The tardis1 case was seen after the first boot's slot test, which
 takes each port down and up, so it is not known whether that port was
