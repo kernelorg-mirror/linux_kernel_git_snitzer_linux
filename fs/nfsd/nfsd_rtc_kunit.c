@@ -6828,7 +6828,8 @@ static struct rtcs *rtcs_top_init(struct kunit *test, struct rtcs_top *x)
  * slots being freed (KASAN: a slot is used only while it is the table's).
  * No BADSLOT on a slot the client was granted and did not give back (r3
  * item 4), maxreqs >= target under client_lock throughout, slot 0 always
- * OK.
+ * OK.  Slot 0 acknowledges only between two top calls, so it runs past
+ * RTCS_RACE_LOOPS (still within RTCS_RACE_TIME) until it has acknowledged.
  */
 static void nfsd_rtc_v4_slot_shrink_race(struct kunit *test)
 {
@@ -6854,7 +6855,8 @@ static void nfsd_rtc_v4_slot_shrink_race(struct kunit *test)
 		}
 		wake_up_process(task[i]);
 	}
-	for (i = 0; i < RTCS_RACE_LOOPS && time_before(jiffies, end); i++) {
+	for (i = 0; (i < RTCS_RACE_LOOPS || !x.acks) &&
+		    time_before(jiffies, end); i++) {
 		h = rtcs_top_slot0_send(&x, &sent);
 		rtcs_top_slot0_reply(&x, rtcs_top_slot0_run(&x, h), sent);
 		spin_lock(&nn->client_lock);
