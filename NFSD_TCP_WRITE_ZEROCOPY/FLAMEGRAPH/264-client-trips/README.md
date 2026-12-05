@@ -879,3 +879,19 @@ Beside round 264's passes on H265 (77.87 to 80.94, t2-r2225 to
 r2236) and H259's (77.13 to 83.69), it is in the same spread: the mesh
 carrying NVMe and network DMA at once, not the client's stack, decides
 where a pass lands.
+
+### The READ pass after tardis2's reboot into build 564 (5 December)
+
+Mike, 5 December: "system is back up after reboot, see if ports are
+up, and if so do full bringup and a READ pass".  tardis2 came up on
+build 564 (`7.3.7-20.hs.564.canary.el10.aarch64+16k`), its own
+sunrpc (`1C5FB3C91D182CDB1D122B9`) and nfsd, nothing in `updates/`,
+xeu 472A from kmod-xsight.  Both ports pinged; `bringup.sh 32768 256`
+armed kdump (1 GiB) and mounted the eight drives; `settled.sh apply`
+ended in the settled setting; `fstrim.timer` disabled.  The client
+stays on build 559 with H265 from its `updates/` (nfs 9836).
+
+- **t2-r2241, build 564 with H265: 82.33 GB/s, PASS**, no new kernel
+  warning, no drive stepped down; port a 42.20 GB/s, its drives 10.5 to
+  10.7 GB/s each; port b 40.13, its drives 10.1 to 10.2; the busiest
+  100% busy on both.
