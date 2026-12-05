@@ -62,6 +62,7 @@
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <linux/sunrpc/xdr.h>
+#include <linux/nfs_dio.h>
 #include <linux/uio.h>
 
 #include "nfsd.h"
@@ -2054,6 +2055,105 @@ static void nfsd_rtc_write_unaligned(struct kunit *test)
 }
 
 /*
+ * A 4K WRITE as the receive hands it to the fast path, on a PRP store
+ * (dio_mem_align 4, a page-sized segment boundary), at file offset 0.
+ * The copy lays the body out at its own offsets in page-tiled pages, so
+ * the payload starts at its 4-aligned body offset (after the v3 WRITE
+ * header, or after a v4.2 SEQUENCE, PUTFH and WRITE) and its one joint
+ * is a page end and a page start: one direct segment, a hit.  The loan
+ * of an ENA receive (4K pages: TCP payload at page offset 130 of the
+ * first frag, later frags at offset 64 ending at 64 + 3712) starts the
+ * payload at a 2 mod 4 offset with a mid-page joint: a miss, the
+ * SVC_RTC_FB_UNALIGNED the receive gate (svc_tcp_rx_loan_tiles()) now
+ * keeps from happening by copying that record.  A loan the gate keeps,
+ * laid out as the copy would be, hits like the copy.
+ */
+#define RTCN_ENA_BODY	(130 + XDR_UNIT)	/* body at the first frag */
+#define RTCN_ENA_END	(64 + 3712)		/* every frag's end */
+#define RTCN_V3_HDR	(32 * XDR_UNIT)		/* payload's body offset */
+#define RTCN_V42_HDR	(59 * XDR_UNIT)
+
+static const struct rtcn_layout {
+	const char	*name;
+	bool		loan;		/* bvecs as loaned, else the copy's pages */
+	unsigned int	base;		/* the copy's page_base */
+	struct {
+		unsigned int off, len;
+	}		bv[2];
+	bool		hit;
+} rtcn_layouts[] = {
+	{ "v3 copy", false, RTCN_V3_HDR, {}, true },
+	{ "v4.2 copy", false, RTCN_V42_HDR, {}, true },
+	{ "v3 ENA loan", true, 0,
+	  { { RTCN_ENA_BODY + RTCN_V3_HDR,
+	      RTCN_ENA_END - RTCN_ENA_BODY - RTCN_V3_HDR },
+	    { 64, SZ_4K - (RTCN_ENA_END - RTCN_ENA_BODY - RTCN_V3_HDR) } },
+	  false },
+	{ "v4.2 ENA loan", true, 0,
+	  { { RTCN_ENA_BODY + RTCN_V42_HDR,
+	      RTCN_ENA_END - RTCN_ENA_BODY - RTCN_V42_HDR },
+	    { 64, SZ_4K - (RTCN_ENA_END - RTCN_ENA_BODY - RTCN_V42_HDR) } },
+	  false },
+	{ "page-tiled loan", true, 0,
+	  { { RTCN_V3_HDR, SZ_4K - RTCN_V3_HDR }, { 0, RTCN_V3_HDR } },
+	  true },
+};
+
+static void nfsd_rtc_write_receive_layout(struct kunit *test)
+{
+	struct rtcn *t = test->priv;
+	struct svc_rqst *r = t->rq[1];
+	struct bio_vec bv[2];
+	unsigned int i;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "models a 4K-page receive");
+	t->nf.nf_dio_mem_align = XDR_UNIT;
+	t->nf.nf_dio_seg_boundary = nfs_dio_seg_boundary(true, PAGE_SIZE);
+	for (i = 0; i < ARRAY_SIZE(rtcn_layouts); i++) {
+		const struct rtcn_layout *l = &rtcn_layouts[i];
+		unsigned long cnt = SZ_4K;
+		struct rtcn_res *resp;
+
+		kunit_info(test, "%s", l->name);
+		t->calls = 0;
+		resp = rtcn_wprep(t, 1, true, cnt, UNSTABLE);
+		if (l->loan) {
+			bvec_set_page(&bv[0], t->wpages[0], l->bv[0].len,
+				      l->bv[0].off);
+			bvec_set_page(&bv[1], t->wpages[1], l->bv[1].len,
+				      l->bv[1].off);
+			t->payload.page_mode = XDRBUF_PAGE_BVECS;
+			t->payload.bvec = bv;
+			t->payload.bvec_count = ARRAY_SIZE(bv);
+		} else {
+			t->payload.page_base = l->base;
+		}
+		resp->status = nfsd_rtc_write_file(r, resp->fh, rtcn_get(t), 0,
+						   &t->payload, &cnt, 0,
+						   resp->verf);
+		KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_ASYNC, &r->rq_flags));
+		if (l->hit) {
+			KUNIT_EXPECT_FALSE(test, test_bit(RQ_RTC_MISS,
+							  &r->rq_flags));
+			KUNIT_EXPECT_EQ(test, resp->status, nfs_ok);
+			KUNIT_EXPECT_EQ(test, cnt, (unsigned long)SZ_4K);
+			KUNIT_EXPECT_EQ(test, t->calls, 1);
+			KUNIT_EXPECT_EQ(test, t->flags & (IOCB_DIRECT |
+							  IOCB_NOWAIT),
+					IOCB_DIRECT | IOCB_NOWAIT);
+		} else {
+			KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS,
+							 &r->rq_flags));
+			KUNIT_EXPECT_EQ(test, r->rq_rtc_reason,
+					SVC_RTC_FB_UNALIGNED);
+			KUNIT_EXPECT_EQ(test, t->calls, 0);
+		}
+		rtcn_expect_ref_back(t);
+	}
+}
+
+/*
  * Any error of the NOWAIT read, at submit or completion, is a counted
  * miss; -EOPNOTSUPP (a !bdev_nowait() stack) and -EIO stand for the
  * errors that exist only because of IOCB_NOWAIT.  The rerun owns them.
@@ -2847,6 +2947,7 @@ static struct kunit_case nfsd_rtc_cases[] = {
 	KUNIT_CASE(nfsd_rtc_drc_count),
 	KUNIT_CASE(nfsd_rtc_drc_hash_size),
 	KUNIT_CASE(nfsd_rtc_write_unaligned),
+	KUNIT_CASE(nfsd_rtc_write_receive_layout),
 	KUNIT_CASE(nfsd_rtc_read_nowait_errors),
 	KUNIT_CASE(nfsd_rtc_write_nowait_err_submit),
 	KUNIT_CASE(nfsd_rtc_write_nowait_err_complete),

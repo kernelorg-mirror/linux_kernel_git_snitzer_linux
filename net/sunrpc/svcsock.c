@@ -70,6 +70,7 @@
 #include "sunrpc.h"
 #include "netns.h"
 #include <linux/debugfs.h>
+#include <linux/nfs_dio.h>
 
 #define RPCDBG_FACILITY	RPCDBG_SVCXPRT
 
@@ -83,6 +84,17 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_copy_below);
 module_param(svc_tcp_rx_copy_below, uint, 0644);
 MODULE_PARM_DESC(svc_tcp_rx_copy_below,
 		 "Copy, rather than loan, whole RPC records of at most this many bytes (0: loan all)");
+
+/*
+ * Loan only records whose pages a direct write could take as a copy's
+ * would (svc_tcp_rx_loan_tiles()).  KUnit clears it for the tests whose
+ * fixtures lay frags out anywhere; nothing else does.
+ */
+VISIBLE_IF_KUNIT bool svc_tcp_rx_loan_tiled_only __read_mostly = true;
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_loan_tiled_only);
+
+/* Records copied because their loan would not split direct; per CPU. */
+static DEFINE_PER_CPU(u64, svc_tcp_rx_loan_skipped);
 
 /*
  * Asked once the marker is in.  The record is whole in this fragment when
@@ -1311,11 +1323,14 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 	struct rx_loan_waiter *pos;
 	u64 copies, copy_bytes;
 	long target_inflight = 0;
-	int len;
+	u64 skipped = 0;
+	int len, cpu;
 
 	if (!c)
 		return scnprintf(buf, size, "none\n");
 	rx_loan_copies_read(&copies, &copy_bytes);
+	for_each_possible_cpu(cpu)
+		skipped += per_cpu(svc_tcp_rx_loan_skipped, cpu);
 	spin_lock_bh(&c->lb->lock);
 	list_for_each_entry(pos, &c->lb->waiters, node) {
 		if (pos->exact)
@@ -1331,7 +1346,7 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 	len = scnprintf(buf, size,
 			"budget %u reserve_size %u avail %ld reserve %ld inflight %ld waiters %u admitted %llu denied %llu paused %llu overrun %llu orphaned %llu cost_factor %u hold_factor %u lent %u bounced %llu bounce_refused %llu"
 			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_unbound %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
-			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu\n",
+			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu loan_skipped_unaligned %llu\n",
 			c->lb->budget, c->lb->reserve_size, c->lb->avail + sum.pages,
 			c->lb->reserve, (long)c->lb->inflight_count + sum.records,
 			waiters, c->lb->admitted + sum.admitted, c->lb->denied,
@@ -1348,7 +1363,7 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 			(u64)atomic64_read(&c->share_stalls), copies, copy_bytes,
 			READ_ONCE(svc_tcp_rx_target_window), target_inflight,
 			(u64)atomic64_read(&c->target_paused),
-			(u64)atomic64_read(&c->target_unkeyed));
+			(u64)atomic64_read(&c->target_unkeyed), skipped);
 	spin_unlock_bh(&c->lb->lock);
 	return len;
 }
@@ -6132,6 +6147,136 @@ static int svc_tcp_rx_borrow_segment(struct svc_tcp_rx_walk *walk,
 	return 0;
 }
 
+/*
+ * Where the loaned record's bvec stands, for svc_tcp_rx_loan_tiles(): the
+ * page its last entry ends in, the page offset it ends at, and the body
+ * offset of the next byte.
+ */
+struct svc_tcp_rx_tile {
+	struct page	*page;
+	u32		end;
+	u32		pos;
+};
+
+/*
+ * Will @len bytes at offset @off of @page, the record's next bytes, sit in
+ * the loan's bvec as the copy would put them, as far as a direct write can
+ * tell?  The copy lays the body out at its own offsets in page-tiled arena
+ * pages: every entry's page offset is its body offset's, and every joint
+ * between entries is at a page end and a page start.  NFSD knows the
+ * file's policy (nf_dio_*) only once the whole record is in and decoded,
+ * so this holds the loan to the copy's own layout, which any device's
+ * split takes: the memory alignment XDR guarantees every opaque payload
+ * (XDR_UNIT), and joints under the mask of an unknown segment boundary (a
+ * page).  That is stricter than a device with no segment boundary asks:
+ * a record whose segments end mid-page (an MSS that is not a page
+ * multiple) is copied for it too.  Bytes that run on in the page of the
+ * entry before them merge into it, and are no joint.  The joint after the
+ * fixed prefix is the RPC header's, never a payload's, so its gap is let
+ * be.
+ */
+static bool svc_tcp_rx_tile_bytes(struct svc_tcp_rx_tile *t,
+				  struct page *page, u32 off, u32 len)
+{
+	struct page *first = page + (off >> PAGE_SHIFT);
+	u32 start = offset_in_page(off);
+
+	if (first != t->page || start != t->end) {
+		if (t->pos != SVC_TCP_RX_FIXED_BYTES &&
+		    nfs_dio_joint_gap(t->end, start, nfs_dio_joint_mask(0)))
+			return false;
+		if (!nfs_dio_frag_mem_aligned(start - t->pos, 0, XDR_UNIT))
+			return false;
+	}
+	t->page = page + ((off + len - 1) >> PAGE_SHIFT);
+	t->end = offset_in_page(off + len - 1) + 1;
+	t->pos += len;
+	return true;
+}
+
+/* svc_tcp_rx_loan_tiles() for bytes [@first, @last) of @skb, at @base. */
+static bool svc_tcp_rx_tile_skb(struct svc_tcp_rx_tile *t,
+				struct svc_rqst *rqstp,
+				const struct sk_buff *skb, u32 base,
+				u32 first, u32 last)
+{
+	const struct sk_buff *frag_skb;
+	u32 cursor = base, lo, hi;
+	unsigned int index;
+
+	if (skb_headlen(skb)) {
+		lo = max(first, cursor);
+		hi = min(last, cursor + skb_headlen(skb));
+		if (lo < hi && skb_head_is_locked(skb)) {
+			/* Copied to the arena at its body offsets. */
+			while (lo < hi) {
+				u32 take = min(hi - lo, (u32)(PAGE_SIZE -
+						offset_in_page(t->pos)));
+
+				if (!svc_tcp_rx_tile_bytes(t,
+					rqstp->rq_pages[t->pos >> PAGE_SHIFT],
+					offset_in_page(t->pos), take))
+					return false;
+				lo += take;
+			}
+		} else if (lo < hi) {
+			const unsigned char *data = skb->data + lo - cursor;
+
+			if (!svc_tcp_rx_tile_bytes(t, virt_to_page(data),
+						   offset_in_page(data),
+						   hi - lo))
+				return false;
+		}
+		cursor += skb_headlen(skb);
+	}
+	for (index = 0; index < skb_shinfo(skb)->nr_frags; index++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[index];
+		struct page *page = skb_frag_page(frag);
+
+		lo = max(first, cursor);
+		hi = min(last, cursor + skb_frag_size(frag));
+		/* The walk fails a frag with no page; leave it to it. */
+		if (lo < hi && page &&
+		    !svc_tcp_rx_tile_bytes(t, page,
+					   skb_frag_off(frag) + lo - cursor,
+					   hi - lo))
+			return false;
+		cursor += skb_frag_size(frag);
+	}
+	skb_walk_frags(skb, frag_skb) {
+		if (!svc_tcp_rx_tile_skb(t, rqstp, frag_skb, cursor, first,
+					 last))
+			return false;
+		cursor += frag_skb->len;
+	}
+	return true;
+}
+
+/*
+ * Would loaning bytes [@first, @last) of @skb, the loaned record's next,
+ * give a direct write the same split as the copy?  When it would not, the
+ * record bounces a loaned write (svc_tcp_rx_bounce()) and the copy is the
+ * cheaper, and the run-to-completion path takes only the copy.  One pass
+ * over the skb's frags; nothing allocated, locked or counted.
+ */
+static bool svc_tcp_rx_loan_tiles(struct svc_rqst *rqstp,
+				  const struct sk_buff *skb, u32 first,
+				  u32 last)
+{
+	const struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	struct svc_tcp_rx_tile t = { .pos = state->lt.body_bytes };
+
+	if (!READ_ONCE(svc_tcp_rx_loan_tiled_only))
+		return true;
+	if (state->lt.count) {
+		const struct bio_vec *bv = &state->lt.bvec[state->lt.count - 1];
+
+		t.page = bv->bv_page;
+		t.end = bv->bv_offset + bv->bv_len;
+	}
+	return svc_tcp_rx_tile_skb(&t, rqstp, skb, 0, first, last);
+}
+
 static int svc_tcp_rx_walk_skb(struct svc_tcp_rx_walk *walk,
 			       struct sk_buff *skb, u32 base)
 {
@@ -6172,11 +6317,11 @@ static int svc_tcp_rx_walk_skb(struct svc_tcp_rx_walk *walk,
 			if (skb_head_is_locked(skb)) {
 				/*
 				 * A locked head's bytes are copied into the
-				 * arena as their own bvec, beside the loans
-				 * around them.  Whether that geometry can go
-				 * to the device in place is the queue's call
-				 * (nfsd splits on its real segment boundary),
-				 * not a reason to copy the neighbouring loans.
+				 * arena at their body offsets, as their own
+				 * bvec beside the loans around them; the gate
+				 * (svc_tcp_rx_loan_tiles()) has already
+				 * copied the record if that leaves a joint a
+				 * direct write would not take.
 				 */
 				ret = svc_tcp_rx_copy_segment(walk, lo, hi - lo,
 					SVC_TCP_RX_REASON_LOCKED_HEAD);
@@ -6545,6 +6690,25 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 		} else if (state->place_pending && remaining) {
 			svc_tcp_rx_place(svsk, rqstp, skb, body_offset,
 					 remaining);
+		}
+		/*
+		 * A loan a direct write would bounce is copied instead, before
+		 * it is admitted: a record copied from its first loaned skb
+		 * draws no region credit.  One copied at a later skb keeps
+		 * the credit it holds until it is released, as one
+		 * materialized for capacity does.
+		 */
+		if (remaining && state->mode == SVC_TCP_RX_MIXED &&
+		    !svc_tcp_rx_loan_tiles(rqstp, skb, body_offset,
+					   body_offset + remaining)) {
+			state->reason = SVC_TCP_RX_REASON_UNALIGNED;
+			error = svc_tcp_rx_materialize(state, rqstp->rq_pages);
+			if (error)
+				goto fault;
+			this_cpu_inc(svc_tcp_rx_loan_skipped);
+			trace_svcsock_tcp_rx_lifetime(&svsk->sk_xprt, rqstp,
+						       state,
+						       SVC_TCP_RX_MATERIALIZE);
 		}
 		/*
 		 * Only region pages draw on region credit: a loaned record is

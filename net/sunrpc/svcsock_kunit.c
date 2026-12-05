@@ -7252,7 +7252,7 @@ static long svcsock_budget_stat(struct kunit *test, struct svc_tcp_rx_budget *c,
 				const char *name)
 {
 	size_t n = strlen(name);
-	char buf[512];
+	char buf[1024];
 	const char *p = buf;
 	long v;
 
@@ -12169,7 +12169,307 @@ static void svcsock_rx_peek_empty_partial_test(struct kunit *test)
 	clear_bit(XPT_BUSY, &xprt->xpt_flags);
 }
 
+/*
+ * The WRITE gate (svc_tcp_rx_loan_tiles()).  A 4K WRITE as ENA hands it in
+ * with 4K pages: the segment's TCP payload starts at page offset 130 of
+ * its first frag (NET_SKB_PAD headroom plus the headers) and each later
+ * frag starts at offset 64 and ends at 64 + 3712.  The payload spans two
+ * frags with a mid-page joint at a 2 mod 4 page offset, which no device
+ * takes direct, so a loan of it would bounce: it is copied instead, and
+ * draws no credit.  Each shape is a call header (4-byte aligned, as XDR
+ * lays it out), the 4K payload, and what follows it: nothing for an NFSv3
+ * WRITE; the GETATTR of an NFSv4.2 SEQUENCE, PUTFH, WRITE, GETATTR.
+ */
+#define SVCSOCK_RX_ENA_FIRST_OFF	130
+#define SVCSOCK_RX_ENA_OFF		64
+#define SVCSOCK_RX_ENA_LEN		3712
+
+struct svcsock_rx_gate_shape {
+	const char	*name;
+	unsigned int	header;		/* body bytes before the payload */
+	unsigned int	trailer;	/* body bytes after it */
+};
+
+static const struct svcsock_rx_gate_shape svcsock_rx_gate_shapes[] = {
+	{ "v3 WRITE", 32 * XDR_UNIT, 0 },
+	{ "v4.2 SEQUENCE PUTFH WRITE GETATTR", 59 * XDR_UNIT, 4 * XDR_UNIT },
+};
+
+static void svcsock_rx_gate_shape_desc(const struct svcsock_rx_gate_shape *s,
+				       char *desc)
+{
+	strscpy(desc, s->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(svcsock_rx_gate, svcsock_rx_gate_shapes,
+		  svcsock_rx_gate_shape_desc);
+
+static unsigned int svcsock_rx_gate_body(const struct svcsock_rx_gate_shape *s)
+{
+	return s->header + SZ_4K + s->trailer;
+}
+
+static u8 *svcsock_rx_gate_record(struct kunit *test,
+				  const struct svcsock_rx_gate_shape *s)
+{
+	unsigned int body = svcsock_rx_gate_body(s);
+	u8 *record = kunit_kzalloc(test, sizeof(rpc_fraghdr) + body,
+				   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	svcsock_rx_fill_record(record, body, true, RPC_CALL, RPC_AUTH_UNIX);
+	return record;
+}
+
+static long svcsock_rx_loan_skipped(struct kunit *test)
+{
+	return svcsock_budget_stat(test, svc_tcp_rx_budget_kunit_read(),
+				   "loan_skipped_unaligned");
+}
+
+/*
+ * Receive @skb, the whole of @shape's record over @pages, and expect the
+ * gate to have copied it from its first loaned skb: no loan taken, no
+ * credit drawn, the skip counted once.
+ */
+static void svcsock_rx_gate_expect_copied(struct kunit *test,
+					  struct svcsock_rx_fixture *fixture,
+					  const struct svcsock_rx_gate_shape *shape,
+					  struct sk_buff *skb,
+					  struct page *pages[2],
+					  const unsigned int refs[2])
+{
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = skb->len };
+	long skipped = svcsock_rx_loan_skipped(test);
+	int ret;
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skb, 0,
+				   skb->len);
+	KUNIT_ASSERT_EQ(test, ret, (int)skb->len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_UNALIGNED);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_acquired, 0U);
+	KUNIT_EXPECT_FALSE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, state->lt.body_bytes, svcsock_rx_gate_body(shape));
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped + 1);
+	kunit_kfree_skb(test, skb);
+}
+
+static void svcsock_rx_gate_ena_write_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int first_len = SVCSOCK_RX_ENA_OFF + SVCSOCK_RX_ENA_LEN -
+				       SVCSOCK_RX_ENA_FIRST_OFF;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	u8 *record;
+
+	KUNIT_ASSERT_GT(test, len, first_len);
+	KUNIT_ASSERT_LE(test, len - first_len, (unsigned int)SVCSOCK_RX_ENA_LEN);
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, 0);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record, first_len,
+				       SVCSOCK_RX_ENA_FIRST_OFF, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + first_len,
+				       len - first_len, SVCSOCK_RX_ENA_OFF,
+				       &refs[1]);
+
+	svcsock_rx_gate_expect_copied(test, fixture, shape, skb, pages, refs);
+}
+
+/*
+ * The same WRITEs with the body laid out at its own page offsets, joined
+ * only at a page end and a page start (as a page-aligned receive hands
+ * them in), split direct as a copy would: they are still loaned.
+ */
+static void svcsock_rx_gate_tiled_write_loaned_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int first_len = PAGE_SIZE - 7 * XDR_UNIT;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = len };
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	long skipped;
+	u8 *record;
+	int ret;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record + head, first_len,
+				       7 * XDR_UNIT, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + head + first_len,
+				       len - head - first_len, 0, &refs[1]);
+	skipped = svcsock_rx_loan_skipped(test);
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skb, 0, len);
+	KUNIT_ASSERT_EQ(test, ret, (int)len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_MIXED);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_NONE);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_acquired, 2U);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0] + 1);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1] + 1);
+	svcsock_rx_expect_bvec_bytes(test, state, record + head, len - head);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped);
+	KUNIT_ASSERT_EQ(test,
+			svc_tcp_rx_publish(fixture->svsk, fixture->rqstp), 0);
+	svc_tcp_release_ctxt(&fixture->svsk->sk_xprt, state);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	kunit_kfree_skb(test, skb);
+}
+
+/*
+ * The same WRITEs with every piece at an XDR_UNIT-congruent page offset,
+ * but the payload's first frag ending mid-page: the joint after it is a
+ * gap under the page mask, so the record is copied.
+ */
+static void svcsock_rx_gate_midpage_joint_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int first_len = PAGE_SIZE / 2 - 7 * XDR_UNIT;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	u8 *record;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record + head, first_len,
+				       7 * XDR_UNIT, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + head + first_len,
+				       len - head - first_len, 0, &refs[1]);
+	svcsock_rx_gate_expect_copied(test, fixture, shape, skb, pages, refs);
+}
+
+/*
+ * A v3 WRITE over three skbs.  The first two lay the payload's first page
+ * out in one page, split mid-page between them: the second runs on where
+ * the loan's last entry ends, so it is no joint and the record stays
+ * loaned.  The third starts mid-page after a page end: the record is
+ * copied at that skb, the loans taken so far return, and the credit drawn
+ * for it is kept until publish.
+ */
+static void svcsock_rx_gate_later_skb_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = &svcsock_rx_gate_shapes[0];
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int split = PAGE_SIZE / 2;
+	const unsigned int body = svcsock_rx_gate_body(shape);
+	const unsigned int len = sizeof(rpc_fraghdr) + body;
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = len };
+	struct sk_buff *skbs[3];
+	struct page *pages[2];
+	unsigned int refs[2], i;
+	long skipped, avail;
+	u32 credit;
+	u8 *record;
+	int ret;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skbs[0] = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skbs[0], 0, record + head,
+				       split - 7 * XDR_UNIT, 7 * XDR_UNIT,
+				       &refs[0]);
+	skbs[1] = svcsock_rx_build_linear_skb(test, record, 0);
+	get_page(pages[0]);
+	svcsock_rx_write(pages[0], split, record + sizeof(rpc_fraghdr) + split,
+			 PAGE_SIZE - split);
+	skb_add_rx_frag(skbs[1], 0, pages[0], split, PAGE_SIZE - split,
+			PAGE_SIZE);
+	refs[0] = page_ref_count(pages[0]);
+	skbs[2] = svcsock_rx_build_linear_skb(test, record, 0);
+	pages[1] = svcsock_rx_add_frag(test, skbs[2], 0,
+				       record + sizeof(rpc_fraghdr) + PAGE_SIZE,
+				       body - PAGE_SIZE, SVCSOCK_RX_ENA_OFF,
+				       &refs[1]);
+	skipped = svcsock_rx_loan_skipped(test);
+
+	for (i = 0; i < 2; i++) {
+		ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc,
+					   skbs[i], 0, skbs[i]->len);
+		KUNIT_ASSERT_EQ(test, ret, (int)skbs[i]->len);
+	}
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_MIXED);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped);
+	KUNIT_EXPECT_GT(test, state->lt.refs_acquired, 0U);
+	/* Draw the record's region credit, as receive would. */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_rx_budget_off, NULL), 0);
+	svc_tcp_rx_budget_kunit_configure(40, 10, 100);
+	svcsock_rx_bounce_admit(test, fixture, len);
+	credit = state->cr.credit;
+	avail = svc_tcp_rx_budget_kunit_avail();
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skbs[2], 0,
+				   skbs[2]->len);
+	KUNIT_ASSERT_EQ(test, ret, (int)skbs[2]->len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_UNALIGNED);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped + 1);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_released, state->lt.refs_acquired);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	KUNIT_EXPECT_TRUE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, state->cr.credit, credit);
+	KUNIT_EXPECT_MEMEQ(test, page_address(fixture->rqstp->rq_pages[0]),
+			   record + sizeof(rpc_fraghdr), PAGE_SIZE);
+	KUNIT_EXPECT_MEMEQ(test, page_address(fixture->rqstp->rq_pages[1]),
+			   record + sizeof(rpc_fraghdr) + PAGE_SIZE,
+			   body - PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test,
+			svc_tcp_rx_publish(fixture->svsk, fixture->rqstp), 0);
+	/* A copied record is done at publish, and returns its credit. */
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_FALSE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_budget_kunit_avail(), avail + credit);
+	for (i = 0; i < 3; i++)
+		kunit_kfree_skb(test, skbs[i]);
+}
+
 static struct kunit_case svcsock_rx_test_cases[] = {
+	KUNIT_CASE_PARAM(svcsock_rx_gate_ena_write_copied_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE_PARAM(svcsock_rx_gate_tiled_write_loaned_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE_PARAM(svcsock_rx_gate_midpage_joint_copied_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE(svcsock_rx_gate_later_skb_copied_test),
 	KUNIT_CASE(svcsock_rx_complete_empty_test),
 	KUNIT_CASE(svcsock_rx_complete_queued_test),
 	KUNIT_CASE(svcsock_rx_complete_arrival_test),
@@ -12371,20 +12671,25 @@ static struct kunit_case svcsock_rx_test_cases[] = {
  * the budgets it needs itself.
  */
 static unsigned int svcsock_rx_saved_copy_below;
+static bool svcsock_rx_saved_tiled_only;
 
 static int svcsock_rx_test_init(struct kunit *test)
 {
 	svcsock_rx_saved_copy_below = svc_tcp_rx_copy_below;
+	svcsock_rx_saved_tiled_only = svc_tcp_rx_loan_tiled_only;
 	/* a clamp the default budget lends under */
 	svc_tcp_rx_budget_kunit_rcvbuf(svc_tcp_rx_kunit_rcvbuf_min());
 	svc_tcp_rx_budget_kunit_default(SVCSOCK_RX_LOAN_BUDGET, 0);
 	svc_tcp_rx_copy_below = 0;	/* the loan tests use small records */
+	/* and lay frags out anywhere; the gate tests turn it back on */
+	svc_tcp_rx_loan_tiled_only = false;
 	return 0;
 }
 
 static void svcsock_rx_test_exit(struct kunit *test)
 {
 	svc_tcp_rx_copy_below = svcsock_rx_saved_copy_below;
+	svc_tcp_rx_loan_tiled_only = svcsock_rx_saved_tiled_only;
 }
 
 static int svcsock_rx_suite_init(struct kunit_suite *suite)

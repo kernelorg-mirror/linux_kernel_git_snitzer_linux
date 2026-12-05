@@ -59,6 +59,8 @@ enum svc_tcp_rx_reason {
 	SVC_TCP_RX_REASON_INVARIANT,
 	SVC_TCP_RX_REASON_SMALL,
 	SVC_TCP_RX_REASON_NO_BUDGET,
+	/* the loan's pages would not split direct where a copy's would */
+	SVC_TCP_RX_REASON_UNALIGNED,
 };
 
 /*
@@ -247,6 +249,7 @@ void svc_rx_target_unregister(u32 program);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 extern unsigned int svc_tcp_rx_copy_below;
+extern bool svc_tcp_rx_loan_tiled_only;
 
 enum svc_tcp_rx_kunit_fault {
 	SVC_TCP_RX_KUNIT_FAULT_NONE,
