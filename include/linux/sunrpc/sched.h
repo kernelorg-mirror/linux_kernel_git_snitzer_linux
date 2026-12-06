@@ -283,6 +283,8 @@ void		rpc_sleep_on_timeout(struct rpc_wait_queue *queue,
 					unsigned long timeout);
 void		rpc_sleep_on(struct rpc_wait_queue *, struct rpc_task *,
 					rpc_action action);
+void		rpc_sleep_on_locked(struct rpc_wait_queue *, struct rpc_task *,
+					rpc_action action);
 void		rpc_sleep_on_priority_timeout(struct rpc_wait_queue *queue,
 					struct rpc_task *task,
 					unsigned long timeout,
@@ -301,6 +303,7 @@ bool		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);
 void		rpc_wake_up(struct rpc_wait_queue *);
+void		rpc_wake_up_locked(struct rpc_wait_queue *);
 struct rpc_task *rpc_wake_up_next(struct rpc_wait_queue *);
 struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 					struct rpc_wait_queue *,
@@ -310,6 +313,9 @@ struct rpc_task *rpc_wake_up_first(struct rpc_wait_queue *,
 					bool (*)(struct rpc_task *, void *),
 					void *);
 struct rpc_task *rpc_wake_up_first_deferred(struct rpc_wait_queue *,
+					bool (*)(struct rpc_task *, void *),
+					void *, struct rpc_task **);
+struct rpc_task *rpc_wake_up_first_deferred_locked(struct rpc_wait_queue *,
 					bool (*)(struct rpc_task *, void *),
 					void *, struct rpc_task **);
 void		rpc_wake_up_finish_deferred(struct rpc_task *);

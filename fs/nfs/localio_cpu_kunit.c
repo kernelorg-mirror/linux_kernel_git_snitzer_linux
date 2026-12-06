@@ -2648,6 +2648,62 @@ static void slot_k11_wake_carries_slot_test(struct kunit *test)
 	}
 }
 
+/* K21 hook: count the publish and the assign that run with their stripe's queue lock held. */
+static atomic_t slot_test_qlock_held;
+
+static void slot_test_qlock_hook(struct nfs4_slot_table *tbl, unsigned int point,
+				 const void *arg)
+{
+	const struct rpc_task *task = arg;
+	struct rpc_wait_queue *q;
+
+	if (point == NFS4_SLOT_HOOK_PUBLISH)	/* not yet queued: this CPU's stripe, as nfs4_slot_sleep picks it */
+		q = &tbl->ws[NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() %
+			     (tbl->nws - NFS4_SLOT_WS_CPU0)].q;
+	else if (point == NFS4_SLOT_HOOK_ASSIGN)
+		q = READ_ONCE(task->tk_waitqueue);
+	else
+		return;
+	if (spin_is_locked(&q->lock))
+		atomic_inc(&slot_test_qlock_held);
+}
+
+/*
+ * K21: the stripe lock is the stripe queue's own lock. A park publishes and
+ * queues, and a put hands the slot over, each under ws->q.lock alone: the
+ * slot stays set throughout, and the stripe's waiters bit clears with the
+ * queue.
+ */
+static void slot_k21_stripe_queue_lock_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	struct rpc_wait_queue *q;
+
+	slot_test_claim(test, tbl);
+	atomic_set(&slot_test_qlock_held, 0);
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_test_qlock_hook);
+	slot_test_park(test, tbl, st);
+	q = READ_ONCE(st->task.tk_waitqueue);
+	KUNIT_EXPECT_EQ(test, q->qlen, 1U);
+	KUNIT_EXPECT_NE(test, READ_ONCE(tbl->waiters) & ~NFS4_SLOT_WS_PRIV_MASK, 0UL);
+	nfs4_slot_put(tbl, 0);
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_test_qlock_held), 2);	/* publish + assign */
+	KUNIT_EXPECT_FALSE(test, spin_is_locked(&q->lock));
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&st->task));
+	KUNIT_EXPECT_EQ(test, q->qlen, 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_ASSERT_NOT_NULL(test, st->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, st->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, 0));	/* handed over, never freed */
+	KUNIT_EXPECT_NULL(test, nfs4_slot_claim(tbl));
+	nfs4_slot_put(tbl, 0);
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 0));
+	slot_test_put_table(tbl);
+}
+
 /* K12 hook: remove the only waiter of @victim after the claim's scan, once. */
 static struct slot_test_task *slot_test_victim;
 
@@ -3257,7 +3313,7 @@ static int slot_k2_monitor_thread(void *data)
 		if (quiet) {
 			spin_lock(&tbl->slot_tbl_lock);
 			for (i = 0; i < tbl->nws; i++)
-				spin_lock_nest_lock(&tbl->ws[i].lock, &tbl->slot_tbl_lock);
+				spin_lock_nest_lock(&tbl->ws[i].q.lock, &tbl->slot_tbl_lock);
 			max = READ_ONCE(tbl->max_slotid);
 			for (i = 0; i <= max && test_bit(i, tbl->used_slots); i++)
 				;	/* marked reads: a claimer sets bits without these locks */
@@ -3266,7 +3322,7 @@ static int slot_k2_monitor_thread(void *data)
 					if (READ_ONCE(tbl->ws[i].q.qlen) && (i == 0 || !nfs4_slot_tbl_draining(tbl)))
 						bad = true;
 			for (i = tbl->nws; i-- > 0; )
-				spin_unlock(&tbl->ws[i].lock);
+				spin_unlock(&tbl->ws[i].q.lock);
 			spin_unlock(&tbl->slot_tbl_lock);
 		}
 		WRITE_ONCE(slot_k2.gate, false);
@@ -3636,10 +3692,10 @@ static void slot_rk_drain_interrupted(void)
 	/* DRAINING is now set; marking under every lock orders it against any assign in progress */
 	spin_lock(&tbl->slot_tbl_lock);
 	for (i = 0; i < tbl->nws; i++)
-		spin_lock_nest_lock(&tbl->ws[i].lock, &tbl->slot_tbl_lock);
+		spin_lock_nest_lock(&tbl->ws[i].q.lock, &tbl->slot_tbl_lock);
 	atomic_set(&slot_rk.drain_set, 1);
 	for (i = tbl->nws; i-- > 0; )
-		spin_unlock(&tbl->ws[i].lock);
+		spin_unlock(&tbl->ws[i].q.lock);
 	spin_unlock(&tbl->slot_tbl_lock);
 }
 
@@ -4789,6 +4845,7 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k10_lost_wake_test),
 	KUNIT_CASE(slot_k11_wake_carries_slot_test),
 	KUNIT_CASE(slot_k12_refused_offer_test),
+	KUNIT_CASE(slot_k21_stripe_queue_lock_test),
 	KUNIT_CASE(slot_k17_lockdep_max_stripes_test),
 	KUNIT_CASE(slot_k19_bc_claim_named_test),
 	KUNIT_CASE(slot_k21_signalled_drain_needs_held_slot_test),

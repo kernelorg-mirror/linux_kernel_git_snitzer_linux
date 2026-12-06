@@ -496,6 +496,29 @@ void rpc_sleep_on(struct rpc_wait_queue *q, struct rpc_task *task,
 }
 EXPORT_SYMBOL_GPL(rpc_sleep_on);
 
+/**
+ * rpc_sleep_on_locked - rpc_sleep_on() for a caller that holds @q->lock
+ * @q: wait queue; its lock is held
+ * @task: task to queue
+ * @action: callback, as for rpc_sleep_on()
+ *
+ * For a caller whose own state is guarded by the queue's lock, so one lock
+ * covers both the caller's publish and the queueing.
+ */
+void rpc_sleep_on_locked(struct rpc_wait_queue *q, struct rpc_task *task,
+				rpc_action action)
+{
+	lockdep_assert_held(&q->lock);
+	if (!rpc_sleep_check_activated(task))
+		return;
+
+	rpc_set_tk_callback(task, action);
+
+	WARN_ON_ONCE(task->tk_timeout != 0);
+	__rpc_sleep_on_priority(q, task, task->tk_priority);
+}
+EXPORT_SYMBOL_GPL(rpc_sleep_on_locked);
+
 void rpc_sleep_on_priority_timeout(struct rpc_wait_queue *q,
 		struct rpc_task *task, unsigned long timeout, int priority)
 {
@@ -721,18 +744,28 @@ static struct rpc_task *__rpc_find_next_queued(struct rpc_wait_queue *queue)
 	return NULL;
 }
 
+static struct rpc_task *__rpc_wake_up_first_locked(struct workqueue_struct *wq,
+		struct rpc_wait_queue *queue,
+		bool (*func)(struct rpc_task *, void *), void *data,
+		struct rpc_task **deferred)
+{
+	struct rpc_task	*task = __rpc_find_next_queued(queue);
+
+	if (task != NULL)
+		task = rpc_wake_up_task_on_wq_queue_action_locked(wq, queue,
+				task, func, data, deferred);
+	return task;
+}
+
 static struct rpc_task *__rpc_wake_up_first(struct workqueue_struct *wq,
 		struct rpc_wait_queue *queue,
 		bool (*func)(struct rpc_task *, void *), void *data,
 		struct rpc_task **deferred)
 {
-	struct rpc_task	*task = NULL;
+	struct rpc_task	*task;
 
 	spin_lock(&queue->lock);
-	task = __rpc_find_next_queued(queue);
-	if (task != NULL)
-		task = rpc_wake_up_task_on_wq_queue_action_locked(wq, queue,
-				task, func, data, deferred);
+	task = __rpc_wake_up_first_locked(wq, queue, func, data, deferred);
 	spin_unlock(&queue->lock);
 
 	return task;
@@ -780,6 +813,23 @@ struct rpc_task *rpc_wake_up_first_deferred(struct rpc_wait_queue *queue,
 EXPORT_SYMBOL_GPL(rpc_wake_up_first_deferred);
 
 /**
+ * rpc_wake_up_first_deferred_locked - rpc_wake_up_first_deferred(), @queue->lock held
+ * @queue: rpc_wait_queue to wake from; its lock is held
+ * @func: as for rpc_wake_up_first_deferred()
+ * @data: argument for @func
+ * @deferred: as for rpc_wake_up_first_deferred()
+ */
+struct rpc_task *rpc_wake_up_first_deferred_locked(struct rpc_wait_queue *queue,
+		bool (*func)(struct rpc_task *, void *), void *data,
+		struct rpc_task **deferred)
+{
+	lockdep_assert_held(&queue->lock);
+	return __rpc_wake_up_first_locked(rpciod_workqueue, queue, func, data,
+					  deferred);
+}
+EXPORT_SYMBOL_GPL(rpc_wake_up_first_deferred_locked);
+
+/**
  * rpc_wake_up_finish_deferred - queue a task from rpc_wake_up_first_deferred
  * @task: the task it returned through @deferred
  *
@@ -812,7 +862,7 @@ EXPORT_SYMBOL_GPL(rpc_wake_up_next);
  * @queue: rpc_wait_queue on which the tasks are sleeping
  *
  */
-static void rpc_wake_up_locked(struct rpc_wait_queue *queue)
+void rpc_wake_up_locked(struct rpc_wait_queue *queue)
 {
 	struct rpc_task *task;
 
@@ -837,6 +887,7 @@ void rpc_wake_up(struct rpc_wait_queue *queue)
 	spin_unlock(&queue->lock);
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up);
+EXPORT_SYMBOL_GPL(rpc_wake_up_locked);
 
 /**
  * rpc_wake_up_status_locked - wake up all rpc_tasks and set their status value.

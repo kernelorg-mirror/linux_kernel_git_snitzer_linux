@@ -31,7 +31,6 @@
 
 static void nfs4_slot_ws_one_init(struct nfs4_slot_ws *ws, const char *queue)
 {
-	spin_lock_init(&ws->lock);
 	rpc_init_wait_queue(&ws->q, queue);	/* plain FIFO: a stripe holds only tasks that found no free slot */
 }
 
@@ -239,14 +238,14 @@ static __always_inline bool nfs41_offer_slot(struct nfs4_slot_table *tbl,
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_ELIGIBLE, slot);	/* K14 */
 		ws = &tbl->ws[i];
 		if (!held)
-			spin_lock(&ws->lock);
-		task = rpc_wake_up_first_deferred(&ws->q, nfs41_assign_slot,
-						  slot, &start);
+			spin_lock(&ws->q.lock);
+		task = rpc_wake_up_first_deferred_locked(&ws->q, nfs41_assign_slot,
+							 slot, &start);
 		if (!READ_ONCE(ws->q.qlen))
 			clear_bit(i, &tbl->waiters);
 		refused = !task && READ_ONCE(ws->q.qlen);
 		if (!held)
-			spin_unlock(&ws->lock);
+			spin_unlock(&ws->q.lock);
 		if (task) {
 			if (start && held)
 				list_add_tail(&start->u.tk_wait.list, woken);
@@ -425,7 +424,7 @@ void nfs4_slot_event_begin(struct nfs4_slot_table *tbl)
 	u32 i;
 
 	for (i = 0; i < tbl->nws; i++)
-		spin_lock_nest_lock(&tbl->ws[i].lock, &tbl->slot_tbl_lock);	/* B19: R-lock, LK2 */
+		spin_lock_nest_lock(&tbl->ws[i].q.lock, &tbl->slot_tbl_lock);	/* B19: R-lock, LK2 */
 }
 
 void nfs4_slot_event_end(struct nfs4_slot_table *tbl)
@@ -437,7 +436,7 @@ void nfs4_slot_event_end(struct nfs4_slot_table *tbl)
 	smp_mb();							/* B13: SB2, SB6 */
 	nfs4_slot_serve(tbl, NFS4_NO_SLOT, true, &woken);
 	for (i = tbl->nws; i-- > 0; )
-		spin_unlock(&tbl->ws[i].lock);
+		spin_unlock(&tbl->ws[i].q.lock);
 	list_for_each_entry_safe(task, n, &woken, u.tk_wait.list) {	/* m14: after the stripe unlocks */
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_BEFORE_FINISH, task);	/* K18 */
 		list_del(&task->u.tk_wait.list);
@@ -461,17 +460,17 @@ bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 	if (!priv && nfs4_slot_tbl_draining(tbl)) {	/* parked by the drain, not by a full table */
 		bool queued;
 
-		spin_lock(&tbl->drain_ws.lock);			/* B18: LK1 */
+		spin_lock(&tbl->drain_ws.q.lock);		/* B18: LK1 */
 		queued = nfs4_slot_tbl_draining(tbl);
 		if (queued)
-			rpc_sleep_on(&tbl->drain_ws.q, task, NULL);
-		spin_unlock(&tbl->drain_ws.lock);
+			rpc_sleep_on_locked(&tbl->drain_ws.q, task, NULL);
+		spin_unlock(&tbl->drain_ws.q.lock);
 		return queued;
 	}
 	i = priv ? NFS4_SLOT_WS_PRIV :
 		   NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() % (tbl->nws - NFS4_SLOT_WS_CPU0);
 	ws = &tbl->ws[i];
-	spin_lock(&ws->lock);
+	spin_lock(&ws->q.lock);
 	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_PUBLISH, task);	/* K2 */
 	if (!test_bit(i, &tbl->waiters))
 		set_bit(i, &tbl->waiters);	/* publish; no write when already set */
@@ -481,11 +480,11 @@ bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 	    nfs4_slot_first_free(tbl, max) <= max) {
 		if (!READ_ONCE(ws->q.qlen))
 			clear_bit(i, &tbl->waiters);
-		spin_unlock(&ws->lock);
+		spin_unlock(&ws->q.lock);
 		return false;
 	}
-	rpc_sleep_on(&ws->q, task, NULL);
-	spin_unlock(&ws->lock);
+	rpc_sleep_on_locked(&ws->q, task, NULL);
+	spin_unlock(&ws->q.lock);
 	return true;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_sleep);
@@ -636,9 +635,9 @@ void nfs4_slot_tbl_end_drain(struct nfs4_slot_table *tbl)
 					 &tbl->slot_tbl_state));	/* B16: MP3, LK1, SB7 */
 	nfs4_slot_event_end(tbl);
 	spin_unlock(&tbl->slot_tbl_lock);
-	spin_lock(&tbl->drain_ws.lock);		/* B17: LK1 */
-	rpc_wake_up(&tbl->drain_ws.q);
-	spin_unlock(&tbl->drain_ws.lock);
+	spin_lock(&tbl->drain_ws.q.lock);		/* B17: LK1 */
+	rpc_wake_up_locked(&tbl->drain_ws.q);
+	spin_unlock(&tbl->drain_ws.q.lock);
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_tbl_end_drain);
 
@@ -651,15 +650,15 @@ void nfs4_slot_tbl_wake_all(struct nfs4_slot_table *tbl)
 	u32 i;
 
 	for (i = 0; i < tbl->nws; i++) {
-		spin_lock(&tbl->ws[i].lock);
-		rpc_wake_up(&tbl->ws[i].q);
+		spin_lock(&tbl->ws[i].q.lock);
+		rpc_wake_up_locked(&tbl->ws[i].q);
 		if (!READ_ONCE(tbl->ws[i].q.qlen))
 			clear_bit(i, &tbl->waiters);
-		spin_unlock(&tbl->ws[i].lock);
+		spin_unlock(&tbl->ws[i].q.lock);
 	}
-	spin_lock(&tbl->drain_ws.lock);
-	rpc_wake_up(&tbl->drain_ws.q);
-	spin_unlock(&tbl->drain_ws.lock);
+	spin_lock(&tbl->drain_ws.q.lock);
+	rpc_wake_up_locked(&tbl->drain_ws.q);
+	spin_unlock(&tbl->drain_ws.q.lock);
 }
 EXPORT_SYMBOL_GPL(nfs4_slot_tbl_wake_all);
 
