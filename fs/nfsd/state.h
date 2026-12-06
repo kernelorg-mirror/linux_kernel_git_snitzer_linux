@@ -402,9 +402,19 @@ static inline struct nfs4_delegation *delegstateid(struct nfs4_stid *s)
 
 /* Maximum number of slots per session.  This is for sanity-check only.
  * It could be increased if we had a mechanism to shutdown misbehaving clients.
- * A large number can be needed to get good throughput on high-latency servers.
+ * A large number can be needed to get good throughput on high-latency servers:
+ * one session completes at most slots / round-trip requests per second.
+ * 65536 is the client's NFS4_MAX_SLOT_TABLE.  Slots are allocated only as
+ * granted, each one slab object of struct nfsd4_slot (104 bytes on 64-bit)
+ * plus the reply cache the client asked for (maxresp_cached less
+ * NFSD_MIN_HDR_SEQ_SZ, at most NFSD_SLOT_CACHE_SIZE).  CREATE_SESSION
+ * allocates every slot it grants up front; growth on the top slot adds the
+ * rest.  A fully granted session therefore holds 65536 objects: 8 MiB
+ * (kmalloc-128) with no cached reply, the Linux client's fore channel, and
+ * 256 MiB (kmalloc-4k) with maxresp_cached at the check_forechannel_attrs()
+ * clamp, all of it on one CREATE_SESSION.  There is no per-client budget.
  */
-#define NFSD_MAX_SLOTS_PER_SESSION	2048
+#define NFSD_MAX_SLOTS_PER_SESSION	65536
 /* Maximum  session per slot cache size */
 #define NFSD_SLOT_CACHE_SIZE		2048
 /* Maximum number of NFSD_SLOT_CACHE_SIZE slots per session */

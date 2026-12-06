@@ -6035,14 +6035,26 @@ static void nfsd_rtc_v4_slot_shape_trylock(struct kunit *test)
 	s->seq = n;
 }
 
-/*
- * S1: a session grows to NFSD_MAX_SLOTS_PER_SESSION, not to the nfsd thread
- * count.  The service's thread maximum is 4; each SEQUENCE on the top slot
- * (the slot's first, seqid 1) grows the table until the cap stops it.
- */
-static void nfsd_rtc_v4_slot_grow_to_cap(struct kunit *test)
+/* Slots a session holds: a retired slot (an xarray value entry) is not one */
+static u32 rtcs_slots_held(struct rtcs *s)
 {
-	struct rtcs *s = rtcs_setup_slots(test, 1);
+	unsigned long index;
+	void *entry;
+	u32 n = 0;
+
+	xa_for_each(&s->ses->se_slots, index, entry)
+		if (!xa_is_value(entry))
+			n++;
+	return n;
+}
+
+/*
+ * Grow @s on its top slot (each SEQUENCE the slot's first, seqid 1) until
+ * the cap stops it, with the service's thread maximum at 4 so the nfsd
+ * thread count does not bound the target.
+ */
+static void rtcs_grow_to_cap(struct kunit *test, struct rtcs *s)
+{
 	struct svc_serv *serv = s->r->rq_server;
 	unsigned int nrthrmax = serv->sv_pools[0].sp_nrthrmax;
 	unsigned int maxthreads = serv->sv_maxthreads;
@@ -6066,12 +6078,53 @@ static void nfsd_rtc_v4_slot_grow_to_cap(struct kunit *test)
 	rtcs_set_ceiling(0);
 	serv->sv_pools[0].sp_nrthrmax = nrthrmax;
 	serv->sv_maxthreads = maxthreads;
+	s->seq = n;
+}
+
+/*
+ * S1: a session grows to NFSD_MAX_SLOTS_PER_SESSION, not to the nfsd thread
+ * count.
+ */
+static void nfsd_rtc_v4_slot_grow_to_cap(struct kunit *test)
+{
+	struct rtcs *s = rtcs_setup_slots(test, 1);
+
+	KUNIT_EXPECT_EQ(test, NFSD_MAX_SLOTS_PER_SESSION, 65536);
+	KUNIT_EXPECT_EQ(test, rtcs_slots_held(s), 1U);	/* allocated as granted */
+	rtcs_grow_to_cap(test, s);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs),
 			(u32)NFSD_MAX_SLOTS_PER_SESSION);
 	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots,
 			(u32)NFSD_MAX_SLOTS_PER_SESSION);
-	rtcs_expect_free(test, s, n, false);
-	s->seq = n;
+	KUNIT_EXPECT_EQ(test, rtcs_slots_held(s),
+			(u32)NFSD_MAX_SLOTS_PER_SESSION);
+	rtcs_expect_free(test, s, s->seq, false);
+}
+
+/*
+ * S2: CREATE_SESSION grants at most NFSD_MAX_SLOTS_PER_SESSION (65536) slots
+ * and allocates exactly the slots it grants.  Its allocation loop is
+ * __GFP_NORETRY and may stop early under memory pressure, granting fewer:
+ * the grant never exceeds the cap and always equals the slots held, and
+ * top-slot growth then reaches the cap (at 2048 neither step reaches 65536).
+ */
+static void nfsd_rtc_v4_slot_create_to_cap(struct kunit *test)
+{
+	struct rtcs *s = __rtcs_setup(test, false, NFSD_MAX_SLOTS_PER_SESSION + 1);
+	u32 granted = s->ses->se_fchannel.maxreqs;
+
+	KUNIT_EXPECT_GE(test, granted, 1U);
+	KUNIT_EXPECT_LE(test, granted, 65536U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, granted);
+	KUNIT_EXPECT_EQ(test, rtcs_slots_held(s), granted);
+	if (granted < 65536U) {
+		kunit_info(test, "CREATE_SESSION granted %u: growing to the cap\n",
+			   granted);
+		rtcs_grow_to_cap(test, s);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(s->ses->se_fchannel.maxreqs), 65536U);
+	KUNIT_EXPECT_EQ(test, s->ses->se_target_maxslots, 65536U);
+	KUNIT_EXPECT_EQ(test, rtcs_slots_held(s), 65536U);
 }
 
 /*
@@ -9364,6 +9417,7 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_slot_shrink_stop),
 	KUNIT_CASE(nfsd_rtc_v4_slot_shape_trylock),
 	KUNIT_CASE(nfsd_rtc_v4_slot_grow_to_cap),
+	KUNIT_CASE(nfsd_rtc_v4_slot_create_to_cap),
 	KUNIT_CASE(nfsd_rtc_v4_slot_done_cache_order),
 	KUNIT_CASE(nfsd_rtc_v4_slot_ack_stale),
 	KUNIT_CASE(nfsd_rtc_v4_slot_destroy_race),
