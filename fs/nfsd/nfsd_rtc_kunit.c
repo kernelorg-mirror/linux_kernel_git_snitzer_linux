@@ -3417,6 +3417,21 @@ static const struct rtcv4_call rtcv4_calls[] = {
 	  { FATTR4_WORD0_CHANGE | FATTR4_WORD0_SIZE,
 	    FATTR4_WORD1_TIME_METADATA | FATTR4_WORD1_TIME_MODIFY },
 	  RTCV4_SID_ZERO, true, SVC_RTC_FB_V4_STATEID },
+	/* READ_PLUS: v4.2 only, and last, as READ */
+	{ "read-plus-zero-stateid", 2, 3,
+	  { OP_SEQUENCE, OP_PUTFH, OP_READ_PLUS },
+	  { 0, 0 }, RTCV4_SID_ZERO, true, SVC_RTC_FB_V4_STATEID },
+	{ "v41-read-plus", 1, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ_PLUS },
+	  { 0, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+	{ "read-plus-getattr", 2, 4,
+	  { OP_SEQUENCE, OP_PUTFH, OP_READ_PLUS, OP_GETATTR },
+	  { FATTR4_WORD0_SIZE, 0 }, RTCV4_SID_OPEN, false, SVC_RTC_FB_V4_SHAPE },
+};
+
+/* A v4.2 READ_PLUS the peek admits (the window-edge case) */
+static const struct rtcv4_call rtcv4_read_plus = {
+	"seq-putfh-read-plus", 2, 3, { OP_SEQUENCE, OP_PUTFH, OP_READ_PLUS },
+	{ 0, 0 }, RTCV4_SID_OPEN, true, 0
 };
 
 static __be32 *rtcv4_stateid(__be32 *p, int sid)
@@ -3490,6 +3505,7 @@ static unsigned int rtcv4_wire(__be32 *w, const struct rtcv4_call *c,
 			p = xdr_encode_opaque(p, fh, sizeof(fh));
 			break;
 		case OP_READ:
+		case OP_READ_PLUS:
 			p = rtcv4_stateid(p, c->sid);
 			p = xdr_encode_hyper(p, 0);
 			*p++ = cpu_to_be32(RTCN_ALIGN);
@@ -3703,6 +3719,29 @@ static void nfsd_rtc_v4_peek_decline(struct kunit *test)
 			SVC_RTC_THREAD);
 	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NOT_FAST);
 	nfsd_rtc_read_on = true;
+	KUNIT_EXPECT_EQ(test, rtcv4_recvs, 0U);
+
+	/*
+	 * The peek's window: op[2]'s opnum is read only within its
+	 * SVC_TCP_PEEK_WORDS.  Here op[2] is word 32 + the cred's words (an
+	 * AUTH_UNIX cred is 5 + N machinename + G gids words, a 28-byte fh
+	 * 7 + 1): at the window's last word the compound is offered, one
+	 * word further it is declined (not_fast) with nothing received.
+	 */
+	rtcv4_cur_len = rtcv4_wire(w, &rtcv4_read_plus,
+				   (SVC_TCP_PEEK_WORDS - 33) * 4, &args);
+	KUNIT_EXPECT_EQ(test, be32_to_cpu(w[SVC_TCP_PEEK_WORDS - 1]),
+			(u32)OP_READ_PLUS);
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_FAST);
+	rtcv4_cur_len = rtcv4_wire(w, &rtcv4_read_plus,
+				   (SVC_TCP_PEEK_WORDS - 32) * 4, &args);
+	KUNIT_EXPECT_EQ(test, be32_to_cpu(w[SVC_TCP_PEEK_WORDS]),
+			(u32)OP_READ_PLUS);
+	reason = SVC_RTC_NR_REASONS;
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(x, &reason, NULL),
+			SVC_RTC_THREAD);
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NOT_FAST);
 	KUNIT_EXPECT_EQ(test, rtcv4_recvs, 0U);
 
 	/* Classifier cost: v4 GETATTR declined, v3 GETATTR declined, no hook */
@@ -5080,6 +5119,78 @@ static void nfsd_rtc_v4_read_hit(struct kunit *test)
 						     s->t->data + c[i].off,
 						     c[i].n), 0);
 		}
+}
+
+/* rtcs_rd() as a v4.2 READ_PLUS (the same arguments) */
+static unsigned int rtcs_rd_plus(struct rtcs *s, u32 seqid, loff_t offset,
+				 u32 count)
+{
+	unsigned int len = rtcs_rd(s, seqid, offset, count, NULL);
+
+	s->w[1] = cpu_to_be32(2);
+	/* opnum, stateid (4), offset (2), count */
+	s->w[len / 4 - 8] = cpu_to_be32(OP_READ_PLUS);
+	return len;
+}
+
+/* READ_PLUS4resok after SEQUENCE and PUTFH: eof, segment count, ... */
+#define RTCS_RDP_EOF	(RTCS_SEQ_FLAGS + 4 + 8 + 8)
+/* ... NFS4_CONTENT_DATA, offset, count, then the data */
+#define RTCS_RDP_DATA	(RTCS_RDP_EOF + 4 * 6)
+
+/*
+ * SEQUENCE, PUTFH, READ_PLUS (v4.2, as the Linux client reads): served,
+ * one DATA segment byte-identical to the thread's reply, before and at
+ * EOF; from EOF on, no segment and no I/O on either path.
+ */
+static void nfsd_rtc_v4_read_plus_hit(struct kunit *test)
+{
+	struct rtcs *s = rtcs_io_setup(test);
+	static const struct { loff_t off; u32 count, n, eof; } c[] = {
+		{ PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, 0 },
+		{ 3 * PAGE_SIZE, RTCN_ALIGN, RTCN_SIZE - 3 * PAGE_SIZE, 1 },
+	};
+	static const int modes[] = { RTCN_SYNC, RTCN_ASYNC };
+	unsigned int i, m, len, calls;
+	__be32 *w;
+
+	for (m = 0; m < ARRAY_SIZE(modes); m++)
+		for (i = 0; i < ARRAY_SIZE(c); i++) {
+			rtcs_pair(test, s, rtcs_rd_plus(s, ++s->seq, c[i].off,
+							c[i].count),
+				  3, modes[m], false);
+			KUNIT_EXPECT_EQ(test, s->reply_len[1],
+					RTCS_RDP_DATA + round_up(c[i].n, 4));
+			w = (__be32 *)(s->reply[1] + RTCS_RDP_EOF);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[0]), c[i].eof);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[1]), 1U);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[2]),
+					(u32)NFS4_CONTENT_DATA);
+			KUNIT_EXPECT_EQ(test, get_unaligned_be64(&w[3]),
+					(u64)c[i].off);
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(w[5]), c[i].n);
+			KUNIT_EXPECT_EQ(test, memcmp(s->reply[1] +
+						     RTCS_RDP_DATA,
+						     s->t->data + c[i].off,
+						     c[i].n), 0);
+		}
+
+	len = rtcs_rd_plus(s, ++s->seq, RTCN_SIZE, PAGE_SIZE);
+	calls = s->t->calls;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, len, false));
+	rtcs_expect_ok(test, s, 3);
+	rtcs_capture(s, 0);
+	s->slot->sl_seqid = s->seq - 1;
+	KUNIT_ASSERT_FALSE(test, rtcs_run(s, len, true));
+	rtcs_expect_ok(test, s, 3);
+	rtcs_capture(s, 1);
+	rtcs_expect_free(test, s, s->seq, false);
+	rtcs_expect_same(test, s);
+	KUNIT_EXPECT_EQ(test, s->t->calls, calls);
+	KUNIT_EXPECT_EQ(test, s->reply_len[1], RTCS_RDP_EOF + 8);
+	w = (__be32 *)(s->reply[1] + RTCS_RDP_EOF);
+	KUNIT_EXPECT_EQ(test, be32_to_cpu(w[0]), 1U);
+	KUNIT_EXPECT_EQ(test, be32_to_cpu(w[1]), 0U);
 }
 
 /*
@@ -10006,6 +10117,7 @@ static struct kunit_case nfsd_rtc_v4_slot_cases[] = {
 	KUNIT_CASE(nfsd_rtc_v4_decode_nowait),
 	KUNIT_CASE(nfsd_rtc_v4_write_hit),
 	KUNIT_CASE(nfsd_rtc_v4_read_hit),
+	KUNIT_CASE(nfsd_rtc_v4_read_plus_hit),
 	KUNIT_CASE(nfsd_rtc_v4_write_eagain),
 	KUNIT_CASE(nfsd_rtc_v4_special_stateid),
 	KUNIT_CASE(nfsd_rtc_v4_written_miss),
