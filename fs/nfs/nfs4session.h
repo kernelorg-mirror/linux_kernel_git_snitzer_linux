@@ -14,14 +14,16 @@
 /*
  * The most slots one session uses, whatever the server grants.  One session
  * moves at most slots / round-trip requests per second (Little's law), so
- * this bounds the IOPS of a single mount: 1024 slots allow 3.15M/s only at a
- * 325 us round trip.  4096 is twice nfsd's per-session maximum and allows 3M/s
- * up to a 1.36 ms round trip.  Only the bitmap and chunk pointers (1 KiB per
- * table) are fixed; slot structs are allocated a chunk at a time as the
- * server raises the target (nfs41_set_max_slotid_locked), so memory follows
- * the grant.
+ * this bounds the IOPS of a single mount.  65536 covers every slot count
+ * max_session_slots (an unsigned short) can request and every slotid the
+ * server can grant up to nfsd's per-session maximum, also 65536.  Fixed cost
+ * per table is the used_slots bitmap and the chunk pointers (16 KiB), so the
+ * session is allocated with kvzalloc(); slot structs are allocated one
+ * BITS_PER_LONG chunk at a time as the server raises the target
+ * (nfs41_set_max_slotid_locked), so memory follows the grant: 4 MiB of slots
+ * at a full 65536-slot grant on 64-byte cachelines.
  */
-#define NFS4_MAX_SLOT_TABLE (4096U)
+#define NFS4_MAX_SLOT_TABLE (65536U)
 #define NFS4_MAX_SLOTID (NFS4_MAX_SLOT_TABLE - 1U)
 #define NFS4_NO_SLOT ((u32)-1)
 /* NFSv4.0 has no session: its transport slot table is fully populated at setup */

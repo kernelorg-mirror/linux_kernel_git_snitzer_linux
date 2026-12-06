@@ -967,7 +967,7 @@ struct nfs4_session *nfs4_alloc_session(struct nfs_client *clp)
 {
 	struct nfs4_session *session;
 
-	session = kzalloc_obj(struct nfs4_session, GFP_NOFS);
+	session = kvzalloc(sizeof(*session), GFP_NOFS);
 	if (!session)
 		return NULL;
 
@@ -982,7 +982,7 @@ struct nfs4_session *nfs4_alloc_session(struct nfs_client *clp)
 out_fc:
 	nfs4_shutdown_slot_table(&session->fc_slot_table);
 out_free:
-	kfree(session);
+	kvfree(session);
 	return NULL;
 }
 
@@ -1008,7 +1008,7 @@ void nfs4_destroy_session(struct nfs4_session *session)
 		__func__, xprt);
 	xprt_destroy_backchannel(xprt, NFS41_BC_MIN_CALLBACKS);
 	nfs4_destroy_session_slot_tables(session);
-	kfree(session);
+	kvfree(session);
 }
 
 /*
