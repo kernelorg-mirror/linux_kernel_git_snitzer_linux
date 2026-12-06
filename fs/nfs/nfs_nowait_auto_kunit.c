@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for the nfs.nowait_writable auto path choice: a writable NFSv3
- * open under auto, like Y, gets FMODE_NOWAIT, and a NOWAIT direct write on
- * such a file is refused with -EAGAIN (io-wq) exactly while LOCALIO may serve
- * it; Y never refuses and N never sets FMODE_NOWAIT on a writable open.
+ * or non-pNFS NFSv4 open under auto, like Y, gets FMODE_NOWAIT, and a NOWAIT
+ * direct write on such a file is refused with -EAGAIN (io-wq) exactly while
+ * LOCALIO may serve it; Y never refuses and N never sets FMODE_NOWAIT on a
+ * writable open.  (e) pins nfs_nowait_write_capable() only; its callers (the
+ * open sites and nfs_file_direct_write()) are covered by a live run.
  *
  * The suite calls the helpers of internal.h with a fabricated client, server
  * and open context, so LOCALIO is "enabled" and "disabled" by the two fields
@@ -76,7 +78,10 @@ static void auto_localio_punts_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, refused(fx, true));
 }
 
-/* (c) one open file: the refusal follows nfs_localio_disable_client() (server restart, net teardown) and re-registration. */
+/*
+ * (c) one open file: the refusal follows nfs_localio_disable_client() (server
+ * restart, net teardown) and re-registration.
+ */
 static void auto_follows_localio_per_write_test(struct kunit *test)
 {
 	struct nowait_fx *fx = fx_alloc(test);
@@ -108,14 +113,39 @@ static void y_and_n_keep_their_meaning_test(struct kunit *test)
 		bool on = mode != NFS_NOWAIT_WRITABLE_N;
 
 		KUNIT_EXPECT_EQ(test, nfs_nowait_open_sets_fmode(mode, true, true), on);
-		/* NFSv4 writable opens are never NOWAIT; read-only opens always are. */
+		/* A server that cannot take NOWAIT writes: no; read-only opens always are. */
 		KUNIT_EXPECT_FALSE(test, nfs_nowait_open_sets_fmode(mode, false, true));
 		KUNIT_EXPECT_TRUE(test, nfs_nowait_open_sets_fmode(mode, true, false));
 		KUNIT_EXPECT_TRUE(test, nfs_nowait_open_sets_fmode(mode, false, false));
 	}
 }
 
-/* (e) auto, Y/y/1, N/n/0 and a bare name parse; anything else is -EINVAL. */
+/*
+ * (e) Which servers take NOWAIT direct writes: NFSv3 and NFSv4 without a
+ * layout driver; never NFSv2 or pNFS, whose writes io_uring sends to io-wq.
+ */
+static void write_capable_by_version_test(struct kunit *test)
+{
+	struct nowait_fx *fx = fx_alloc(test);
+
+	KUNIT_EXPECT_TRUE(test, nfs_nowait_write_capable(&fx->server, 3));
+	KUNIT_EXPECT_FALSE(test, nfs_nowait_write_capable(&fx->server, 2));
+	KUNIT_EXPECT_EQ(test, nfs_nowait_write_capable(&fx->server, 4),
+			IS_ENABLED(CONFIG_NFS_V4));
+	/* A writable NFSv4 open under Y or auto now gets FMODE_NOWAIT. */
+	KUNIT_EXPECT_EQ(test, nfs_nowait_open_sets_fmode(NFS_NOWAIT_WRITABLE_Y,
+			nfs_nowait_write_capable(&fx->server, 4), true),
+			IS_ENABLED(CONFIG_NFS_V4));
+#if IS_ENABLED(CONFIG_NFS_V4)
+	fx->server.pnfs_curr_ld = (struct pnfs_layoutdriver_type *)fx;
+	KUNIT_EXPECT_FALSE(test, nfs_nowait_write_capable(&fx->server, 4));
+	KUNIT_EXPECT_TRUE(test, nfs_nowait_write_capable(&fx->server, 3));
+	KUNIT_EXPECT_FALSE(test, nfs_nowait_open_sets_fmode(NFS_NOWAIT_WRITABLE_Y,
+			nfs_nowait_write_capable(&fx->server, 4), true));
+#endif
+}
+
+/* (f) auto, Y/y/1, N/n/0 and a bare name parse; anything else is -EINVAL. */
 static void parameter_parse_and_print_test(struct kunit *test)
 {
 	static const struct { const char *val; int mode; } good[] = {
@@ -149,6 +179,7 @@ static struct kunit_case nfs_nowait_auto_cases[] = {
 	KUNIT_CASE(auto_localio_punts_test),
 	KUNIT_CASE(auto_follows_localio_per_write_test),
 	KUNIT_CASE(y_and_n_keep_their_meaning_test),
+	KUNIT_CASE(write_capable_by_version_test),
 	KUNIT_CASE(parameter_parse_and_print_test),
 	{}
 };
