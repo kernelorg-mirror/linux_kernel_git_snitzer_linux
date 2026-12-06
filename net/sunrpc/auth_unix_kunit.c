@@ -11,14 +11,17 @@
  * first with an identity no case uses.  They expect no other AUTH_UNIX client
  * traffic on that CPU while they run; run-kunit.sh refuses to load the suite
  * while an NFS client mount exists.  Not covered here: the lookup that finds a
- * slot cred whose last reference is gone (refcount_inc_not_zero() fails) needs
- * a test hook and is covered by review; the uncached mempool-reserve path
- * needs allocation failure injection and is covered by review; slot draining
- * at unload is covered by a module unload with kmemleak/KASAN in QA.
+ * slot cred that has been killed (percpu_ref_tryget_live_rcu() fails) needs
+ * a test hook and is covered by review; the two caller-only paths (a
+ * mempool-reserve cred, and a cred whose GFP_NOWAIT per-CPU count could not
+ * be allocated, both cr_count 1 and never slotted) need allocation failure
+ * injection and are covered by review; slot draining at unload is covered by
+ * a module unload with kmemleak/KASAN in QA.  A case that needs a slotted
+ * cred skips if the per-CPU count could not be allocated.
  *
  * Why each freshness case fails without the unx_match() gate: the
  * cache-hit test in unx_lookup_cred() is "ret && unx_match() &&
- * refcount_inc_not_zero()".  With unx_match() removed a non-empty slot
+ * percpu_ref_tryget_live_rcu()".  With unx_match() removed a non-empty slot
  * always hits, so the lookup for the second identity returns the first
  * identity's rpc_cred.  Then (a), (b) and (c) see the same rpc_cred
  * pointer where they require a different one, and (a) and (b) also
@@ -320,6 +323,19 @@ static void auk_fresh_many_groups(struct kunit *test)
 }
 
 /* (d) An equal identity in a distinct struct cred hits; an unequal one misses */
+/*
+ * The per-CPU count is allocated GFP_NOWAIT; without it the cred is the
+ * caller's alone and is not slotted, which is correct but not what the
+ * calling case tests.
+ */
+static void auk_need_slotted(struct kunit *test, struct rpc_cred *r)
+{
+	if (test_bit(RPCAUTH_CRED_PERCPU, &r->cr_flags))
+		return;
+	put_rpccred(r);
+	kunit_skip(test, "per-CPU count not allocated (GFP_NOWAIT)");
+}
+
 static void auk_equal_cred_hits(struct kunit *test)
 {
 	const struct cred *a = auk_cred(test, 1000, 1001, 3, 2000);
@@ -329,10 +345,9 @@ static void auk_equal_cred_hits(struct kunit *test)
 
 	auk_evict(test);
 	r1 = auk_lookup(test, a);
-	KUNIT_EXPECT_EQ(test, 2, refcount_read(&r1->cr_count));
+	auk_need_slotted(test, r1);
 	r2 = auk_lookup(test, equal);
 	KUNIT_EXPECT_PTR_EQ(test, r2, r1);
-	KUNIT_EXPECT_EQ(test, 3, refcount_read(&r1->cr_count));
 	auk_expect_wire(test, r2, equal);
 	r3 = auk_lookup(test, last_gid);
 	KUNIT_EXPECT_PTR_NE(test, r3, r1);
@@ -342,9 +357,16 @@ static void auk_equal_cred_hits(struct kunit *test)
 	put_rpccred(r1);
 }
 
+/* Kill's switch to atomic, then the free its final put queued */
+static void auk_rcu_drain(void)
+{
+	rcu_barrier();
+	rcu_barrier();
+}
+
 /*
- * Lifetime: the slot owns one reference; the one it replaces goes through
- * put_rpccred() and its RCU callback, which drops the struct cred it held.
+ * Lifetime: the slot owns one reference; the one it replaces is killed,
+ * and its RCU callback drops the struct cred it held.
  */
 static void auk_lifetime(struct kunit *test)
 {
@@ -356,15 +378,82 @@ static void auk_lifetime(struct kunit *test)
 	auk_evict(test);
 	before = atomic_long_read(&a->usage);
 	r = auk_lookup(test, a);
-	KUNIT_EXPECT_EQ(test, 2, refcount_read(&r->cr_count)); /* caller + slot */
 	KUNIT_EXPECT_EQ(test, before + 1, atomic_long_read(&a->usage));
 	put_rpccred(r);		/* the slot's reference stays */
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before + 1, atomic_long_read(&a->usage));
 	r2 = auk_lookup(test, b);	/* replaces r, which is freed by RCU */
-	rcu_barrier();
+	auk_rcu_drain();
 	KUNIT_EXPECT_EQ(test, before, atomic_long_read(&a->usage));
-	KUNIT_EXPECT_EQ(test, 2, refcount_read(&r2->cr_count));
 	put_rpccred(r2);
-	KUNIT_EXPECT_EQ(test, 1, refcount_read(&r2->cr_count));
+}
+
+/*
+ * (h) The hit path borrows the slot cred through its per-CPU count: the
+ * same cred every time, cr_count never written, and once the cred leaves
+ * the slot every borrow, and a get_rpccred() of one, has been put, so it
+ * is freed and drops its struct cred.
+ */
+static void auk_borrow_no_leak(struct kunit *test)
+{
+	const struct cred *a = auk_cred(test, 1000, 1001, 2, 2000);
+	struct rpc_cred *r1, *r, *g;
+	long before;
+	int i;
+
+	auk_evict(test);
+	auk_rcu_drain();
+	before = atomic_long_read(&a->usage);
+	r1 = auk_lookup(test, a);
+	auk_need_slotted(test, r1);
+	for (i = 0; i < 64; i++) {
+		r = auk_lookup(test, a);
+		KUNIT_EXPECT_PTR_EQ(test, r, r1);
+		put_rpccred(r);
+	}
+	g = get_rpccred(r1);
+	KUNIT_EXPECT_PTR_EQ(test, g, r1);
+	put_rpccred(g);
+	KUNIT_EXPECT_EQ(test, 1, refcount_read(&r1->cr_count));
+	auk_expect_wire(test, r1, a);
+	put_rpccred(r1);
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before + 1, atomic_long_read(&a->usage));
+	auk_evict(test);		/* r1 leaves the slot: freed */
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before, atomic_long_read(&a->usage));
+}
+
+/*
+ * (i) A different identity replaces the slot while a borrower still holds
+ * the old cred: the old cred stays whole (and gettable) until that
+ * borrower's put, then is freed exactly once.
+ */
+static void auk_borrow_outlives_slot(struct kunit *test)
+{
+	const struct cred *a = auk_cred(test, 1000, 1001, 2, 2000);
+	const struct cred *b = auk_cred(test, 2000, 1001, 2, 2000);
+	struct rpc_cred *ra, *rb, *g;
+	long before;
+
+	auk_evict(test);
+	auk_rcu_drain();
+	before = atomic_long_read(&a->usage);
+	ra = auk_lookup(test, a);
+	rb = auk_lookup(test, b);	/* the slot now holds b; ra is killed */
+	KUNIT_EXPECT_PTR_NE(test, rb, ra);
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before + 1, atomic_long_read(&a->usage));
+	auk_expect_wire(test, ra, a);
+	g = get_rpccred(ra);		/* atomic mode, still counted */
+	KUNIT_EXPECT_PTR_EQ(test, g, ra);
+	put_rpccred(g);
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before + 1, atomic_long_read(&a->usage));
+	put_rpccred(ra);		/* the last reference: freed once */
+	auk_rcu_drain();
+	KUNIT_EXPECT_EQ(test, before, atomic_long_read(&a->usage));
+	put_rpccred(rb);
 }
 
 /*
@@ -559,6 +648,8 @@ static struct kunit_case auk_cases[] = {
 	KUNIT_CASE(auk_invalcred_shared),
 	KUNIT_CASE(auk_userns_wire),
 	KUNIT_CASE(auk_two_cpu),
+	KUNIT_CASE(auk_borrow_no_leak),
+	KUNIT_CASE(auk_borrow_outlives_slot),
 	{}
 };
 
