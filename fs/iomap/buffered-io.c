@@ -20,6 +20,7 @@
 enum {
 	IOMAP_DC_NONE,
 	IOMAP_DC_MARK,
+	IOMAP_DC_DELAY,
 };
 
 #include "../internal.h"
@@ -1196,9 +1197,14 @@ static int iomap_write_begin(struct iomap_iter *iter,
 		size_t edge = iomap_dontcache_edge(iter, pos, iter->len);
 
 		*pdontcache_edge = IOMAP_DC_NONE;
-		if (edge && len == edge &&
-		    iomap_dontcache_edge_written(folio, pos, len))
-			*pdontcache_edge = IOMAP_DC_MARK;
+		if (edge && len == edge) {
+			if (iomap_dontcache_edge_written(folio, pos, len))
+				*pdontcache_edge = IOMAP_DC_MARK;
+			else if (!folio_test_uptodate(folio) &&
+				 !folio_get_private(folio))
+				/* a new folio: no iomap state, not uptodate */
+				*pdontcache_edge = IOMAP_DC_DELAY;
+		}
 	}
 
 	if (srcmap->type == IOMAP_INLINE)
@@ -1356,6 +1362,9 @@ retry:
 		 * folio up unwritten.
 		 */
 		if (dontcache_edge == IOMAP_DC_MARK && written == bytes)
+			folio_mark_dropbehind(folio);
+		if (dontcache_edge == IOMAP_DC_DELAY && written == bytes &&
+		    !folio_delay_dropbehind(folio))
 			folio_mark_dropbehind(folio);
 
 		/*
