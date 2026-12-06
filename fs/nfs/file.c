@@ -72,7 +72,7 @@ static const struct kernel_param_ops nfs_nowait_writable_ops = {
 };
 module_param_cb(nowait_writable, &nfs_nowait_writable_ops, &nfs_nowait_writable, 0644);
 MODULE_PARM_DESC(nowait_writable,
-		 "io_uring NOWAIT direct writes on writable NFSv3 files: auto (default; inline over RPC, io-wq when LOCALIO may serve the write), Y (always inline), N (always io-wq); applies to new opens");
+		 "io_uring NOWAIT direct writes on writable NFSv3 and non-pNFS NFSv4 files: auto (default; inline over RPC, io-wq when LOCALIO may serve the write), Y (always inline), N (always io-wq); applies to new opens");
 
 int nfs_check_flags(int flags)
 {
@@ -100,23 +100,40 @@ nfs_file_open(struct inode *inode, struct file *filp)
 
 	res = nfs_open(inode, filp);
 	if (res == 0) {
-		int mode = READ_ONCE(nfs_nowait_writable);
-		bool is_v3 = NFS_PROTO(inode)->version == 3;
-
 		filp->f_mode |= FMODE_CAN_ODIRECT;
-		if (nfs_nowait_open_sets_fmode(mode, is_v3,
-					       !!(filp->f_mode & FMODE_WRITE)))
-			filp->f_mode |= FMODE_NOWAIT;
-		if (is_v3) {
-			if (mode == NFS_NOWAIT_WRITABLE_AUTO)
-				set_bit(NFS_CONTEXT_NOWAIT_AUTO,
-					&nfs_file_open_context(filp)->flags);
-			nfs_ctx_key_to_expire(nfs_file_open_context(filp), inode);
-			nfs_local_open_prepare(filp);
-		}
+		nfs_file_open_nowait(filp);
 	}
 	return res;
 }
+
+/**
+ * nfs_file_open_nowait - advertise FMODE_NOWAIT on an NFS open
+ * @filp: file whose open context is set
+ *
+ * A read-only open is always NOWAIT; a writable one is when it can take
+ * NOWAIT direct writes (nfs_nowait_write_capable()) under nfs.nowait_writable.
+ * NFSv3 and NFSv4 also prepare what NOWAIT direct I/O admission needs: the
+ * context's ll_cred and its LOCALIO nowait_file.  May sleep: open paths only.
+ */
+void nfs_file_open_nowait(struct file *filp)
+{
+	struct inode *inode = file_inode(filp);
+	struct nfs_open_context *ctx = nfs_file_open_context(filp);
+	int mode = READ_ONCE(nfs_nowait_writable);
+	u32 version = NFS_PROTO(inode)->version;
+
+	if (nfs_nowait_open_sets_fmode(mode,
+			nfs_nowait_write_capable(NFS_SERVER(inode), version),
+			!!(filp->f_mode & FMODE_WRITE)))
+		filp->f_mode |= FMODE_NOWAIT;
+	if (version == 2)
+		return;
+	if (mode == NFS_NOWAIT_WRITABLE_AUTO)
+		set_bit(NFS_CONTEXT_NOWAIT_AUTO, &ctx->flags);
+	nfs_ctx_key_to_expire(ctx, inode);
+	nfs_local_open_prepare(filp);
+}
+EXPORT_SYMBOL_GPL(nfs_file_open_nowait);
 
 int
 nfs_file_release(struct inode *inode, struct file *filp)

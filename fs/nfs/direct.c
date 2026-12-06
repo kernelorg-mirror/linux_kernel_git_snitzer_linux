@@ -867,25 +867,6 @@ static bool nfs_direct_nowait_multi_request(const struct iov_iter *iter,
 }
 
 /**
- * nfs_direct_open_nowait - admit NOWAIT direct reads on an NFSv4 open
- * @filp: file whose open context is set
- *
- * As nfs_file_open() does for NFSv3: a read-only open advertises
- * FMODE_NOWAIT and prepares what nfs_file_direct_read() admission needs,
- * the context's ll_cred and its LOCALIO nowait_file.  NOWAIT writes stay
- * NFSv3 only (nfs_file_direct_write()).  May sleep: open paths only.
- */
-void nfs_direct_open_nowait(struct file *filp)
-{
-	if (filp->f_mode & FMODE_WRITE)
-		return;
-	filp->f_mode |= FMODE_NOWAIT;
-	nfs_ctx_key_to_expire(nfs_file_open_context(filp), file_inode(filp));
-	nfs_local_open_prepare(filp);
-}
-EXPORT_SYMBOL_GPL(nfs_direct_open_nowait);
-
-/**
  * nfs_file_direct_read - file direct read operation for NFS files
  * @iocb: target I/O control block
  * @iter: vector of user buffers into which to read data
@@ -1787,7 +1768,8 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 
 	trace_nfs_direct_write_schedule_iovec(dreq);
 
-	nfs_pageio_init_write(&desc, inode, ioflags, false,
+	/* NOWAIT never takes a layout driver's pg_ops (pnfs_update_layout()) */
+	nfs_pageio_init_write(&desc, inode, ioflags, nowait,
 			      &nfs_direct_write_completion_ops);
 	desc.pg_nowait = nowait;
 	desc.pg_dreq = dreq;
@@ -2057,8 +2039,9 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 
 	if (nowait) {
-		if (is_sync_kiocb(iocb) || swap || NFS_PROTO(inode)->version != 3 ||
-		    (iocb->ki_flags & IOCB_APPEND))
+		if (is_sync_kiocb(iocb) || swap || (iocb->ki_flags & IOCB_APPEND) ||
+		    !nfs_nowait_write_capable(NFS_SERVER(inode),
+					      NFS_PROTO(inode)->version))
 			return -EAGAIN;
 		/* auto: LOCALIO may serve this write, so io-wq runs it blocking. */
 		ctx = nfs_file_open_context(file);

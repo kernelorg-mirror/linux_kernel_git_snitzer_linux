@@ -710,6 +710,7 @@ ssize_t nfs_file_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_in
 			     size_t len, unsigned int flags);
 int nfs_file_mmap_prepare(struct vm_area_desc *);
 ssize_t nfs_file_write(struct kiocb *, struct iov_iter *);
+void nfs_file_open_nowait(struct file *filp);
 int nfs_file_release(struct inode *, struct file *);
 int nfs_lock(struct file *, int, struct file_lock *);
 int nfs_flock(struct file *, int, struct file_lock *);
@@ -1040,15 +1041,37 @@ static inline bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
 }
 
 /*
- * nfs.nowait_writable: N never sets FMODE_NOWAIT on a writable NFSv3 open, Y
- * always does, auto does and also sends a NOWAIT direct write that LOCALIO may
- * serve to io-wq (-EAGAIN), so only RPC-path writes stay inline.
+ * nfs.nowait_writable: N never sets FMODE_NOWAIT on a writable open that can
+ * take NOWAIT direct writes (nfs_nowait_write_capable()), Y always does, auto
+ * does and also sends a NOWAIT direct write that LOCALIO may serve to io-wq
+ * (-EAGAIN), so only RPC-path writes stay inline.
  */
 enum { NFS_NOWAIT_WRITABLE_N, NFS_NOWAIT_WRITABLE_Y, NFS_NOWAIT_WRITABLE_AUTO };
 
-static inline bool nfs_nowait_open_sets_fmode(int mode, bool is_v3, bool writable)
+/*
+ * NOWAIT direct writes: NFSv3, and NFSv4 without a layout driver (a layout
+ * driver's pg_init, pnfs_update_layout(), may sleep in the submitter).
+ * NFSv4 issues the WRITE as a NOWAIT read does
+ * (rpc_inline_ok(RPC_INLINE_NOWAIT)).  The pnfs_curr_ld test is advisory:
+ * nfs_file_direct_write() passes the nowait flag as force_mds, so a layout
+ * driver set after the test is not used for this write.
+ */
+static inline bool nfs_nowait_write_capable(const struct nfs_server *server,
+					    u32 version)
 {
-	return !writable || (is_v3 && mode != NFS_NOWAIT_WRITABLE_N);
+	if (version == 3)
+		return true;
+#if IS_ENABLED(CONFIG_NFS_V4)
+	return version == 4 && !server->pnfs_curr_ld;
+#else
+	return false;
+#endif
+}
+
+static inline bool nfs_nowait_open_sets_fmode(int mode, bool write_capable,
+					      bool writable)
+{
+	return !writable || (write_capable && mode != NFS_NOWAIT_WRITABLE_N);
 }
 
 /* Refuse a NOWAIT direct write: opened under auto and LOCALIO may serve it. */
@@ -1577,7 +1600,6 @@ static inline bool nfs_localio_optimized_completion_enabled(void)
 
 bool nfs_direct_queue_task_work(struct nfs_direct_req *dreq,
 				struct callback_head *work);
-void nfs_direct_open_nowait(struct file *filp);
 void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 			      struct nfs_direct_req *dreq);
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
