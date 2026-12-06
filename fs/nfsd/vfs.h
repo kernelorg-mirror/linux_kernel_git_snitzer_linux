@@ -377,8 +377,8 @@ struct nfsd_rtc_ctx {
 	u16			v4_pre_generation;
 	u8			v4_pre_flags;
 	/*
-	 * An NFSv4 READ submitted in its encoder: where its eof/count words
-	 * and its op status go (nfsd4_encode_read_end(),
+	 * An NFSv4 READ or READ_PLUS submitted in its encoder: where its
+	 * eof/count words and its op status go (nfsd4_encode_read_end(),
 	 * nfsd4_encode_operation_resume()).
 	 */
 	unsigned int		v4_eof_offset;
@@ -398,7 +398,8 @@ struct nfsd4_read;
 __be32		nfsd4_encode_read_end(struct nfsd4_compoundres *resp,
 				      struct nfsd4_read *read,
 				      unsigned int eof_offset,
-				      unsigned long maxcount, __be32 nfserr);
+				      unsigned long maxcount, __be32 nfserr,
+				      bool plus);
 void		nfsd4_encode_operation_resume(struct nfsd4_compoundres *resp,
 					      struct nfsd4_op *op,
 					      unsigned int op_status_offset);

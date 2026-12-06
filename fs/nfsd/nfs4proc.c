@@ -3611,9 +3611,9 @@ static const u32 nfsd4_rtc_getattr_mask[3] = {
  * The compounds the rtc fast path serves, as decoded (the peek admitted
  * them by opnum, nfsd4_rtc_want_call(), and the decoder decoded only their
  * ops, nfsd4_rtc_decode_op(), allocating nothing): a supported v4.1+
- * SEQUENCE, PUTFH, READ, or SEQUENCE, PUTFH, WRITE with at most a GETATTR
- * of nfsd4_rtc_getattr_mask after it; whole, without a decode error, and
- * with a stateid that is not special.
+ * SEQUENCE, PUTFH, READ or READ_PLUS, or SEQUENCE, PUTFH, WRITE with at
+ * most a GETATTR of nfsd4_rtc_getattr_mask after it; whole, without a
+ * decode error, and with a stateid that is not special.
  *
  * Returns the miss reason, or SVC_RTC_NR_REASONS to serve the call.
  */
@@ -3632,7 +3632,7 @@ static enum svc_rtc_reason nfsd4_rtc_shape(struct nfsd_net *nn,
 	for (i = 0; i < args->opcnt; i++)
 		if (args->ops[i].status)
 			return SVC_RTC_FB_V4_SHAPE;
-	if (rw->opnum == OP_READ) {
+	if (rw->opnum == OP_READ || rw->opnum == OP_READ_PLUS) {
 		sid = &rw->u.read.rd_stateid;
 	} else {
 		if (args->opcnt == 4) {
@@ -4029,7 +4029,8 @@ int nfsd4_rtc_complete(struct svc_rqst *rqstp)
 					 &read->rd_eof, &nfserr) == -EAGAIN)
 			goto abandon;
 		op->status = nfsd4_encode_read_end(resp, read, c->v4_eof_offset,
-						   count, nfserr);
+						   count, nfserr,
+						   op->opnum == OP_READ_PLUS);
 		nfsd4_encode_operation_resume(resp, op, c->v4_status_offset);
 		from = NFSD4_OPS_ENCODED;
 	}

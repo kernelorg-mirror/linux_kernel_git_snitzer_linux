@@ -2244,9 +2244,10 @@ static bool nfsd3_rtc_want(struct svc_xprt *xprt)
 }
 
 /*
- * NFSv4.1+ SEQUENCE, PUTFH, READ (last: the thread path reads direct only
- * as the last op) or WRITE, with at most one more op after a WRITE (the
- * compound's shape check, nfsd4_rtc_shape(), admits only GETATTR there).
+ * NFSv4.1+ SEQUENCE, PUTFH, READ (v4.2+ also READ_PLUS; last: the thread
+ * path reads direct only as the last op) or WRITE, with at most one more op
+ * after a WRITE (the compound's shape check, nfsd4_rtc_shape(), admits only
+ * GETATTR there).
  * Any other COMPOUND goes to a thread unreceived, so it is decoded once.
  */
 static bool nfsd4_rtc_want_call(const struct svc_call_peek *pk)
@@ -2254,7 +2255,8 @@ static bool nfsd4_rtc_want_call(const struct svc_call_peek *pk)
 	if (pk->minorversion < 1 || pk->ops[0] != OP_SEQUENCE ||
 	    pk->ops[1] != OP_PUTFH)
 		return false;
-	if (pk->ops[2] == OP_READ)
+	if (pk->ops[2] == OP_READ ||
+	    (pk->ops[2] == OP_READ_PLUS && pk->minorversion >= 2))
 		return pk->opcnt == 3 && READ_ONCE(nfsd_rtc_read_on);
 	if (pk->ops[2] == OP_WRITE)
 		return (pk->opcnt == 3 || pk->opcnt == 4) &&

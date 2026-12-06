@@ -198,8 +198,8 @@ EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_savemem);
 
 /*
  * Whether an rtc attempt decodes op @i (@opnum) of @argp: only the ops of
- * the compounds the fast path serves, SEQUENCE, PUTFH, READ or SEQUENCE,
- * PUTFH, WRITE[, GETATTR] (nfsd4_rtc_shape() checks the rest).  Another
+ * the compounds the fast path serves, SEQUENCE, PUTFH, READ[_PLUS] or
+ * SEQUENCE, PUTFH, WRITE[, GETATTR] (nfsd4_rtc_shape() checks the rest).  Another
  * op's decoder may allocate and sleep, so the attempt misses before it.
  */
 static bool nfsd4_rtc_decode_op(const struct nfsd4_compoundargs *argp,
@@ -212,7 +212,8 @@ static bool nfsd4_rtc_decode_op(const struct nfsd4_compoundargs *argp,
 		return opnum == OP_PUTFH;
 	case 2:
 		return opnum == OP_WRITE ||
-		       (opnum == OP_READ && argp->client_opcnt == 3);
+		       ((opnum == OP_READ || opnum == OP_READ_PLUS) &&
+			argp->client_opcnt == 3);
 	default:
 		return opnum == OP_GETATTR && argp->ops[2].opnum == OP_WRITE;
 	}
@@ -5883,39 +5884,66 @@ static __be32 nfsd4_encode_read_eof(struct nfsd4_compoundres *resp,
 	return nfs_ok;
 }
 
+/*
+ * A READ_PLUS4resok of one data segment: eof, segment count, NFS4_CONTENT_DATA,
+ * offset, count, then the data.  The words before the data.
+ */
+#define NFSD4_READ_PLUS_DATA_WORDS	6
+
 /**
- * nfsd4_encode_read_end - Encode a READ once its direct read finished
+ * nfsd4_encode_read_end - Encode a READ or READ_PLUS once its read finished
  * @resp: the COMPOUND's reply
  * @read: the READ, whose data nfsd_rtc_read_file() read into rq_pages
- * @eof_offset: where nfsd4_encode_read() reserved the eof and count words
+ * @eof_offset: where nfsd4_encode_read() reserved the eof and count words,
+ *	or nfsd4_encode_read_plus() the NFSD4_READ_PLUS_DATA_WORDS
  * @maxcount: bytes read
  * @nfserr: the read's status
+ * @plus: a READ_PLUS
  *
- * The thread path's nfsd4_encode_readv() and nfsd4_encode_read() after
+ * The thread path's nfsd4_encode_readv() and nfsd4_encode_read(), or
+ * nfsd4_encode_read_plus_data() and nfsd4_encode_read_plus(), after
  * nfsd_iter_read(), so both paths encode the same bytes.
  */
 __be32 nfsd4_encode_read_end(struct nfsd4_compoundres *resp,
 			     struct nfsd4_read *read, unsigned int eof_offset,
-			     unsigned long maxcount, __be32 nfserr)
+			     unsigned long maxcount, __be32 nfserr, bool plus)
 {
+	__be32 wire[NFSD4_READ_PLUS_DATA_WORDS];
+
 	read->rd_length = maxcount;
+	if (!plus) {
+		if (!nfserr)
+			nfserr = nfsd4_encode_readv_tail(resp,
+					eof_offset + XDR_UNIT * 2, maxcount);
+		return nfsd4_encode_read_eof(resp, read, eof_offset, nfserr);
+	}
 	if (!nfserr)
-		nfserr = nfsd4_encode_readv_tail(resp, eof_offset + XDR_UNIT * 2,
-						 maxcount);
-	return nfsd4_encode_read_eof(resp, read, eof_offset, nfserr);
+		nfserr = nfsd4_encode_readv_tail(resp, eof_offset +
+				XDR_UNIT * NFSD4_READ_PLUS_DATA_WORDS, maxcount);
+	if (nfserr) {
+		xdr_truncate_encode(resp->xdr, eof_offset);
+		return nfserr;
+	}
+	wire[0] = read->rd_eof ? xdr_one : xdr_zero;
+	wire[1] = xdr_one;
+	wire[2] = cpu_to_be32(NFS4_CONTENT_DATA);
+	put_unaligned_be64(read->rd_offset, &wire[3]);
+	wire[5] = cpu_to_be32(maxcount);
+	write_bytes_to_xdr_buf(resp->xdr->buf, eof_offset, wire, sizeof(wire));
+	return nfs_ok;
 }
 
 /*
- * An rtc attempt's READ (the last op; nfsd4_read() checked the rest): the
- * thread path's direct read, nfsd_iter_read() -> nfsd_direct_read(),
- * submitted IOCB_NOWAIT on the stateid's file.  With RQ_RTC_ASYNC set its
- * completion encodes the rest (nfsd4_rtc_complete()); with RQ_RTC_MISS set
- * a thread reruns the call.
+ * An rtc attempt's READ or READ_PLUS (the last op; nfsd4_read() checked the
+ * rest): the thread path's direct read, nfsd_iter_read() ->
+ * nfsd_direct_read(), submitted IOCB_NOWAIT on the stateid's file.  With
+ * RQ_RTC_ASYNC set its completion encodes the rest (nfsd4_rtc_complete());
+ * with RQ_RTC_MISS set a thread reruns the call.
  */
 static __be32 nfsd4_rtc_encode_read(struct nfsd4_compoundres *resp,
 				    struct nfsd4_read *read,
 				    unsigned int eof_offset,
-				    unsigned long maxcount)
+				    unsigned long maxcount, bool plus)
 {
 	struct svc_rqst *rqstp = resp->rqstp;
 	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
@@ -5932,7 +5960,8 @@ static __be32 nfsd4_rtc_encode_read(struct nfsd4_compoundres *resp,
 		read->rd_length = maxcount;	/* the count to finish */
 		return nfs_ok;
 	}
-	return nfsd4_encode_read_end(resp, read, eof_offset, maxcount, nfserr);
+	return nfsd4_encode_read_end(resp, read, eof_offset, maxcount, nfserr,
+				     plus);
 }
 
 static __be32
@@ -5964,7 +5993,8 @@ nfsd4_encode_read(struct nfsd4_compoundres *resp, __be32 nfserr,
 			 (xdr->buf->buflen - xdr->buf->len));
 
 	if (test_bit(RQ_RTC_TRY, &resp->rqstp->rq_flags))
-		return nfsd4_rtc_encode_read(resp, read, eof_offset, maxcount);
+		return nfsd4_rtc_encode_read(resp, read, eof_offset, maxcount,
+					     false);
 	if (file->f_op->splice_read && splice_ok &&
 	    nfsd_read_io_mode(read->rd_fhp->fh_export) == NFSD_IO_BUFFERED)
 		nfserr = nfsd4_encode_splice_read(resp, read, file, maxcount);
@@ -6897,6 +6927,22 @@ nfsd4_encode_read_plus(struct nfsd4_compoundres *resp, __be32 nfserr,
 	read->rd_eof = read->rd_offset >= i_size_read(file_inode(file));
 	if (read->rd_eof)
 		goto out;
+
+	if (test_bit(RQ_RTC_TRY, &resp->rqstp->rq_flags)) {
+		unsigned long maxcount;
+
+		/* The rest of a one-data-segment reply: nfsd4_encode_read_end() */
+		if (unlikely(!xdr_reserve_space(xdr, XDR_UNIT *
+				(NFSD4_READ_PLUS_DATA_WORDS - 2)))) {
+			xdr_truncate_encode(xdr, eof_offset);
+			return nfserr_io;
+		}
+		xdr_commit_encode(xdr);
+		maxcount = min_t(unsigned long, read->rd_length,
+				 xdr->buf->buflen - xdr->buf->len);
+		return nfsd4_rtc_encode_read(resp, read, eof_offset, maxcount,
+					     true);
+	}
 
 	nfserr = nfsd4_encode_read_plus_data(resp, read);
 	if (nfserr) {
