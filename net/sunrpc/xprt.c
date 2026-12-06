@@ -1700,23 +1700,6 @@ xprt_request_dequeue_transmit_locked(struct rpc_task *task)
 	xdr_free_bvec(&req->rq_snd_buf);
 }
 
-/**
- * xprt_request_dequeue_transmit - remove a task from the transmission queue
- * @task: pointer to rpc_task
- *
- * Remove a task from the transmission queue
- */
-static void
-xprt_request_dequeue_transmit(struct rpc_task *task)
-{
-	struct rpc_rqst *req = task->tk_rqstp;
-	struct rpc_xprt *xprt = req->rq_xprt;
-
-	spin_lock(&xprt->queue_lock);
-	xprt_request_dequeue_transmit_locked(task);
-	spin_unlock(&xprt->queue_lock);
-}
-
 static bool
 xprt_request_matches(const struct rpc_rqst *req,
 		     const struct rpc_clnt *clnt,
@@ -1896,14 +1879,17 @@ void xprt_end_transmit(struct rpc_task *task)
  * xprt_request_transmit - send an RPC request on a transport
  * @req: pointer to request to transmit
  * @snd_task: RPC task that owns the transport lock
+ * @done: set when @req leaves the transmit queue
  *
  * This performs the transmission of a single request.
  * Note that if the request is not the same as snd_task, then it
- * does need to be pinned.
+ * does need to be pinned.  When *@done is set, the caller dequeues
+ * @req under the queue_lock it takes back after the send.
  * Returns '0' on success.
  */
 static int
-xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task)
+xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task,
+		      bool *done)
 {
 	struct rpc_xprt *xprt = req->rq_xprt;
 	struct rpc_task *task = req->rq_task;
@@ -1965,20 +1951,38 @@ xprt_request_transmit(struct rpc_rqst *req, struct rpc_task *snd_task)
 	req->rq_connect_cookie = connect_cookie;
 out_dequeue:
 	trace_xprt_transmit(req, status);
-	xprt_request_dequeue_transmit(task);
-	/*
-	 * Only a task asleep on ->sending needs this wake.  A task parked on
-	 * ->pending by xprt_lock_write() now waits for its reply there; a
-	 * signal or the reply wakes it.  The race breaker in
-	 * xprt_prepare_transmit() covers a ->sending sleeper not yet queued.
-	 * A sleeper whose tk_waitqueue store this misses (no full barrier on
-	 * the transport_lock path, as with RPC_TASK_QUEUED on main) is still
-	 * woken by the lock hand-off in __xprt_lock_write_next().
-	 */
-	if (READ_ONCE(task->tk_waitqueue) == &xprt->sending)
+	*done = true;
+	return status;
+}
+
+/*
+ * Called with queue_lock held and @req pinned, after a send that set
+ * @done.  Only a task asleep on ->sending needs the wake, and only after
+ * RPC_TASK_NEED_XMIT is clear, or it queues again.  A task parked on
+ * ->pending by xprt_lock_write() now waits for its reply there; a signal
+ * or the reply wakes it.  The race breaker in xprt_prepare_transmit()
+ * covers a ->sending sleeper not yet queued.  A sleeper whose
+ * tk_waitqueue store this misses (no full barrier on the transport_lock
+ * path, as with RPC_TASK_QUEUED on main) is still woken by the lock
+ * hand-off in __xprt_lock_write_next().  The wake drops queue_lock so
+ * ->sending's lock never nests inside it; the pin keeps @req and its
+ * task alive across the gap.
+ */
+static void
+xprt_request_transmit_done(struct rpc_rqst *req, int status)
+	__must_hold(&req->rq_xprt->queue_lock)
+{
+	struct rpc_xprt *xprt = req->rq_xprt;
+	struct rpc_task *task = req->rq_task;
+
+	lockdep_assert_held(&xprt->queue_lock);
+	xprt_request_dequeue_transmit_locked(task);
+	if (unlikely(READ_ONCE(task->tk_waitqueue) == &xprt->sending)) {
+		spin_unlock(&xprt->queue_lock);
 		rpc_wake_up_queued_task_set_status(&xprt->sending, task,
 				status);
-	return status;
+		spin_lock(&xprt->queue_lock);
+	}
 }
 
 /**
@@ -1999,6 +2003,7 @@ xprt_transmit(struct rpc_task *task)
 	bool leg = rpc_task_in_nowait_leg(task);
 	unsigned int max_reqs = leg ? XPRT_XMIT_BATCH_REQS : 64;
 	unsigned int max_bytes = leg ? XPRT_XMIT_BATCH_BYTES : 512 << 10;
+	bool done;
 	int status;
 
 	spin_lock(&xprt->queue_lock);
@@ -2017,11 +2022,14 @@ xprt_transmit(struct rpc_task *task)
 		}
 		xprt_pin_rqst(next);
 		spin_unlock(&xprt->queue_lock);
-		status = xprt_request_transmit(next, task);
+		done = false;
+		status = xprt_request_transmit(next, task, &done);
+		spin_lock(&xprt->queue_lock);
+		if (done)
+			xprt_request_transmit_done(next, status);
+		xprt_unpin_rqst(next);
 		if (status == -EBADMSG && next != req)
 			status = 0;
-		spin_lock(&xprt->queue_lock);
-		xprt_unpin_rqst(next);
 		if (status < 0) {
 			if (test_bit(RPC_TASK_NEED_XMIT, &task->tk_runstate))
 				task->tk_status = status;

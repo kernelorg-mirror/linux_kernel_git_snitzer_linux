@@ -726,6 +726,7 @@ static void xk_tcp_queue(struct kunit *test)
 	const unsigned int first = min(n, 1U + XK_WORKER_BATCH_REQS);
 	const unsigned int want = n > first ? 2 : 1;
 	struct xk_ctx *ctx = test->priv;
+	unsigned int i;
 
 	xk_batch(test, ctx, n, NULL, want);
 	xk_serve(test, ctx, n);
@@ -739,6 +740,18 @@ static void xk_tcp_queue(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->sess[0].flushes, n > first ? 1U : 0U);
 	if (want == 2)
 		KUNIT_EXPECT_EQ(test, ctx->sess[1].sends, n - first);
+	/*
+	 * xprt_transmit() dequeues each sent request under the queue_lock
+	 * it takes back after the send, before the next send starts.
+	 * A regression guard: the base code also met this, one lock
+	 * take later.
+	 */
+	KUNIT_ASSERT_LE(test, n, (unsigned int)XK_MAX_SENDS);
+	for (i = 0; i < n; i++)
+		KUNIT_EXPECT_EQ_MSG(test, ctx->send[i].qlen, (long)(n - i),
+				    "send %u", i);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&ctx->xprt->xmit_queuelen), 0L);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->xprt->xmit_queue));
 }
 
 /*
