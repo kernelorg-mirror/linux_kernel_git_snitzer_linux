@@ -22,9 +22,15 @@
  * BITS_PER_LONG chunk at a time as the server raises the target
  * (nfs41_set_max_slotid_locked), so memory follows the grant: 4 MiB of slots
  * at a full 65536-slot grant on 64-byte cachelines.
+ * Inside that grant the fore channel claims at or below top, the max-free-slot
+ * law (card 1913): a release that finds no waiter lowers top by one, a sleeper
+ * behind a queue of at least top / 32 raises it by one, and claims never go
+ * above min(max_slotid, max(top, NFS4_SLOT_TOP_FLOOR)) (nfs4_slot_bound).
  */
 #define NFS4_MAX_SLOT_TABLE (65536U)
 #define NFS4_MAX_SLOTID (NFS4_MAX_SLOT_TABLE - 1U)
+/* The lowest top the bound honours: 512 slots (card 1913) */
+#define NFS4_SLOT_TOP_FLOOR (511U)
 #define NFS4_NO_SLOT ((u32)-1)
 /* NFSv4.0 has no session: its transport slot table is fully populated at setup */
 #define NFS40_SLOT_TABLE_SIZE (1024U)
@@ -88,8 +94,9 @@ struct nfs4_slot_table {
 	struct nfs4_slot_ws *ws;		/* privileged, then by-CPU stripes (NFS4_SLOT_WS_*) */
 	/* chunk[w]: BITS_PER_LONG slots, the slots of used_slots word w */
 	struct nfs4_slot *chunk[SLOT_TABLE_SZ];
-	/* own line: written only when a stripe goes empty <-> non-empty */
+	/* waiters and top share this line: waiters written when a stripe goes empty <-> non-empty, top at release/grow rate */
 	unsigned long	waiters ____cacheline_aligned; /* bit i: ws[i] may have a sleeper */
+	u32		top;			/* max-free-slot law; with waiters: read by every gate, stored by idle puts */
 	wait_queue_head_t	slot_waitq;	/* drain and referring-call sleepers */
 	/* own lines: written per op only below a full table */
 	unsigned long   used_slots[SLOT_TABLE_SZ] ____cacheline_aligned; /* used/unused bitmap */
@@ -98,6 +105,21 @@ struct nfs4_slot_table {
 	u32		nlowering;		/* lowers waiting for or inside their grace period */
 	struct nfs4_slot_ws drain_ws;		/* non-privileged tasks parked by DRAINING */
 };
+
+/* top shares the waiters line: the gate already loads it, the shrinking put has just read it (B9) */
+static_assert(offsetof(struct nfs4_slot_table, top) / SMP_CACHE_BYTES ==
+	      offsetof(struct nfs4_slot_table, waiters) / SMP_CACHE_BYTES);
+
+/*
+ * The claim bound: no claim and no hand-off goes above it.  The floor is
+ * applied here, so a raise of max_slotid never leaves the bound below the
+ * floor and no raise stores top.  A sleeper reads it after its publish (B10).
+ */
+static inline u32 nfs4_slot_bound(const struct nfs4_slot_table *tbl)
+{
+	return min(READ_ONCE(tbl->max_slotid),
+		   max(READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR));
+}
 
 /*
  * Session related parameters
@@ -149,6 +171,8 @@ enum nfs4_slot_hook_point {
 	NFS4_SLOT_HOOK_BEFORE_FINISH,	/* K18: nfs4_slot_event_end, a woken task collected and not yet finished, @arg task */
 	NFS4_SLOT_HOOK_CLAIM_RECHECK,	/* K20: lock-free claim, bit set, before the limit is read again (B26) */
 	NFS4_SLOT_HOOK_AFTER_ELIGIBLE,	/* K14: offer, eligibility read, before the assign; @arg slot */
+	NFS4_SLOT_HOOK_PUT_IDLE,	/* top: nfs4_slot_put found no waiter at B9, before the caller's shrink */
+	NFS4_SLOT_HOOK_GROWN,		/* top: nfs4_slot_sleep raised top, stripe unlocked, before the retry; @arg task */
 };
 extern void (*nfs4_slot_kunit_hook)(struct nfs4_slot_table *tbl, unsigned int point,
 				    const void *arg);
@@ -168,9 +192,10 @@ extern struct nfs4_slot *nfs4_slot_claim_id_locked(struct nfs4_slot_table *tbl, 
 extern bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
 extern unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
 		struct nfs4_slot **slots, unsigned int n);
-extern void nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
+extern bool nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
+extern void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl);
 extern bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
-		const struct nfs4_sequence_args *args);
+		const struct nfs4_sequence_args *args, bool *may_grow);
 extern struct nfs4_slot *nfs4_slot_get(struct nfs4_slot_table *tbl,
 		struct rpc_task *task, const struct nfs4_sequence_args *args);
 extern void nfs4_slot_event_begin(struct nfs4_slot_table *tbl);

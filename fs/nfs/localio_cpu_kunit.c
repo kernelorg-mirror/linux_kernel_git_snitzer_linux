@@ -1919,7 +1919,7 @@ static struct slot_test_task *slot_test_task(struct kunit *test, pid_t owner,
 static void slot_test_park(struct kunit *test, struct nfs4_slot_table *tbl,
 			   struct slot_test_task *st)
 {
-	KUNIT_ASSERT_TRUE(test, nfs4_slot_sleep(tbl, &st->task, &st->args));
+	KUNIT_ASSERT_TRUE(test, nfs4_slot_sleep(tbl, &st->task, &st->args, &(bool){ true }));
 	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&st->task));
 }
 
@@ -2602,7 +2602,7 @@ static void slot_k10_lost_wake_test(struct kunit *test)
 	slot_test_claim(test, tbl);
 	KUNIT_ASSERT_NULL(test, nfs4_slot_claim(tbl));
 	nfs4_slot_put(tbl, 0);
-	KUNIT_EXPECT_FALSE(test, nfs4_slot_sleep(tbl, &a->task, &a->args));
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_sleep(tbl, &a->task, &a->args, &(bool){ true }));
 	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&a->task));
 	KUNIT_EXPECT_EQ(test, tbl->waiters, 0UL);
 	KUNIT_ASSERT_NOT_NULL(test, nfs4_slot_claim(tbl));
@@ -3943,7 +3943,7 @@ static void slot_g_hook(struct nfs4_slot_table *tbl, unsigned int point, const v
 		set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);	/* a drain starts after the joiner's check */
 	} else if (point == NFS4_SLOT_HOOK_AFTER_ELIGIBLE && slot_g_mode == SLOT_G_ELIG_JOIN) {
 		slot_g_mode = SLOT_G_NONE;	/* a get joins inside a put's offer window */
-		WARN_ON(!nfs4_slot_sleep(tbl, &slot_g_joiner->task, &slot_g_joiner->args));
+		WARN_ON(!nfs4_slot_sleep(tbl, &slot_g_joiner->task, &slot_g_joiner->args, &(bool){ true }));
 	} else if (point == NFS4_SLOT_HOOK_AFTER_SCAN && slot_g_mode == SLOT_G_SCAN_SET) {
 		slot_g_mode = SLOT_G_NONE;
 		set_bit(slot_g_bit, tbl->used_slots);	/* another claimer's set, between scan and set */
@@ -4079,7 +4079,7 @@ static void slot_b3a_park_behind_waiter_test(struct kunit *test)
 
 	slot_g_queue_on(tbl, a, i);			/* the stripe's first member */
 	clear_bit(1, tbl->used_slots);			/* the put's window */
-	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args, &(bool){ true }));
 	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&b->task));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->ws[i].q.qlen), 2U);
 	set_bit(1, tbl->used_slots);			/* the put re-claims it for the queue */
@@ -4111,7 +4111,7 @@ static void slot_b3a_first_member_leaves_test(struct kunit *test)
 	u32 i = slot_g_local_stripe(tbl);
 
 	slot_g_queue_on(tbl, a, i);
-	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args, &(bool){ true }));
 	rpc_wake_up_queued_task(&tbl->ws[i].q, &a->task);	/* a leaves */
 	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&a->task));
 	slot_g_release(tbl, s1);
@@ -4140,7 +4140,7 @@ static void slot_b3a_priv_rescans_test(struct kunit *test)
 
 	slot_g_queue_on(tbl, a, NFS4_SLOT_WS_PRIV);
 	clear_bit(1, tbl->used_slots);			/* the put's window */
-	KUNIT_EXPECT_FALSE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_sleep(tbl, &b->task, &b->args, &(bool){ true }));
 	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&b->task));
 	set_bit(1, tbl->used_slots);
 	slot_g_release(tbl, s0);
@@ -4168,7 +4168,7 @@ static void slot_b3a_drain_stale_join_test(struct kunit *test)
 
 	slot_g_queue_on(tbl, a, i);
 	slot_g_arm(test, SLOT_G_PUB_DRAIN, 0);
-	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args, &(bool){ true }));
 	slot_g_disarm();
 	KUNIT_EXPECT_TRUE(test, test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->ws[i].q.qlen), 2U);
@@ -4205,7 +4205,7 @@ static void slot_b3a_raise_while_parked_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 0U);
 	s0 = slot_test_claim(test, tbl);
 	slot_g_queue_on(tbl, a, i);
-	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args, &(bool){ true }));
 	slot_test_set_limit(tbl, 1);				/* a raise: held serve */
 	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 1U);
 	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
@@ -5168,7 +5168,7 @@ static void slot_k22_hook(struct nfs4_slot_table *tbl, unsigned int point, const
 	spin_lock(&tbl->slot_tbl_lock);
 	WRITE_ONCE(tbl->max_slotid, 2);				/* the lower's store */
 	spin_unlock(&tbl->slot_tbl_lock);
-	nfs4_slot_sleep(tbl, &slot_k22_w->task, &slot_k22_w->args);
+	nfs4_slot_sleep(tbl, &slot_k22_w->task, &slot_k22_w->args, &(bool){ true });
 	slot_test_set_limit(tbl, 4);				/* the raise, serves the waiter */
 }
 
@@ -5888,6 +5888,565 @@ static void slot_g9_rotation_fair_max_stripes_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/*
+ * Top law (card 1913, design-top-law r2): the fore-channel claim bound is
+ * min(max_slotid, max(top, NFS4_SLOT_TOP_FLOOR)). Single-thread cases on a
+ * 1024-slot table; a hook stands in for the racing side at one point.
+ */
+#define SLOT_TEST_TOP_SLOTS	1024U
+
+enum { SLOT_TOP_H_NONE, SLOT_TOP_H_IDLE_PARK, SLOT_TOP_H_ELIG_LEAVE, SLOT_TOP_H_GROWN_LOWER,
+       SLOT_TOP_H_GROWN_DRAIN, SLOT_TOP_H_GROWN_FREE, SLOT_TOP_H_GROWN_COUNT };
+static int slot_top_mode;
+static int slot_top_hits;
+static u32 slot_top_arg;
+static struct slot_test_task *slot_top_w;
+
+static void slot_top_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	int mode = slot_top_mode;
+
+	if ((mode == SLOT_TOP_H_IDLE_PARK && point == NFS4_SLOT_HOOK_PUT_IDLE) ||
+	    (mode == SLOT_TOP_H_ELIG_LEAVE && point == NFS4_SLOT_HOOK_AFTER_ELIGIBLE) ||
+	    (mode >= SLOT_TOP_H_GROWN_LOWER && point == NFS4_SLOT_HOOK_GROWN)) {
+		slot_top_mode = SLOT_TOP_H_NONE;
+		slot_top_hits++;
+	} else {
+		return;
+	}
+	switch (mode) {
+	case SLOT_TOP_H_IDLE_PARK:	/* between B9 and the shrink: a claimer re-takes the bit, a get parks */
+		set_bit(slot_top_arg, tbl->used_slots);
+		WARN_ON(!nfs4_slot_sleep(tbl, &slot_top_w->task, &slot_top_w->args, &(bool){ true }));
+		break;
+	case SLOT_TOP_H_ELIG_LEAVE:	/* the only waiter leaves inside the offer: the next pass reads none */
+		rpc_wake_up_queued_task(&tbl->ws[slot_top_arg].q, &slot_top_w->task);
+		break;
+	case SLOT_TOP_H_GROWN_LOWER:	/* a server lower (retire) between the grow and its retry */
+		slot_test_set_limit(tbl, slot_top_arg);
+		break;
+	case SLOT_TOP_H_GROWN_DRAIN:	/* a drain begins between the grow and its retry */
+		set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+		break;
+	case SLOT_TOP_H_GROWN_FREE:	/* a put's B8 clear of a lower slot, before its re-claim */
+		clear_bit(slot_top_arg, tbl->used_slots);
+		break;
+	default:			/* GROWN_COUNT: only count the grow */
+		break;
+	}
+}
+
+static void slot_top_arm(int mode, u32 arg, struct slot_test_task *w)
+{
+	slot_top_hits = 0;
+	slot_top_arg = arg;
+	slot_top_w = w;
+	slot_top_mode = mode;
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_top_hook);
+}
+
+static void slot_top_disarm(void)
+{
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+	slot_top_mode = SLOT_TOP_H_NONE;
+}
+
+/* A fore-channel release as nfs41_release_slot() makes it: hand off, else put, and shrink if idle. */
+static void slot_top_release(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+{
+	if (!nfs4_slot_offer(tbl, slot) && nfs4_slot_put(tbl, slot->slot_nr))
+		nfs4_slot_top_shrink(tbl);
+}
+
+#define SLOT_TEST_TOP	600U	/* top in the queue cases: N = 600 / 32 = 18 */
+#define SLOT_TEST_TOP_N	(SLOT_TEST_TOP / 32)
+
+/* The claimed-slot array of the queue cases, off the stack. */
+static struct nfs4_slot **slot_top_slots(struct kunit *test)
+{
+	struct nfs4_slot **s = kunit_kcalloc(test, SLOT_TEST_TOP + 1, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	return s;
+}
+
+/* A 1024-slot table with top set and slots 0..@nclaim-1 claimed into @s (if non-NULL). */
+static struct nfs4_slot_table *slot_top_table(struct kunit *test, u32 top, u32 nclaim,
+					      struct nfs4_slot **s)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_TOP_SLOTS);
+	u32 i;
+
+	WRITE_ONCE(tbl->top, top);
+	for (i = 0; i < nclaim; i++) {
+		struct nfs4_slot *slot = slot_test_claim(test, tbl);
+
+		KUNIT_ASSERT_EQ(test, slot->slot_nr, i);
+		if (s)
+			s[i] = slot;
+	}
+	return tbl;
+}
+
+/* N3: outside a drain, a parked waiter has a set bit at or below the bound. */
+static void slot_top_check_n3(struct kunit *test, struct nfs4_slot_table *tbl)
+{
+	u32 b = nfs4_slot_bound(tbl);
+
+	if (READ_ONCE(tbl->waiters) && !nfs4_slot_tbl_draining(tbl))
+		KUNIT_EXPECT_LE(test, nfs4_slot_find(tbl, 0, b + 1, true), b);
+}
+
+/* Release every slot still claimed in [0, n): the table goes back empty. */
+static void slot_top_release_all(struct nfs4_slot_table *tbl, struct nfs4_slot **s, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		if (s[i] && test_bit(s[i]->slot_nr, tbl->used_slots))
+			slot_top_release(tbl, s[i]);
+}
+
+/*
+ * Shrink: from min(top, max_slotid) (M2), down one, past the clear bits below
+ * in that word, stopping above a set bit, never under the floor (cascade clamp
+ * at 511, bit 63 of word 7). Raise row (N5): the bound is
+ * min(max_slotid, max(top, 511)) and a raise stores no top.
+ */
+static void slot_top_shrink_rule_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_table(test, NFS4_MAX_SLOTID, 0, NULL);
+
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), SLOT_TEST_TOP_SLOTS - 1);
+	set_bit(1000, tbl->used_slots);
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 1001U);	/* from max_slotid, not 65535 */
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 1000U);	/* a set bit at top stops it */
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 960U);	/* word base: 960..999 clear */
+	clear_bit(1000, tbl->used_slots);
+	WRITE_ONCE(tbl->top, 520);
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 512U);
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);	/* not 448 */
+	nfs4_slot_top_shrink(tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);
+
+	WRITE_ONCE(tbl->top, 300);			/* below the floor: the reader applies it */
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), NFS4_SLOT_TOP_FLOOR);
+	slot_test_set_limit(tbl, 400);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), 400U);
+	slot_test_set_limit(tbl, SLOT_TEST_TOP_SLOTS - 1);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), NFS4_SLOT_TOP_FLOOR);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 300U);	/* no raise stores top */
+	slot_test_put_table(tbl);
+}
+
+/*
+ * Shrink to the floor through the sequence path (nfs41_release_slot): idle
+ * releases walk top from NFS4_MAX_SLOTID down to 511, and then exactly 512
+ * slots can be claimed.
+ */
+static void slot_top_shrink_to_floor_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, SLOT_TEST_TOP_SLOTS);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+	u32 i;
+
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_MAX_SLOTID);
+	st->res.sr_slot = slot_test_claim(test, tbl);
+	slot_test_exit(st);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 960U);
+	for (i = 0; i < 16; i++) {
+		st->res.sr_slot = slot_test_claim(test, tbl);
+		slot_test_exit(st);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), NFS4_SLOT_TOP_FLOOR);
+	for (i = 0; i <= NFS4_SLOT_TOP_FLOOR; i++)
+		KUNIT_EXPECT_NOT_NULL(test, nfs4_slot_claim(tbl));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_claim(tbl));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_claim_locked(tbl));
+	for (i = 0; i <= NFS4_SLOT_TOP_FLOOR; i++)
+		nfs4_slot_put(tbl, i);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+
+/*
+ * Grow under a queue, site 2 (B-3a): a get behind qlen waiters raises top by
+ * one once (qlen + 1) * hweight(waiters) >= top / 32, and its retry claims the
+ * new slot (no bit set by the grow). No stranded waiter: releases hand slots
+ * at or below the bound to every queued task, top does not shrink while they
+ * wait, and once they are gone idle releases shrink it again.
+ */
+static void slot_top_grow_under_queue_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w[SLOT_TEST_TOP_N - 1];
+	struct slot_test_task *g = slot_test_task(test, 100, false);
+	struct nfs4_slot *slot;
+	u32 i, k;
+	const u32 nw = SLOT_TEST_TOP_N - 1;
+
+	migrate_disable();				/* one stripe */
+	i = slot_g_local_stripe(tbl);
+	for (k = 0; k < nw; k++)
+		w[k] = slot_test_task(test, k + 1, false);
+	for (k = 0; k + 1 < nw; k++)
+		slot_g_queue_on(tbl, w[k], i);
+	/* qlen 16: (16 + 1) * 1 < 18: parks */
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &w[nw - 1]->task, &w[nw - 1]->args, &(bool){ true }));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	slot_top_arm(SLOT_TOP_H_GROWN_COUNT, 0, NULL);
+	slot = nfs4_slot_get(tbl, &g->task, &g->args);	/* qlen 17: (17 + 1) * 1 >= 18: grows */
+	slot_top_disarm();
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);
+	slot_top_check_n3(test, tbl);
+
+	for (k = 0; k < nw; k++) {
+		slot_top_release(tbl, s[k]);
+		KUNIT_ASSERT_NOT_NULL(test, w[k]->res.sr_slot);
+		KUNIT_EXPECT_LE(test, w[k]->res.sr_slot->slot_nr, nfs4_slot_bound(tbl));
+		KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);	/* no shrink while queued */
+		slot_top_check_n3(test, tbl);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	slot_top_release(tbl, slot);			/* idle: shrinks */
+	KUNIT_EXPECT_LT(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);
+	for (k = 0; k < nw; k++)
+		slot_top_release(tbl, w[k]->res.sr_slot);
+	slot_top_release_all(tbl, s, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	KUNIT_EXPECT_GE(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * Grow, site 1 (the rescan): with many stripes published the estimate
+ * (0 + 1) * hweight(waiters) reaches top / 32 on an empty stripe; the get
+ * unpublishes its stripe and its retry claims top + 1. A privileged waiter
+ * stops any grow (m5), and a privileged sleep never grows.
+ */
+static void slot_top_grow_site1_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *g = slot_test_task(test, 100, false);
+	struct slot_test_task *p = slot_test_task(test, 101, true);
+	struct slot_test_task *w[NFS4_SLOT_NWS_MAX];
+	struct nfs4_slot *slot;
+	u32 i, j, k = 0;
+
+	slot_test_max_stripes(test, tbl);
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	for (j = NFS4_SLOT_WS_CPU0; j < tbl->nws && k < SLOT_TEST_TOP_N; j++) {
+		if (j == i)
+			continue;
+		w[k] = slot_test_task(test, k + 1, false);
+		slot_g_queue_on(tbl, w[k++], j);
+	}
+	KUNIT_ASSERT_EQ(test, k, SLOT_TEST_TOP_N);	/* + the get's own bit: 19 >= 18 */
+	slot_g_queue_on(tbl, p, NFS4_SLOT_WS_PRIV);	/* a privileged waiter: no grow */
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &g->task, &g->args, &(bool){ true }));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&g->task));
+	rpc_wake_up_queued_task(&tbl->ws[NFS4_SLOT_WS_PRIV].q, &p->task);	/* p leaves */
+	spin_lock(&tbl->ws[NFS4_SLOT_WS_PRIV].q.lock);
+	clear_bit(NFS4_SLOT_WS_PRIV, &tbl->waiters);
+	spin_unlock(&tbl->ws[NFS4_SLOT_WS_PRIV].q.lock);
+	rpc_wake_up_queued_task(&tbl->ws[i].q, &g->task);	/* g leaves; its stripe empties */
+	spin_lock(&tbl->ws[i].q.lock);
+	clear_bit(i, &tbl->waiters);
+	spin_unlock(&tbl->ws[i].q.lock);
+	slot = nfs4_slot_get(tbl, &g->task, &g->args);	/* site 1 grows */
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(i, &tbl->waiters));	/* unpublished */
+	slot_top_check_n3(test, tbl);
+	for (j = 0; j < k; j++)
+		slot_top_release(tbl, s[j]);
+	for (j = 0; j < k; j++) {
+		KUNIT_ASSERT_NOT_NULL(test, w[j]->res.sr_slot);
+		KUNIT_EXPECT_LE(test, w[j]->res.sr_slot->slot_nr, nfs4_slot_bound(tbl));
+		s[w[j]->res.sr_slot->slot_nr] = w[j]->res.sr_slot;
+	}
+	slot_top_release(tbl, slot);
+	for (j = 0; j < k; j++)
+		slot_top_release(tbl, w[j]->res.sr_slot);
+	slot_top_release_all(tbl, s, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/* Queue SLOT_TEST_TOP_N - 1 waiters on @i so that the next get on @i grows (site 2). */
+static void slot_top_fill_queue(struct kunit *test, struct nfs4_slot_table *tbl, u32 i,
+				struct slot_test_task **w)
+{
+	u32 k;
+
+	for (k = 0; k + 1 < SLOT_TEST_TOP_N; k++) {
+		w[k] = slot_test_task(test, k + 1, false);
+		slot_g_queue_on(tbl, w[k], i);
+	}
+}
+
+/*
+ * Grow against a server lower (retire) before the retry: the retry's claim
+ * reads the lowered bound and finds nothing; the next sleep cannot grow past
+ * max_slotid and parks. Grow against a drain beginning on the B-3a path: the
+ * retry's claim sees DRAINING (B23) and the task parks on the drain queue. In
+ * both, the grow set no bit.
+ */
+static void slot_top_grow_races_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w[SLOT_TEST_TOP_N];
+	struct slot_test_task *g = slot_test_task(test, 100, false);
+	struct slot_test_task *h = slot_test_task(test, 101, false);
+	u32 i;
+
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	slot_top_fill_queue(test, tbl, i, w);
+	slot_top_arm(SLOT_TOP_H_GROWN_LOWER, SLOT_TEST_TOP, NULL);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &g->task, &g->args));
+	slot_top_disarm();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), SLOT_TEST_TOP);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&g->task));
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_TOP + 1, tbl->used_slots));
+	migrate_enable();
+	slot_test_put_table(tbl);
+
+	tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	slot_top_fill_queue(test, tbl, i, w);
+	slot_top_arm(SLOT_TOP_H_GROWN_DRAIN, 0, NULL);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &h->task, &h->args));
+	slot_top_disarm();
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&h->task));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->drain_ws.q.qlen), 1U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_TOP + 1, tbl->used_slots));
+	nfs4_slot_tbl_end_drain(tbl);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * N1: grow, and the retry takes a lower slot a put cleared at B8; the put's
+ * own serve pass then claims the grown slot (t + 1) and hands it to a waiter.
+ */
+static void slot_top_grow_lower_retry_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w[SLOT_TEST_TOP_N];
+	struct slot_test_task *g = slot_test_task(test, 100, false);
+	struct nfs4_slot *slot;
+	u32 i;
+
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	slot_top_fill_queue(test, tbl, i, w);
+	slot_top_arm(SLOT_TOP_H_GROWN_FREE, 5, NULL);
+	slot = nfs4_slot_get(tbl, &g->task, &g->args);
+	slot_top_disarm();
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 5U);	/* lowest first */
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_TOP + 1, tbl->used_slots));
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_put(tbl, NFS4_NO_SLOT));	/* the put's pass after B9 */
+	KUNIT_ASSERT_NOT_NULL(test, w[0]->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, w[0]->res.sr_slot->slot_nr, SLOT_TEST_TOP + 1);
+	slot_top_check_n3(test, tbl);
+	nfs4_slot_tbl_wake_all(tbl);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * One grow per get (M1, design m7 "keep the raise, park"): top 600 with slots
+ * 0..610 in flight above it and a queue that satisfies the estimate. The get
+ * grows to 601, its retry finds bit 601 set, and it parks: no second grow.
+ */
+#define SLOT_TEST_TOP_BUSY	(SLOT_TEST_TOP + 11)
+static void slot_top_one_grow_per_get_test(struct kunit *test)
+{
+	struct nfs4_slot **s = kunit_kcalloc(test, SLOT_TEST_TOP_BUSY, sizeof(*s), GFP_KERNEL);
+	struct slot_test_task **w = kunit_kcalloc(test, SLOT_TEST_TOP_N, sizeof(*w), GFP_KERNEL);
+	struct slot_test_task *g = slot_test_task(test, 100, false);
+	struct nfs4_slot_table *tbl;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	tbl = slot_top_table(test, SLOT_TEST_TOP_BUSY, SLOT_TEST_TOP_BUSY, s);
+	WRITE_ONCE(tbl->top, SLOT_TEST_TOP);		/* shrunk below the in-flight slots */
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	slot_top_fill_queue(test, tbl, i, w);		/* qlen 17: (17 + 1) * 1 >= 18 */
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &g->task, &g->args));
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->ws[i].q.qlen), SLOT_TEST_TOP_N);	/* the get queued */
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_TOP_BUSY, tbl->used_slots));
+	nfs4_slot_tbl_wake_all(tbl);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The parked-waiter property (M3): top never falls while a task is parked.
+ * Between B9 and the shrink a claimer re-takes the bit and a get parks; the
+ * put read no waiter, so the shrink runs, but it re-reads the waiters word
+ * after its cmpxchg and puts top back. top is unchanged while w is parked, w
+ * has an in-flight slot at or below the bound (N3), and that slot's release
+ * hands it to w: nothing is stranded above a lowered top.
+ */
+static void slot_top_parked_waiter_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w = slot_test_task(test, 1, false);
+
+	migrate_disable();
+	slot_top_arm(SLOT_TOP_H_IDLE_PARK, SLOT_TEST_TOP, w);
+	slot_top_release(tbl, s[SLOT_TEST_TOP]);
+	slot_top_disarm();
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&w->task));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	KUNIT_EXPECT_TRUE(test, test_bit(SLOT_TEST_TOP, tbl->used_slots));
+	slot_top_check_n3(test, tbl);
+
+	slot_top_release(tbl, s[SLOT_TEST_TOP]);	/* at the bound: handed to w */
+	KUNIT_ASSERT_NOT_NULL(test, w->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, w->res.sr_slot->slot_nr, SLOT_TEST_TOP);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w->task));
+	KUNIT_EXPECT_TRUE(test, test_bit(SLOT_TEST_TOP, tbl->used_slots));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	slot_top_check_n3(test, tbl);
+	s[SLOT_TEST_TOP] = w->res.sr_slot;
+	slot_top_release_all(tbl, s, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * N3 clause (1): no shrink from a put whose first pass read a waiter (it
+ * hands off), that saw DRAINING with no waiter, or with stripe waiters parked
+ * by a drain (M1: the eligible mask hides them), nor from a put whose first
+ * pass saw a waiter and whose second did not (m3).
+ */
+static void slot_top_no_shrink_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w = slot_test_task(test, 1, false);
+	struct slot_test_task *v = slot_test_task(test, 2, false);
+	u32 i;
+
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	slot_test_park(test, tbl, w);
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_put(tbl, 5));	/* re-claimed and handed to w */
+	KUNIT_ASSERT_NOT_NULL(test, w->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, w->res.sr_slot->slot_nr, 5U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);	/* no waiter, DRAINING */
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_put(tbl, 6));
+	nfs4_slot_tbl_end_drain(tbl);
+	KUNIT_ASSERT_TRUE(test, nfs4_slot_claim(tbl) == s[6]);
+
+	slot_test_park(test, tbl, v);			/* M1: a stripe waiter, then a drain */
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_put(tbl, 7));
+	KUNIT_EXPECT_NULL(test, v->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	nfs4_slot_tbl_end_drain(tbl);
+	nfs4_slot_put(tbl, NFS4_NO_SLOT);		/* a later put's serve pass, if the event did not */
+	KUNIT_ASSERT_NOT_NULL(test, v->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, v->res.sr_slot->slot_nr, 7U);
+
+	v = slot_test_task(test, 3, false);		/* m3: the waiter leaves inside the offer */
+	slot_test_park(test, tbl, v);
+	slot_top_arm(SLOT_TOP_H_ELIG_LEAVE, i, v);
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_put(tbl, 8));
+	slot_top_disarm();
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, slot_top_hits, 1);
+	KUNIT_EXPECT_NULL(test, v->res.sr_slot);
+	KUNIT_EXPECT_FALSE(test, test_bit(8, tbl->used_slots));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP);
+	s[8] = NULL;
+	slot_top_release_all(tbl, s, SLOT_TEST_TOP + 1);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * nfs4_slot_offer_many with a slot above top at slots[n - 1]: the refusal
+ * breaks the batch (m2), both slots go to the per-slot put; the lower one
+ * serves the first waiter, the one above top is cleared, and the second
+ * waiter keeps in-flight slots at or below the bound.
+ */
+static void slot_top_offer_many_test(struct kunit *test)
+{
+	struct nfs4_slot **s = slot_top_slots(test);
+	struct nfs4_slot_table *tbl = slot_top_table(test, SLOT_TEST_TOP, SLOT_TEST_TOP + 1, s);
+	struct slot_test_task *w1 = slot_test_task(test, 1, false);
+	struct slot_test_task *w2 = slot_test_task(test, 2, false);
+	struct nfs4_slot *batch[2];
+	unsigned int left, k;
+
+	WRITE_ONCE(tbl->top, SLOT_TEST_TOP - 1);	/* slot 600 is now above top */
+	migrate_disable();
+	slot_test_park(test, tbl, w1);
+	slot_test_park(test, tbl, w2);
+	migrate_enable();
+	batch[0] = s[3];
+	batch[1] = s[SLOT_TEST_TOP];
+	left = nfs4_slot_offer_many(tbl, batch, 2);
+	KUNIT_EXPECT_EQ(test, left, 2U);
+	for (k = 0; k < left; k++)		/* nfs41_release_batch's leftover loop */
+		if (nfs4_slot_put(tbl, batch[k]->slot_nr))
+			nfs4_slot_top_shrink(tbl);
+	KUNIT_ASSERT_NOT_NULL(test, w1->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, w1->res.sr_slot->slot_nr, 3U);
+	KUNIT_EXPECT_NULL(test, w2->res.sr_slot);
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_TOP, tbl->used_slots));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP - 1);
+	slot_top_check_n3(test, tbl);
+	s[SLOT_TEST_TOP] = NULL;
+	slot_top_release(tbl, s[0]);
+	KUNIT_ASSERT_NOT_NULL(test, w2->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, w2->res.sr_slot->slot_nr, 0U);
+	s[0] = w2->res.sr_slot;
+	slot_top_release_all(tbl, s, SLOT_TEST_TOP);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
 static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_noop_reply_test),
 	KUNIT_CASE(slot_target_clause_test),
@@ -5949,6 +6508,16 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k22_lower_raise_one_claim_test),
 	KUNIT_CASE(slot_k16_lower_vs_claim_test),
 	KUNIT_CASE(slot_k16_lower_parked_test),
+	KUNIT_CASE(slot_top_shrink_rule_test),
+	KUNIT_CASE(slot_top_shrink_to_floor_test),
+	KUNIT_CASE(slot_top_grow_under_queue_test),
+	KUNIT_CASE(slot_top_grow_site1_test),
+	KUNIT_CASE(slot_top_grow_races_test),
+	KUNIT_CASE(slot_top_grow_lower_retry_test),
+	KUNIT_CASE(slot_top_one_grow_per_get_test),
+	KUNIT_CASE(slot_top_parked_waiter_test),
+	KUNIT_CASE(slot_top_no_shrink_test),
+	KUNIT_CASE(slot_top_offer_many_test),
 	KUNIT_CASE(slot_k24_lower_vs_set_test),
 	KUNIT_CASE(slot_k18_signal_deferred_wake_test),
 	KUNIT_CASE(slot_k04a_drain_waits_for_reader_test),
