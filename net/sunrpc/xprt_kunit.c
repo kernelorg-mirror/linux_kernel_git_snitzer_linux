@@ -1745,6 +1745,7 @@ static void xk_tcp_reply_run_mixed(struct kunit *test)
  * 56 exactly one, which pins the bound at eight; every reply still runs in
  * the receive work.
  */
+#if IS_ENABLED(CONFIG_KPROBES) && IS_ENABLED(CONFIG_HAVE_FUNCTION_ARG_ACCESS_API)
 static const struct work_struct *xk_recv_work;
 static atomic_t xk_recv_passes;
 
@@ -1796,6 +1797,17 @@ static void xk_tcp_reply_run_bound_one(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, xk_reply_run_passes(test, 56), 1);
 }
+#else
+static void xk_tcp_reply_run_bound(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_KPROBES and regs_get_kernel_argument()");
+}
+
+static void xk_tcp_reply_run_bound_one(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_KPROBES and regs_get_kernel_argument()");
+}
+#endif
 
 /*
  * Guard, not evidence for the change (it passes without it too): a
@@ -2154,6 +2166,7 @@ static void xk_fold_gate(struct kunit *test)
  * through it); a kprobe counts the client's rpc_exit_task() entries and
  * those inside.  One task at a time: the mark is one thread.
  */
+#if IS_ENABLED(CONFIG_KPROBES) && IS_ENABLED(CONFIG_HAVE_FUNCTION_ARG_ACCESS_API)
 static struct task_struct *xk_in_status;
 static atomic_t xk_exits, xk_folded;
 
@@ -2245,6 +2258,12 @@ static void xk_tcp_reply_fold(struct kunit *test)
 				    "exit outside call_status(), inline_ok %u", i == 0);
 	}
 }
+#else
+static void xk_tcp_reply_fold(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_KPROBES and regs_get_kernel_argument()");
+}
+#endif
 
 /*
  * NOWAIT legs (design C (ii), rows K1-K3).  The test thread is the
@@ -4074,7 +4093,7 @@ static void inl_wait_queued(struct kunit *test, struct rpc_task *task,
 
 	while (!RPC_IS_QUEUED(task) || READ_ONCE(task->tk_waitqueue) != q) {
 		KUNIT_ASSERT_TRUE_MSG(test, time_before(jiffies, end),
-				      "task not queued on %s", rpc_qname(q));
+				      "task not queued on %p", q);
 		usleep_range(1000, 2000);
 	}
 }
@@ -4395,6 +4414,7 @@ static void inl_l3_cpu_map(struct kunit *test)
 }
 
 /* L3-9: one RPC takes its shard lock twice, at bind and at unlink. */
+#if IS_ENABLED(CONFIG_KPROBES) && IS_ENABLED(CONFIG_HAVE_FUNCTION_ARG_ACCESS_API)
 static atomic_t inl_shard_locks;
 
 static int inl_shard_lock_pre(struct kprobe *p, struct pt_regs *regs)
@@ -4438,6 +4458,12 @@ static void inl_l3_two_shard_locks(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, atomic_read(&inl_shard_locks), 2,
 			    "shard lock takes in one RPC (0: spin_lock() inlined?)");
 }
+#else
+static void inl_l3_two_shard_locks(struct kunit *test)
+{
+	kunit_skip(test, "needs CONFIG_KPROBES and regs_get_kernel_argument()");
+}
+#endif
 
 static int inl_suite_init(struct kunit_suite *suite)
 {
