@@ -30,11 +30,32 @@ static mempool_t		*unix_pool;
  * The cred this CPU last built. An rpc_cred holds nothing but its struct
  * cred, and unx_match() compares every cred field unx_marshal() encodes,
  * so calls with a matching identity share it, not one per RPC.
- * Each slot owns one reference.
+ *
+ * A slot cred is RPCAUTH_CRED_PERCPU: its references live in cr_refs, so
+ * the get on the submitting CPU and the put on the completing CPU touch
+ * only CPU-local counters.  The slot owns the initial reference; the
+ * cred leaving the slot is killed (switched to an atomic count), and the
+ * last put frees it after an RCU grace period, so a lookup that read the
+ * slot under RCU either takes a live reference or misses.
  */
 static DEFINE_PER_CPU(struct rpc_cred __rcu *, unix_cred_cache);
 
 static int unx_match(struct auth_cred *acred, struct rpc_cred *cred, int flags);
+static void unx_free_cred_callback(struct rcu_head *head);
+
+static void unx_release_cred(struct percpu_ref *ref)
+{
+	struct rpc_cred *cred = container_of(ref, struct rpc_cred, cr_refs);
+
+	call_rcu(&cred->cr_rcu, unx_free_cred_callback);
+}
+
+/* Drop the slot's reference on a cred that has left it */
+static void unx_unslot(struct rpc_cred *cred)
+{
+	if (cred)
+		percpu_ref_kill(&cred->cr_refs);
+}
 
 static struct rpc_auth *
 unx_create(const struct rpc_auth_create_args *args, struct rpc_clnt *clnt)
@@ -57,18 +78,20 @@ static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 	struct rpc_cred __rcu **slot = raw_cpu_ptr(&unix_cred_cache);
 	struct rpc_cred *ret;
 	bool from_reserve = false;
+	gfp_t gfp;
 
 	rcu_read_lock();
 	ret = rcu_dereference(*slot);
 	if (ret && unx_match(acred, ret, flags) &&
-	    refcount_inc_not_zero(&ret->cr_count)) {
+	    percpu_ref_tryget_live_rcu(&ret->cr_refs)) {
 		rcu_read_unlock();
 		return ret;
 	}
 	rcu_read_unlock();
 
-	ret = kmalloc_obj(*ret, (flags & RPCAUTH_LOOKUP_NOWAIT) ?
-			  GFP_NOWAIT | __GFP_NOWARN : rpc_task_gfp_mask());
+	gfp = (flags & RPCAUTH_LOOKUP_NOWAIT) ?
+		GFP_NOWAIT | __GFP_NOWARN : rpc_task_gfp_mask();
+	ret = kmalloc_obj(*ret, gfp);
 	if (!ret) {
 		if (!(flags & RPCAUTH_LOOKUP_ASYNC))
 			return ERR_PTR(-ENOMEM);
@@ -79,12 +102,19 @@ static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 	}
 	rpcauth_init_cred(ret, acred, auth, &unix_credops);
 	ret->cr_flags = 1UL << RPCAUTH_CRED_UPTODATE;
-	/* A reserve element is the caller's alone: never park it in a slot */
-	if (from_reserve)
+	/*
+	 * A reserve element, or one without per-CPU counters, is the
+	 * caller's alone (cr_count 1): never park it in a slot. The per-CPU
+	 * allocation never blocks, so it cannot wait on pcpu_alloc_mutex
+	 * behind memory that this task's writeback has to free.
+	 */
+	if (from_reserve || percpu_ref_init(&ret->cr_refs, unx_release_cred,
+					    0, GFP_NOWAIT | __GFP_NOWARN))
 		return ret;
-	/* one reference for the caller, one for the slot */
-	refcount_set(&ret->cr_count, 2);
-	put_rpccred(unrcu_pointer(xchg(slot, RCU_INITIALIZER(ret))));
+	/* the initial reference is the slot's; take the caller's */
+	percpu_ref_get(&ret->cr_refs);
+	__set_bit(RPCAUTH_CRED_PERCPU, &ret->cr_flags);
+	unx_unslot(unrcu_pointer(xchg(slot, RCU_INITIALIZER(ret))));
 	return ret;
 }
 
@@ -93,6 +123,8 @@ unx_free_cred_callback(struct rcu_head *head)
 {
 	struct rpc_cred *rpc_cred = container_of(head, struct rpc_cred, cr_rcu);
 
+	if (test_bit(RPCAUTH_CRED_PERCPU, &rpc_cred->cr_flags))
+		percpu_ref_exit(&rpc_cred->cr_refs);
 	put_cred(rpc_cred->cr_cred);
 	mempool_free(rpc_cred, unix_pool);
 }
@@ -250,9 +282,15 @@ void rpc_destroy_authunix(void)
 	int cpu;
 
 	for_each_possible_cpu(cpu)
-		put_rpccred(unrcu_pointer(xchg(per_cpu_ptr(&unix_cred_cache, cpu),
-					       NULL)));
-	rcu_barrier();	/* unx_free_cred_callback() uses unix_pool */
+		unx_unslot(unrcu_pointer(xchg(per_cpu_ptr(&unix_cred_cache, cpu),
+					      NULL)));
+	/*
+	 * unx_free_cred_callback() uses unix_pool.  The first barrier runs
+	 * each kill's switch to atomic, whose final put queues the free; the
+	 * second runs the free.
+	 */
+	rcu_barrier();
+	rcu_barrier();
 	mempool_destroy(unix_pool);
 }
 

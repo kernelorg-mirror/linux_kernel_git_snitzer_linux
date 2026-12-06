@@ -690,6 +690,10 @@ put_rpccred(struct rpc_cred *cred)
 {
 	if (cred == NULL)
 		return;
+	if (test_bit(RPCAUTH_CRED_PERCPU, &cred->cr_flags)) {
+		percpu_ref_put(&cred->cr_refs);
+		return;
+	}
 	rcu_read_lock();
 	if (refcount_dec_and_test(&cred->cr_count))
 		goto destroy;
