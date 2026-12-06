@@ -937,14 +937,43 @@ static void svc_thread_pass_claim_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, llist_del_first_this(
 				&rig->pools[0].sp_idle_threads, &old->rq_idle));
 	KUNIT_EXPECT_TRUE(test, test_and_clear_bit(RQ_WAKING, &old->rq_flags));
-	svc_thread_pass_claim(old);
+	svc_thread_pass_claim(old, false);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &new->rq_flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING_SIB, &new->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &sib->rq_flags));
 	/* the first idle thread is claimed: the claim goes to a sibling */
-	svc_thread_pass_claim(old);
+	svc_thread_pass_claim(old, false);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &sib->rq_flags));
 	KUNIT_EXPECT_EQ(test,
 			percpu_counter_sum(&rig->ext[0].sibling_wakes), 1);
+	/* a claim made for a sibling's work stays one when passed on */
+	clear_bit(RQ_WAKING, &new->rq_flags);
+	svc_thread_pass_claim(old, true);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &new->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &new->rq_flags));
+}
+
+/* A claim made for a sibling's work does not stop a local wake */
+static void svc_pool_sibling_claim_test(struct kunit *test)
+{
+	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 12, 1, NULL);
+	struct svc_serv *serv = svc_pool_test_serv(test, rig);
+	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
+	struct svc_rqst *t, *other;
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	kref_init(&x[0].xpt_ref);
+	kref_init(&x[1].xpt_ref);
+	t = svc_pool_test_idle(test, rig, 3);
+	other = svc_pool_test_idle(test, rig, 4);
+	/* pool 2's work finds no local thread; the forward walk claims pool 3's */
+	svc_pool_enqueue_xprt(serv, &rig->pools[2], &x[0]);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &t->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &t->rq_flags));
+	/* pool 3's own work must not rely on that sibling claim: it wakes pool 4's */
+	svc_pool_enqueue_xprt(serv, &rig->pools[3], &x[1]);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &other->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &other->rq_flags));
 }
 
 /* The enqueue path: local claim first, else a sibling that steals */
@@ -952,13 +981,14 @@ static void svc_pool_enqueue_sibling_test(struct kunit *test)
 {
 	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 12, 1, NULL);
 	struct svc_serv *serv = svc_pool_test_serv(test, rig);
-	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
-	struct svc_rqst *sib, *local;
+	struct svc_xprt *x = kunit_kcalloc(test, 3, sizeof(*x), GFP_KERNEL);
+	struct svc_rqst *sib, *local, *sib6;
 	unsigned int from = UINT_MAX;
 
 	KUNIT_ASSERT_NOT_NULL(test, x);
 	kref_init(&x[0].xpt_ref);
 	kref_init(&x[1].xpt_ref);
+	kref_init(&x[2].xpt_ref);
 	/* pool 0's only thread is busy; pool 2 has an idle one */
 	sib = svc_pool_test_idle(test, rig, 2);
 	svc_pool_enqueue_xprt(serv, &rig->pools[0], &x[0]);
@@ -977,6 +1007,16 @@ static void svc_pool_enqueue_sibling_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &local->rq_flags));
 	KUNIT_EXPECT_EQ(test,
 			percpu_counter_sum(&rig->ext[5].sibling_wakes), 0);
+
+	/* the local first idle thread is already claimed: it takes the
+	 * queued work before it sleeps, so no sibling is walked or woken
+	 */
+	sib6 = svc_pool_test_idle(test, rig, 6);
+	svc_pool_enqueue_xprt(serv, &rig->pools[5], &x[2]);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &sib6->rq_flags));
+	KUNIT_EXPECT_EQ(test,
+			percpu_counter_sum(&rig->ext[5].sibling_wakes), 0);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&rig->pools[5].sp_xprts));
 }
 
 static void svc_pool_steal_test(struct kunit *test)
@@ -1450,6 +1490,7 @@ static struct kunit_case svc_pool_test_cases[] = {
 	KUNIT_CASE(svc_wake_up_threadless_test),
 	KUNIT_CASE(svc_thread_pass_claim_test),
 	KUNIT_CASE(svc_pool_enqueue_sibling_test),
+	KUNIT_CASE(svc_pool_sibling_claim_test),
 	KUNIT_CASE(svc_pool_steal_test),
 	KUNIT_CASE(svc_pool_steal_race_test),
 	KUNIT_CASE(svc_idle_spin_arith_test),
