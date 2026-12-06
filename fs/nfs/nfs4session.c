@@ -184,6 +184,41 @@ static unsigned long nfs4_slot_eligible(struct nfs4_slot_table *tbl)
 	return nfs4_slot_tbl_draining(tbl) ? (m & NFS4_SLOT_WS_PRIV_MASK) : m;
 }
 
+/* The hand-off stripe this CPU's sleepers use (nfs4_slot_sleep) */
+static __always_inline u32 nfs4_slot_local_stripe(const struct nfs4_slot_table *tbl)
+{
+	return NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() % (tbl->nws - NFS4_SLOT_WS_CPU0);
+}
+
+/*
+ * The stripe of @m, non-zero, that a hand-off of @slot serves: the privileged
+ * one first; else this CPU's own stripe (a waiter that slept on this CPU, its
+ * lines likely local), except every eighth offer of the slot, which rotates
+ * from the slot's cursor so that no stripe starves while its CPU's releases
+ * keep serving their own. The rotation's start advances one CPU stripe per
+ * rotation, so a non-empty stripe is served within 8 * (nws - NFS4_SLOT_WS_CPU0)
+ * offers of the slot, at any stripe count.
+ */
+static __always_inline u32 nfs4_slot_pick_stripe(struct nfs4_slot_table *tbl,
+		struct nfs4_slot *slot, unsigned long m)
+{
+	u32 r, i;
+
+	if (m & NFS4_SLOT_WS_PRIV_MASK)
+		return NFS4_SLOT_WS_PRIV;
+	r = slot->rr++;
+	if (r & 7) {
+		i = nfs4_slot_local_stripe(tbl);
+		if (test_bit(i, &m))
+			return i;
+	}
+	i = find_next_bit(&m, tbl->nws,
+			  NFS4_SLOT_WS_CPU0 + (r >> 3) % (tbl->nws - NFS4_SLOT_WS_CPU0));
+	if (i >= tbl->nws)
+		i = find_first_bit(&m, tbl->nws);
+	return i;
+}
+
 /*
  * R-hand. Under the stripe's queue lock. Refuses a slot above the limit, and a
  * non-privileged waiter during a drain.
@@ -227,14 +262,7 @@ static __always_inline bool nfs41_offer_slot(struct nfs4_slot_table *tbl,
 		bool refused;
 		u32 i;
 
-		if (m & NFS4_SLOT_WS_PRIV_MASK) {
-			i = NFS4_SLOT_WS_PRIV;
-		} else {
-			i = find_next_bit(&m, tbl->nws,
-					  NFS4_SLOT_WS_CPU0 + slot->rr++ % tbl->nws);
-			if (i >= tbl->nws)
-				i = find_first_bit(&m, tbl->nws);
-		}
+		i = nfs4_slot_pick_stripe(tbl, slot, m);
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_ELIGIBLE, slot);	/* K14 */
 		ws = &tbl->ws[i];
 		if (!held)
@@ -283,14 +311,7 @@ unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
 		bool refused = false;
 		u32 i;
 
-		if (m & NFS4_SLOT_WS_PRIV_MASK) {
-			i = NFS4_SLOT_WS_PRIV;
-		} else {
-			i = find_next_bit(&m, tbl->nws,
-					  NFS4_SLOT_WS_CPU0 + slots[0]->rr++ % tbl->nws);
-			if (i >= tbl->nws)
-				i = find_first_bit(&m, tbl->nws);
-		}
+		i = nfs4_slot_pick_stripe(tbl, slots[0], m);
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_ELIGIBLE, slots[n - 1]);	/* K14 */
 		ws = &tbl->ws[i];
 		spin_lock(&ws->q.lock);
@@ -523,8 +544,7 @@ bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 		spin_unlock(&tbl->drain_ws.q.lock);
 		return queued;
 	}
-	i = priv ? NFS4_SLOT_WS_PRIV :
-		   NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() % (tbl->nws - NFS4_SLOT_WS_CPU0);
+	i = priv ? NFS4_SLOT_WS_PRIV : nfs4_slot_local_stripe(tbl);
 	ws = &tbl->ws[i];
 	spin_lock(&ws->q.lock);
 	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_PUBLISH, task);	/* K2 */
@@ -544,6 +564,40 @@ bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 	return true;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_sleep);
+
+/*
+ * R-get. A slot for @task, or NULL when @task is queued (on a hand-off stripe, or
+ * on the drain queue). A non-privileged request that sees a sleeper does not
+ * scan: it goes to nfs4_slot_sleep(), whose rescan after publishing (B10) either
+ * queues it behind the sleepers, or finds a slot <= max free (the waiters bit
+ * was stale, or a release cleared a bit), and then the claim runs ungated. So a
+ * new arrival that finds the table full queues behind the sleepers, and pays one
+ * scan, not two. Once its rescan has seen a slot free, its ungated claim may take
+ * a bit a release has just cleared, ahead of a sleeper that queued later, as on
+ * BASE. When the waiters bit is set but a slot is free, the gate costs the stripe
+ * lock, a full barrier and the rescan before the claim (one claim pass on BASE).
+ * A privileged request always claims first.
+ */
+struct nfs4_slot *nfs4_slot_get(struct nfs4_slot_table *tbl, struct rpc_task *task,
+		const struct nfs4_sequence_args *args)
+{
+	bool priv = args->sa_privileged;
+	bool gate = !priv;
+
+	for (;;) {
+		struct nfs4_slot *slot;
+
+		if (!gate || !READ_ONCE(tbl->waiters)) {
+			slot = priv ? nfs4_slot_claim_locked(tbl) : nfs4_slot_claim(tbl);
+			if (slot)
+				return slot;
+		}
+		if (nfs4_slot_sleep(tbl, task, args))
+			return NULL;
+		gate = false;	/* the rescan saw a free slot <= max, or a drain ended */
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_get);
 
 /*
  * nfs4_lookup_slot - Find a slot; slots are never allocated here

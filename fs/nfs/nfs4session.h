@@ -171,6 +171,8 @@ extern unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
 extern void nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
 extern bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 		const struct nfs4_sequence_args *args);
+extern struct nfs4_slot *nfs4_slot_get(struct nfs4_slot_table *tbl,
+		struct rpc_task *task, const struct nfs4_sequence_args *args);
 extern void nfs4_slot_event_begin(struct nfs4_slot_table *tbl);
 extern void nfs4_slot_event_end(struct nfs4_slot_table *tbl);
 extern void nfs4_slot_tbl_wake_all(struct nfs4_slot_table *tbl);

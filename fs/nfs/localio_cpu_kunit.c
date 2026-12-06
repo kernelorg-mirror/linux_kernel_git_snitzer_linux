@@ -3081,20 +3081,26 @@ static void slot_k12_refused_offer_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
-/* K17: lockdep and atomic-sleep at the maximum stripe count. */
-static void slot_k17_lockdep_max_stripes_test(struct kunit *test)
+/* Swap @tbl's stripes for the maximum count, as the table init would on a big machine. */
+static void slot_test_max_stripes(struct kunit *test, struct nfs4_slot_table *tbl)
 {
-	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_SMALL);
 	u32 i;
 
-	/* Swap the table's stripes for the maximum count, as the table init would on a big machine. */
 	for (i = 0; i < tbl->nws; i++)
 		rpc_destroy_wait_queue(&tbl->ws[i].q);
 	kfree(tbl->ws);
 	tbl->ws = NULL;
 	KUNIT_ASSERT_EQ(test, nfs4_slot_ws_init(tbl, NFS4_SLOT_NWS_MAX), 0);
 	KUNIT_ASSERT_EQ(test, tbl->nws, NFS4_SLOT_NWS_MAX);
+}
 
+/* K17: lockdep and atomic-sleep at the maximum stripe count. */
+static void slot_k17_lockdep_max_stripes_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_SMALL);
+	u32 i;
+
+	slot_test_max_stripes(test, tbl);
 	for (i = 0; i < SLOT_TEST_LOCKDEP_ITERS; i++) {
 		nfs41_set_target_slotid(tbl, 1);			/* a lower */
 		nfs41_set_target_slotid(tbl, SLOT_TEST_SMALL - 1);	/* a raise: all stripes held */
@@ -3138,9 +3144,11 @@ static void slot_k19_bc_claim_named_test(struct kunit *test)
  * beside a clear in-range bit.  The oracle runs in the NFS4_SLOT_KUNIT_HOOK points.
  */
 #define SLOT_TEST_K2_SLOTS	5U		/* table size; the limit moves in 0..SLOTS-1 */
+#define SLOT_TEST_K2_MAX_SLOTS	128U		/* the widest K2 table (K2W) */
+#define SLOT_TEST_K2W_CLAIMERS	64U		/* K2W: claimers on the 128-slot table */
 #define SLOT_TEST_K2_CLAIMERS	7U		/* claimer 0 is privileged */
 #define SLOT_TEST_K2_CHANGERS	1U		/* limit changers */
-#define SLOT_TEST_K2_OTHERS	2U		/* + drainer, monitor */
+#define SLOT_TEST_K2_OTHERS	3U		/* + drainer, monitor, H sampler */
 #define SLOT_TEST_K2_THREADS	(SLOT_TEST_K2_CLAIMERS + SLOT_TEST_K2_CHANGERS + SLOT_TEST_K2_OTHERS)
 #define SLOT_TEST_K2_RUN	(5 * HZ)	/* run time */
 #define SLOT_TEST_K2_YIELDS	64U		/* longest hold or pause, in cond_resched() calls */
@@ -3156,12 +3164,14 @@ static void slot_k19_bc_claim_named_test(struct kunit *test)
 #define SLOT_TEST_STRESS_THREADS	(SLOT_TEST_STRESS_CLAIMERS + SLOT_TEST_STRESS_CHANGERS + \
 					 SLOT_TEST_K2_OTHERS)
 
-static_assert(SLOT_TEST_K2_SLOTS <= BITS_PER_LONG);
+static_assert(SLOT_TEST_K2_SLOTS <= SLOT_TEST_K2_MAX_SLOTS);
+static_assert(SLOT_TEST_K2_MAX_SLOTS <= NFS4_MAX_SLOT_TABLE);
 static_assert(SLOT_TEST_K2_THREADS <= SLOT_TEST_STRESS_THREADS);
+static_assert(SLOT_TEST_K2W_CLAIMERS + 1 + SLOT_TEST_K2_OTHERS <= SLOT_TEST_STRESS_THREADS);
 
 struct slot_k2_snap {
-	unsigned long gen[SLOT_TEST_K2_SLOTS];	/* per-slot take count */
-	unsigned long freew;			/* the clear bits */
+	unsigned long gen[SLOT_TEST_K2_MAX_SLOTS];	/* per-slot take count */
+	DECLARE_BITMAP(freew, SLOT_TEST_K2_MAX_SLOTS);	/* the clear bits */
 };
 
 struct slot_k2_thread {
@@ -3178,24 +3188,28 @@ struct slot_k2_thread {
 	struct completion done;
 	bool priv;
 	bool defer;				/* privileged: this request waits out a drain */
+	bool hold;				/* K2W: keeps each slot until a waiter is queued */
 };
 
 static struct slot_k2 {
 	struct nfs4_slot_table *tbl;
-	u32 nclaimers, nthreads, started;
+	u32 nslots, nclaimers, nthreads, started;
 	struct slot_k2_thread th[SLOT_TEST_STRESS_THREADS];
-	atomic_t owner[SLOT_TEST_K2_SLOTS];		/* holder's index + 1: one owner per slot */
+	atomic_t owner[SLOT_TEST_K2_MAX_SLOTS];		/* holder's index + 1: one owner per slot */
 	unsigned long drain_t0;				/* K5: a drain began then (0: none) */
-	atomic_long_t gen[SLOT_TEST_K2_SLOTS];		/* take count, winner-written */
-	atomic_long_t pend[SLOT_TEST_K2_SLOTS];		/* set, setter not yet decided */
-	atomic_long_t suspect[SLOT_TEST_K2_SLOTS];	/* skipped over while pending (its take count) */
+	atomic_long_t gen[SLOT_TEST_K2_MAX_SLOTS];	/* take count, winner-written */
+	atomic_long_t pend[SLOT_TEST_K2_MAX_SLOTS];	/* set, setter not yet decided */
+	atomic_long_t suspect[SLOT_TEST_K2_MAX_SLOTS];	/* skipped over while pending (its take count) */
+	atomic_long_t oseq[SLOT_TEST_K2_MAX_SLOTS];	/* H: odd from own to release */
 	atomic_long_t events;				/* raises and ends of drain started */
 	atomic_long_t pending;				/* threads inside a production and its serve */
 	bool gate;					/* the monitor wants quiet: no production may begin */
 	atomic_long_t n_select, n_ho_checked, n_ho_crossed, n_ho_skipped, n_servebit_skip;
 	atomic_long_t n_claim, n_sleep, n_leave, n_limit, n_drain, n_drain_intr, n_mon, n_mon_skip;
 	atomic_long_t n_own, n_wake, n_raise, n_lower, in_lower, peak_lower, ends_begun, ends_done;
-	atomic_long_t n_fail;
+	atomic_long_t n_fail, n_hsample, n_held;
+	wait_queue_head_t hold_wq;			/* K2W holders: a claimer queued */
+	bool hold;					/* K2W: drains wait for a hold to a waiter */
 	bool stop;
 } slot_k2;
 
@@ -3235,13 +3249,11 @@ static void slot_k2_snap_take(struct nfs4_slot_table *tbl, struct slot_k2_snap *
 {
 	u32 l;
 
-	for (l = 0; l < SLOT_TEST_K2_SLOTS; l++)
+	for (l = 0; l < slot_k2.nslots; l++)
 		sn->gen[l] = atomic_long_read(&slot_k2.gen[l]);
 	smp_mb();
-	sn->freew = 0;
-	for (l = 0; l < SLOT_TEST_K2_SLOTS; l++)
-		if (!test_bit(l, tbl->used_slots))
-			sn->freew |= 1UL << l;
+	for (l = 0; l < slot_k2.nslots; l++)
+		__assign_bit(l, sn->freew, !test_bit(l, tbl->used_slots));
 }
 
 /* Selecting @s is wrong if a lower slot was clear in @sn, is clear now and was not taken in between. */
@@ -3252,7 +3264,7 @@ static void slot_k2_plow_check(struct nfs4_slot_table *tbl, u32 s,
 
 	atomic_long_inc(&slot_k2.n_select);
 	for (l = 0; l < s; l++) {
-		if (!(sn->freew >> l & 1) || test_bit(l, tbl->used_slots))
+		if (!test_bit(l, sn->freew) || test_bit(l, tbl->used_slots))
 			continue;
 		smp_mb();
 		if (atomic_long_read(&slot_k2.gen[l]) == sn->gen[l])
@@ -3360,6 +3372,10 @@ static void slot_k2_hook(struct nfs4_slot_table *tbl, unsigned int point, const 
 		if (atomic_long_read(&slot_k2.events) != w->ev0)
 			atomic_long_inc(&slot_k2.n_ho_crossed);
 		atomic_long_inc(&slot_k2.n_ho_checked);
+		if (!test_bit(id, tbl->used_slots))
+			slot_k2_fail("H: a hand-off with the slot's bit clear", id, -1);
+		if (nfs4_slot_last_used(tbl) < id)
+			slot_k2_fail("H: the encoder value below a handed-off slot", id, -1);
 		slot_k2_plow_check(tbl, id, &w->pub, "P-low: a hand-off selected above a lower clear slot");
 		slot_k2_ghost_scan(tbl, id);
 		slot_k2_resolve(id, false);
@@ -3428,7 +3444,8 @@ static void slot_k2_own(struct slot_k2_thread *th, struct nfs4_slot *slot)
 
 	if (atomic_cmpxchg(&slot_k2.owner[id], 0, th - slot_k2.th + 1))
 		slot_k2_fail("K2: a slot owned twice", id, -1);
-	if (enc < id || enc >= SLOT_TEST_K2_SLOTS)
+	atomic_long_inc(&slot_k2.oseq[id]);		/* odd: owned, the bit is set */
+	if (enc < id || enc >= slot_k2.nslots)
 		slot_k2_fail("K3: the encoder value is out of bounds", id, (int)enc);
 	atomic_long_inc(&slot_k2.n_own);
 }
@@ -3438,7 +3455,7 @@ static void slot_k2_drained_check(void)
 {
 	u32 l;
 
-	for (l = 0; l < SLOT_TEST_K2_SLOTS; l++) {
+	for (l = 0; l < slot_k2.nslots; l++) {
 		int o = atomic_read(&slot_k2.owner[l]);
 
 		if (o && !slot_k2.th[o - 1].priv)
@@ -3475,10 +3492,53 @@ static void slot_k2_wait_dequeued(struct slot_k2_thread *th)
 static void slot_k2_release(struct slot_k2_thread *th, struct nfs4_slot *slot)
 {
 	atomic_set(&slot_k2.owner[slot->slot_nr], 0);
+	atomic_long_inc(&slot_k2.oseq[slot->slot_nr]);	/* even: before the release can clear */
+	smp_mb__after_atomic();
 	slot_k2_prod_begin();
 	slot_test_exit(th->st);
 	slot_k2_prod_end();
 	slot_k2_lower_done(th);
+}
+
+/* True while a claimer is queued for a slot (a sleeper on the table). */
+static bool slot_k2_waiter_queued(void)
+{
+	u32 i;
+
+	for (i = 0; i < slot_k2.nclaimers; i++)
+		if (RPC_IS_QUEUED(&slot_k2.th[i].st->task))
+			return true;
+	return false;
+}
+
+/*
+ * K2W: a holder keeps its slot until a claimer is queued while the slot is within the
+ * limit, so its release finds a waiter and every run hands off.  It sleeps on hold_wq,
+ * woken when a claimer queues, and looks at least once a tick.  A drain needs every
+ * slot back, so the holder releases at once.  Bounded: no waiter queued within
+ * SLOT_TEST_WAIT fails the run; a waiter seen above the limit releases at the bound.
+ */
+static bool slot_k2_hold(struct nfs4_slot *slot)
+{
+	struct nfs4_slot_table *tbl = slot_k2.tbl;
+	unsigned long end = jiffies + SLOT_TEST_WAIT;
+	bool seen = false;
+
+	while (!READ_ONCE(slot_k2.stop) && !nfs4_slot_tbl_draining(tbl)) {
+		if (slot_k2_waiter_queued()) {
+			seen = true;
+			if (slot->slot_nr <= READ_ONCE(tbl->max_slotid))
+				return true;
+		}
+		if (time_after(jiffies, end)) {
+			if (!seen)
+				slot_k2_fail("K2W: a holder saw no waiter queued within SLOT_TEST_WAIT",
+					     slot->slot_nr, -1);
+			return false;
+		}
+		wait_event_timeout(slot_k2.hold_wq, slot_k2_waiter_queued(), 1);
+	}
+	return false;
 }
 
 static int slot_k2_claimer_thread(void *data)
@@ -3498,7 +3558,7 @@ static int slot_k2_claimer_thread(void *data)
 		}
 		th->st->res.sr_slot = NULL;
 		while (!slot && !READ_ONCE(slot_k2.stop)) {
-			slot = th->priv ? nfs4_slot_claim_locked(tbl) : nfs4_slot_claim(tbl);
+			slot = nfs4_slot_get(tbl, &th->st->task, &th->st->args);	/* as nfs4_setup_sequence */
 			if (slot) {
 				slot_k2_resolve(slot->slot_nr, false);	/* the claim keeps its bit */
 				th->st->args.sa_slot = slot;
@@ -3506,9 +3566,9 @@ static int slot_k2_claimer_thread(void *data)
 				atomic_long_inc(&slot_k2.n_claim);
 				break;
 			}
-			if (!nfs4_slot_sleep(tbl, &th->st->task, &th->st->args))
-				continue;
 			atomic_long_inc(&slot_k2.n_sleep);
+			if (wq_has_sleeper(&slot_k2.hold_wq))
+				wake_up(&slot_k2.hold_wq);	/* K2W holders: a waiter is queued */
 			slot_k2_wait_dequeued(th);
 			slot = th->st->res.sr_slot;	/* NULL: woken by an end of drain, or by the stop */
 			atomic_long_inc(&slot_k2.n_wake);
@@ -3523,6 +3583,11 @@ static int slot_k2_claimer_thread(void *data)
 			slot_k2_pause();			/* the request is in flight */
 		else
 			atomic_long_inc(&slot_k2.n_leave);	/* leaves without sending */
+		if (th->hold && slot_k2_hold(slot)) {
+			slot_k2_release(th, slot);
+			atomic_long_inc(&slot_k2.n_held);	/* released to a waiter: a drain may start */
+			continue;
+		}
 		slot_k2_release(th, slot);
 	}
 	complete(&th->done);
@@ -3535,7 +3600,7 @@ static int slot_k2_changer_thread(void *data)
 
 	WRITE_ONCE(th->tsk, current);
 	while (!READ_ONCE(slot_k2.stop)) {
-		u32 n = get_random_u32_below(SLOT_TEST_K2_SLOTS);
+		u32 n = get_random_u32_below(slot_k2.nslots);
 
 		if (n > READ_ONCE(slot_k2.tbl->max_slotid))
 			atomic_long_inc(&slot_k2.n_raise);
@@ -3589,15 +3654,41 @@ static struct nfs4_slot *slot_k2_hold_and_drain(struct slot_k2_thread *th)
 	return held;
 }
 
+/*
+ * K2W: the next drain starts only after a hold has released to a waiter since the last one, so
+ * each drain-free window carries a hand-off and every run hands off by construction.  A drain
+ * takes every slot back, so without this window holders rarely see a waiter under the limit.
+ * Bounded: no such release within SLOT_TEST_WAIT fails the run.
+ */
+static void slot_k2_wait_held(long held0)
+{
+	unsigned long end = jiffies + SLOT_TEST_WAIT;
+
+	while (slot_k2.hold && atomic_long_read(&slot_k2.n_held) == held0 && !READ_ONCE(slot_k2.stop)) {
+		if (time_after(jiffies, end)) {
+			slot_k2_fail("K2W: no hold released to a waiter within SLOT_TEST_WAIT of a drain",
+				     -1, -1);
+			return;
+		}
+		slot_k2_poll();
+	}
+}
+
 static int slot_k2_drainer_thread(void *data)
 {
 	struct slot_k2_thread *th = data;
 	struct nfs4_slot_table *tbl = slot_k2.tbl;
+	long held0 = -1;
 
 	WRITE_ONCE(th->tsk, current);
 	allow_signal(SIGUSR1);
 	while (!READ_ONCE(slot_k2.stop)) {
 		struct nfs4_slot *held = NULL;
+
+		if (held0 >= 0)
+			slot_k2_wait_held(held0);
+		if (READ_ONCE(slot_k2.stop))
+			break;
 
 		/* Every drain completes first (K5).  Every other cycle then holds a slot of its own, while
 		 * DRAINING keeps the claimers out, signals itself and drains again: -ERESTARTSYS. */
@@ -3619,6 +3710,7 @@ static int slot_k2_drainer_thread(void *data)
 		nfs4_slot_tbl_end_drain(tbl);
 		slot_k2_prod_end();
 		atomic_long_inc(&slot_k2.ends_done);
+		held0 = atomic_long_read(&slot_k2.n_held);
 		slot_k2_pause();
 	}
 	complete(&th->done);
@@ -3673,6 +3765,38 @@ static int slot_k2_monitor_thread(void *data)
 	return 0;
 }
 
+/*
+ * H sampler: an owned slot's bit is never read clear.  The owner's count is odd from its own
+ * to its release, and the release counts before anything can clear the bit, so a clear read
+ * between two equal odd reads of the count is a violation.
+ */
+static int slot_k2_sampler_thread(void *data)
+{
+	struct slot_k2_thread *th = data;
+	struct nfs4_slot_table *tbl = slot_k2.tbl;
+
+	WRITE_ONCE(th->tsk, current);
+	while (!READ_ONCE(slot_k2.stop)) {
+		u32 l;
+
+		for (l = 0; l < slot_k2.nslots; l++) {
+			long s = atomic_long_read_acquire(&slot_k2.oseq[l]);
+			bool set;
+
+			if (!(s & 1))
+				continue;
+			set = test_bit(l, tbl->used_slots);
+			smp_rmb();
+			if (!set && atomic_long_read(&slot_k2.oseq[l]) == s)
+				slot_k2_fail("H: an owned slot's bit read clear", l, -1);
+			atomic_long_inc(&slot_k2.n_hsample);
+		}
+		slot_k2_poll();
+	}
+	complete(&th->done);
+	return 0;
+}
+
 static void slot_k2_start(struct kunit *test, struct slot_k2_thread *th,
 			  int (*fn)(void *), const char *name)
 {
@@ -3681,20 +3805,27 @@ static void slot_k2_start(struct kunit *test, struct slot_k2_thread *th,
 	slot_k2.started++;
 }
 
-/* Start the K2 shape on @tbl: @claimers (claimer 0 privileged), @changers, a drainer, a monitor. */
-static void slot_k2_launch(struct kunit *test, struct nfs4_slot_table *tbl,
-			   u32 claimers, u32 changers)
+/*
+ * Start the K2 shape on @tbl of @nslots: @claimers (claimer 0 privileged), @changers,
+ * a drainer, a monitor, an H sampler.
+ */
+static void slot_k2_launch(struct kunit *test, struct nfs4_slot_table *tbl, u32 nslots,
+			   u32 claimers, u32 changers, bool hold)
 {
 	struct slot_k2_thread *th = slot_k2.th;
 	u32 i;
 
 	memset(&slot_k2, 0, sizeof(slot_k2));
 	slot_k2.tbl = tbl;
+	slot_k2.nslots = nslots;
+	init_waitqueue_head(&slot_k2.hold_wq);
+	slot_k2.hold = hold;
 	slot_k2.nclaimers = claimers;
 	slot_k2.nthreads = claimers + changers + SLOT_TEST_K2_OTHERS;
 	th[claimers + changers].st = slot_test_task(test, claimers + changers + 1, true);
 	for (i = 0; i < claimers; i++) {
 		th[i].priv = i == 0;
+		th[i].hold = hold && (i & 1);	/* half the claimers, never the privileged one */
 		th[i].st = slot_test_task(test, i + 1, th[i].priv);
 	}
 	WRITE_ONCE(nfs4_slot_kunit_hook, slot_k2_hook);
@@ -3704,6 +3835,7 @@ static void slot_k2_launch(struct kunit *test, struct nfs4_slot_table *tbl,
 		slot_k2_start(test, &th[i], slot_k2_changer_thread, "slot-k2-limit");
 	slot_k2_start(test, &th[i], slot_k2_drainer_thread, "slot-k2-drain");
 	slot_k2_start(test, &th[i + 1], slot_k2_monitor_thread, "slot-k2-mon");
+	slot_k2_start(test, &th[i + 2], slot_k2_sampler_thread, "slot-k2-hsamp");
 }
 
 /* Stop and join the started threads (bounded); a second call does nothing. False: one did not end. */
@@ -3754,7 +3886,8 @@ static void slot_k02_concurrent_lowest_free_test(struct kunit *test)
 	struct nfs4_session *ses = slot_test_session(test, SLOT_TEST_K2_SLOTS);
 	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
 
-	slot_k2_launch(test, tbl, SLOT_TEST_K2_CLAIMERS, SLOT_TEST_K2_CHANGERS);
+	slot_k2_launch(test, tbl, SLOT_TEST_K2_SLOTS, SLOT_TEST_K2_CLAIMERS, SLOT_TEST_K2_CHANGERS,
+		       false);
 	schedule_timeout_uninterruptible(SLOT_TEST_K2_RUN);
 	KUNIT_EXPECT_TRUE(test, slot_k2_stop());
 
@@ -3767,12 +3900,355 @@ static void slot_k02_concurrent_lowest_free_test(struct kunit *test)
 		   atomic_long_read(&slot_k2.n_leave), atomic_long_read(&slot_k2.n_limit),
 		   atomic_long_read(&slot_k2.n_drain), atomic_long_read(&slot_k2.n_drain_intr),
 		   atomic_long_read(&slot_k2.n_mon), atomic_long_read(&slot_k2.n_mon_skip));
+	kunit_info(test, "K2: H samples %ld", atomic_long_read(&slot_k2.n_hsample));
 	KUNIT_EXPECT_EQ(test, atomic_long_read(&slot_k2.n_fail), 0L);
 	KUNIT_EXPECT_EQ(test, atomic_long_read(&slot_k2.n_ho_skipped), 0L);
 	KUNIT_EXPECT_GE(test, atomic_long_read(&slot_k2.n_ho_checked), (long)SLOT_TEST_K2_MIN_HANDOFFS);
+	KUNIT_EXPECT_GT(test, atomic_long_read(&slot_k2.n_hsample), 0L);
 	KUNIT_EXPECT_GE(test, atomic_long_read(&slot_k2.n_mon), (long)SLOT_TEST_K2_MIN_MON);
 	KUNIT_EXPECT_GE(test, atomic_long_read(&slot_k2.n_drain), (long)SLOT_TEST_K2_MIN_DRAINS);
 	KUNIT_EXPECT_GE(test, atomic_long_read(&slot_k2.n_drain_intr), 1L);
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_tbl_draining(tbl));
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * K2W: the K2 oracle (P-low at every claim and hand-off, K3 and H at every own and
+ * hand-off, the H sampler, the lost-wake monitor) on a 128-slot table, two words,
+ * with 64 claimers: the table runs full and not full as the limit moves. Odd claimers
+ * keep each slot until a claimer is queued and the slot can be handed off (bounded:
+ * slot_k2_hold()), so a release finds a waiter and every run hands off.
+ */
+/*
+ * G (gated get, stripe pick): directed cases for nfs4_slot_get() and the hand-off
+ * stripe choice. One thread; a hook counts claim passes and stands in for the
+ * racing side at one point.
+ */
+enum { SLOT_G_NONE, SLOT_G_PUB_CLEAR, SLOT_G_SCAN_SET };
+static atomic_t slot_g_scans;
+static int slot_g_mode;
+static u32 slot_g_bit;
+
+static void slot_g_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	if (point == NFS4_SLOT_HOOK_CLAIM_SCAN)
+		atomic_inc(&slot_g_scans);
+	else if (point == NFS4_SLOT_HOOK_PUBLISH && slot_g_mode == SLOT_G_PUB_CLEAR) {
+		slot_g_mode = SLOT_G_NONE;
+		clear_bit(slot_g_bit, tbl->used_slots);	/* a put whose offer read no waiter (B8) */
+	} else if (point == NFS4_SLOT_HOOK_AFTER_SCAN && slot_g_mode == SLOT_G_SCAN_SET) {
+		slot_g_mode = SLOT_G_NONE;
+		set_bit(slot_g_bit, tbl->used_slots);	/* another claimer's set, between scan and set */
+	}
+}
+
+static void slot_g_arm(struct kunit *test, int mode, u32 bit)
+{
+	atomic_set(&slot_g_scans, 0);
+	slot_g_mode = mode;
+	slot_g_bit = bit;
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_g_hook);
+}
+
+static void slot_g_disarm(void)
+{
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+}
+
+/* The release path: hand off, else give the bit back. */
+static void slot_g_release(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
+{
+	if (!nfs4_slot_offer(tbl, slot))
+		nfs4_slot_put(tbl, slot->slot_nr);
+}
+
+static u32 slot_g_local_stripe(struct nfs4_slot_table *tbl)
+{
+	return NFS4_SLOT_WS_CPU0 + raw_smp_processor_id() % (tbl->nws - NFS4_SLOT_WS_CPU0);
+}
+
+/* Queue @st on stripe @i as a sleeper from that stripe's CPU would be. */
+static void slot_g_queue_on(struct nfs4_slot_table *tbl, struct slot_test_task *st, u32 i)
+{
+	spin_lock(&tbl->ws[i].q.lock);
+	rpc_sleep_on_locked(&tbl->ws[i].q, &st->task, NULL);
+	set_bit(i, &tbl->waiters);
+	spin_unlock(&tbl->ws[i].q.lock);
+}
+
+/*
+ * G1: a stale waiters bit with a slot free: the gated get takes the sleep path,
+ * whose rescan finds the free slot, clears the stale bit, and the get claims
+ * (one pass, no livelock). A privileged get ignores the gate.
+ */
+static void slot_g1_gate_stale_bit_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *p = slot_test_task(test, 2, true);
+	struct nfs4_slot *slot;
+	u32 i;
+
+	migrate_disable();
+	i = slot_g_local_stripe(tbl);
+	set_bit(i, &tbl->waiters);
+	slot_g_arm(test, SLOT_G_NONE, 0);
+	slot = nfs4_slot_get(tbl, &a->task, &a->args);
+	slot_g_disarm();
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 0U);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&a->task));
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+
+	set_bit(NFS4_SLOT_WS_CPU0, &tbl->waiters);	/* stale again: the privileged get claims at once */
+	slot_g_arm(test, SLOT_G_NONE, 0);
+	slot = nfs4_slot_get(tbl, &p->task, &p->args);
+	slot_g_disarm();
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(NFS4_SLOT_WS_CPU0, &tbl->waiters));	/* no sleep ran */
+	clear_bit(NFS4_SLOT_WS_CPU0, &tbl->waiters);
+	nfs4_slot_put(tbl, 0);
+	nfs4_slot_put(tbl, 1);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G2: a full table with a queued waiter: a new get queues behind it with no
+ * claim pass, and each release hands its slot down the queue in order with the
+ * bit left set and no pass. The last release gives the bit back.
+ */
+static void slot_g2_gate_queues_behind_waiter_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	struct nfs4_slot *slot = slot_test_claim(test, tbl);
+
+	slot_g_arm(test, SLOT_G_NONE, 0);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &a->task, &a->args));	/* no sleeper yet: one failed pass */
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 1);
+	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&a->task));
+	atomic_set(&slot_g_scans, 0);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &b->task, &b->args));	/* gated: no pass */
+	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&b->task));
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 0);
+
+	slot_g_release(tbl, slot);
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 0);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, 0));
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&b->task));
+	slot_g_release(tbl, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 0);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 0U);
+	slot_g_release(tbl, b->res.sr_slot);
+	slot_g_disarm();
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G3: lost-wake order for the gated get: a put clears the bit after the get's
+ * claim failed and before it publishes. The rescan sees the slot, the get
+ * claims it and does not sleep.
+ */
+static void slot_g3_publish_race_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot;
+
+	slot_test_claim(test, tbl);
+	slot_g_arm(test, SLOT_G_PUB_CLEAR, 0);
+	slot = nfs4_slot_get(tbl, &a->task, &a->args);
+	slot_g_disarm();
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 0U);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&a->task));
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	nfs4_slot_put(tbl, 0);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G4: the limit lowered below a held slot: its hand-off is refused and its bit
+ * cleared; the waiter gets the lowest slot <= max when one is released.
+ */
+static void slot_g4_limit_lowered_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 3);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct nfs4_slot *s[3];
+	u32 i;
+
+	for (i = 0; i < 3; i++)
+		s[i] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &a->task, &a->args));
+	slot_test_set_limit(tbl, 1);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 1U);
+	slot_g_release(tbl, s[2]);
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 2));
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&a->task));
+	KUNIT_EXPECT_NULL(test, a->res.sr_slot);
+	slot_g_release(tbl, s[1]);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 1U);
+	slot_test_check_encoder(test, tbl, 1, 1);
+	slot_g_release(tbl, a->res.sr_slot);
+	slot_g_release(tbl, s[0]);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G5: DRAINING during gated gets: non-privileged gets park on the drain queue,
+ * whether or not a sleeper is published; the privileged one queues on its
+ * stripe and is served by the next release; the end of the drain wakes the
+ * others to retry.
+ */
+static void slot_g5_drain_gated_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *n1 = slot_test_task(test, 1, false);
+	struct slot_test_task *n2 = slot_test_task(test, 2, false);
+	struct slot_test_task *p = slot_test_task(test, 3, true);
+	struct nfs4_slot *s0 = slot_test_claim(test, tbl);
+
+	slot_test_claim(test, tbl);
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &n1->task, &n1->args));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &p->task, &p->args));
+	KUNIT_EXPECT_TRUE(test, test_bit(NFS4_SLOT_WS_PRIV, &tbl->waiters));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &n2->task, &n2->args));	/* gated by the PRIV sleeper */
+	KUNIT_EXPECT_EQ(test, tbl->drain_ws.q.qlen, 2U);
+	slot_g_release(tbl, s0);
+	KUNIT_ASSERT_NOT_NULL(test, p->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, p->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_NULL(test, n1->res.sr_slot);
+	KUNIT_EXPECT_NULL(test, n2->res.sr_slot);
+	nfs4_slot_tbl_end_drain(tbl);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&n1->task));
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&n2->task));
+	nfs4_slot_put(tbl, 0);
+	nfs4_slot_put(tbl, 1);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G6: the hand-off stripe: this CPU's own on seven of eight offers of a slot;
+ * the rotation on every eighth reaches the other stripe (G9: its bound).
+ */
+static void slot_g6_stripe_pick_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct nfs4_slot *slot = slot_test_claim(test, tbl);
+	bool other_served = false;
+	u32 local, other, r;
+
+	if (tbl->nws < NFS4_SLOT_WS_CPU0 + 2)
+		kunit_skip(test, "needs two CPU stripes (ncpus >= 2)");
+	migrate_disable();
+	local = slot_g_local_stripe(tbl);
+	other = local == NFS4_SLOT_WS_CPU0 ? NFS4_SLOT_WS_CPU0 + 1 : NFS4_SLOT_WS_CPU0;
+	for (r = 0; r < 8 * tbl->nws; r++) {
+		struct slot_test_task *w[2];
+		u32 got;
+
+		w[0] = slot_test_task(test, 1, false);
+		w[1] = slot_test_task(test, 2, false);
+		slot_g_queue_on(tbl, w[0], local);
+		slot_g_queue_on(tbl, w[1], other);
+		slot->rr = r;
+		if (!nfs4_slot_offer(tbl, slot) || !w[0]->res.sr_slot == !w[1]->res.sr_slot) {
+			KUNIT_FAIL(test, "offer %u: not exactly one waiter served", r);
+			break;	/* no assert while migration is disabled */
+		}
+		got = w[0]->res.sr_slot ? local : other;
+		if (r & 7)
+			KUNIT_EXPECT_EQ(test, got, local);
+		other_served |= got == other;
+		nfs4_slot_tbl_wake_all(tbl);	/* the unserved one leaves; the slot stays held */
+	}
+	nfs4_slot_tbl_wake_all(tbl);
+	migrate_enable();
+	KUNIT_EXPECT_TRUE(test, other_served);
+	nfs4_slot_put(tbl, slot->slot_nr);
+	slot_test_put_table(tbl);
+}
+
+/* G7: a claim that loses its word between scan and set takes the next clear bit in the same pass. */
+static void slot_g7_scan_collision_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 5);
+	struct nfs4_slot *slot;
+
+	slot_g_arm(test, SLOT_G_SCAN_SET, 0);
+	slot = nfs4_slot_claim(tbl);
+	slot_g_disarm();
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 1);
+	KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, 0));
+	nfs4_slot_put(tbl, 0);
+	nfs4_slot_put(tbl, 1);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * G8 (A1 case 1, without R2): a waiter that publishes between a release's false
+ * offer and its put is served by the put's serve loop with the cleared slot.
+ * Today that costs one claim pass; R2's re-take would make it zero.
+ */
+static void slot_g8_publish_after_false_offer_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct nfs4_slot *slot = slot_test_claim(test, tbl);
+
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_offer(tbl, slot));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_get(tbl, &a->task, &a->args));
+	slot_g_arm(test, SLOT_G_NONE, 0);
+	nfs4_slot_put(tbl, 0);
+	slot_g_disarm();
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	nfs4_slot_put(tbl, 0);
+	slot_test_put_table(tbl);
+}
+
+static void slot_k02w_wide_lowest_free_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, SLOT_TEST_K2_MAX_SLOTS);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+
+	slot_k2_launch(test, tbl, SLOT_TEST_K2_MAX_SLOTS, SLOT_TEST_K2W_CLAIMERS, 1, true);
+	schedule_timeout_uninterruptible(SLOT_TEST_K2_RUN);
+	KUNIT_EXPECT_TRUE(test, slot_k2_stop());
+
+	kunit_info(test, "K2W: selections %ld, hand-offs %ld, claims %ld, sleeps %ld, limit changes %ld, drains %ld (interrupted %ld), monitor checks %ld, H samples %ld, holds to a waiter %ld",
+		   atomic_long_read(&slot_k2.n_select), atomic_long_read(&slot_k2.n_ho_checked),
+		   atomic_long_read(&slot_k2.n_claim), atomic_long_read(&slot_k2.n_sleep),
+		   atomic_long_read(&slot_k2.n_limit), atomic_long_read(&slot_k2.n_drain),
+		   atomic_long_read(&slot_k2.n_drain_intr), atomic_long_read(&slot_k2.n_mon),
+		   atomic_long_read(&slot_k2.n_hsample), atomic_long_read(&slot_k2.n_held));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&slot_k2.n_fail), 0L);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&slot_k2.n_ho_skipped), 0L);
+	KUNIT_EXPECT_GE(test, atomic_long_read(&slot_k2.n_ho_checked), (long)SLOT_TEST_K2_MIN_HANDOFFS);
+	KUNIT_EXPECT_GT(test, atomic_long_read(&slot_k2.n_hsample), 0L);
+	KUNIT_EXPECT_GT(test, atomic_long_read(&slot_k2.n_mon), 0L);
+	KUNIT_EXPECT_GT(test, atomic_long_read(&slot_k2.n_drain), 0L);
 	KUNIT_EXPECT_FALSE(test, nfs4_slot_tbl_draining(tbl));
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
 	slot_test_put_table(tbl);
@@ -4944,7 +5420,8 @@ static void slot_stress_test(struct kunit *test)
 	slot_rk_begin(test, ex->rk, RK_RAISE, SLOT_TEST_RK_ROLES);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, slot_stress_unhook_put, ex), 0);
 	slot_stress_pin_rk();
-	slot_k2_launch(test, ex->k2, SLOT_TEST_STRESS_CLAIMERS, SLOT_TEST_STRESS_CHANGERS);
+	slot_k2_launch(test, ex->k2, SLOT_TEST_K2_SLOTS, SLOT_TEST_STRESS_CLAIMERS,
+		       SLOT_TEST_STRESS_CHANGERS, false);
 	WRITE_ONCE(nfs4_slot_kunit_hook, slot_stress_hook);
 
 	end = jiffies + slot_stress_part_secs(part) * HZ;
@@ -5156,6 +5633,61 @@ static void slot_c2_renew_no_cl_lock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(clp->cl_last_renewal), r.max);
 }
 
+/*
+ * G9 (audit M1): at the maximum stripe count, with every CPU stripe non-empty,
+ * the offers of one slot serve every CPU stripe within 8 * (nws - CPU0) offers,
+ * though this CPU's own stripe never empties.
+ */
+static void slot_g9_rotation_fair_max_stripes_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 1);
+	struct slot_test_task *w[NFS4_SLOT_NWS_MAX] = {};
+	DECLARE_BITMAP(served, NFS4_SLOT_NWS_MAX) = {};
+	struct nfs4_slot *slot;
+	u32 i, r, n, local, bound;
+
+	slot_test_max_stripes(test, tbl);
+	slot = slot_test_claim(test, tbl);
+	n = tbl->nws - NFS4_SLOT_WS_CPU0;
+	bound = 8 * n;
+	migrate_disable();
+	local = slot_g_local_stripe(tbl);
+	for (i = NFS4_SLOT_WS_CPU0; i < tbl->nws; i++) {
+		w[i] = slot_test_task(test, i, false);
+		slot_g_queue_on(tbl, w[i], i);
+	}
+	slot->rr = 0;
+	for (r = 0; r < bound; r++) {
+		u32 got = tbl->nws;
+
+		if (!nfs4_slot_offer(tbl, slot)) {
+			KUNIT_FAIL(test, "offer %u: no waiter served", r);
+			break;	/* no assert while migration is disabled */
+		}
+		for (i = NFS4_SLOT_WS_CPU0; i < tbl->nws; i++)
+			if (w[i]->res.sr_slot) {
+				if (got != tbl->nws)
+					KUNIT_FAIL(test, "offer %u: stripes %u and %u served", r, got, i);
+				got = i;
+			}
+		if (got == tbl->nws) {
+			KUNIT_FAIL(test, "offer %u: no queued task served", r);
+			break;
+		}
+		if (r & 7)
+			KUNIT_EXPECT_EQ(test, got, local);
+		__set_bit(got, served);
+		w[got] = slot_test_task(test, got, false);	/* the stripe stays non-empty */
+		slot_g_queue_on(tbl, w[got], got);
+	}
+	nfs4_slot_tbl_wake_all(tbl);
+	migrate_enable();
+	for (i = NFS4_SLOT_WS_CPU0; i < tbl->nws; i++)
+		KUNIT_EXPECT_TRUE_MSG(test, test_bit(i, served), "stripe %u not served in %u offers", i, bound);
+	nfs4_slot_put(tbl, slot->slot_nr);
+	slot_test_put_table(tbl);
+}
+
 static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_noop_reply_test),
 	KUNIT_CASE(slot_target_clause_test),
@@ -5191,6 +5723,16 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k19_bc_claim_named_test),
 	KUNIT_CASE(slot_k21_signalled_drain_needs_held_slot_test),
 	KUNIT_CASE(slot_k02_concurrent_lowest_free_test),
+	KUNIT_CASE(slot_k02w_wide_lowest_free_test),
+	KUNIT_CASE(slot_g1_gate_stale_bit_test),
+	KUNIT_CASE(slot_g2_gate_queues_behind_waiter_test),
+	KUNIT_CASE(slot_g3_publish_race_test),
+	KUNIT_CASE(slot_g4_limit_lowered_test),
+	KUNIT_CASE(slot_g5_drain_gated_test),
+	KUNIT_CASE(slot_g6_stripe_pick_test),
+	KUNIT_CASE(slot_g7_scan_collision_test),
+	KUNIT_CASE(slot_g8_publish_after_false_offer_test),
+	KUNIT_CASE(slot_g9_rotation_fair_max_stripes_test),
 	KUNIT_CASE(slot_k13_raise_crossing_test),
 	KUNIT_CASE(slot_k13_serve_bit_crossing_test),
 	KUNIT_CASE(slot_k14_draining_refuses_test),

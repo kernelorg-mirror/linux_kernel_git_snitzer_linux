@@ -1142,15 +1142,9 @@ int nfs4_setup_sequence(struct nfs_client *client,
 	if (session)
 		tbl = &session->fc_slot_table;
 
-	for (;;) {
-		slot = args->sa_privileged ? nfs4_slot_claim_locked(tbl) :
-					     nfs4_slot_claim(tbl);
-		if (slot)
-			break;
-		/* DRAINING or a full table: park; false means retry the claim */
-		if (nfs4_slot_sleep(tbl, task, args))
-			return -EAGAIN;
-	}
+	slot = nfs4_slot_get(tbl, task, args);
+	if (!slot)
+		return -EAGAIN;	/* queued: DRAINING, a full table, or behind sleepers */
 
 	nfs4_sequence_attach_slot(args, res, slot);
 
