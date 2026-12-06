@@ -5159,8 +5159,31 @@ static void slot_k20_claim_recheck_test(struct kunit *test)
  * lowered to 2 and raised to 4 before its limit read. A waiter parked in between is served
  * the free slot 4 by the raise; the claim reads limit 4 and keeps 3. No slot above the limit
  * is handed out and the waiter is not lost.
+ *
+ * The hook runs inside the claim's RCU section, so it must not sleep: not
+ * slot_test_set_limit() (nfs41_set_target_slotid() and nfs41_update_target_slotid()
+ * are might_sleep()). The raise is made as nfs41_set_target_slotid(4) then a
+ * reply (4, 4) leave the table, under slot_tbl_lock, and its R-event serve is
+ * nfs4_slot_tbl_end_drain()'s: DRAINING is set in the same lock hold and cleared
+ * there between nfs4_slot_event_begin() and nfs4_slot_event_end(), whose serve
+ * reads the raised limit. The claim tested DRAINING at entry (B23) and never
+ * again, and the serve runs after the clear, so the bit changes nothing else.
  */
 static struct slot_test_task *slot_k22_w;
+
+static void slot_k22_raise(struct nfs4_slot_table *tbl, u32 n)
+{
+	spin_lock(&tbl->slot_tbl_lock);
+	WRITE_ONCE(tbl->target_highest_slotid, n);
+	WRITE_ONCE(tbl->generation, tbl->generation + 1);
+	WRITE_ONCE(tbl->d_target_highest_slotid, 0);
+	WRITE_ONCE(tbl->d2_target_highest_slotid, 0);
+	WRITE_ONCE(tbl->server_highest_slotid, n);
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	smp_store_release(&tbl->max_slotid, n);			/* the raise's store (B12) */
+	spin_unlock(&tbl->slot_tbl_lock);
+	nfs4_slot_tbl_end_drain(tbl);				/* the R-event: serves the waiter */
+}
 
 static void slot_k22_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
 {
@@ -5170,7 +5193,7 @@ static void slot_k22_hook(struct nfs4_slot_table *tbl, unsigned int point, const
 	WRITE_ONCE(tbl->max_slotid, 2);				/* the lower's store */
 	spin_unlock(&tbl->slot_tbl_lock);
 	nfs4_slot_sleep(tbl, &slot_k22_w->task, &slot_k22_w->args, &(bool){ true });
-	slot_test_set_limit(tbl, 4);				/* the raise, serves the waiter */
+	slot_k22_raise(tbl, 4);					/* the raise, serves the waiter */
 }
 
 static void slot_k22_lower_raise_one_claim_test(struct kunit *test)
