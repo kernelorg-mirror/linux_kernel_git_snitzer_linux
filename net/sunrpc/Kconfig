@@ -180,6 +180,18 @@ config SUNRPC_SVCAUTH_UNIX_KUNIT_TEST
 
 	  For more information, see Documentation/dev-tools/kunit/.
 
+config SUNRPC_XPRT_SLOT_KUNIT_TEST
+	tristate "KUnit tests for the SUNRPC request-slot trim" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SUNRPC
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests that check retained request slots decay to the
+	  in-use peak under traffic, return to min_reqs when the
+	  transport goes idle, and keep their rpc_malloc() buffer for
+	  the next RPC on the slot.
+
+	  For more information, see Documentation/dev-tools/kunit/.
+
 config SUNRPC_XPRT_KUNIT_TEST
 	tristate "KUnit tests for the SUNRPC client transmit path" if !KUNIT_ALL_TESTS
 	depends on KUNIT && SUNRPC && INET

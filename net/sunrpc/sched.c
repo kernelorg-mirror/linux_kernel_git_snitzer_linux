@@ -1739,6 +1739,7 @@ out:
 	rqst->rq_rbuffer = (char *)rqst->rq_buffer + rqst->rq_callsize;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_malloc);
 
 /**
  * rpc_free - free RPC buffer resources allocated via rpc_malloc
@@ -1764,6 +1765,7 @@ void rpc_free(struct rpc_task *task)
 		/* Next RPC on this slot gets it back, on whichever CPU */
 		rqst->rq_spare_buf = buf;
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_free);
 
 /* Release the buffer rpc_free() left on a slot that is going away */
 void rpc_free_spare_buf(struct rpc_rqst *rqst)
