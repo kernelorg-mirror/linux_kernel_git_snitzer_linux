@@ -19,9 +19,17 @@
  * Header for dynamically allocated rpc buffers.
  */
 struct rpc_buffer {
-	size_t	len;
+	size_t	len;	/* bytes in use by the current request */
+	size_t	cap;	/* bytes allocated, header included */
 	char	data[];
 };
+
+/*
+ * Largest buffer rpc_free() keeps on its request slot: a fixed 4 KiB, not
+ * PAGE_SIZE, so 64 KiB-page kernels make no high-order nonsleeping
+ * kmalloc()s and retain no more per slot than 4 KiB-page ones.
+ */
+#define RPC_BUFFER_KEEP_MAX	4096
 
 static inline int sock_is_loopback(struct sock *sk)
 {
@@ -36,6 +44,7 @@ static inline int sock_is_loopback(struct sock *sk)
 	return loopback;
 }
 
+void rpc_free_spare_buf(struct rpc_rqst *rqst);
 bool rpc_task_transmit_may_park(const struct rpc_task *task);
 
 void rpc_pin_client(struct rpc_clnt *clnt);

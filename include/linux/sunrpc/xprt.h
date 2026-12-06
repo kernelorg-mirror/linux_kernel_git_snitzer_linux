@@ -92,6 +92,8 @@ struct rpc_rqst {
 	size_t			rq_callsize;
 	void			*rq_rbuffer;	/* Reply XDR decode buffer */
 	size_t			rq_rcvsize;
+	void			*rq_spare_buf;	/* rpc_free() keeps its buffer here for the
+						 * next RPC on this slot; survives slot reuse */
 	size_t			rq_xmit_bytes_sent;	/* total bytes sent */
 	size_t			rq_reply_bytes_recvd;	/* total reply bytes */
 							/* received */

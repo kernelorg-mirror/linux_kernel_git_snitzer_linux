@@ -2082,7 +2082,10 @@ static bool __xprt_set_rq(struct rpc_task *task, void *data)
 	struct rpc_rqst *req = data;
 
 	if (task->tk_rqstp == NULL) {
+		void *spare = req->rq_spare_buf;
+
 		memset(req, 0, sizeof(*req));	/* mark unused */
+		req->rq_spare_buf = spare;
 		task->tk_rqstp = req;
 		return true;
 	}
@@ -2138,6 +2141,7 @@ static bool xprt_dynamic_free_slot(struct rpc_xprt *xprt, struct rpc_rqst *req)
 {
 	if (xprt->num_reqs > xprt->min_reqs) {
 		--xprt->num_reqs;
+		rpc_free_spare_buf(req);
 		kfree(req);
 		return true;
 	}
@@ -2187,7 +2191,10 @@ void xprt_free_slot(struct rpc_xprt *xprt, struct rpc_rqst *req)
 	spin_lock(&xprt->reserve_lock);
 	if (!xprt_wake_up_backlog(xprt, req) &&
 	    !xprt_dynamic_free_slot(xprt, req)) {
+		void *spare = req->rq_spare_buf;
+
 		memset(req, 0, sizeof(*req));	/* mark unused */
+		req->rq_spare_buf = spare;
 		list_add(&req->rq_list, &xprt->free);
 	}
 	spin_unlock(&xprt->reserve_lock);
@@ -2200,6 +2207,7 @@ static void xprt_free_all_slots(struct rpc_xprt *xprt)
 	while (!list_empty(&xprt->free)) {
 		req = list_first_entry(&xprt->free, struct rpc_rqst, rq_list);
 		list_del(&req->rq_list);
+		rpc_free_spare_buf(req);
 		kfree(req);
 	}
 }

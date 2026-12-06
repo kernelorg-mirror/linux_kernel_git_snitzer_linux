@@ -1671,6 +1671,15 @@ static void rpc_async_schedule(struct work_struct *work)
 			     false);
 }
 
+/* Give a buffer back to where it came from: kmalloc, or slab/mempool */
+static void rpc_buffer_release(struct rpc_buffer *buf)
+{
+	if (buf->cap > RPC_BUFFER_MAXSIZE)
+		kfree(buf);
+	else
+		mempool_free(buf, rpc_buffer_mempool);
+}
+
 /**
  * rpc_malloc - allocate RPC buffer resources
  * @task: RPC task
@@ -1679,34 +1688,52 @@ static void rpc_async_schedule(struct work_struct *work)
  * RPC call and RPC reply that this task is being used for. When
  * this RPC is retired, the memory is released by calling rpc_free.
  *
+ * The buffer that rpc_free() left on the request slot is reused when
+ * its capacity fits; no allocator is called then.
+ *
  * To prevent rpciod from hanging, this allocator never sleeps,
  * returning -ENOMEM and suppressing warning if the request cannot
  * be serviced immediately. The caller can arrange to sleep in a
  * way that is safe for rpciod.
  *
- * Most requests are 'small' (under 2KiB) and can be serviced from a
- * mempool, ensuring that NFS reads and writes can always proceed,
- * and that there is good locality of reference for these buffers.
+ * Requests up to 2KiB come from a slab backed by a mempool, ensuring
+ * that NFS reads and writes can always proceed, and that there is good
+ * locality of reference for these buffers. Larger ones up to
+ * RPC_BUFFER_KEEP_MAX (4 KiB) are kmalloc()ed at that size so that they can
+ * be reused too; bigger ones are kmalloc()ed to size and never kept.
  */
 int rpc_malloc(struct rpc_task *task)
 {
 	struct rpc_rqst *rqst = task->tk_rqstp;
 	size_t size = rqst->rq_callsize + rqst->rq_rcvsize;
-	struct rpc_buffer *buf;
+	struct rpc_buffer *buf = rqst->rq_spare_buf;
 	gfp_t gfp = rpc_task_leg_gfp(task);
 
 	size += sizeof(struct rpc_buffer);
+	if (buf) {
+		rqst->rq_spare_buf = NULL;
+		if (buf->cap >= size)
+			goto out;
+		rpc_buffer_release(buf);
+	}
 	if (size <= RPC_BUFFER_MAXSIZE) {
 		buf = kmem_cache_alloc(rpc_buffer_slabp, gfp);
 		/* Reach for the mempool if dynamic allocation fails */
 		if (!buf && RPC_IS_ASYNC(task))
 			buf = mempool_alloc(rpc_buffer_mempool, GFP_NOWAIT);
-	} else
-		buf = kmalloc(size, gfp);
+		if (buf)
+			buf->cap = RPC_BUFFER_MAXSIZE;
+	} else {
+		size_t cap = max_t(size_t, size, RPC_BUFFER_KEEP_MAX);
+
+		buf = kmalloc(cap, gfp);
+		if (buf)
+			buf->cap = cap;
+	}
 
 	if (!buf)
 		return -ENOMEM;
-
+out:
 	buf->len = size;
 	rqst->rq_buffer = buf->data;
 	rqst->rq_rbuffer = (char *)rqst->rq_buffer + rqst->rq_callsize;
@@ -1717,20 +1744,32 @@ int rpc_malloc(struct rpc_task *task)
  * rpc_free - free RPC buffer resources allocated via rpc_malloc
  * @task: RPC task
  *
+ * A buffer of up to RPC_BUFFER_KEEP_MAX stays on the request slot for the next
+ * RPC, unless it is a slab buffer and the mempool reserve is short,
+ * which it refills first. Larger buffers are freed.
  */
 void rpc_free(struct rpc_task *task)
 {
-	void *buffer = task->tk_rqstp->rq_buffer;
-	size_t size;
+	struct rpc_rqst *rqst = task->tk_rqstp;
 	struct rpc_buffer *buf;
 
-	buf = container_of(buffer, struct rpc_buffer, data);
-	size = buf->len;
+	buf = container_of(rqst->rq_buffer, struct rpc_buffer, data);
 
-	if (size <= RPC_BUFFER_MAXSIZE)
-		mempool_free(buf, rpc_buffer_mempool);
+	if (buf->cap > RPC_BUFFER_KEEP_MAX ||
+	    (buf->cap == RPC_BUFFER_MAXSIZE &&
+	     !mempool_is_saturated(rpc_buffer_mempool)) ||
+	    rqst->rq_spare_buf)
+		rpc_buffer_release(buf);
 	else
-		kfree(buf);
+		/* Next RPC on this slot gets it back, on whichever CPU */
+		rqst->rq_spare_buf = buf;
+}
+
+/* Release the buffer rpc_free() left on a slot that is going away */
+void rpc_free_spare_buf(struct rpc_rqst *rqst)
+{
+	if (rqst->rq_spare_buf)
+		rpc_buffer_release(rqst->rq_spare_buf);
 }
 
 /*
