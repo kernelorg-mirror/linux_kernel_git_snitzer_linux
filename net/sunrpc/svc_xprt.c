@@ -897,7 +897,7 @@ static unsigned int svc_pool_idle_claim(struct svc_pool *pools,
 	for_each_set_bit_wrap(bit, map, count, start) {
 		if (first + bit == self)
 			continue;
-		if (svc_pool_wake_idle_thread(&pools[first + bit]))
+		if (svc_pool_claim_idle_thread(&pools[first + bit], true))
 			return first + bit;
 	}
 	return UINT_MAX;
@@ -936,7 +936,7 @@ svc_pool_wake_sibling(struct svc_pool *pools, struct svc_pool_ext *ext,
 		peer = READ_ONCE(ext[peer].next);
 		if (peer == self)
 			break;
-		if (svc_pool_wake_idle_thread(&pools[peer]))
+		if (svc_pool_claim_idle_thread(&pools[peer], true))
 			goto claimed;
 	}
 	if (READ_ONCE(ext[self].far) == self)
@@ -965,7 +965,7 @@ svc_pool_wake_sibling(struct svc_pool *pools, struct svc_pool_ext *ext,
 				last = peer;
 				if (fmap && !test_bit(peer - fbase, fmap))
 					continue;
-				if (svc_pool_wake_idle_thread(&pools[peer]))
+				if (svc_pool_claim_idle_thread(&pools[peer], true))
 					goto claimed;
 			}
 		}
@@ -1114,6 +1114,51 @@ svc_xprt_steal(struct svc_pool *pools, const struct svc_pool_ext *ext,
 EXPORT_SYMBOL_IF_KUNIT(svc_xprt_steal);
 
 /*
+ * Claim a thread for work just queued on @pool: one of @pool's own, else,
+ * unless @pool's first idle thread is already claimed (RQ_WAKING), a
+ * sibling pool's.  An enqueuer's queueing is ordered before this call
+ * by the full barrier of lwq_enqueue()'s llist_add().  From
+ * svc_thread_wake_next(), which queues nothing, the call is an extra look
+ * for work whose enqueuer already made this call for it.
+ *
+ * A claimed first idle thread runs, or is running, and before it can
+ * sleep again it clears RQ_WAKING, re-adds itself to the idle list (a
+ * full barrier) and rechecks @pool's queues (svc_thread_should_sleep()).
+ * This side queued, then saw RQ_WAKING still set, so that recheck sees
+ * the work; a thread that idles in front of it in the meantime makes the
+ * same recheck after its own llist_add().  Once that thread dequeues,
+ * svc_thread_wake_next() claims the next thread for what is left.  So
+ * the sibling walk is skipped without leaving work queued with every
+ * thread asleep, and a burst on one pool costs one O(1) look per item
+ * instead of a walk of the window and the idle maps.
+ *
+ * A claim made for another pool's work (RQ_WAKING_SIB) does not count:
+ * the thread takes this pool's work first, and the sibling's would wait.
+ */
+static void svc_pool_wake_for_work(struct svc_serv *serv,
+				   struct svc_pool *pool)
+{
+	struct llist_node *ln;
+	struct svc_rqst *first;
+	bool claimed;
+
+	if (svc_pool_wake_idle_thread(pool) ||
+	    !svc_pool_has_siblings(serv, pool))
+		return;
+	rcu_read_lock();
+	ln = READ_ONCE(pool->sp_idle_threads.first);
+	/* a sibling's claim, once it takes work, takes this pool's first */
+	first = ln ? llist_entry(ln, struct svc_rqst, rq_idle) : NULL;
+	claimed = first &&
+		  (READ_ONCE(first->rq_flags) &
+		   (BIT(RQ_WAKING) | BIT(RQ_WAKING_SIB))) == BIT(RQ_WAKING);
+	rcu_read_unlock();
+	if (!claimed)
+		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
+				      pool->sp_id);
+}
+
+/*
  * svc_pool_siblings=N: the pool that takes work queued for @pool.  A pool
  * given no threads hands its work to the pool serving it, since no other
  * pool's thread would take it from there.
@@ -1146,11 +1191,7 @@ VISIBLE_IF_KUNIT void svc_pool_enqueue_xprt(struct svc_serv *serv,
 	if (svc_pool_hand_idle_thread(pool, xprt))
 		return;
 	lwq_enqueue(&xprt->xpt_ready, &pool->sp_xprts);
-
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_enqueue_xprt);
 
@@ -4172,13 +4213,18 @@ VISIBLE_IF_KUNIT bool svc_thread_idle_spin(struct svc_rqst *rqstp,
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_thread_idle_spin);
 
-/* Claim another thread for the work a claim on this one stood for */
-VISIBLE_IF_KUNIT void svc_thread_pass_claim(struct svc_rqst *rqstp)
+/*
+ * Claim another thread for the work a claim on this one stood for.  A
+ * claim made for a sibling pool's work (@sib) stays one, so that a wake
+ * for this pool's own work does not take it (svc_pool_wake_for_work()).
+ */
+VISIBLE_IF_KUNIT void svc_thread_pass_claim(struct svc_rqst *rqstp,
+					    bool sib)
 {
 	struct svc_serv *serv = rqstp->rq_server;
 	struct svc_pool *pool = rqstp->rq_pool;
 
-	if (!svc_pool_wake_idle_thread(pool) &&
+	if (!svc_pool_claim_idle_thread(pool, sib) &&
 	    svc_pool_has_siblings(serv, pool))
 		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
 				      pool->sp_id);
@@ -4196,6 +4242,8 @@ static bool svc_thread_wait_for_work(struct svc_rqst *rqstp, long timeo,
 	struct svc_pool *pool = rqstp->rq_pool;
 	struct svc_pool_ext *ext = &rqstp->rq_server->sv_pool_ext[pool->sp_id];
 	bool did_timeout = false;
+	unsigned long wf;
+	bool sib;
 
 	if (svc_thread_should_sleep(rqstp)) {
 		const unsigned int spin_us = SVC_IDLE_SPIN_US;
@@ -4209,6 +4257,7 @@ static bool svc_thread_wait_for_work(struct svc_rqst *rqstp, long timeo,
 		/* Ordered before the llist_add() that makes this thread
 		 * visible to svc_pool_wake_idle_thread(), the only setter.
 		 */
+		clear_bit(RQ_WAKING_SIB, &rqstp->rq_flags);
 		clear_bit(RQ_WAKING, &rqstp->rq_flags);
 		svc_pool_idle_add(ext, pool, rqstp);
 		/* Once per idle period, after svc_pool_idle_add(): an
@@ -4286,14 +4335,23 @@ dequeue_self:
 				svc_pool_wake_idle_thread(pool);
 				continue;
 			}
-			if (test_and_clear_bit(RQ_WAKING, &rqstp->rq_flags)) {
+			/* both bits in one step: a sibling claim landing
+			 * between two clears would be passed on as local
+			 */
+			wf = READ_ONCE(rqstp->rq_flags);
+			while (!try_cmpxchg(&rqstp->rq_flags, &wf,
+					    wf & ~(BIT(RQ_WAKING) |
+						   BIT(RQ_WAKING_SIB))))
+				;
+			sib = wf & BIT(RQ_WAKING_SIB);
+			if (wf & BIT(RQ_WAKING)) {
 				struct svc_xprt *xprt;
 
 				xprt = svc_thread_take_handoff(rqstp);
 				if (xprt)
 					svc_xprt_enqueue_thread(xprt);
 				else
-					svc_thread_pass_claim(rqstp);
+					svc_thread_pass_claim(rqstp, sib);
 			} else
 				did_timeout = svc_schedule_timeout(timeo);
 			cyc->walked = false;
@@ -4701,10 +4759,7 @@ static void svc_rtc_handoff(struct svc_rtc_rqst *r)
 	clear_bit(RQ_RTC_COUNT, &rqstp->rq_flags);
 	lwq_enqueue(&r->qnode, &pool->sp_rtc_rqsts);
 	/* as svc_pool_enqueue_xprt(): a sibling's thread steals the call */
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 
 /* Release rqsts handed to threads that never ran them (unregister). */
@@ -5407,10 +5462,7 @@ static void svc_thread_wake_next(struct svc_rqst *rqstp,
 				     lwq_empty(&pool->sp_xprts) &&
 				     lwq_empty(&pool->sp_rtc_rqsts))
 		return;
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 
 /* Run an rtc call handed to @pool on @thr; see svc_rtc_thread_run(). */

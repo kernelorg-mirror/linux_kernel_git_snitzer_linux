@@ -547,6 +547,7 @@ enum {
 	RQ_RTC_COUNT,		/* rtc attempt owes its vs_count bump */
 	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 	RQ_WAKING,		/* a wake of this idle thread is in flight */
+	RQ_WAKING_SIB,		/* ... for another pool's work */
 	RQ_HANDOFF,		/* the wake brings a transport in rq_handoff */
 	RQ_SEND_MORE,		/* the rtc FIFO sends another reply after it */
 };
@@ -818,6 +819,8 @@ int		   svc_register(struct svc_serv *serv, struct net *net,
 void		   svc_wake_up(struct svc_serv *);
 void		   svc_reserve(struct svc_rqst *rqstp, int space);
 bool		   svc_pool_wake_idle_thread(struct svc_pool *pool);
+bool		   svc_pool_claim_idle_thread(struct svc_pool *pool,
+					      bool sibling);
 bool		   svc_pool_hand_idle_thread(struct svc_pool *pool,
 					     struct svc_xprt *xprt);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -852,7 +855,7 @@ struct svc_xprt *svc_xprt_steal(struct svc_pool *pools,
 				const struct svc_pool_ext *ext,
 				unsigned int self, unsigned int *from);
 bool svc_thread_idle_spin(struct svc_rqst *rqstp, unsigned int max_us);
-void svc_thread_pass_claim(struct svc_rqst *rqstp);
+void svc_thread_pass_claim(struct svc_rqst *rqstp, bool sib);
 struct svc_steal_cycle;
 bool svc_thread_sibling_work(struct svc_rqst *rqstp,
 			     struct svc_steal_cycle *cyc);

@@ -1199,8 +1199,25 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
  */
 bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 {
+	return svc_pool_claim_idle_thread(pool, false);
+}
+EXPORT_SYMBOL_GPL(svc_pool_wake_idle_thread);
+
+/**
+ * svc_pool_claim_idle_thread - svc_pool_wake_idle_thread() for a caller
+ * @pool: service thread pool
+ * @sibling: the work is another pool's
+ *
+ * A @sibling claim also sets RQ_WAKING_SIB, in the same atomic step, so
+ * that a wake for @pool's own work does not take the claim for its own
+ * (svc_pool_wake_for_work()).  The thread clears it when it goes idle.
+ */
+bool svc_pool_claim_idle_thread(struct svc_pool *pool, bool sibling)
+{
 	struct svc_rqst	*rqstp;
 	struct llist_node *ln;
+	unsigned long flags;
+	bool claimed;
 
 	rcu_read_lock();
 	ln = READ_ONCE(pool->sp_idle_threads.first);
@@ -1216,12 +1233,27 @@ bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 		/* A woken thread stays first on the idle list until it
 		 * runs.  A running thread on the list is spinning or about
 		 * to sleep: it rechecks its queue and RQ_WAKING after
-		 * setting its task state, and the test_and_set_bit() here
-		 * orders the work queued by the caller before the
-		 * task_is_running() read, so it needs no wakeup.
+		 * setting its task state, and the test_and_set_bit() or
+		 * the successful try_cmpxchg() here orders the work queued
+		 * by the caller before the task_is_running() read, so it
+		 * needs no wakeup.
 		 */
-		if (!test_bit(RQ_WAKING, &rqstp->rq_flags) &&
-		    !test_and_set_bit(RQ_WAKING, &rqstp->rq_flags)) {
+		if (sibling) {
+			/* retry while only other bits change under us */
+			flags = READ_ONCE(rqstp->rq_flags);
+			do {
+				if (flags & BIT(RQ_WAKING))
+					break;
+			} while (!try_cmpxchg(&rqstp->rq_flags, &flags,
+					      flags | BIT(RQ_WAKING) |
+					      BIT(RQ_WAKING_SIB)));
+			claimed = !(flags & BIT(RQ_WAKING));
+		} else {
+			claimed = !test_bit(RQ_WAKING, &rqstp->rq_flags) &&
+				  !test_and_set_bit(RQ_WAKING,
+						    &rqstp->rq_flags);
+		}
+		if (claimed) {
 			if (!task_is_running(rqstp->rq_task)) {
 				wake_up_process(rqstp->rq_task);
 				trace_svc_pool_thread_wake(pool,
@@ -1242,7 +1274,7 @@ bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 	trace_svc_pool_thread_noidle(pool, 0);
 	return false;
 }
-EXPORT_SYMBOL_GPL(svc_pool_wake_idle_thread);
+EXPORT_SYMBOL_GPL(svc_pool_claim_idle_thread);
 
 /**
  * svc_pool_hand_idle_thread - give a transport to an idle thread of @pool
