@@ -273,6 +273,9 @@ struct rpc_xprt {
 	unsigned int		max_reqs;	/* max number of slots */
 	unsigned int		min_reqs;	/* min number of slots */
 	unsigned int		num_reqs;	/* total slots */
+	unsigned int		slot_used;	/* slots owned by tasks */
+	unsigned int		slot_peak;	/* max slot_used this period */
+	unsigned long		slot_period;	/* decay period start, jiffies */
 	unsigned long		state;		/* transport state */
 	unsigned char		resvport   : 1,	/* use a reserved port */
 				reuseport  : 1; /* reuse port on reconnect */

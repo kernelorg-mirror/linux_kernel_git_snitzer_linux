@@ -77,6 +77,14 @@ void rpc_stat_alloc_version(struct rpc_stat *statp,
 extern bool rpc_xprt_nconnect_percpu;
 void rpc_xprt_numa_map_check(void);
 
+/*
+ * Retained request slots decay toward the per-period peak in use: at most
+ * XPRT_SLOT_TRIM_BATCH slots per XPRT_SLOT_DECAY_PERIOD from xprt_free_slot(),
+ * and the idle trim frees in batches of the same size per reserve_lock hold.
+ */
+#define XPRT_SLOT_DECAY_PERIOD	(2 * HZ)
+#define XPRT_SLOT_TRIM_BATCH	128U
+
 #if IS_ENABLED(CONFIG_KUNIT)
 struct rpc_xprt;
 struct socket;
@@ -86,5 +94,6 @@ bool xs_tcp_xmit_more(const struct rpc_xprt *xprt);
 ssize_t xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
 			struct xdr_buf *buf, size_t count, size_t seek,
 			size_t *read, bool combine);
+void xprt_trim_free_slots(struct rpc_xprt *xprt);
 #endif
 #endif /* _NET_SUNRPC_SUNRPC_H */

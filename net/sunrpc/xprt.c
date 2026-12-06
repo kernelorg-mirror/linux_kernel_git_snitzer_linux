@@ -51,6 +51,7 @@
 #include <linux/sunrpc/bc_xprt.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
+#include <kunit/visibility.h>
 
 #include <trace/events/sunrpc.h>
 
@@ -899,6 +900,65 @@ int xprt_adjust_timeout(struct rpc_rqst *req)
 	return status;
 }
 
+/*
+ * Move up to XPRT_SLOT_TRIM_BATCH free slots onto @trim while num_reqs is
+ * above @keep, coldest first: xprt_free_slot() adds at the head and
+ * xprt_alloc_slot() takes from it, so walk from the tail. Caller holds
+ * reserve_lock; returns the number moved.
+ */
+static unsigned int xprt_unlink_free_slots(struct rpc_xprt *xprt,
+					   unsigned int keep,
+					   struct list_head *trim)
+{
+	struct rpc_rqst *req, *next;
+	unsigned int n = 0;
+
+	list_for_each_entry_safe_reverse(req, next, &xprt->free, rq_list) {
+		if (xprt->num_reqs <= keep || n == XPRT_SLOT_TRIM_BATCH)
+			break;
+		list_move(&req->rq_list, trim);
+		xprt->num_reqs--;
+		n++;
+	}
+	return n;
+}
+
+static void xprt_kfree_slots(struct list_head *trim)
+{
+	struct rpc_rqst *req, *next;
+
+	list_for_each_entry_safe(req, next, trim, rq_list) {
+		list_del(&req->rq_list);
+		rpc_free_spare_buf(req);
+		kfree(req);
+	}
+}
+
+/**
+ * xprt_trim_free_slots - free reusable slots above min_reqs
+ * @xprt: transport that went idle
+ *
+ * Frees the idle slots above min_reqs (with their spare buffers), at most
+ * XPRT_SLOT_TRIM_BATCH per reserve_lock hold, kfree()ing each batch after
+ * the unlock. num_reqs drops by the number freed. Slots still owned by a
+ * task are not on xprt->free and stay counted. Process context only.
+ */
+VISIBLE_IF_KUNIT void xprt_trim_free_slots(struct rpc_xprt *xprt)
+{
+	LIST_HEAD(trim);
+	unsigned int n;
+
+	do {
+		spin_lock(&xprt->reserve_lock);
+		n = xprt_unlink_free_slots(xprt, xprt->min_reqs, &trim);
+		spin_unlock(&xprt->reserve_lock);
+		xprt_kfree_slots(&trim);
+		INIT_LIST_HEAD(&trim);
+		cond_resched();
+	} while (n == XPRT_SLOT_TRIM_BATCH);
+}
+EXPORT_SYMBOL_IF_KUNIT(xprt_trim_free_slots);
+
 static void xprt_autoclose(struct work_struct *work)
 {
 	struct rpc_xprt *xprt =
@@ -910,6 +970,16 @@ static void xprt_autoclose(struct work_struct *work)
 	smp_mb__before_atomic();
 	clear_bit(XPRT_CLOSE_WAIT, &xprt->state);
 	xprt->ops->close(xprt);
+	/*
+	 * The idle timer queued this work (xprt_init_autodisconnect(): empty
+	 * recv queue, nothing in flight), so this is where retained slots
+	 * above min_reqs are given back. Other callers of xprt_autoclose
+	 * (xprt_force_disconnect) are fine too: trim only touches idle slots.
+	 * Transports that never idle-close (an NFSv4.1+ backchannel transport
+	 * with bc_serv set, and any with idle_timeout 0)
+	 * never get here; only the decay in xprt_free_slot() bounds them.
+	 */
+	xprt_trim_free_slots(xprt);
 	xprt_release_write(xprt, NULL);
 	wake_up_bit(&xprt->state, XPRT_LOCKED);
 	memalloc_nofs_restore(pflags);
@@ -2137,17 +2207,6 @@ out:
 	return req;
 }
 
-static bool xprt_dynamic_free_slot(struct rpc_xprt *xprt, struct rpc_rqst *req)
-{
-	if (xprt->num_reqs > xprt->min_reqs) {
-		--xprt->num_reqs;
-		rpc_free_spare_buf(req);
-		kfree(req);
-		return true;
-	}
-	return false;
-}
-
 void xprt_alloc_slot(struct rpc_xprt *xprt, struct rpc_task *task)
 {
 	struct rpc_rqst *req;
@@ -2179,6 +2238,8 @@ void xprt_alloc_slot(struct rpc_xprt *xprt, struct rpc_task *task)
 out_init_req:
 	xprt->stat.max_slots = max_t(unsigned int, xprt->stat.max_slots,
 				     xprt->num_reqs);
+	if (++xprt->slot_used > xprt->slot_peak)
+		xprt->slot_peak = xprt->slot_used;
 	spin_unlock(&xprt->reserve_lock);
 
 	task->tk_status = 0;
@@ -2188,16 +2249,45 @@ EXPORT_SYMBOL_GPL(xprt_alloc_slot);
 
 void xprt_free_slot(struct rpc_xprt *xprt, struct rpc_rqst *req)
 {
-	spin_lock(&xprt->reserve_lock);
-	if (!xprt_wake_up_backlog(xprt, req) &&
-	    !xprt_dynamic_free_slot(xprt, req)) {
-		void *spare = req->rq_spare_buf;
+	void *spare = req->rq_spare_buf;
+	LIST_HEAD(trim);
 
-		memset(req, 0, sizeof(*req));	/* mark unused */
-		req->rq_spare_buf = spare;
+	/*
+	 * The request is exclusively owned here and nothing reads it before
+	 * it is on xprt->free or handed to a backlog waiter, so clear it
+	 * before taking reserve_lock rather than under it.
+	 */
+	memset(req, 0, sizeof(*req));	/* mark unused */
+	req->rq_spare_buf = spare;
+	spin_lock(&xprt->reserve_lock);
+	/*
+	 * Slots allocated by xprt_dynamic_alloc_slot() (num_reqs is bounded by
+	 * max_reqs) stay on xprt->free, each with its rq_spare_buf, so the hot
+	 * path does no kfree() under reserve_lock and, once warm, no kzalloc()
+	 * on the next allocation. Retention is bounded two ways: once per
+	 * XPRT_SLOT_DECAY_PERIOD, up to XPRT_SLOT_TRIM_BATCH slots above
+	 * max(min_reqs, peak in use over the period) are freed here, so a
+	 * trickle of traffic still decays the high-water mark; and a transport
+	 * that idle-closes is trimmed to min_reqs (xprt_trim_free_slots(), from
+	 * xprt_autoclose()). One that never idle-closes (bc_serv set, or no
+	 * idle timer) is bounded by the decay alone, which runs only when a
+	 * slot is freed: after its last RPC it keeps up to its last period's
+	 * peak until the transport is destroyed. A slot handed to a backlog
+	 * waiter stays in use.
+	 */
+	if (!xprt_wake_up_backlog(xprt, req)) {
 		list_add(&req->rq_list, &xprt->free);
+		xprt->slot_used--;
+	}
+	if (unlikely(time_after(jiffies, xprt->slot_period +
+					 XPRT_SLOT_DECAY_PERIOD))) {
+		xprt_unlink_free_slots(xprt, max(xprt->min_reqs,
+						 xprt->slot_peak), &trim);
+		xprt->slot_peak = xprt->slot_used;
+		xprt->slot_period = jiffies;
 	}
 	spin_unlock(&xprt->reserve_lock);
+	xprt_kfree_slots(&trim);
 }
 EXPORT_SYMBOL_GPL(xprt_free_slot);
 
@@ -2492,6 +2582,7 @@ static void xprt_init(struct rpc_xprt *xprt, struct net *net)
 	INIT_LIST_HEAD(&xprt->xprt_switch);
 
 	xprt->last_used = jiffies;
+	xprt->slot_period = jiffies;
 	xprt->cwnd = RPC_INITCWND;
 	xprt->bind_index = 0;
 
