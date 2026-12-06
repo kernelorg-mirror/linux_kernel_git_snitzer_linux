@@ -3925,8 +3925,9 @@ static void slot_k02_concurrent_lowest_free_test(struct kunit *test)
  * stripe choice. One thread; a hook counts claim passes and stands in for the
  * racing side at one point.
  */
-enum { SLOT_G_NONE, SLOT_G_PUB_CLEAR, SLOT_G_SCAN_SET };
+enum { SLOT_G_NONE, SLOT_G_PUB_CLEAR, SLOT_G_SCAN_SET, SLOT_G_PUB_DRAIN, SLOT_G_ELIG_JOIN };
 static atomic_t slot_g_scans;
+static struct slot_test_task *slot_g_joiner;
 static int slot_g_mode;
 static u32 slot_g_bit;
 
@@ -3937,6 +3938,12 @@ static void slot_g_hook(struct nfs4_slot_table *tbl, unsigned int point, const v
 	else if (point == NFS4_SLOT_HOOK_PUBLISH && slot_g_mode == SLOT_G_PUB_CLEAR) {
 		slot_g_mode = SLOT_G_NONE;
 		clear_bit(slot_g_bit, tbl->used_slots);	/* a put whose offer read no waiter (B8) */
+	} else if (point == NFS4_SLOT_HOOK_PUBLISH && slot_g_mode == SLOT_G_PUB_DRAIN) {
+		slot_g_mode = SLOT_G_NONE;
+		set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);	/* a drain starts after the joiner's check */
+	} else if (point == NFS4_SLOT_HOOK_AFTER_ELIGIBLE && slot_g_mode == SLOT_G_ELIG_JOIN) {
+		slot_g_mode = SLOT_G_NONE;	/* a get joins inside a put's offer window */
+		WARN_ON(!nfs4_slot_sleep(tbl, &slot_g_joiner->task, &slot_g_joiner->args));
 	} else if (point == NFS4_SLOT_HOOK_AFTER_SCAN && slot_g_mode == SLOT_G_SCAN_SET) {
 		slot_g_mode = SLOT_G_NONE;
 		set_bit(slot_g_bit, tbl->used_slots);	/* another claimer's set, between scan and set */
@@ -4051,6 +4058,199 @@ static void slot_g2_gate_queues_behind_waiter_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 0U);
 	slot_g_release(tbl, b->res.sr_slot);
 	slot_g_disarm();
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a: a get behind a waiter on its stripe parks with no rescan, even when a
+ * bit <= max reads clear (a put's window: the bit is cleared before the put
+ * re-claims it for the queue). A releaser then hands slots down in order.
+ */
+static void slot_b3a_park_behind_waiter_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	struct nfs4_slot *s0 = slot_test_claim(test, tbl);
+	struct nfs4_slot *s1 = slot_test_claim(test, tbl);
+	u32 i = slot_g_local_stripe(tbl);
+
+	slot_g_queue_on(tbl, a, i);			/* the stripe's first member */
+	clear_bit(1, tbl->used_slots);			/* the put's window */
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&b->task));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->ws[i].q.qlen), 2U);
+	set_bit(1, tbl->used_slots);			/* the put re-claims it for the queue */
+	slot_g_release(tbl, s0);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 0U);
+	slot_g_release(tbl, s1);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 1U);
+	slot_g_release(tbl, a->res.sr_slot);
+	slot_g_release(tbl, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a: the joiner does not rely on the first member: once that one leaves the
+ * queue (a signal), the next release still serves the joiner, and the stripe's
+ * waiters bit clears when its queue empties.
+ */
+static void slot_b3a_first_member_leaves_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	struct nfs4_slot *s0 = slot_test_claim(test, tbl);
+	struct nfs4_slot *s1 = slot_test_claim(test, tbl);
+	u32 i = slot_g_local_stripe(tbl);
+
+	slot_g_queue_on(tbl, a, i);
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	rpc_wake_up_queued_task(&tbl->ws[i].q, &a->task);	/* a leaves */
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&a->task));
+	slot_g_release(tbl, s1);
+	KUNIT_EXPECT_NULL(test, a->res.sr_slot);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 1U);
+	KUNIT_EXPECT_FALSE(test, test_bit(i, &tbl->waiters));
+	slot_g_release(tbl, b->res.sr_slot);
+	slot_g_release(tbl, s0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a is for non-privileged parks only: a privileged get behind a privileged
+ * waiter still rescans, and so finds a slot a put's window left free.
+ */
+static void slot_b3a_priv_rescans_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, true);
+	struct slot_test_task *b = slot_test_task(test, 2, true);
+	struct nfs4_slot *s0 = slot_test_claim(test, tbl);
+	struct nfs4_slot *s1 = slot_test_claim(test, tbl);
+
+	slot_g_queue_on(tbl, a, NFS4_SLOT_WS_PRIV);
+	clear_bit(1, tbl->used_slots);			/* the put's window */
+	KUNIT_EXPECT_FALSE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&b->task));
+	set_bit(1, tbl->used_slots);
+	slot_g_release(tbl, s0);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	slot_g_release(tbl, a->res.sr_slot);
+	slot_g_release(tbl, s1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a: a drain starts after the joiner read DRAINING clear: the joiner parks
+ * behind the first member, a put during the drain serves neither, and
+ * end_drain serves them in queue order, lowest slot first.
+ */
+static void slot_b3a_drain_stale_join_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	struct nfs4_slot *s0 = slot_test_claim(test, tbl);
+	struct nfs4_slot *s1 = slot_test_claim(test, tbl);
+	u32 i = slot_g_local_stripe(tbl);
+
+	slot_g_queue_on(tbl, a, i);
+	slot_g_arm(test, SLOT_G_PUB_DRAIN, 0);
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	slot_g_disarm();
+	KUNIT_EXPECT_TRUE(test, test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->ws[i].q.qlen), 2U);
+	slot_g_release(tbl, s1);
+	slot_g_release(tbl, s0);
+	KUNIT_EXPECT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_NULL(test, b->res.sr_slot);
+	nfs4_slot_tbl_end_drain(tbl);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 1U);
+	slot_g_release(tbl, a->res.sr_slot);
+	slot_g_release(tbl, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a: a raise while a joiner is parked behind a waiter (OB8): the raise's
+ * held serve hands the new slot to the first member; the next release serves
+ * the joiner.
+ */
+static void slot_b3a_raise_while_parked_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	struct nfs4_slot *s0;
+	u32 i = slot_g_local_stripe(tbl);
+
+	slot_test_set_limit(tbl, 0);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 0U);
+	s0 = slot_test_claim(test, tbl);
+	slot_g_queue_on(tbl, a, i);
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_sleep(tbl, &b->task, &b->args));
+	slot_test_set_limit(tbl, 1);				/* a raise: held serve */
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 1U);
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 1U);
+	KUNIT_EXPECT_NULL(test, b->res.sr_slot);
+	slot_g_release(tbl, s0);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 0U);
+	slot_g_release(tbl, a->res.sr_slot);
+	slot_g_release(tbl, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * B-3a with a real put: a get joins the stripe inside the put's offer window
+ * (after the eligibility read, before the assign). The put hands its slot to
+ * the first member, the next put to the joiner: queue order, no lost wake.
+ * The table is full at the join, so this does not discriminate the skipped
+ * rescan (slot_b3a_park_behind_waiter_test does).
+ */
+static void slot_b3a_join_in_put_window_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
+	struct slot_test_task *a = slot_test_task(test, 1, false);
+	struct slot_test_task *b = slot_test_task(test, 2, false);
+	u32 i = slot_g_local_stripe(tbl);
+
+	slot_test_claim(test, tbl);
+	slot_test_claim(test, tbl);
+	slot_g_queue_on(tbl, a, i);
+	slot_g_joiner = b;
+	slot_g_arm(test, SLOT_G_ELIG_JOIN, 0);
+	nfs4_slot_put(tbl, 0);
+	slot_g_disarm();
+	KUNIT_EXPECT_EQ(test, atomic_read(&slot_g_scans), 2);	/* the put's claim, then its serve finds the table full */
+	KUNIT_ASSERT_NOT_NULL(test, a->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, a->res.sr_slot->slot_nr, 0U);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&b->task));
+	nfs4_slot_put(tbl, 1);
+	KUNIT_ASSERT_NOT_NULL(test, b->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, b->res.sr_slot->slot_nr, 1U);
+	nfs4_slot_put(tbl, 0);
+	nfs4_slot_put(tbl, 1);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
 	slot_test_put_table(tbl);
@@ -5726,6 +5926,12 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k02w_wide_lowest_free_test),
 	KUNIT_CASE(slot_g1_gate_stale_bit_test),
 	KUNIT_CASE(slot_g2_gate_queues_behind_waiter_test),
+	KUNIT_CASE(slot_b3a_park_behind_waiter_test),
+	KUNIT_CASE(slot_b3a_first_member_leaves_test),
+	KUNIT_CASE(slot_b3a_priv_rescans_test),
+	KUNIT_CASE(slot_b3a_drain_stale_join_test),
+	KUNIT_CASE(slot_b3a_raise_while_parked_test),
+	KUNIT_CASE(slot_b3a_join_in_put_window_test),
 	KUNIT_CASE(slot_g3_publish_race_test),
 	KUNIT_CASE(slot_g4_limit_lowered_test),
 	KUNIT_CASE(slot_g5_drain_gated_test),

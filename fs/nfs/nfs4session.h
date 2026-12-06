@@ -143,7 +143,7 @@ enum nfs4_slot_hook_point {
 	/* K2 oracle points; @arg is the slot or the task named below */
 	NFS4_SLOT_HOOK_CLAIM_SCAN,	/* before a claim's scan (B4, B7): the selection snapshot */
 	NFS4_SLOT_HOOK_CLAIM_SET,	/* after a claim's bit set (B4, B7), @arg slot: take count, ghost mark, P-low check */
-	NFS4_SLOT_HOOK_PUBLISH,		/* nfs4_slot_sleep, under ws->q.lock before the waiter publishes, @arg task: the waiter's snapshot */
+	NFS4_SLOT_HOOK_PUBLISH,		/* nfs4_slot_sleep, under ws->q.lock before the B-3a check and the publish, @arg task: the waiter's snapshot */
 	NFS4_SLOT_HOOK_ASSIGN,		/* nfs41_assign_slot success, under ws->q.lock, @arg task: P-low at the assign instant, ghost keep */
 	NFS4_SLOT_HOOK_SERVE_REFUSED,	/* nfs4_slot_serve: the claimed bit found no waiter, @arg slot: ghost give-up */
 	NFS4_SLOT_HOOK_BEFORE_FINISH,	/* K18: nfs4_slot_event_end, a woken task collected and not yet finished, @arg task */

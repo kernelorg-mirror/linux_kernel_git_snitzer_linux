@@ -389,6 +389,17 @@ set:
 			if (unlikely(id > READ_ONCE(tbl->max_slotid))) {	/* B26: SB3 with B11; lowered since the scan */
 				WARN_ON_ONCE(!test_and_clear_bit(id, tbl->used_slots));	/* never touched, never handed out; full barrier as B8 */
 				nfs4_slot_waitq_wake(tbl);		/* a drain or a callback wait may have read the bit */
+				/*
+				 * A raise between B26 and the clear serves with
+				 * this bit still set, so it may leave it free
+				 * below the new limit while tasks wait. The new
+				 * pass closes that: it starts after the clear's
+				 * barrier, reads the raised limit and scans words
+				 * in order from 0, so it takes this bit or a lower
+				 * one, or finds another party holding it. This
+				 * needs the loop to have no exit before the pass:
+				 * do not re-test DRAINING (B23) inside it.
+				 */
 				continue;				/* a new pass from bit 0 (P-low per pass) */
 			}
 			slot = nfs4_slot_at(tbl, id);			/* R-touch: first touch after the set */
@@ -548,6 +559,19 @@ bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 	ws = &tbl->ws[i];
 	spin_lock(&ws->q.lock);
 	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_PUBLISH, task);	/* K2 */
+	/*
+	 * B-3a: behind a waiter, park with no rescan. I-full: a non-empty stripe
+	 * has its waiters bit set and its first member parked by the rescan below,
+	 * so no slot <= max was available to this task: a slot freed while the
+	 * stripe is non-empty is re-claimed lowest-first and handed down the queue.
+	 * The privileged stripe keeps the rescan: its waiters gate no claim (a
+	 * privileged get always claims first), so a privileged waiter proves nothing.
+	 */
+	if (!priv && ws->q.qlen) {
+		rpc_sleep_on_locked(&ws->q, task, NULL);
+		spin_unlock(&ws->q.lock);
+		return true;
+	}
 	if (!test_bit(i, &tbl->waiters))
 		set_bit(i, &tbl->waiters);	/* publish; no write when already set */
 	smp_mb();							/* B10: SB1, SB2 */
@@ -568,14 +592,16 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_sleep);
 /*
  * R-get. A slot for @task, or NULL when @task is queued (on a hand-off stripe, or
  * on the drain queue). A non-privileged request that sees a sleeper does not
- * scan: it goes to nfs4_slot_sleep(), whose rescan after publishing (B10) either
- * queues it behind the sleepers, or finds a slot <= max free (the waiters bit
- * was stale, or a release cleared a bit), and then the claim runs ungated. So a
- * new arrival that finds the table full queues behind the sleepers, and pays one
- * scan, not two. Once its rescan has seen a slot free, its ungated claim may take
- * a bit a release has just cleared, ahead of a sleeper that queued later, as on
- * BASE. When the waiters bit is set but a slot is free, the gate costs the stripe
- * lock, a full barrier and the rescan before the claim (one claim pass on BASE).
+ * scan: it goes to nfs4_slot_sleep(). If its stripe already has a sleeper it
+ * queues at once, with no barrier and no rescan (B-3a, I-full). Otherwise the
+ * rescan after publishing (B10) either queues it, or finds a slot <= max free
+ * (the waiters bit was stale, or a release cleared a bit), and then the claim
+ * runs ungated. So a new arrival that finds the table full queues behind the
+ * sleepers and pays at most one scan, none behind a sleeper on its own stripe.
+ * Once its rescan has seen a slot free, its ungated claim may take a bit a
+ * release has just cleared, ahead of a sleeper on another stripe, as on BASE.
+ * When the waiters bit is set but a slot is free and the stripe is empty, the
+ * gate costs the stripe lock, a full barrier and the rescan before the claim.
  * A privileged request always claims first.
  */
 struct nfs4_slot *nfs4_slot_get(struct nfs4_slot_table *tbl, struct rpc_task *task,
