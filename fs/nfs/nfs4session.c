@@ -275,6 +275,8 @@ bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
  * slot is touched, and the pass starts again from bit 0 under the new limit.
  * The whole claim is inside one RCU section entered with DRAINING clear, so
  * the drain's grace period covers it.
+ * One pass per claim: the words are read once in order, and a lost cmpxchg
+ * retries in the same word with the returned value.
  */
 struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
 {
@@ -285,16 +287,28 @@ struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
 	if (!(smp_load_acquire(&tbl->slot_tbl_state) &
 	      BIT(NFS4_SLOT_TBL_DRAINING))) {				/* B23 (r5, replaces B2): Q, RCU2, RCU3, MP3 */
 		for (;;) {
-			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SCAN, NULL);	/* K2 */
+			u32 w;
+
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SCAN, NULL);	/* K2: once per pass */
 			max = READ_ONCE(tbl->max_slotid);
-			id = nfs4_slot_first_free(tbl, max);
-			if (id > max)
-				break;
-			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_SCAN, NULL);	/* K16 */
-			RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
-					 "slot bit set outside RCU");	/* B3: M4 */
-			if (test_and_set_bit(id, tbl->used_slots))	/* B4: lost the race, rescan; a full barrier */
-				continue;
+			for (w = 0; w <= max / BITS_PER_LONG; w++) {
+				unsigned long v = READ_ONCE(tbl->used_slots[w]);
+
+				do {
+					if (v == ~0UL)
+						break;			/* witnessed full: next word, same pass */
+					id = w * BITS_PER_LONG + __ffs(~v);
+					if (id > max)
+						goto out;
+					NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_SCAN, NULL);	/* K16 */
+					RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+							 "slot bit set outside RCU");	/* B3: M4 */
+					if (try_cmpxchg(&tbl->used_slots[w], &v, v | BIT_MASK(id)))	/* B4: a full barrier; v is fresh on failure */
+						goto set;
+				} while (1);
+			}
+			break;
+set:
 			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_RECHECK, NULL);	/* K20 */
 			if (unlikely(id > READ_ONCE(tbl->max_slotid))) {	/* B26: SB3 with B11; lowered since the scan */
 				WARN_ON_ONCE(!test_and_clear_bit(id, tbl->used_slots));	/* never touched, never handed out; full barrier as B8 */
@@ -307,6 +321,7 @@ struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
 			break;						/* kept: Lemma S, id <= limit at B26, after the set */
 		}
 	}
+out:
 	rcu_read_unlock();						/* B6: the only unlock */
 	return slot;
 }
