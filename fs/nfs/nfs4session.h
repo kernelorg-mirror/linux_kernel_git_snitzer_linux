@@ -47,7 +47,7 @@ struct nfs4_slot {
 /* Sessions */
 enum nfs4_slot_tbl_state {
 	NFS4_SLOT_TBL_DRAINING,
-	NFS4_SLOT_TBL_LOWERING,	/* R-lower: claims lock until the lowered limit is stored */
+	NFS4_SLOT_TBL_LOWERING,	/* R-lower: a lower is waiting for or inside its grace period */
 };
 
 /* The stripe-count maximum; the waiters mask is one word.  Defined once. */
@@ -144,7 +144,7 @@ enum nfs4_slot_hook_point {
 	NFS4_SLOT_HOOK_ASSIGN,		/* nfs41_assign_slot success, under ws->lock, @arg task: P-low at the assign instant, ghost keep */
 	NFS4_SLOT_HOOK_SERVE_REFUSED,	/* nfs4_slot_serve: the claimed bit found no waiter, @arg slot: ghost give-up */
 	NFS4_SLOT_HOOK_BEFORE_FINISH,	/* K18: nfs4_slot_event_end, a woken task collected and not yet finished, @arg task */
-	NFS4_SLOT_HOOK_LOWERING_UNLOCKED,	/* K20: claim saw LOWERING, out of RCU, before the lock */
+	NFS4_SLOT_HOOK_CLAIM_RECHECK,	/* K20: lock-free claim, bit set, before the limit is read again (B26) */
 	NFS4_SLOT_HOOK_AFTER_ELIGIBLE,	/* K14: offer, eligibility read, before the assign; @arg slot */
 };
 extern void (*nfs4_slot_kunit_hook)(struct nfs4_slot_table *tbl, unsigned int point,

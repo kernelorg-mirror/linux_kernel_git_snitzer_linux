@@ -2781,6 +2781,9 @@ struct slot_k2_thread {
 	unsigned long ev0;			/* events at publish */
 	long ends0;				/* K11: ends of drain finished at publish */
 	long in_lower;				/* lower-path entries of the current call */
+	u32 limit_seen;				/* lock-free claim: the limit read at CLAIM_RECHECK, before B26's */
+	bool rechecked;				/* limit_seen belongs to this pass */
+	long raise0;				/* n_raise at CLAIM_SCAN */
 	struct completion done;
 	bool priv;
 	bool defer;				/* privileged: this request waits out a drain */
@@ -2897,16 +2900,42 @@ static void slot_k2_hook(struct nfs4_slot_table *tbl, unsigned int point, const 
 	switch (point) {
 	case NFS4_SLOT_HOOK_CLAIM_SCAN:
 		me = slot_k2_self();
-		if (me)
+		if (me) {
+			me->rechecked = false;
+			me->raise0 = atomic_long_read(&slot_k2.n_raise);
 			slot_k2_snap_take(tbl, &me->scan);
+		}
+		break;
+	case NFS4_SLOT_HOOK_CLAIM_RECHECK:
+		me = slot_k2_self();
+		if (me) {
+			me->limit_seen = READ_ONCE(tbl->max_slotid);
+			me->rechecked = true;
+		}
 		break;
 	case NFS4_SLOT_HOOK_CLAIM_SET:
 		id = ((const struct nfs4_slot *)arg)->slot_nr;
-		if (id > READ_ONCE(tbl->max_slotid))
+		me = slot_k2_self();
+		/*
+		 * A lock-free claim keeps id only if B26 read id <= limit, and a lower that
+		 * stores after B26 orders the claim before it (Lemma S), so judge it by the
+		 * limit read just before B26, as K16 does. A raise stored between that read
+		 * and B26's is legal (lower then raise, K22) and B26 keeps id, so a claim that
+		 * a raise may have crossed since CLAIM_SCAN is not judged: the changer counts
+		 * n_raise before its store (a full barrier in slot_k2_prod_begin()), and the
+		 * smp_rmb() orders B26's read before ours. A claim above the limit with no raise
+		 * since the scan still fails. (With two changers racing, a raise can go
+		 * uncounted, so the stress shape keeps a residual: a false failure, never a
+		 * masked breach.) A locked claim has no recheck: it holds slot_tbl_lock, so the
+		 * limit cannot change under it.
+		 */
+		smp_rmb();
+		if (me && me->rechecked ? id > me->limit_seen &&
+					  atomic_long_read(&slot_k2.n_raise) == me->raise0 :
+					  id > READ_ONCE(tbl->max_slotid))
 			slot_k2_fail("a claim set a bit above the limit", id, -1);
 		atomic_long_inc(&slot_k2.gen[id]);
 		atomic_long_set(&slot_k2.pend[id], 1);
-		me = slot_k2_self();
 		if (me) {
 			slot_k2_plow_check(tbl, id, &me->scan, "P-low: a claim selected above a lower clear slot");
 			slot_k2_ghost_scan(tbl, id);
@@ -3518,6 +3547,7 @@ static struct slot_rk {
 	atomic_t drain_set;	/* DRAINING is known set (read under every lock) */
 	atomic_t drain_ending;	/* the end of the drain has begun */
 	atomic_t at_scan, release_claim, scan_hits, bad;
+	unsigned int limit_seen;	/* the claimer's limit read at CLAIM_RECHECK, before B26's */
 	atomic_t serve_skips;	/* W handed TOP while a serve held HOLE (the r1 serve bit) */
 	bool stop;
 } slot_rk;
@@ -3566,12 +3596,20 @@ static void slot_rk_hook(struct nfs4_slot_table *tbl, unsigned int point, const 
 			udelay(get_random_u32_below(SLOT_TEST_RK_HOLD_US));
 		}
 		break;
+	case NFS4_SLOT_HOOK_CLAIM_RECHECK:
+		if (claimer && slot_rk.mode >= RK_K16_RANDOM)
+			slot_rk.limit_seen = READ_ONCE(tbl->max_slotid);
+		break;
 	case NFS4_SLOT_HOOK_CLAIM_SET:
+		/*
+		 * The limit only falls while a claim runs, and the claim keeps id only if B26 read
+		 * id <= limit, so a kept id above the limit read before B26 is a violation. A lower
+		 * that stores after B26 orders the claim before it (Lemma S): it is not one, and
+		 * the retire then sees the bit (slot_k16_after).
+		 */
 		if (claimer && slot_rk.mode >= RK_K16_RANDOM &&
-		    (((const struct nfs4_slot *)arg)->slot_nr > READ_ONCE(tbl->max_slotid) ||
-		     (slot_rk.mode == RK_K16_PARK_LOWER && IS_ENABLED(CONFIG_LOCKDEP) &&
-		      !lockdep_is_held(&tbl->slot_tbl_lock))))
-			atomic_inc(&slot_rk.bad);	/* above the limit in force, or (M9) set off the lock */
+		    ((const struct nfs4_slot *)arg)->slot_nr > slot_rk.limit_seen)
+			atomic_inc(&slot_rk.bad);	/* above the limit in force at B26 */
 		if (slot_rk.mode == RK_RAISE_PARK && current == READ_ONCE(slot_rk.tsk[1]) &&
 		    ((const struct nfs4_slot *)arg)->slot_nr == SLOT_TEST_RK_HOLE)
 			atomic_set_release(&slot_rk.release_claim, 1);	/* put's serve has HOLE */
@@ -3954,56 +3992,142 @@ static void slot_k15b_end_drain_in_hold_test(struct kunit *test)
 }
 
 /*
- * K20 (r6, B-1): a claim that read LOWERING and left its RCU section is held before
- * slot_tbl_lock while the lower finishes and a drain completes on the empty table. The
- * claim must then take no slot: DRAINING is read again under the lock (B25).
+ * K20 (B26): a lock-free claim whose limit is lowered between its bit set and its
+ * second read of the limit gives the bit back untouched and starts a new pass from
+ * bit 0. Three shapes: the lower leaves no slot (NULL); the lower comes with a freed
+ * lower slot (that slot, P-low per pass); no lower (the claim keeps its slot). A lower
+ * in its grace period (LOWERING set) no longer sends the claim to slot_tbl_lock.
+ * The hook runs in the claimer's RCU section: it takes the lock and stores the limit
+ * as nfs41_set_max_slotid_locked() does for a lower; it does not sleep.
  */
+#define SLOT_TEST_K20_SLOTS	8U
+#define SLOT_TEST_K20_LOW	2U	/* slots 0..LOW held; the claim finds LOW + 1 */
 static struct {
-	struct completion parked, go, done;
-	struct nfs4_slot *slot;
+	bool lower, free0;
+	unsigned int hits;
+	bool bit_seen;
 } slot_k20;
 
 static void slot_k20_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
 {
-	if (point != NFS4_SLOT_HOOK_LOWERING_UNLOCKED)
+	if (point != NFS4_SLOT_HOOK_CLAIM_RECHECK || slot_k20.hits++)
 		return;
-	complete(&slot_k20.parked);
-	wait_for_completion_timeout(&slot_k20.go, SLOT_TEST_WAIT);
+	slot_k20.bit_seen = test_bit(SLOT_TEST_K20_LOW + 1, tbl->used_slots);
+	if (!slot_k20.lower)
+		return;
+	spin_lock(&tbl->slot_tbl_lock);
+	WRITE_ONCE(tbl->max_slotid, SLOT_TEST_K20_LOW);		/* the lower's store */
+	spin_unlock(&tbl->slot_tbl_lock);
+	if (slot_k20.free0)
+		nfs4_slot_put(tbl, 0);				/* no waiter: only the clear */
 }
 
-static int slot_k20_thread(void *data)
+static struct nfs4_slot *slot_k20_claim(struct kunit *test, struct nfs4_slot_table *tbl,
+					bool lower, bool free0)
 {
-	slot_k20.slot = nfs4_slot_claim(data);
-	complete(&slot_k20.done);
-	return 0;
-}
-
-static void slot_k20_lowering_claim_vs_drain_test(struct kunit *test)
-{
-	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_SMALL);
-	struct slot_test_exit *ex;
+	struct nfs4_slot *slot;
 
 	memset(&slot_k20, 0, sizeof(slot_k20));
-	init_completion(&slot_k20.parked);
-	init_completion(&slot_k20.go);
-	init_completion(&slot_k20.done);
-	ex = slot_test_put_on_exit(test, tbl, &slot_k20.go);
-	spin_lock(&tbl->slot_tbl_lock);
-	nfs4_slot_lower_begin(tbl);			/* a lower in its grace period */
-	spin_unlock(&tbl->slot_tbl_lock);
+	slot_k20.lower = lower;
+	slot_k20.free0 = free0;
 	WRITE_ONCE(nfs4_slot_kunit_hook, slot_k20_hook);
-	slot_test_start_worker(test, ex, slot_k20_thread, "slot-test-k20");
-	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&slot_k20.parked, SLOT_TEST_WAIT), 0UL);
-	spin_lock(&tbl->slot_tbl_lock);
-	nfs4_slot_lower_end(tbl);			/* the lower finishes */
-	spin_unlock(&tbl->slot_tbl_lock);
-	KUNIT_EXPECT_EQ(test, nfs4_slot_tbl_drain(tbl, true), 0);	/* empty: the drain completes */
-	complete(&slot_k20.go);
-	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&slot_k20.done, SLOT_TEST_WAIT), 0UL);
+	slot = nfs4_slot_claim(tbl);
 	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
-	KUNIT_EXPECT_NULL(test, slot_k20.slot);		/* no slot from a claim begun before the drain */
+	KUNIT_EXPECT_GE(test, slot_k20.hits, 1U);
+	KUNIT_EXPECT_TRUE(test, slot_k20.bit_seen);		/* the claim had set LOW + 1 */
+	return slot;
+}
+
+static void slot_k20_claim_recheck_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_K20_SLOTS);
+	struct nfs4_slot *slot;
+	u32 i;
+
+	for (i = 0; i <= SLOT_TEST_K20_LOW; i++) {
+		slot = nfs4_slot_claim(tbl);
+		KUNIT_ASSERT_NOT_NULL(test, slot);
+		KUNIT_ASSERT_EQ(test, slot->slot_nr, i);
+	}
+
+	/* No lower, but one pending in its grace period: lock-free, keeps LOW + 1. */
+	spin_lock(&tbl->slot_tbl_lock);
+	nfs4_slot_lower_begin(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	slot = slot_k20_claim(test, tbl, false, false);
+	spin_lock(&tbl->slot_tbl_lock);
+	nfs4_slot_lower_end(tbl);
+	spin_unlock(&tbl->slot_tbl_lock);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, SLOT_TEST_K20_LOW + 1);
+	KUNIT_EXPECT_EQ(test, slot_k20.hits, 1U);
+	nfs4_slot_put(tbl, slot->slot_nr);
+
+	/* Lowered after the set, every slot at or below the new limit held: no slot. */
+	slot = slot_k20_claim(test, tbl, true, false);
+	KUNIT_EXPECT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot_k20.hits, 1U);		/* the second pass set no bit */
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_K20_LOW + 1, tbl->used_slots));
+	KUNIT_EXPECT_EQ(test, bitmap_weight(tbl->used_slots, NFS4_MAX_SLOT_TABLE),
+			SLOT_TEST_K20_LOW + 1);
+	slot_test_set_limit(tbl, SLOT_TEST_K20_SLOTS - 1);
+
+	/* Lowered after the set, slot 0 freed: the new pass starts at bit 0. */
+	slot = slot_k20_claim(test, tbl, true, true);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 0U);
+	KUNIT_EXPECT_EQ(test, slot_k20.hits, 2U);		/* one give-back, one kept set */
+	KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_K20_LOW + 1, tbl->used_slots));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), SLOT_TEST_K20_LOW);
+
+	for (i = 0; i <= SLOT_TEST_K20_LOW; i++)
+		nfs4_slot_put(tbl, i);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
-	nfs4_slot_tbl_end_drain(tbl);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * K22, lower then raise inside one claim: slots 0..2 held, the claim sets 3, the limit is
+ * lowered to 2 and raised to 4 before its limit read. A waiter parked in between is served
+ * the free slot 4 by the raise; the claim reads limit 4 and keeps 3. No slot above the limit
+ * is handed out and the waiter is not lost.
+ */
+static struct slot_test_task *slot_k22_w;
+
+static void slot_k22_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	if (point != NFS4_SLOT_HOOK_CLAIM_RECHECK || slot_k22_w->res.sr_slot)
+		return;
+	spin_lock(&tbl->slot_tbl_lock);
+	WRITE_ONCE(tbl->max_slotid, 2);				/* the lower's store */
+	spin_unlock(&tbl->slot_tbl_lock);
+	nfs4_slot_sleep(tbl, &slot_k22_w->task, &slot_k22_w->args);
+	slot_test_set_limit(tbl, 4);				/* the raise, serves the waiter */
+}
+
+static void slot_k22_lower_raise_one_claim_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 5);
+	struct nfs4_slot *slot;
+	u32 i;
+
+	slot_k22_w = slot_test_task(test, 1, false);
+	slot_test_set_limit(tbl, 3);
+	for (i = 0; i < 3; i++)
+		KUNIT_ASSERT_NOT_NULL(test, nfs4_slot_claim(tbl));
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_k22_hook);
+	slot = nfs4_slot_claim(tbl);
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 3U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 4U);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&slot_k22_w->task));
+	KUNIT_ASSERT_NOT_NULL(test, slot_k22_w->res.sr_slot);
+	KUNIT_EXPECT_EQ(test, slot_k22_w->res.sr_slot->slot_nr, 4U);
+	for (i = 0; i <= 4; i++)
+		nfs4_slot_put(tbl, i);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
 }
 
 /*
@@ -4087,6 +4211,61 @@ static void slot_k16_lower_vs_claim_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/*
+ * K24: where the lower's store falls against a claim's B26 limit read. At CLAIM_RECHECK
+ * (before B26): the claim gives LOW + 1 back and is refused, no slot above the limit is kept.
+ * At CLAIM_SET (after B26): the claim is ordered before the lower and keeps LOW + 1 (Lemma S),
+ * which is not a violation; the retire then aborts on its bit.
+ */
+static unsigned int slot_k24_point;
+static bool slot_k24_done;
+
+static void slot_k24_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	if (point == slot_k24_point && !slot_k24_done) {
+		slot_k24_done = true;
+		spin_lock(&tbl->slot_tbl_lock);
+		WRITE_ONCE(tbl->max_slotid, SLOT_TEST_RK_LOW);	/* the lower's store */
+		spin_unlock(&tbl->slot_tbl_lock);
+	}
+	slot_rk_hook(tbl, point, arg);
+}
+
+static void slot_k24_lower_vs_set_test(struct kunit *test)
+{
+	static const unsigned int points[] = { NFS4_SLOT_HOOK_CLAIM_RECHECK, NFS4_SLOT_HOOK_CLAIM_SET };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(points); i++) {
+		unsigned int point = points[i];
+		bool after_b26 = point == NFS4_SLOT_HOOK_CLAIM_SET;
+		struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_RK_SLOTS);
+		struct nfs4_slot *got;
+
+		slot_rk_begin(test, tbl, RK_K16_RANDOM, 0);
+		WRITE_ONCE(slot_rk.tsk[0], current);
+		slot_k24_point = point;
+		slot_k24_done = false;
+		slot_rk_hold(test, tbl, SLOT_TEST_RK_LOW + 1);
+		WRITE_ONCE(nfs4_slot_kunit_hook, slot_k24_hook);
+		got = nfs4_slot_claim(tbl);
+		WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+		KUNIT_EXPECT_TRUE(test, slot_k24_done);
+		KUNIT_EXPECT_EQ(test, atomic_read(&slot_rk.bad), 0);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), SLOT_TEST_RK_LOW);
+		if (after_b26) {
+			KUNIT_ASSERT_NOT_NULL(test, got);
+			KUNIT_EXPECT_EQ(test, got->slot_nr, SLOT_TEST_RK_HOLE);
+		} else {
+			KUNIT_EXPECT_NULL(test, got);
+			KUNIT_EXPECT_FALSE(test, test_bit(SLOT_TEST_RK_HOLE, tbl->used_slots));
+		}
+		slot_rk_end();
+		slot_rk_release_all(tbl);
+		slot_test_put_table(tbl);
+	}
+}
+
 /* K16, second shape (M9), one race; @refused: every slot held, the claim is refused. */
 static void slot_k16_parked_rep(struct kunit *test, struct nfs4_slot_table *tbl, bool refused)
 {
@@ -4100,7 +4279,7 @@ static void slot_k16_parked_rep(struct kunit *test, struct nfs4_slot_table *tbl,
 	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&slot_rk.lower_parked, SLOT_TEST_WAIT), 0UL);
 	slot_rk_start(0);
 	slot_rk_wait(test, 0);			/* the claim ends while the lower is parked */
-	KUNIT_EXPECT_EQ(test, atomic_read(&slot_rk.scan_hits), hits);	/* never the lock-free path */
+	KUNIT_EXPECT_GE(test, atomic_read(&slot_rk.scan_hits), hits);	/* B26: lock-free during the lower */
 	KUNIT_EXPECT_EQ(test, atomic_read(&slot_rk.bad), bad);
 	KUNIT_EXPECT_EQ(test, !!slot_rk.claimed, !refused);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), SLOT_TEST_RK_TOP);
@@ -4111,7 +4290,7 @@ static void slot_k16_parked_rep(struct kunit *test, struct nfs4_slot_table *tbl,
 	slot_test_set_limit(tbl, SLOT_TEST_RK_TOP);
 }
 
-/* K16, second shape (M9): a lower parked after nfs4_slot_lower_begin; a new claim takes the lock. */
+/* K16, second shape (M9): a lower parked after nfs4_slot_lower_begin; a new claim stays lock-free (B26). */
 static void slot_k16_lower_parked_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_test_table(test, SLOT_TEST_RK_SLOTS);
@@ -4620,9 +4799,11 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k14_drain_start_crossing_test),
 	KUNIT_CASE(slot_k15_interrupted_drain_test),
 	KUNIT_CASE(slot_k15b_end_drain_in_hold_test),
-	KUNIT_CASE(slot_k20_lowering_claim_vs_drain_test),
+	KUNIT_CASE(slot_k20_claim_recheck_test),
+	KUNIT_CASE(slot_k22_lower_raise_one_claim_test),
 	KUNIT_CASE(slot_k16_lower_vs_claim_test),
 	KUNIT_CASE(slot_k16_lower_parked_test),
+	KUNIT_CASE(slot_k24_lower_vs_set_test),
 	KUNIT_CASE(slot_k18_signal_deferred_wake_test),
 	KUNIT_CASE(slot_k04a_drain_waits_for_reader_test),
 	KUNIT_CASE(slot_k04b_claim_in_own_section_test),	/* keep last: it checks debug_locks at the suite end */

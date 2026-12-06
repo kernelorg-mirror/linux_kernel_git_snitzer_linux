@@ -266,30 +266,24 @@ bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
 	return nfs41_offer_slot(tbl, slot, false, NULL);
 }
 
-static struct nfs4_slot *__nfs4_slot_claim_locked(struct nfs4_slot_table *tbl);
-
 /*
- * R-claim. Lock-free unless LOWERING is set. Returns a slot or NULL.
+ * R-claim. Lock-free, also while a lower is pending. Returns a slot or NULL.
  * Non-privileged fore-channel requests and the unheld serve loop only.
- * While LOWERING: the claim is made under slot_tbl_lock, and DRAINING is
- * tested again in that hold (B25). The drain sets DRAINING before it takes
- * the lock for its empty-bitmap check, and its grace period does not cover a
- * claimer that has left the RCU section, so the lock orders the two.
+ * The limit is read again after the bit is set (B26). A lower stores the limit
+ * under slot_tbl_lock at any time relative to a claim, so the scan's limit may
+ * be stale at the set; a bit found above the limit is given back before the
+ * slot is touched, and the pass starts again from bit 0 under the new limit.
+ * The whole claim is inside one RCU section entered with DRAINING clear, so
+ * the drain's grace period covers it.
  */
 struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
 {
 	struct nfs4_slot *slot = NULL;
-	bool lowering = false;
-	unsigned long st;
 	u32 max, id;
 
 	rcu_read_lock();						/* B1: R-claim, Q, RCU1 */
-	st = smp_load_acquire(&tbl->slot_tbl_state);			/* B23 (r5, replaces B2): Q, RCU2, RCU3, MP3 */
-	if (st & BIT(NFS4_SLOT_TBL_DRAINING)) {
-		/* nothing: the caller sleeps on the drain queue */
-	} else if (st & BIT(NFS4_SLOT_TBL_LOWERING)) {
-		lowering = true;					/* R-lower: under slot_tbl_lock for the period */
-	} else {
+	if (!(smp_load_acquire(&tbl->slot_tbl_state) &
+	      BIT(NFS4_SLOT_TBL_DRAINING))) {				/* B23 (r5, replaces B2): Q, RCU2, RCU3, MP3 */
 		for (;;) {
 			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SCAN, NULL);	/* K2 */
 			max = READ_ONCE(tbl->max_slotid);
@@ -299,22 +293,21 @@ struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl)
 			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_SCAN, NULL);	/* K16 */
 			RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
 					 "slot bit set outside RCU");	/* B3: M4 */
-			if (test_and_set_bit(id, tbl->used_slots))	/* B4: lost the race, rescan */
+			if (test_and_set_bit(id, tbl->used_slots))	/* B4: lost the race, rescan; a full barrier */
 				continue;
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_RECHECK, NULL);	/* K20 */
+			if (unlikely(id > READ_ONCE(tbl->max_slotid))) {	/* B26: SB3 with B11; lowered since the scan */
+				WARN_ON_ONCE(!test_and_clear_bit(id, tbl->used_slots));	/* never touched, never handed out; full barrier as B8 */
+				nfs4_slot_waitq_wake(tbl);		/* a drain or a callback wait may have read the bit */
+				continue;				/* a new pass from bit 0 (P-low per pass) */
+			}
 			slot = nfs4_slot_at(tbl, id);			/* R-touch: first touch after the set */
 			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_CLAIM_SET, slot);	/* K2 */
 			slot->generation = READ_ONCE(tbl->generation);
-			break;						/* kept: Lemma S, id <= limit at the set */
+			break;						/* kept: Lemma S, id <= limit at B26, after the set */
 		}
 	}
 	rcu_read_unlock();						/* B6: the only unlock */
-	if (!lowering)
-		return slot;
-	NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_LOWERING_UNLOCKED, NULL);	/* K20 */
-	spin_lock(&tbl->slot_tbl_lock);
-	if (!test_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state))	/* B25: by lock */
-		slot = __nfs4_slot_claim_locked(tbl);
-	spin_unlock(&tbl->slot_tbl_lock);
 	return slot;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_claim);
@@ -365,7 +358,8 @@ struct nfs4_slot *nfs4_slot_claim_locked(struct nfs4_slot_table *tbl)
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_claim_locked);
 
 /*
- * R-put, R-serve. The only clear of used_slots. @held: the caller holds
+ * R-put, R-serve. The only clear of a slot that was handed out (B26 gives back
+ * a bit no one was given). @held: the caller holds
  * slot_tbl_lock and every stripe lock (R-event) and @id is NFS4_NO_SLOT;
  * @woken collects the tasks the held serve wakes. __always_inline into its two
  * callers, so @held is a constant.
@@ -695,7 +689,8 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_setup_slot_table);
 
 /*
  * R-lower. The caller holds slot_tbl_lock; it is dropped across the grace
- * period by the two lower-capable entry points.
+ * period by the two lower-capable entry points. Claims do not test LOWERING:
+ * they stay lock-free and read the limit again after their set (B26).
  */
 void nfs4_slot_lower_begin(struct nfs4_slot_table *tbl)
 {
