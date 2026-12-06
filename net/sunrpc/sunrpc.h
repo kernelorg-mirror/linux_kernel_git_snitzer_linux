@@ -70,6 +70,12 @@ void rpc_xprt_numa_map_check(void);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct rpc_xprt;
+struct socket;
+struct msghdr;
+struct xdr_buf;
 bool xs_tcp_xmit_more(const struct rpc_xprt *xprt);
+ssize_t xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
+			struct xdr_buf *buf, size_t count, size_t seek,
+			size_t *read, bool combine);
 #endif
 #endif /* _NET_SUNRPC_SUNRPC_H */

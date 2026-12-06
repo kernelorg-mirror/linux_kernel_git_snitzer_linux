@@ -175,8 +175,9 @@ size_t xdr_buf_pagecount(const struct xdr_buf *buf)
 }
 EXPORT_SYMBOL_IF_KUNIT(xdr_buf_pagecount);
 
-int
-xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp)
+/* @spare bio_vecs in front of the page slots; only 0 or 1 is used */
+static int
+xdr_alloc_bvec_spare(struct xdr_buf *buf, gfp_t gfp, unsigned int spare)
 {
 	size_t i, n;
 
@@ -185,9 +186,12 @@ xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp)
 	n = xdr_buf_pagecount(buf);
 
 	if (n != 0 && buf->bvec == NULL) {
-		buf->bvec = kmalloc_objs(buf->bvec[0], n, gfp);
-		if (!buf->bvec)
+		struct bio_vec *bvec;
+
+		bvec = kmalloc_objs(*bvec, n + spare, gfp);
+		if (!bvec)
 			return -ENOMEM;
+		buf->bvec = bvec + spare;
 		for (i = 0; i < n; i++) {
 			bvec_set_page(&buf->bvec[i], buf->pages[i], PAGE_SIZE,
 				      0);
@@ -195,17 +199,48 @@ xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp)
 	}
 	return 0;
 }
+
+static void
+xdr_free_bvec_spare(struct xdr_buf *buf, unsigned int spare)
+{
+	if (buf->page_mode != XDRBUF_PAGE_ARRAY)
+		return;
+	if (buf->bvec)
+		kfree(buf->bvec - spare);
+	buf->bvec = NULL;
+}
+
+int
+xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp)
+{
+	return xdr_alloc_bvec_spare(buf, gfp, 0);
+}
 EXPORT_SYMBOL_IF_KUNIT(xdr_alloc_bvec);
 
 void
 xdr_free_bvec(struct xdr_buf *buf)
 {
-	if (buf->page_mode != XDRBUF_PAGE_ARRAY)
-		return;
-	kfree(buf->bvec);
-	buf->bvec = NULL;
+	xdr_free_bvec_spare(buf, 0);
 }
 EXPORT_SYMBOL_IF_KUNIT(xdr_free_bvec);
+
+/*
+ * A receive buffer's array: as xdr_alloc_bvec(), plus the slot
+ * xdr_buf_head_bvec() returns.  Free it with xdr_free_bvec_head().
+ */
+int
+xdr_alloc_bvec_head(struct xdr_buf *buf, gfp_t gfp)
+{
+	return xdr_alloc_bvec_spare(buf, gfp, 1);
+}
+EXPORT_SYMBOL_IF_KUNIT(xdr_alloc_bvec_head);
+
+void
+xdr_free_bvec_head(struct xdr_buf *buf)
+{
+	xdr_free_bvec_spare(buf, 1);
+}
+EXPORT_SYMBOL_IF_KUNIT(xdr_free_bvec_head);
 
 /**
  * xdr_buf_to_bvec_nowarn - Copy an xdr_buf into a bio_vec array if it fits

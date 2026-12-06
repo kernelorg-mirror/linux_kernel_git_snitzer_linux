@@ -1504,7 +1504,7 @@ void xprt_complete_rqst_deferred(struct rpc_task *task, int copied,
 
 	xprt->stat.recvs++;
 
-	xdr_free_bvec(&req->rq_rcv_buf);
+	xdr_free_bvec_head(&req->rq_rcv_buf);
 	req->rq_private_buf.bvec = NULL;
 	req->rq_private_buf.len = copied;
 	/* Ensure all writes are done before we update */
@@ -1821,7 +1821,9 @@ xprt_request_dequeue_xprt(struct rpc_task *task)
 		xprt_request_dequeue_receive_locked(task);
 		spin_unlock(&xprt->recv_lock);
 
-		xdr_free_bvec(&req->rq_rcv_buf);
+		/* rq_private_buf shares the array: do not leave it dangling */
+		xdr_free_bvec_head(&req->rq_rcv_buf);
+		req->rq_private_buf.bvec = NULL;
 	}
 }
 

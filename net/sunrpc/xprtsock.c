@@ -469,19 +469,84 @@ xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
 	};
 	struct bio_vec bv;
 
+	if (!flush_dcache_needed())
+		return;
 	bvec_iter_advance(bvec, &bi, seek & PAGE_MASK);
 	for_each_bvec(bv, bvec, bi, bi)
 		flush_dcache_page(bv.bv_page);
 }
+#else
+static inline void
+xs_flush_bvec(const struct bio_vec *bvec, size_t count, size_t seek)
+{
+}
 #endif
 
+/*
+ * Read the head and the pages with one recvmsg.  Only for a buf whose
+ * page bvec came from xdr_alloc_bvec_head() and starts at page offset 0,
+ * and only when the record reaches the pages.  The tail stays a separate
+ * read: it cannot follow a last page that @page_len leaves partly unused.
+ *
+ * Returns the recvmsg result and sets *@want to the bytes asked for, or
+ * sets *@want to 0 when not taken, for the split reads to serve @seek.
+ */
 static ssize_t
+xs_read_head_pages(struct socket *sock, struct msghdr *msg, int flags,
+		   struct xdr_buf *buf, size_t count, size_t seek, size_t *want)
+{
+	size_t plen, hlen = buf->head[0].iov_len;
+	ssize_t ret;
+
+	*want = 0;
+	if (buf->page_mode != XDRBUF_PAGE_ARRAY || !buf->bvec ||
+	    buf->page_base || !buf->page_len || count <= hlen ||
+	    seek >= hlen + buf->page_len)
+		return 0;
+	plen = xs_alloc_sparse_pages(
+		buf, min_t(size_t, count - hlen, buf->page_len),
+		GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+	/*
+	 * Short of sparse pages for @seek: the split reads retry the
+	 * allocation.  Pages still missing there leave a non-empty tail to
+	 * take the stream bytes meant for them before -EMSGSIZE, as the
+	 * split reads always have.
+	 */
+	if (!plen || seek >= hlen + plen)
+		return 0;
+	bvec_set_virt(xdr_buf_head_bvec(buf), buf->head[0].iov_base, hlen);
+	*want = hlen + plen;
+	ret = xs_read_bvec(sock, msg, flags, xdr_buf_head_bvec(buf),
+			   1 + xdr_buf_pagecount(buf), *want, seek);
+	if (ret > (ssize_t)hlen)
+		xs_flush_bvec(buf->bvec, ret - hlen,
+			      max_t(size_t, seek, hlen) - hlen);
+	return ret;
+}
+
+VISIBLE_IF_KUNIT ssize_t
 xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
-		struct xdr_buf *buf, size_t count, size_t seek, size_t *read)
+		struct xdr_buf *buf, size_t count, size_t seek, size_t *read,
+		bool combine)
 {
 	size_t want, seek_init = seek, offset = 0;
 	ssize_t ret;
 
+	if (combine) {
+		ret = xs_read_head_pages(sock, msg, flags, buf, count, seek,
+					 &want);
+		if (want) {
+			if (ret <= 0)
+				goto sock_err;
+			if (ret == count || ret != want ||
+			    msg->msg_flags & (MSG_EOR|MSG_TRUNC)) {
+				offset = ret;
+				goto out;
+			}
+			/* Head and pages are full: the split reads skip them */
+			seek = ret;
+		}
+	}
 	want = min_t(size_t, count, buf->head[0].iov_len);
 	if (seek < want) {
 		ret = xs_read_kvec(sock, msg, flags, &buf->head[0], want, seek);
@@ -508,10 +573,7 @@ xs_read_xdr_buf(struct socket *sock, struct msghdr *msg, int flags,
 				seek + buf->page_base);
 		if (ret <= 0)
 			goto sock_err;
-#if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE
-		if (flush_dcache_needed())
-			xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
-#endif
+		xs_flush_bvec(buf->bvec, ret, seek + buf->page_base);
 		ret -= buf->page_base;
 		offset += ret;
 		if (offset == count || msg->msg_flags & (MSG_EOR|MSG_TRUNC))
@@ -544,6 +606,7 @@ sock_err:
 	offset += seek;
 	goto out;
 }
+EXPORT_SYMBOL_IF_KUNIT(xs_read_xdr_buf);
 
 /* Every RPC message starts with its XID and call direction */
 #define XS_RPC_HDRLEN sizeof_field(struct sock_xprt, recv.rpchdr)
@@ -577,7 +640,7 @@ xs_read_stream_check_eor(struct sock_xprt *transport,
 
 static ssize_t
 xs_read_stream_request(struct sock_xprt *transport, struct msghdr *msg,
-		int flags, struct rpc_rqst *req)
+		int flags, struct rpc_rqst *req, bool combine)
 {
 	struct xdr_buf *buf = &req->rq_private_buf;
 	size_t want, read;
@@ -590,7 +653,7 @@ xs_read_stream_request(struct sock_xprt *transport, struct msghdr *msg,
 		ret = xs_read_xdr_buf(transport->sock, msg, flags, buf,
 				transport->recv.copied + want,
 				transport->recv.copied,
-				&read);
+				&read, combine);
 		transport->recv.offset += read;
 		transport->recv.copied += read;
 	}
@@ -723,7 +786,8 @@ static ssize_t xs_read_stream_call(struct sock_xprt *transport,
 	if (transport->recv.copied > XS_RPC_HDRLEN && !req->rq_private_buf.len)
 		return -ESHUTDOWN;
 
-	ret = xs_read_stream_request(transport, msg, flags, req);
+	/* A backchannel buf is head only (xprt_alloc_bc_req()): no pages */
+	ret = xs_read_stream_request(transport, msg, flags, req, false);
 	if (msg->msg_flags & (MSG_EOR|MSG_TRUNC))
 		xprt_complete_bc_request(req, transport->recv.copied);
 	else
@@ -777,7 +841,12 @@ xs_read_stream_reply(struct sock_xprt *transport, struct msghdr *msg, int flags,
 	xprt_pin_rqst(req);
 	spin_unlock(&xprt->recv_lock);
 
-	ret = xs_read_stream_request(transport, msg, flags, req);
+	/*
+	 * kTLS decrypts in place into any non-kvec iterator; keep the head
+	 * a kvec read there so it never decrypts into the slab head.
+	 */
+	ret = xs_read_stream_request(transport, msg, flags, req,
+			xprt->xprtsec.policy == RPC_XPRTSEC_NONE);
 
 	spin_lock(&xprt->recv_lock);
 	if (!(msg->msg_flags & (MSG_EOR|MSG_TRUNC)))
@@ -1088,7 +1157,12 @@ static int xs_stream_nospace(struct rpc_rqst *req, bool vm_wait)
 
 static int xs_stream_prepare_request(struct rpc_rqst *req, struct xdr_buf *buf)
 {
-	return xdr_alloc_bvec(buf, rpc_task_leg_gfp(req->rq_task));
+	gfp_t gfp = rpc_task_leg_gfp(req->rq_task);
+
+	/* Only the receive side reads the head through the bvec array */
+	if (buf == &req->rq_rcv_buf)
+		return xdr_alloc_bvec_head(buf, gfp);
+	return xdr_alloc_bvec(buf, gfp);
 }
 
 static void xs_stream_abort_send_request(struct rpc_rqst *req)

@@ -3936,6 +3936,313 @@ static struct kunit_suite inl_suite = {
 
 kunit_test_suite(inl_suite);
 
+/*
+ * xs_read_xdr_buf(): a READ-shaped reply lands in the head and the pages
+ * with one recvmsg when the caller allows it, and every resume point
+ * still lands each byte where the split reads put it.  The socket is
+ * real, its recvmsg is a stub that serves a byte stream up to a limit
+ * the case moves, so the cases see each recvmsg call.
+ */
+struct xr_ctx {
+	struct socket *sock;
+	const struct proto_ops *real;
+	struct proto_ops ops;
+	u8 *stream;
+	size_t avail;
+	size_t pos;
+	size_t eor;		/* record end: MSG_EOR there, nothing past */
+	unsigned int calls;
+};
+
+static struct xr_ctx *xr_cur;
+
+static int xr_recvmsg(struct socket *sock, struct msghdr *msg, size_t size,
+		      int flags)
+{
+	struct xr_ctx *c = xr_cur;
+	size_t n = min3(size, c->avail - c->pos, c->eor - c->pos);
+
+	c->calls++;
+	if (!n)
+		return -EAGAIN;
+	if (copy_to_iter(c->stream + c->pos, n, &msg->msg_iter) != n)
+		return -EFAULT;
+	c->pos += n;
+	if (c->pos == c->eor)
+		msg->msg_flags |= MSG_EOR;
+	return n;
+}
+
+static void xr_restore(void *data)
+{
+	struct xr_ctx *c = data;
+
+	c->sock->ops = c->real;
+}
+
+static struct xr_ctx *xr_new(struct kunit *test, size_t len)
+{
+	struct xr_ctx *c;
+	size_t i;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->stream = kunit_kmalloc(test, len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c->stream);
+	for (i = 0; i < len; i++)
+		c->stream[i] = (u8)(i * 7 + (i >> 8) + 1);
+	KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET, SOCK_STREAM,
+					       IPPROTO_TCP, &c->sock), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xk_sock_release,
+							c->sock), 0);
+	c->real = c->sock->ops;
+	c->ops = *c->real;
+	c->ops.recvmsg = xr_recvmsg;
+	c->sock->ops = &c->ops;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xr_restore, c), 0);
+	xr_cur = c;
+	return c;
+}
+
+struct xr_shape {
+	size_t hlen;		/* head kvec length */
+	size_t hoff;		/* head start in its allocation */
+	size_t page_base;
+	size_t page_len;
+	size_t tlen;		/* tail kvec length */
+	bool sparse;		/* XDRBUF_SPARSE_PAGES, pages left NULL */
+};
+
+static void xr_free_bvec(void *buf)
+{
+	xdr_free_bvec_head(buf);
+}
+
+/* Sparse pages are filled in by the read: look them up at free time */
+static void xr_put_pages(void *data)
+{
+	struct xdr_buf *buf = data;
+	size_t i, n = xdr_buf_pagecount(buf);
+
+	for (i = 0; i < n; i++)
+		if (buf->pages[i])
+			__free_page(buf->pages[i]);
+}
+
+static struct xdr_buf *xr_buf(struct kunit *test, const struct xr_shape *s)
+{
+	size_t n = (s->page_base + s->page_len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	struct xdr_buf *buf;
+	u8 *head, *tail;
+	size_t i;
+
+	buf = kunit_kzalloc(test, sizeof(*buf), GFP_KERNEL);
+	head = kunit_kzalloc(test, s->hoff + s->hlen, GFP_KERNEL);
+	tail = kunit_kzalloc(test, s->tlen + 1, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, head);
+	KUNIT_ASSERT_NOT_NULL(test, tail);
+	xdr_buf_init(buf, head + s->hoff, s->hlen);
+	buf->tail[0].iov_base = tail;
+	buf->tail[0].iov_len = s->tlen;
+	buf->page_base = s->page_base;
+	buf->page_len = s->page_len;
+	buf->buflen = s->hlen + s->page_len + s->tlen;
+	buf->pages = kunit_kcalloc(test, n + 1, sizeof(*buf->pages),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf->pages);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xr_put_pages,
+							buf), 0);
+	if (s->sparse)
+		buf->flags |= XDRBUF_SPARSE_PAGES;
+	for (i = 0; i < n && !s->sparse; i++) {
+		buf->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		KUNIT_ASSERT_NOT_NULL(test, buf->pages[i]);
+	}
+	KUNIT_ASSERT_EQ(test, xdr_alloc_bvec_head(buf, GFP_KERNEL), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, xr_free_bvec,
+							buf), 0);
+	return buf;
+}
+
+/* Each byte of the stream where the split reads put it */
+static void xr_expect(struct kunit *test, struct xr_ctx *c,
+		      const struct xdr_buf *buf, size_t count)
+{
+	size_t h = min(count, buf->head[0].iov_len);
+	size_t p = min(count - h, (size_t)buf->page_len);
+	size_t t = min(count - h - p, buf->tail[0].iov_len);
+	size_t i, off;
+
+	KUNIT_EXPECT_MEMEQ(test, buf->head[0].iov_base, c->stream, h);
+	for (i = 0; i < p; i++) {
+		off = buf->page_base + i;
+		if (!buf->pages[off >> PAGE_SHIFT]) {
+			KUNIT_FAIL(test, "page %zu missing", off >> PAGE_SHIFT);
+			return;
+		}
+		if (((u8 *)page_address(buf->pages[off >> PAGE_SHIFT]))
+			    [off & ~PAGE_MASK] != c->stream[h + i]) {
+			KUNIT_FAIL(test, "page byte %zu differs", i);
+			return;
+		}
+	}
+	KUNIT_EXPECT_MEMEQ(test, buf->tail[0].iov_base, c->stream + h + p, t);
+}
+
+/*
+ * Serve @count bytes, @ncut of them first stopping at @cuts[], and read
+ * the way xs_read_stream_request() does: resume at *@copied, the bytes
+ * copied so far, until the stream runs dry.  Returns the last return
+ * value.
+ */
+static ssize_t xr_run(struct kunit *test, struct xr_ctx *c,
+		      struct xdr_buf *buf, size_t count, const size_t *cuts,
+		      unsigned int ncut, bool combine, size_t *copied)
+{
+	ssize_t ret = 0;
+	unsigned int i;
+	size_t read;
+
+	for (i = 0; i <= ncut; i++) {
+		c->avail = i < ncut ? cuts[i] : count;
+		while (*copied < count) {
+			struct msghdr msg = {};
+
+			ret = xs_read_xdr_buf(c->sock, &msg, MSG_DONTWAIT, buf,
+					      count, *copied, &read, combine);
+			*copied += read;
+			if (ret <= 0 || msg.msg_flags & (MSG_EOR | MSG_TRUNC))
+				break;
+		}
+		if (ret < 0 && ret != -EAGAIN)
+			break;
+	}
+	return ret;
+}
+
+struct xr_row {
+	const char *name;
+	struct xr_shape shape;
+	long extra;		/* count - (hlen + page_len + tlen) */
+	unsigned int ncut;
+	size_t cuts[2];		/* relative to hlen when cut_rel */
+	bool cut_rel;
+	unsigned int calls_split;	/* recvmsg calls, split reads */
+	unsigned int calls_combined;	/* recvmsg calls, combined read */
+	int ret;		/* 0: any positive return */
+	size_t frag;		/* a first record fragment of this length */
+	size_t eor;		/* record end when before the count */
+};
+
+#define XR_H	124	/* a READ reply's RPC and NFS header words */
+#define XR_P	(2 * PAGE_SIZE)
+
+static const struct xr_row xr_rows[] = {
+	{ "whole", { XR_H, 0, 0, XR_P, 0 }, 0, 0, {}, false, 2, 1, 0 },
+	{ "cut in head", { XR_H, 0, 0, XR_P, 0 }, 0, 1, { 40 }, false,
+	  4, 3, 0 },
+	{ "cut at head end", { XR_H, 0, 0, XR_P, 0 }, 0, 1, { 0 }, true,
+	  3, 3, 0 },
+	{ "cut mid page", { XR_H, 0, 0, XR_P, 0 }, 0, 1, { 100 }, true,
+	  4, 3, 0 },
+	{ "cut at page end", { XR_H, 0, 0, XR_P, 0 }, 0, 1, { PAGE_SIZE },
+	  true, 4, 3, 0 },
+	{ "cut one short", { XR_H, 0, 0, XR_P, 0 }, 0, 1, { XR_P - 1 },
+	  true, 4, 3, 0 },
+	{ "two cuts", { XR_H, 0, 0, XR_P, 0 }, 0, 2, { 10, PAGE_SIZE + 3 },
+	  true, 6, 5, 0 },
+	/* An error reply: the record ends inside the head */
+	{ "shorter than head", { XR_H, 0, 0, XR_P, 0 },
+	  -(long)(XR_P + 8), 0, {}, false, 1, 1, 0 },
+	/* EOF: the record ends inside the pages */
+	{ "ends in pages", { XR_H, 0, 0, XR_P, 0 }, -(long)(PAGE_SIZE + 9),
+	  0, {}, false, 2, 1, 0 },
+	/* A 3-byte XDR pad after unaligned page data goes to the tail */
+	{ "into tail", { XR_H, 0, 0, PAGE_SIZE + 1001, 3 }, 0, 0, {}, false,
+	  3, 2, 0 },
+	/* More than the buffer holds: -EMSGSIZE with every slot full */
+	{ "larger than buf", { XR_H, 0, 0, XR_P, 4 }, 50, 0, {}, false,
+	  3, 2, -EMSGSIZE },
+	/* page_base != 0 (O_DIRECT unaligned) keeps the split reads */
+	{ "page_base", { XR_H, 0, 100, XR_P, 0 }, 0, 0, {}, false, 2, 2, 0 },
+	{ "sparse pages", { XR_H, 0, 0, XR_P, 0, true }, 0, 1, { 7 }, true,
+	  4, 3, 0 },
+	/* A resume cut in the tail: split reads serve it */
+	{ "cut in tail", { XR_H, 0, 0, PAGE_SIZE + 1001, 3 }, 0, 1,
+	  { PAGE_SIZE + 1002 }, true, 5, 4, 0 },
+	/* The first fragment ends inside the head, the second has the rest */
+	{ "two fragments", { XR_H, 0, 0, XR_P, 0 }, 0, 0, {}, false, 3, 2, 0,
+	  40 },
+	/* MSG_EOR as head and pages fill: no tail read */
+	{ "eor before tail", { XR_H, 0, 0, PAGE_SIZE + 1001, 3 }, 0, 0, {},
+	  false, 2, 1, 0, 0, XR_H + PAGE_SIZE + 1001 },
+	/* A head that spans two pages of its kmalloc allocation */
+	{ "head spans pages", { PAGE_SIZE + 512, 100, 0, XR_P, 0 }, 0, 0, {},
+	  false, 2, 1, 0 },
+};
+
+static void xr_desc(const struct xr_row *r, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", r->name);
+}
+
+KUNIT_ARRAY_PARAM(xr, xr_rows, xr_desc);
+
+static void xr_case(struct kunit *test, const struct xr_row *r, bool combine)
+{
+	const struct xr_shape *s = &r->shape;
+	size_t count = s->hlen + s->page_len + s->tlen + r->extra;
+	size_t cuts[ARRAY_SIZE(r->cuts)], copied;
+	struct xdr_buf *buf;
+	struct xr_ctx *c;
+	unsigned int i;
+	ssize_t ret;
+
+	for (i = 0; i < r->ncut; i++)
+		cuts[i] = r->cuts[i] + (r->cut_rel ? s->hlen : 0);
+	c = xr_new(test, count);
+	c->eor = r->eor ?: count;
+	buf = xr_buf(test, s);
+	copied = 0;
+	if (r->frag)
+		xr_run(test, c, buf, r->frag, NULL, 0, combine, &copied);
+	ret = xr_run(test, c, buf, count, cuts, r->ncut, combine, &copied);
+	if (r->ret)
+		KUNIT_EXPECT_EQ(test, ret, (ssize_t)r->ret);
+	else
+		KUNIT_EXPECT_GT(test, ret, (ssize_t)0);
+	KUNIT_EXPECT_EQ(test, copied,
+			min(c->eor, s->hlen + s->page_len + s->tlen));
+	KUNIT_EXPECT_EQ(test, c->calls,
+			combine ? r->calls_combined : r->calls_split);
+	xr_expect(test, c, buf, c->eor);
+}
+
+static void xr_combined(struct kunit *test)
+{
+	xr_case(test, test->param_value, true);
+}
+
+/* What a TLS transport and the backchannel get: the split reads */
+static void xr_split(struct kunit *test)
+{
+	xr_case(test, test->param_value, false);
+}
+
+static struct kunit_case xr_cases[] = {
+	KUNIT_CASE_PARAM(xr_combined, xr_gen_params),
+	KUNIT_CASE_PARAM(xr_split, xr_gen_params),
+	{}
+};
+
+static struct kunit_suite xr_suite = {
+	.name		= "sunrpc_xprt_tcp_recv",
+	.test_cases	= xr_cases,
+};
+
+kunit_test_suite(xr_suite);
+
 MODULE_DESCRIPTION("KUnit tests for the SUNRPC client transmit path");
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_LICENSE("GPL");
