@@ -1851,6 +1851,7 @@ static const struct rpc_call_ops nfs_pgio_common_ops = {
 	.rpc_call_prepare = nfs_pgio_prepare,
 	.rpc_call_done = nfs_pgio_result,
 	.rpc_release = nfs_pgio_release,
+	.rpc_leg_nosleep = true,	/* may allocate, never blocks on a slot waiter; the release runs after the pass */
 };
 
 static const struct rpc_call_ops nfs_pgio_direct_read_ops = {

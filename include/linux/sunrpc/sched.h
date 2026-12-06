@@ -109,6 +109,14 @@ struct rpc_call_ops {
 	void (*rpc_call_done)(struct rpc_task *, void *);
 	void (*rpc_count_stats)(struct rpc_task *, void *);
 	void (*rpc_release)(void *);
+	/*
+	 * Opt-in: a leg of this task's ops, and the tail of its completion, may
+	 * allocate or sleep briefly but never blocks on a lock, completion or slot
+	 * table that a slot waiter can hold while it waits for a slot, so a
+	 * receive pass may keep its completions batched (rpc_leg_batch) across it.
+	 * Any other task makes the pass hand the batch over before the leg runs.
+	 */
+	bool rpc_leg_nosleep;
 };
 
 struct rpc_task_setup {

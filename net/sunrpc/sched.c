@@ -1073,6 +1073,11 @@ static bool __rpc_execute(struct rpc_task *task, bool hold)
 	int status = 0;
 	unsigned long pflags = current->flags;
 	bool held = false;
+	/* a receive pass's batch (the pass runs us with @hold): see rpc_leg_batch_get() */
+	struct rpc_leg_batch *pb = NULL;
+
+	if (hold && task->tk_xprt && READ_ONCE(task->tk_xprt->leg_batch.owner) == current)
+		pb = &task->tk_xprt->leg_batch;
 
 	WARN_ON_ONCE(RPC_IS_QUEUED(task));
 	if (RPC_IS_QUEUED(task))
@@ -1124,6 +1129,16 @@ static bool __rpc_execute(struct rpc_task *task, bool hold)
 
 		trace_rpc_task_run_action(task, do_action);
 		do_action(task);
+
+		/*
+		 * A task whose slot the pass batched leaves the pass's hands
+		 * if it restarts, sleeps or gains a holder: hand the batch over
+		 * first, so nothing is held across what the task does next.
+		 */
+		if (pb && pb->cur == task &&
+		    (RPC_IS_QUEUED(task) || task->tk_action ||
+		     atomic_read(&task->tk_count) != 1))
+			rpc_leg_batch_flush(pb);
 
 		/*
 		 * Lockless check for whether task is sleeping or not.  Acquire

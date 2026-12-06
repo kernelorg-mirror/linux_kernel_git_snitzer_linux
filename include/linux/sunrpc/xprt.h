@@ -224,6 +224,26 @@ enum xprt_transports {
 struct rpc_sysfs_xprt;
 #define XPRT_RECV_TABLE_SIZE	256	/* a power of two */
 
+/*
+ * Completions one receive pass hands back to the layer above, to be done
+ * together when the pass has run its legs. Only the thread named by @owner
+ * may use it (rpc_leg_batch_get()); @flush is set by the first user.
+ * The pass hands the batch over before any leg that may sleep, and before a
+ * batched task restarts, queues or gains a holder (__rpc_execute()), so a held
+ * completion never waits behind anything that blocks on what its waiter holds
+ * and a batched task either finishes in the pass or has already handed over.
+ * @cur is the task that added last: a pass-local marker, compared, never
+ * dereferenced by the pass.
+ */
+#define RPC_LEG_BATCH_MAX	8
+struct rpc_leg_batch {
+	struct task_struct	*owner;
+	void			(*flush)(struct rpc_leg_batch *);
+	unsigned int		n;
+	void			*item[RPC_LEG_BATCH_MAX];
+	const struct rpc_task	*cur;
+};
+
 struct rpc_xprt {
 	struct kref		kref;		/* Reference count */
 	const struct rpc_xprt_ops *ops;		/* transport methods */
@@ -351,6 +371,7 @@ struct rpc_xprt {
 	 */
 	struct rpc_rqst		*recv_table[XPRT_RECV_TABLE_SIZE]
 						____cacheline_aligned;
+	struct rpc_leg_batch	leg_batch;	/* the receive pass's, see above */
 };
 
 /*
@@ -580,6 +601,48 @@ static inline void xprt_clear_binding(struct rpc_xprt *xprt)
 static inline int xprt_test_and_set_binding(struct rpc_xprt *xprt)
 {
 	return test_and_set_bit(XPRT_BINDING, &xprt->state);
+}
+
+/* True if @task's leg may not sleep (rpc_call_ops.rpc_leg_nosleep): it may be batched. */
+static inline bool rpc_leg_nosleep(const struct rpc_task *task)
+{
+	return task->tk_ops && task->tk_ops->rpc_leg_nosleep;
+}
+
+/*
+ * The batch of the receive pass @task's leg runs in, or NULL. NULL for a leg
+ * that may sleep (the pass flushes before such a leg, so it must not add to
+ * the batch), and NULL unless the pass holds the task's only reference
+ * (tk_count == 1: the task is async, as every pass task is). Nothing takes a
+ * reference on a task mid-leg (the submitter's rpc_run_task() holds its own
+ * before the task can complete), so a count of 1 stays 1 until the pass-end
+ * flush or until __rpc_execute() sees it change and flushes. A task with
+ * another holder releases its slot at once: that holder's release of the task
+ * (calldata, which pins the session and slot table) may run before the flush.
+ */
+static inline struct rpc_leg_batch *rpc_leg_batch_get(const struct rpc_task *task)
+{
+	struct rpc_xprt *xprt = task->tk_xprt;
+
+	if (xprt && READ_ONCE(xprt->leg_batch.owner) == current && rpc_leg_nosleep(task) &&
+	    atomic_read(&task->tk_count) == 1)
+		return &xprt->leg_batch;
+	return NULL;
+}
+
+/* Add @item, from @task's leg, to @b (b->n < RPC_LEG_BATCH_MAX); the owner only. */
+static inline void rpc_leg_batch_add(struct rpc_leg_batch *b, const struct rpc_task *task, void *item)
+{
+	b->cur = task;
+	b->item[b->n++] = item;
+}
+
+/* Hand over what the pass has collected; the owner only. Puts no reference. */
+static inline void rpc_leg_batch_flush(struct rpc_leg_batch *b)
+{
+	if (b->n)
+		b->flush(b);
+	b->cur = NULL;
 }
 
 void xprt_set_offline_locked(struct rpc_xprt *xprt, struct rpc_xprt_switch *xps);

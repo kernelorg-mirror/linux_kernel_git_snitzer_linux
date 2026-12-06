@@ -2009,6 +2009,7 @@ static const struct rpc_call_ops nfs_commit_ops = {
 	.rpc_call_prepare = nfs_commit_prepare,
 	.rpc_call_done = nfs_commit_done,
 	.rpc_release = nfs_commit_release,
+	.rpc_leg_nosleep = true,	/* may allocate, never blocks on a slot waiter; the release runs after the pass */
 };
 
 static const struct nfs_commit_completion_ops nfs_commit_completion_ops = {

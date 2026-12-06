@@ -2704,6 +2704,341 @@ static void slot_k21_stripe_queue_lock_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/*
+ * RXB (rxbatch): nfs4_slot_offer_many() hands a receive pass's completed slots
+ * to waiters, one stripe lock take for all it serves. Each waiter owns its
+ * slot when it leaves the queue, in park order, and the slots no waiter takes
+ * are left to the caller in slots[0..ret).
+ */
+static void slot_rxb_offer_many_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_test_table(test, 3);
+	struct slot_test_task *w[2];
+	struct nfs4_slot *s[3];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(w); i++)
+		w[i] = slot_test_task(test, i + 1, false);
+	for (i = 0; i < ARRAY_SIZE(s); i++)
+		s[i] = slot_test_claim(test, tbl);
+	migrate_disable();				/* one stripe: FIFO is per stripe */
+	for (i = 0; i < ARRAY_SIZE(w); i++)
+		slot_test_park(test, tbl, w[i]);
+	migrate_enable();
+
+	/* three slots, two waiters: both served in order, one slot left over */
+	KUNIT_ASSERT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s)), 1U);
+	for (i = 0; i < ARRAY_SIZE(w); i++) {
+		KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w[i]->task));
+		KUNIT_EXPECT_PTR_EQ(test, w[i]->res.sr_slot, s[ARRAY_SIZE(s) - 1 - i]);
+	}
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	for (i = 0; i < ARRAY_SIZE(s); i++)
+		KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, i));	/* handed over, never freed */
+	nfs4_slot_put(tbl, s[0]->slot_nr);			/* the caller gives back the rest */
+	nfs4_slot_put(tbl, s[1]->slot_nr);
+	nfs4_slot_put(tbl, s[2]->slot_nr);
+	for (i = 0; i < ARRAY_SIZE(s); i++)
+		KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, i));
+
+	/* no waiter: nothing is taken */
+	for (i = 0; i < ARRAY_SIZE(s); i++)
+		s[i] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s)), 3U);
+	for (i = 0; i < ARRAY_SIZE(s); i++)
+		nfs4_slot_put(tbl, s[i]->slot_nr);
+	slot_test_put_table(tbl);
+}
+
+static const struct rpc_call_ops slot_rxb_nosleep_ops = { .rpc_leg_nosleep = true };
+static const struct rpc_call_ops slot_rxb_sleep_ops;
+
+/* A task whose reply leg holds @slot, running in @xprt's receive pass. */
+static struct slot_test_task *slot_rxb_task(struct kunit *test, struct rpc_xprt *xprt,
+					    struct nfs4_slot *slot,
+					    const struct rpc_call_ops *ops)
+{
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+
+	st->task.tk_xprt = xprt;
+	st->task.tk_ops = ops;
+	st->task.tk_flags = RPC_TASK_ASYNC;
+	atomic_set(&st->task.tk_count, 1);	/* the pass's own reference only */
+	st->res.sr_slot = slot;
+	return st;
+}
+
+/*
+ * RXB7: rpc_leg_batch_get() hands the batch to the pass's thread, for a no-sleep
+ * leg whose only holder is the pass; a batched task's count is untouched (no
+ * atomic added), @cur names it, and a task with another holder releases at once.
+ */
+static void slot_rxb_batch_gate_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 3);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct rpc_leg_batch *b;
+	struct slot_test_task *ns, *sl, *sh;
+	struct nfs4_slot *s0, *s1;
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	b = &xprt->leg_batch;
+	s0 = slot_test_claim(test, tbl);
+	s1 = slot_test_claim(test, tbl);
+	ns = slot_rxb_task(test, xprt, s0, &slot_rxb_nosleep_ops);
+	sl = slot_rxb_task(test, xprt, NULL, &slot_rxb_sleep_ops);
+	sh = slot_rxb_task(test, xprt, s1, &slot_rxb_nosleep_ops);
+
+	KUNIT_EXPECT_NULL(test, rpc_leg_batch_get(&ns->task));		/* no pass running */
+	WRITE_ONCE(b->owner, (struct task_struct *)xprt);		/* another thread's pass */
+	KUNIT_EXPECT_NULL(test, rpc_leg_batch_get(&ns->task));
+	WRITE_ONCE(b->owner, current);
+	KUNIT_EXPECT_NULL(test, rpc_leg_batch_get(&sl->task));		/* may sleep */
+	atomic_set(&sh->task.tk_count, 2);				/* another holder */
+	KUNIT_EXPECT_NULL(test, rpc_leg_batch_get(&sh->task));
+	ns->task.tk_xprt = NULL;
+	KUNIT_EXPECT_NULL(test, rpc_leg_batch_get(&ns->task));
+	ns->task.tk_xprt = xprt;
+	KUNIT_EXPECT_PTR_EQ(test, rpc_leg_batch_get(&ns->task), b);
+
+	nfs41_sequence_done(&ns->task, &ns->res);			/* batched */
+	KUNIT_EXPECT_EQ(test, b->n, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, b->cur, &ns->task);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ns->task.tk_count), 1);	/* no reference taken */
+	KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, s0->slot_nr));
+
+	nfs41_sequence_done(&sh->task, &sh->res);			/* released at once */
+	KUNIT_EXPECT_EQ(test, b->n, 1U);
+	KUNIT_EXPECT_NULL(test, sh->res.sr_slot);
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, s1->slot_nr));
+
+	rpc_leg_batch_flush(b);
+	KUNIT_EXPECT_EQ(test, b->n, 0U);
+	KUNIT_EXPECT_NULL(test, b->cur);
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, s0->slot_nr));
+	WRITE_ONCE(b->owner, NULL);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * RXB7: other tables and a leg that may sleep are released at once; the batch
+ * holds at most RPC_LEG_BATCH_MAX slots, the next completion is released at once;
+ * the flush serves the parked waiter and puts the rest back.
+ */
+static void slot_rxb_release_batch_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, RPC_LEG_BATCH_MAX + 1);
+	struct nfs4_session *ses2 = slot_test_session(test, 1);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct nfs4_slot_table *tbl2 = &ses2->fc_slot_table;
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct rpc_leg_batch *b;
+	struct slot_test_task *w = slot_test_task(test, 9, false);
+	struct slot_test_task *t[RPC_LEG_BATCH_MAX + 1], *other;
+	struct nfs4_slot *s[RPC_LEG_BATCH_MAX + 1], *o;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	b = &xprt->leg_batch;
+	for (i = 0; i < ARRAY_SIZE(s); i++) {
+		s[i] = slot_test_claim(test, tbl);
+		t[i] = slot_rxb_task(test, xprt, s[i], &slot_rxb_nosleep_ops);
+	}
+	o = slot_test_claim(test, tbl2);
+	other = slot_rxb_task(test, xprt, o, &slot_rxb_nosleep_ops);
+	slot_test_park(test, tbl, w);
+	WRITE_ONCE(b->owner, current);
+
+	for (i = 0; i < RPC_LEG_BATCH_MAX; i++)
+		nfs41_sequence_done(&t[i]->task, &t[i]->res);
+	KUNIT_EXPECT_EQ(test, b->n, (unsigned int)RPC_LEG_BATCH_MAX);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&w->task));
+
+	/* another table's slot: at once */
+	nfs41_sequence_done(&other->task, &other->res);
+	KUNIT_EXPECT_EQ(test, b->n, (unsigned int)RPC_LEG_BATCH_MAX);
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl2, o->slot_nr));
+
+	/* the batch is full: the next completion goes to the waiter now, not batched */
+	nfs41_sequence_done(&t[RPC_LEG_BATCH_MAX]->task, &t[RPC_LEG_BATCH_MAX]->res);
+	KUNIT_EXPECT_EQ(test, b->n, (unsigned int)RPC_LEG_BATCH_MAX);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w->task));
+	KUNIT_EXPECT_PTR_EQ(test, w->res.sr_slot, s[RPC_LEG_BATCH_MAX]);
+
+	/* nobody waits now: the flush puts all eight back */
+	rpc_leg_batch_flush(b);
+	for (i = 0; i < RPC_LEG_BATCH_MAX; i++)
+		KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, s[i]->slot_nr));
+	nfs4_slot_put(tbl, s[RPC_LEG_BATCH_MAX]->slot_nr);
+	WRITE_ONCE(b->owner, NULL);
+	slot_test_put_table(tbl);
+	slot_test_put_table(tbl2);
+}
+
+/* RXB7: the flush hands a waiter the batch's last slot and puts the others. */
+static void slot_rxb_flush_serves_waiter_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 3);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct slot_test_task *w = slot_test_task(test, 9, false);
+	struct slot_test_task *t[3];
+	struct nfs4_slot *s[3];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	for (i = 0; i < 3; i++) {
+		s[i] = slot_test_claim(test, tbl);
+		t[i] = slot_rxb_task(test, xprt, s[i], &slot_rxb_nosleep_ops);
+	}
+	slot_test_park(test, tbl, w);
+	WRITE_ONCE(xprt->leg_batch.owner, current);
+	for (i = 0; i < 3; i++)
+		nfs41_sequence_done(&t[i]->task, &t[i]->res);
+	KUNIT_EXPECT_EQ(test, xprt->leg_batch.n, 3U);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&w->task));
+	rpc_leg_batch_flush(&xprt->leg_batch);
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w->task));
+	KUNIT_EXPECT_PTR_EQ(test, w->res.sr_slot, s[2]);	/* the tail slot, as offer_many takes it */
+	KUNIT_EXPECT_TRUE(test, nfs4_test_locked_slot(tbl, 2));
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 0));
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 1));
+	nfs4_slot_put(tbl, 2);
+	WRITE_ONCE(xprt->leg_batch.owner, NULL);
+	slot_test_put_table(tbl);
+}
+
+/* RXB7: a draining table refuses the non-privileged waiter; every slot goes back. */
+static void slot_rxb_flush_draining_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 2);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct slot_test_task *w = slot_test_task(test, 1, false);
+	struct slot_test_task *t[2];
+	struct nfs4_slot *s[2];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	for (i = 0; i < 2; i++) {
+		s[i] = slot_test_claim(test, tbl);
+		t[i] = slot_rxb_task(test, xprt, s[i], &slot_rxb_nosleep_ops);
+	}
+	slot_test_park(test, tbl, w);
+	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	WRITE_ONCE(xprt->leg_batch.owner, current);
+	for (i = 0; i < 2; i++)
+		nfs41_sequence_done(&t[i]->task, &t[i]->res);
+	rpc_leg_batch_flush(&xprt->leg_batch);
+	KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&w->task));
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 0));
+	KUNIT_EXPECT_FALSE(test, nfs4_test_locked_slot(tbl, 1));
+	WRITE_ONCE(xprt->leg_batch.owner, NULL);
+	clear_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * RXB7 leave-the-pass rule: __rpc_execute() run by the pass (hold) hands the batch
+ * over right after the action that batched a task if that task restarts, queues
+ * or gains a holder, and not otherwise. The actions below batch @slot_rxb_slot, then
+ * act; slot_rxb_served records whether the parked waiter had the slot when the
+ * next step ran.
+ */
+static struct slot_test_task *slot_rxb_cur, *slot_rxb_waiter;
+static struct rpc_wait_queue *slot_rxb_q;
+static bool slot_rxb_served;
+
+static void slot_rxb_act_next(struct rpc_task *task)
+{
+	slot_rxb_served = !RPC_IS_QUEUED(&slot_rxb_waiter->task);
+	task->tk_action = NULL;
+}
+
+static void slot_rxb_act_done(struct rpc_task *task)
+{
+	nfs41_sequence_done(task, &slot_rxb_cur->res);
+	task->tk_action = NULL;
+}
+
+static void slot_rxb_act_restart(struct rpc_task *task)
+{
+	nfs41_sequence_done(task, &slot_rxb_cur->res);
+	task->tk_action = slot_rxb_act_next;
+}
+
+static void slot_rxb_act_sleep(struct rpc_task *task)
+{
+	nfs41_sequence_done(task, &slot_rxb_cur->res);
+	rpc_sleep_on(slot_rxb_q, task, NULL);
+}
+
+static void slot_rxb_act_holder(struct rpc_task *task)
+{
+	nfs41_sequence_done(task, &slot_rxb_cur->res);
+	atomic_inc(&task->tk_count);	/* a holder appears */
+	task->tk_action = NULL;
+}
+
+static void slot_rxb_leave_case(struct kunit *test, void (*act)(struct rpc_task *),
+				bool want_flush, bool want_queued)
+{
+	struct nfs4_session *ses = slot_test_session(test, 1);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct rpc_leg_batch *b;
+	struct rpc_wait_queue q;
+	struct nfs4_slot *s0;
+	bool held;
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	kref_init(&xprt->kref);
+	kref_get(&xprt->kref);		/* the task's release drops one, never the last */
+	b = &xprt->leg_batch;
+	s0 = slot_test_claim(test, tbl);
+	slot_rxb_cur = slot_rxb_task(test, xprt, s0, &slot_rxb_nosleep_ops);
+	slot_rxb_waiter = slot_test_task(test, 9, false);
+	slot_test_park(test, tbl, slot_rxb_waiter);
+	rpc_init_wait_queue(&q, "rxb7");
+	slot_rxb_q = &q;
+	slot_rxb_served = false;
+	slot_rxb_cur->task.tk_action = act;
+	WRITE_ONCE(b->owner, current);
+
+	held = rpc_execute_deferred(&slot_rxb_cur->task, true);
+	if (want_queued) {
+		KUNIT_EXPECT_FALSE(test, held);
+		KUNIT_EXPECT_TRUE(test, RPC_IS_QUEUED(&slot_rxb_cur->task));
+	}
+	KUNIT_EXPECT_EQ(test, b->n, want_flush ? 0U : 1U);
+	KUNIT_EXPECT_EQ(test, RPC_IS_QUEUED(&slot_rxb_waiter->task), !want_flush);
+	if (want_flush)
+		KUNIT_EXPECT_PTR_EQ(test, slot_rxb_waiter->res.sr_slot, s0);
+	if (act == slot_rxb_act_restart)
+		KUNIT_EXPECT_TRUE(test, slot_rxb_served);	/* served before the next action ran */
+	if (act == slot_rxb_act_done)
+		KUNIT_EXPECT_TRUE(test, held);			/* the pass frees it */
+	if (want_queued) {
+		slot_rxb_cur->task.tk_flags = 0;		/* only so the wake needs no workqueue */
+		rpc_wake_up_queued_task(&q, &slot_rxb_cur->task);
+	}
+	rpc_leg_batch_flush(b);					/* the pass-end flush */
+	KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&slot_rxb_waiter->task));
+	nfs4_slot_put(tbl, 0);
+	WRITE_ONCE(b->owner, NULL);
+	rpc_destroy_wait_queue(&q);
+	slot_test_put_table(tbl);
+}
+
+static void slot_rxb_leave_pass_test(struct kunit *test)
+{
+	slot_rxb_leave_case(test, slot_rxb_act_done, false, false);	/* plain completion: stays batched */
+	slot_rxb_leave_case(test, slot_rxb_act_restart, true, false);	/* restarts */
+	slot_rxb_leave_case(test, slot_rxb_act_sleep, true, true);	/* queues */
+	slot_rxb_leave_case(test, slot_rxb_act_holder, true, false);	/* gains a holder */
+}
+
 /* K12 hook: remove the only waiter of @victim after the claim's scan, once. */
 static struct slot_test_task *slot_test_victim;
 
@@ -4846,6 +5181,12 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k11_wake_carries_slot_test),
 	KUNIT_CASE(slot_k12_refused_offer_test),
 	KUNIT_CASE(slot_k21_stripe_queue_lock_test),
+	KUNIT_CASE(slot_rxb_offer_many_test),
+	KUNIT_CASE(slot_rxb_batch_gate_test),
+	KUNIT_CASE(slot_rxb_release_batch_test),
+	KUNIT_CASE(slot_rxb_flush_serves_waiter_test),
+	KUNIT_CASE(slot_rxb_flush_draining_test),
+	KUNIT_CASE(slot_rxb_leave_pass_test),
 	KUNIT_CASE(slot_k17_lockdep_max_stripes_test),
 	KUNIT_CASE(slot_k19_bc_claim_named_test),
 	KUNIT_CASE(slot_k21_signalled_drain_needs_held_slot_test),

@@ -266,6 +266,62 @@ bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
 }
 
 /*
+ * Hand @slots[0..n), whose bits the caller owns, to waiters, taking each
+ * stripe's queue lock once for as many as it can serve. Returns how many
+ * slots are left, always slots[0..ret): the caller gives each back with
+ * nfs4_slot_put(), as for a false nfs4_slot_offer().
+ */
+unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
+		struct nfs4_slot **slots, unsigned int n)
+{
+	unsigned long m;
+
+	while (n && (m = nfs4_slot_eligible(tbl)) != 0) {
+		struct rpc_task *task, *start, *next;
+		struct nfs4_slot_ws *ws;
+		LIST_HEAD(woken);
+		bool refused = false;
+		u32 i;
+
+		if (m & NFS4_SLOT_WS_PRIV_MASK) {
+			i = NFS4_SLOT_WS_PRIV;
+		} else {
+			i = find_next_bit(&m, tbl->nws,
+					  NFS4_SLOT_WS_CPU0 + slots[0]->rr++ % tbl->nws);
+			if (i >= tbl->nws)
+				i = find_first_bit(&m, tbl->nws);
+		}
+		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_AFTER_ELIGIBLE, slots[n - 1]);	/* K14 */
+		ws = &tbl->ws[i];
+		spin_lock(&ws->q.lock);
+		while (n) {
+			start = NULL;
+			task = rpc_wake_up_first_deferred_locked(&ws->q, nfs41_assign_slot,
+								 slots[n - 1], &start);
+			if (!task) {
+				refused = READ_ONCE(ws->q.qlen);
+				break;
+			}
+			n--;
+			if (start)
+				list_add_tail(&start->u.tk_wait.list, &woken);
+		}
+		if (!READ_ONCE(ws->q.qlen))
+			clear_bit(i, &tbl->waiters);
+		spin_unlock(&ws->q.lock);
+		list_for_each_entry_safe(start, next, &woken, u.tk_wait.list) {
+			NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_BEFORE_FINISH, start);	/* K18 */
+			list_del(&start->u.tk_wait.list);
+			rpc_wake_up_finish_deferred(start);
+		}
+		if (refused)
+			break;
+	}
+	return n;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_offer_many);
+
+/*
  * R-claim. Lock-free, also while a lower is pending. Returns a slot or NULL.
  * Non-privileged fore-channel requests and the unheld serve loop only.
  * The limit is read again after the bit is set (B26). A lower stores the limit

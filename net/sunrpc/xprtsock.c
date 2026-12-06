@@ -973,9 +973,24 @@ out:
 		mutex_unlock(&transport->recv_mutex);
 		if (!more)
 			trace_xs_stream_read_data(&transport->xprt, ret, read);
-		for (i = 0; i < run.n; i++)
+		if (run.n)
+			WRITE_ONCE(transport->xprt.leg_batch.owner, current);
+		for (i = 0; i < run.n; i++) {
+			/*
+			 * A held completion (a slot a waiter is parked for) must not
+			 * wait behind a leg that sleeps: that leg may block on what
+			 * the waiter holds, and the waiter is woken only by the flush.
+			 */
+			if (!rpc_leg_nosleep(run.task[i]))
+				rpc_leg_batch_flush(&transport->xprt.leg_batch);
 			if (!rpc_execute_deferred(run.task[i], true))
 				run.task[i] = NULL;
+		}
+		if (run.n) {
+			/* the legs' completions, done together: one queue-lock take per stripe */
+			rpc_leg_batch_flush(&transport->xprt.leg_batch);
+			WRITE_ONCE(transport->xprt.leg_batch.owner, NULL);
+		}
 		for (i = 0; i < run.n; i++)
 			if (run.task[i])
 				rpc_free_task(run.task[i]);

@@ -821,7 +821,35 @@ void nfs4_init_sequence(struct nfs_client *clp,
 	res->sr_slot_ops = clp->cl_mvops->sequence_slot_ops;
 }
 
-static void nfs41_release_slot(struct nfs4_slot *slot)
+/* Give back the slots of one receive pass's batch: one stripe lock take serves as many as it can. */
+static void nfs41_release_batch(struct rpc_leg_batch *b)
+{
+	struct nfs4_slot **slots = (struct nfs4_slot **)b->item;
+	struct nfs4_slot_table *tbl = slots[0]->table;
+	unsigned int n = b->n, left, i;
+	unsigned int notify = 0;
+
+	b->n = 0;
+	for (i = 0; i < n; i++)
+		if (slots[i]->slot_nr > READ_ONCE(tbl->target_highest_slotid))
+			notify |= BIT(i);
+	left = nfs4_slot_offer_many(tbl, slots, n);
+	if (left < n) {
+		smp_mb();	/* B26: SB8; the seq_nr++ before the waiter check */
+		nfs4_slot_waitq_wake(tbl);	/* seq_nr changed: referring-call waiters */
+	}
+	for (i = 0; i < left; i++) {
+		bool last = notify & BIT(i);
+
+		nfs4_slot_put(tbl, slots[i]->slot_nr);
+		if (last && nfs4_slot_tbl_empty(tbl))
+			nfs41_notify_server(tbl->session->clp);
+	}
+}
+
+/* @b: the receive pass's batch (rpc_leg_batch_get()) to defer the hand-off to, or NULL */
+static void nfs41_release_slot(struct nfs4_slot *slot, struct rpc_leg_batch *b,
+			       const struct rpc_task *task)
 {
 	struct nfs4_slot_table *tbl;
 	bool notify;
@@ -834,6 +862,13 @@ static void nfs41_release_slot(struct nfs4_slot *slot)
 	if (slot->seq_done)
 		WRITE_ONCE(slot->seq_nr, slot->seq_nr + 1);	/* nfs4_slot_seqid_in_use reads it lock-free */
 	slot->seq_done = 0;
+
+	if (b && b->n < RPC_LEG_BATCH_MAX &&
+	    (!b->n || ((struct nfs4_slot *)b->item[0])->table == tbl)) {
+		b->flush = nfs41_release_batch;
+		rpc_leg_batch_add(b, task, slot);
+		return;
+	}
 
 	/* Be nice to the server: try to ensure that the last transmitted
 	 * value for highest_used_slotid <= target_highest_slotid
@@ -851,7 +886,7 @@ static void nfs41_release_slot(struct nfs4_slot *slot)
 
 static void nfs41_sequence_free_slot(struct nfs4_sequence_res *res)
 {
-	nfs41_release_slot(res->sr_slot);
+	nfs41_release_slot(res->sr_slot, NULL, NULL);
 	res->sr_slot = NULL;
 }
 
@@ -1017,8 +1052,10 @@ int nfs41_sequence_done(struct rpc_task *task, struct nfs4_sequence_res *res)
 {
 	if (!nfs41_sequence_process(task, res))
 		return 0;
-	if (res->sr_slot != NULL)
-		nfs41_sequence_free_slot(res);
+	if (res->sr_slot != NULL) {
+		nfs41_release_slot(res->sr_slot, rpc_leg_batch_get(task), task);
+		res->sr_slot = NULL;
+	}
 	return 1;
 
 }
@@ -9885,7 +9922,7 @@ static struct rpc_task *_nfs41_proc_sequence(struct nfs_client *clp,
 out_put_clp:
 	nfs_put_client(clp);
 out_err:
-	nfs41_release_slot(slot);
+	nfs41_release_slot(slot, NULL, NULL);
 	return ret;
 }
 
