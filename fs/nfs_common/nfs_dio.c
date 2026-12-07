@@ -156,7 +156,7 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	u32 mem_offset = nvecs ? bvec->bv_offset : 0;
 	enum nfs_dio_disposition disposition;
 	unsigned int nsegs = 0;
-	unsigned long cut;
+	unsigned long cut, align;
 
 	if (direction == ITER_SOURCE &&
 	    file->f_op->fop_flags & FOP_DONTCACHE)
@@ -201,15 +201,20 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 	 * alignment.
 	 */
 	cut = offset_align;
-	if (direction == ITER_SOURCE)
+	align = offset_align;
+	if (direction == ITER_SOURCE) {
 		cut = max_t(unsigned long, offset_align,
 			    mapping_min_folio_nrbytes(file->f_mapping));
+		/* A direct write that covers part of a block zeroes the rest. */
+		align = max_t(unsigned long, offset_align,
+			      i_blocksize(file_inode(file)));
+	}
 	/* round_up(pos, cut) can wrap at OFFSET_MAX, so take a distance. */
 	prefix_end = pos;
-	if (!IS_ALIGNED(pos, offset_align))
+	if (!IS_ALIGNED(pos, align))
 		prefix_end += min_t(loff_t, cut - (pos & (cut - 1)), total);
 	middle_end = orig_end;
-	if (!IS_ALIGNED(orig_end, offset_align))
+	if (!IS_ALIGNED(orig_end, align))
 		middle_end = max(round_down(orig_end, cut), prefix_end);
 
 	prefix = prefix_end - pos;

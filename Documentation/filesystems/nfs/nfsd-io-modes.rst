@@ -181,16 +181,16 @@ Misaligned WRITE:
     folio the mapping allows, not just to the nearest DIO-aligned
     offset, so the O_DIRECT segment does not share a folio of that size
     with a buffered one. A larger folio already in the page cache can
-    still span the cut. A start or end that is already DIO-aligned gets
-    no buffered segment at all. If the filesystem supports
-    FOP_DONTCACHE, the O_DIRECT segment is marked DONTCACHE, and so are
-    the misaligned segments unless direct_misaligned_dontcache is N
-    (below). The flag has no effect on the O_DIRECT segment unless the
-    filesystem services it with buffered IO instead, as XFS does when it
-    cannot invalidate page cache that overlaps the segment (see
-    iomap_dio_invalidate_fail under Tracing). A split FILE_SYNC or
-    DATA_SYNC WRITE is persisted once, after all of its segments are
-    written, not once per segment.
+    still span the cut. A start or end that is already aligned to both
+    the DIO alignment and the filesystem block size gets no buffered
+    segment at all. If the filesystem supports FOP_DONTCACHE, the
+    O_DIRECT segment is marked DONTCACHE, and so are the misaligned
+    segments unless direct_misaligned_dontcache is N (below). The flag
+    has no effect on the O_DIRECT segment unless the filesystem services
+    it with buffered IO instead, as XFS does when it cannot invalidate
+    page cache that overlaps the segment (see iomap_dio_invalidate_fail
+    under Tracing). A split FILE_SYNC or DATA_SYNC WRITE is persisted
+    once, after all of its segments are written, not once per segment.
 
     If NFSD does not split a WRITE, it issues the whole WRITE
     as a single DONTCACHE buffered IO (normal buffered IO if the
