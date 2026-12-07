@@ -13,6 +13,100 @@
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
 
+struct svc_tcp_rx_budget;
+
+enum svc_tcp_rx_mode {
+	SVC_TCP_RX_EMPTY,
+	SVC_TCP_RX_PREFIX,
+	SVC_TCP_RX_MIXED,
+	SVC_TCP_RX_COPY,
+	SVC_TCP_RX_PUBLISHED,
+};
+
+enum svc_tcp_rx_action {
+	SVC_TCP_RX_CLASSIFY,
+	SVC_TCP_RX_MATERIALIZE,
+	SVC_TCP_RX_PUBLISH,
+	SVC_TCP_RX_ERROR,
+	SVC_TCP_RX_RELEASE,
+	SVC_TCP_RX_ABORT,
+	SVC_TCP_RX_PAYLOAD_RELEASE,
+};
+
+enum svc_tcp_rx_reason {
+	SVC_TCP_RX_REASON_NONE,
+	SVC_TCP_RX_REASON_SHORT_PREFIX,
+	SVC_TCP_RX_REASON_TLS,
+	SVC_TCP_RX_REASON_DIRECTION,
+	SVC_TCP_RX_REASON_RPC_VERSION,
+	SVC_TCP_RX_REASON_PROGRAM,
+	SVC_TCP_RX_REASON_VERSION,
+	SVC_TCP_RX_REASON_PROCEDURE,
+	SVC_TCP_RX_REASON_AUTH,
+	SVC_TCP_RX_REASON_LOCKED_HEAD,
+	SVC_TCP_RX_REASON_MANAGED_FRAGS,
+	SVC_TCP_RX_REASON_CAPACITY,
+	SVC_TCP_RX_REASON_UNREADABLE,
+	SVC_TCP_RX_REASON_NET_IOV,
+	SVC_TCP_RX_REASON_NULL_PAGE,
+	SVC_TCP_RX_REASON_COPY_FAULT,
+	SVC_TCP_RX_REASON_INVARIANT,
+	SVC_TCP_RX_REASON_SMALL,
+	SVC_TCP_RX_REASON_NO_BUDGET,
+};
+
+/* Records a budget learns its charge over: see svc_tcp_rx_cost_learn_locked(). */
+#define SVC_TCP_RX_COST_WINDOW	1024
+
+/*
+ * Receive descriptors and their page references move together by exchanging
+ * this preallocated object between a request and a connected TCP socket.
+ */
+struct svc_tcp_rx_state {
+	struct bio_vec		*bvec;
+	unsigned long		*borrowed;
+	unsigned long		*page_pool;
+	/* borrowed entries that are merge pages: their bytes count as copied */
+	unsigned long		*merged;
+	struct svc_rqst		*rqstp;
+	u32			capacity;
+	u32			count;
+	u32			body_bytes;
+	u32			fixed_bytes;
+	u32			borrowed_bytes;
+	u32			copied_bytes;
+
+	u32			materialized_bytes;
+	u32			page_pool_bytes;
+	u32			refs_acquired;
+	u32			refs_released;
+	u32			borrowed_count;
+	u32			xid;
+	u64			record_seq;
+	u8			mode;
+	u8			reason;
+	bool			terminal;
+	/* bytes still to copy into the locked-head merge page */
+	u32			merge_fill;
+	/* pages in the copy arena (rq_pages); @capacity counts bvecs */
+	u32			arena_pages;
+	/* region credit held by this record (svc_tcp_rx_credit_*) */
+	u64			credit_ticket;
+	u32			credit;
+	u32			credit_reserve;
+	u32			credit_over;
+	/*
+	 * region pages loaned, an upper bound on those held: a page counts
+	 * again only after a loan of another one (@region_last is the last)
+	 */
+	u32			region_count;
+	struct page		*region_last;
+	bool			credit_linked;
+	struct list_head	credit_node;
+	/* the budget this record's credit came from, while linked */
+	struct svc_tcp_rx_budget *credit_budget;
+} ____cacheline_aligned;
+
 /*
  * RPC server socket.
  */
@@ -38,12 +132,42 @@ struct svc_sock {
 	/* Total length of the data (not including fragment headers)
 	 * received so far in the fragments making up this rpc: */
 	u32			sk_datalen;
+	u64			sk_rx_sequence;
+	struct svc_tcp_rx_state	*sk_rx;
+	/* waiting for region credit, ordered by sk_credit_ticket */
+	struct list_head	sk_credit_wait;
+	u64			sk_credit_ticket;
+	/* credit a refused admission asked for; 0 while paused in a charge */
+	u32			sk_credit_need;
+	/* the budget whose waiters @sk_credit_wait is on */
+	struct svc_tcp_rx_budget *sk_budget;
+	/*
+	 * What an incomplete loaned record still lacks after a read that
+	 * drained the socket, or 0: svc_data_ready() wakes no thread for
+	 * less (svc_tcp_rx_set_want())
+	 */
+	u32			sk_rx_want;
+	/* region pages seen: hold the receive buffer (set by the actor) */
+	bool			sk_rx_hold_pending;
+	/* receive buffer, window clamp and scaling ratio held */
+	bool			sk_rx_held;
+	/* what they were held to (svc_tcp_rx_hold_factor()) */
+	unsigned int		sk_rx_hold_factor;
+	/*
+	 * What the skbs read since the last sample occupy and carry, and
+	 * the last two samples, newest first, as bytes occupied for each
+	 * 100 of payload (svc_tcp_rx_geometry_account())
+	 */
+	u32			sk_rx_geo_mem;
+	u32			sk_rx_geo_pay;
+	unsigned int		sk_rx_geo_factor[2];
 
 	struct page_frag_cache  sk_frag_cache;
 
 	struct completion	sk_handshake_done;
 
 	/* received data */
+	unsigned int		sk_spare_pages;	/* left by a restore, for a save */
 	unsigned long		sk_maxpages;
 	struct page *		sk_pages[] __counted_by(sk_maxpages);
 };
@@ -68,6 +192,84 @@ int		svc_addsock(struct svc_serv *serv, struct net *net,
 			    const struct cred *cred);
 void		svc_init_xprt_sock(void);
 void		svc_cleanup_xprt_sock(void);
+struct svc_tcp_rx_state *svc_tcp_rx_state_alloc(unsigned long capacity,
+						gfp_t gfp, int node);
+void svc_tcp_rx_state_free(struct svc_tcp_rx_state *state);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+extern unsigned int svc_tcp_rx_copy_below;
+
+enum svc_tcp_rx_kunit_fault {
+	SVC_TCP_RX_KUNIT_FAULT_NONE,
+	SVC_TCP_RX_KUNIT_FAULT_APPEND,
+	SVC_TCP_RX_KUNIT_FAULT_MATERIALIZE,
+};
+
+int svc_tcp_rx_append_borrowed(struct svc_tcp_rx_state *state,
+			       struct page *page, unsigned int offset,
+			       unsigned int len, bool page_pool);
+int svc_tcp_rx_append_copied(struct svc_tcp_rx_state *state,
+			     struct page *page, unsigned int offset,
+			     unsigned int len);
+int svc_tcp_rx_materialize(struct svc_tcp_rx_state *state,
+			   struct page **pages);
+int svc_tcp_rx_release_refs(struct svc_tcp_rx_state *state);
+void svc_tcp_rx_reset(struct svc_tcp_rx_state *state);
+int svc_tcp_rx_exchange(struct svc_tcp_rx_state **active,
+			struct svc_tcp_rx_state **empty);
+int svc_tcp_rx_abort(struct svc_sock *svsk, struct svc_rqst *rqstp,
+		     struct svc_tcp_rx_state *state,
+		     enum svc_tcp_rx_action action,
+		     enum svc_tcp_rx_reason reason);
+void svc_tcp_release_ctxt(struct svc_xprt *xprt, void *ctxt);
+int svc_tcp_rx_publish(struct svc_sock *svsk, struct svc_rqst *rqstp);
+int svc_tcp_recv_actor_kunit(struct svc_rqst *rqstp, unsigned int *frags,
+			     bool *complete, read_descriptor_t *desc,
+			     struct sk_buff *skb, unsigned int offset,
+			     size_t len);
+int svc_tcp_restore_pages(struct svc_sock *svsk, struct svc_rqst *rqstp);
+int svc_tcp_save_pages(struct svc_sock *svsk, struct svc_rqst *rqstp);
+void svc_tcp_clear_pages(struct svc_sock *svsk);
+int svc_tcp_recvfrom(struct svc_rqst *rqstp);
+void svc_tcp_recv_record_done(struct svc_sock *svsk);
+void svc_tcp_rx_kunit_fault_set(enum svc_tcp_rx_kunit_fault fault,
+				unsigned int skip);
+void svc_tcp_rx_kunit_fault_observed(u32 *acquired, u32 *released);
+struct kernel_param;
+void svc_tcp_rx_budget_kunit_configure(unsigned int pages,
+				       unsigned int reserve,
+				       unsigned int factor);
+void svc_tcp_rx_budget_kunit_rcvbuf(unsigned int bytes);
+void svc_tcp_rx_budget_kunit_default(unsigned int pages, unsigned int reserve);
+int svc_tcp_rx_budget_kunit_set(unsigned int pages);
+void svc_tcp_rx_kunit_save(void);
+void svc_tcp_rx_kunit_restore(void);
+unsigned long svc_tcp_spare_kunit_set_max(unsigned long bytes);
+long svc_tcp_spare_kunit_pages(void);
+long svc_tcp_rx_budget_default_avail(void);
+bool svc_tcp_rx_credit_admit(struct svc_sock *svsk,
+			     struct svc_tcp_rx_state *state, u32 reclen);
+bool svc_tcp_rx_credit_charge(struct svc_sock *svsk,
+			      struct svc_tcp_rx_state *state, u32 need);
+void svc_tcp_rx_credit_release(struct svc_tcp_rx_state *state);
+void svc_tcp_rx_credit_forget(struct svc_sock *svsk);
+bool svc_tcp_rx_budget_copy(struct svc_sock *svsk);
+long svc_tcp_rx_budget_avail(void);
+unsigned int svc_tcp_rx_budget_cost_factor(void);
+long svc_tcp_rx_budget_reserve_avail(void);
+void svc_tcp_rx_release_payload(struct svc_sock *svsk, struct svc_rqst *rqstp);
+void svc_data_ready(struct sock *sk);
+u32 svc_tcp_rx_skb_region_pages(const struct sk_buff *skb, u32 base,
+				u32 first, u32 last);
+int svc_tcp_rx_window_clamp(int rcvbuf, unsigned int factor);
+void svc_tcp_rx_geometry_account(struct svc_sock *svsk, unsigned int truesize,
+				 unsigned int skb_len, unsigned int used);
+unsigned int svc_tcp_rx_hold_factor(struct svc_sock *svsk);
+u8 svc_tcp_rx_scaling_ratio(unsigned int factor);
+void svc_tcp_rx_hold_buffer(struct svc_sock *svsk);
+void svc_tcp_rx_set_want(struct svc_sock *svsk,
+			 const struct svc_tcp_rx_state *state, bool drained);
+#endif
 
 /*
  * svc_makesock socket characteristics
