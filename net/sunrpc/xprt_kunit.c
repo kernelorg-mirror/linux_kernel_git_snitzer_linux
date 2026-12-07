@@ -3137,8 +3137,8 @@ static void xk_tcp_nowait_moved(struct kunit *test)
 
 /*
  * xprt_leg_defer(): a NOWAIT leg that missed the socket goes to a running
- * receive pass (one slot), else back to the caller; a leg deferred before
- * the pass ends is returned by xprt_recv_pass_end(), never stranded.
+ * receive pass while it holds recv_mutex (one slot), else back to the caller;
+ * the round's take closes the slot and returns a deferred leg.
  */
 static void xk_leg_defer(struct kunit *test)
 {
@@ -3154,28 +3154,28 @@ static void xk_leg_defer(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t1));
 	KUNIT_EXPECT_NULL(test, READ_ONCE(xprt->leg_owed));
 
-	/* pass running: taken at a round end; one slot */
-	xprt_recv_pass_begin(xprt);
+	/* round open, nothing deferred: the take closes the slot */
+	xprt_recv_round_open(xprt);
 	KUNIT_EXPECT_NULL(test, xprt_leg_owed_take(xprt));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(xprt->leg_owed));
+
+	/* round open: one slot, the take returns the leg and closes */
+	xprt_recv_round_open(xprt);
 	KUNIT_EXPECT_TRUE(test, xprt_leg_defer(xprt, t1));
 	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t2));
 	KUNIT_EXPECT_PTR_EQ(test, xprt_leg_owed_take(xprt), t1);
-	KUNIT_EXPECT_NULL(test, xprt_leg_owed_take(xprt));
-
-	/* deferred after the last round: the pass exit takes it */
-	KUNIT_EXPECT_TRUE(test, xprt_leg_defer(xprt, t2));
-	KUNIT_EXPECT_PTR_EQ(test, xprt_recv_pass_end(xprt), t2);
 	KUNIT_EXPECT_NULL(test, READ_ONCE(xprt->leg_owed));
 
-	/* after the exit: back to the caller */
-	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t1));
-	KUNIT_EXPECT_NULL(test, xprt_recv_pass_end(xprt));
+	/* after the take (legs phase): back to the caller */
+	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t2));
+	KUNIT_EXPECT_NULL(test, xprt_leg_owed_take(xprt));
 }
 
 /*
- * The race: a deferrer's cmpxchg() against the pass's round-end take and
- * exit xchg(), on two CPUs, in whichever order they land.  Each iteration
- * the task is run exactly once: by the pass iff the defer returned true.
+ * The race: a deferrer's cmpxchg() against the pass's closing take xchg(),
+ * on two CPUs, in whichever order they land.  Each iteration the task is
+ * run exactly once: by the pass iff the defer returned true.  Both orders
+ * must occur.
  */
 #define XK_LEG_RACE_ITERS	10000
 
@@ -3207,6 +3207,8 @@ static int xk_leg_race_deferrer(void *data)
 	for (i = 1; i <= XK_LEG_RACE_ITERS; i++) {
 		if (!xk_leg_race_wait(r, &r->go, i))
 			break;
+		if (i & 4)
+			udelay(4);	/* land after the take on some rounds */
 		WRITE_ONCE(r->owned, xprt_leg_defer(r->xprt, r->task));
 		atomic_set_release(&r->done, i);
 	}
@@ -3223,15 +3225,13 @@ static int xk_leg_race_pass(void *data)
 	int i, j;
 
 	for (i = 1; i <= XK_LEG_RACE_ITERS; i++) {
-		xprt_recv_pass_begin(r->xprt);
+		xprt_recv_round_open(r->xprt);
 		atomic_set_release(&r->go, i);
 		udelay(i & 3);		/* vary where the take lands */
 		for (j = 0; j < (i & 0x1c); j++)
 			cpu_relax();
-		got = (i & 1) ? xprt_leg_owed_take(r->xprt) : NULL;
+		got = xprt_leg_owed_take(r->xprt);
 		runs = got == r->task;
-		got = xprt_recv_pass_end(r->xprt);
-		runs += got == r->task;
 		if (!xk_leg_race_wait(r, &r->done, i)) {
 			r->timeout = i;
 			break;
@@ -3286,6 +3286,8 @@ static void xk_leg_defer_race(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, r->timeout, 0, "handshake timed out");
 	KUNIT_EXPECT_EQ(test, r->bad, 0);
 	KUNIT_EXPECT_EQ(test, r->won + r->lost, XK_LEG_RACE_ITERS);
+	KUNIT_EXPECT_GT(test, r->won, 0U);
+	KUNIT_EXPECT_GT(test, r->lost, 0U);
 	kunit_info(test, "defer to the pass %u, to the caller %u",
 		   r->won, r->lost);
 }
@@ -4574,7 +4576,6 @@ static void inl_l3_cpu_map(struct kunit *test)
 #if IS_ENABLED(CONFIG_KPROBES) && IS_ENABLED(CONFIG_HAVE_FUNCTION_ARG_ACCESS_API)
 static atomic_t inl_shard_locks;
 
-#if IS_ENABLED(CONFIG_KPROBES)
 static int inl_shard_lock_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct inl_fixture *fx = READ_ONCE(inl_fx);

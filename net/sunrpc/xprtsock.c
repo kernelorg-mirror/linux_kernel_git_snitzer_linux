@@ -1014,11 +1014,11 @@ static void xs_stream_data_receive(struct sock_xprt *transport)
 	ssize_t ret = 0;
 	bool more;
 
-	xprt_recv_pass_begin(&transport->xprt);
 	do {
 		run.n = 0;
 		more = false;
 		mutex_lock(&transport->recv_mutex);
+		xprt_recv_round_open(&transport->xprt);
 		if (transport->sock == NULL)
 			goto out;
 		for (;;) {
@@ -1048,7 +1048,7 @@ out:
 		mutex_unlock(&transport->recv_mutex);
 		if (!more)
 			trace_xs_stream_read_data(&transport->xprt, ret, read);
-		/* a leg handed off on our socket ownership, before the round's */
+		/* close the slot; a leg handed off on our socket ownership runs first */
 		owed = xprt_leg_owed_take(&transport->xprt);
 		if (owed && !rpc_execute_deferred(owed, true))
 			owed = NULL;
@@ -1095,9 +1095,6 @@ out:
 		if (owed)
 			rpc_free_task(owed);
 	} while (more);
-	owed = xprt_recv_pass_end(&transport->xprt);
-	if (owed && rpc_execute_deferred(owed, true))
-		rpc_free_task(owed);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)

@@ -1552,9 +1552,9 @@ EXPORT_SYMBOL_GPL(xprt_complete_rqst);
  * next leg (its transmit) instead of an rpciod work item.  One slot: a
  * second miss while it is full fails the cmpxchg() and goes to rpciod.
  *
- * One word: NULL (no pass), XPRT_LEG_PASS (pass running, slot empty) or the
- * task.  The cmpxchg() succeeds only between the pass's begin and its exit
- * xchg(), which then returns @task, so @task runs exactly once.
+ * One word: NULL (closed), XPRT_LEG_PASS (pass holds recv_mutex, slot empty)
+ * or the task.  The cmpxchg() succeeds only between the pass's round open and
+ * its take xchg(), which then returns @task, so @task runs exactly once.
  *
  * Returns true if the pass owns @task now; false: the caller queues it.
  */
@@ -1565,45 +1565,29 @@ bool xprt_leg_defer(struct rpc_xprt *xprt, struct rpc_task *task)
 EXPORT_SYMBOL_IF_KUNIT(xprt_leg_defer);
 
 /**
- * xprt_leg_owed_take - take the leg xprt_leg_defer() left, if any
- * @xprt: transport
- *
- * The receive pass only; it runs the task with rpc_execute_deferred().
+ * xprt_recv_round_open - open leg_owed for xprt_leg_defer()
+ * @xprt: transport; the receive pass, right after it takes recv_mutex
  */
-struct rpc_task *xprt_leg_owed_take(struct rpc_xprt *xprt)
-{
-	struct rpc_task *task;
-
-	if (READ_ONCE(xprt->leg_owed) == XPRT_LEG_PASS)
-		return NULL;
-	task = xchg(&xprt->leg_owed, XPRT_LEG_PASS);
-	return task == XPRT_LEG_PASS ? NULL : task;
-}
-EXPORT_SYMBOL_IF_KUNIT(xprt_leg_owed_take);
-
-/**
- * xprt_recv_pass_begin - open leg_owed for xprt_leg_defer()
- * @xprt: transport; one receive pass at a time (recv_worker)
- */
-void xprt_recv_pass_begin(struct rpc_xprt *xprt)
+void xprt_recv_round_open(struct rpc_xprt *xprt)
 {
 	WRITE_ONCE(xprt->leg_owed, XPRT_LEG_PASS);
 }
-EXPORT_SYMBOL_IF_KUNIT(xprt_recv_pass_begin);
+EXPORT_SYMBOL_IF_KUNIT(xprt_recv_round_open);
 
 /**
- * xprt_recv_pass_end - close leg_owed
+ * xprt_leg_owed_take - close leg_owed and take the leg xprt_leg_defer() left
  * @xprt: transport
  *
- * Returns a leg deferred since the last take, which the caller runs.
+ * The receive pass only, right after it drops recv_mutex; it runs the task
+ * with rpc_execute_deferred().  A later defer fails and goes to rpciod.
  */
-struct rpc_task *xprt_recv_pass_end(struct rpc_xprt *xprt)
+struct rpc_task *xprt_leg_owed_take(struct rpc_xprt *xprt)
 {
 	struct rpc_task *task = xchg(&xprt->leg_owed, NULL);
 
 	return task == XPRT_LEG_PASS ? NULL : task;
 }
-EXPORT_SYMBOL_IF_KUNIT(xprt_recv_pass_end);
+EXPORT_SYMBOL_IF_KUNIT(xprt_leg_owed_take);
 
 /**
  * xprt_complete_rqst_deferred - complete a request, maybe leaving its next leg to the caller

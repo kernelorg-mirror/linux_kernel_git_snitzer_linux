@@ -383,7 +383,7 @@ struct rpc_xprt {
 	struct rpc_task		*leg_owed;	/* xprt_leg_defer() slot */
 };
 
-/* leg_owed while a receive pass runs and holds no deferred leg */
+/* leg_owed while a receive pass holds recv_mutex and no deferred leg */
 #define XPRT_LEG_PASS		((struct rpc_task *)1UL)
 
 /*
@@ -514,9 +514,8 @@ struct rpc_rqst *	xprt_lookup_rqst(struct rpc_xprt *xprt, __be32 xid);
 void			xprt_update_rtt(struct rpc_task *task);
 void			xprt_complete_rqst(struct rpc_task *task, int copied);
 bool			xprt_leg_defer(struct rpc_xprt *xprt, struct rpc_task *task);
+void			xprt_recv_round_open(struct rpc_xprt *xprt);
 struct rpc_task		*xprt_leg_owed_take(struct rpc_xprt *xprt);
-void			xprt_recv_pass_begin(struct rpc_xprt *xprt);
-struct rpc_task		*xprt_recv_pass_end(struct rpc_xprt *xprt);
 void			xprt_complete_rqst_deferred(struct rpc_task *task, int copied,
 						    struct rpc_task **deferred);
 void			xprt_pin_rqst(struct rpc_rqst *req);
