@@ -1,0 +1,12 @@
+kretprobe:svc_rtc_should_divert { @divert[retval & 1] = count(); }
+kprobe:svc_rtc_should_divert {
+	$x = (struct svc_xprt *)arg0; $c = $x->xpt_rtc;
+	if ($c != 0 && ($c->flags & 4)) {
+		@flagged_enq = count();
+		@flagged_stack[kstack(6)] = count();
+		@flagged_xprt[$x] = count();
+		@flagged_xflags[$x->xpt_flags & 0xffff] = count();
+	}
+}
+kprobe:svc_pool_enqueue_xprt { @pool_enqueue[comm] = count(); }
+kprobe:svc_handle_xprt { @handle_xprt[comm] = count(); }

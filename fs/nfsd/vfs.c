@@ -3609,6 +3609,19 @@ static void nfsd_rtc_read_complete(struct kiocb *kiocb, long ret)
 	svc_rtc_complete(c->rqstp);
 }
 
+/*
+ * Put the file a run-to-completion READ looked up, unless the fh
+ * borrow lent it (fh_file_lent): that one stays the slot's.
+ */
+static void nfsd_rtc_file_put(struct svc_fh *fhp, struct nfsd_file *nf)
+{
+	if (fhp->fh_file_lent) {
+		fhp->fh_file_lent = false;
+		return;
+	}
+	nfsd_file_put(nf);
+}
+
 /**
  * nfsd_rtc_read - Start an NFS READ on an rtc work item
  * @rqstp: pool rqst with RQ_RTC_TRY set
@@ -3679,13 +3692,13 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	    !nfsd_direct_read_ok(rqstp, fhp, nf, offset, *count,
 				 rqstp->rq_res.pages +
 				 (rqstp->rq_res.page_len >> PAGE_SHIFT), true)) {
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, SVC_RTC_FB_UNALIGNED);
 		return nfs_ok;
 	}
 
 	if (unlikely(!READ_ONCE(file_inode(file)->i_sb->s_dio_done_wq))) {
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, SVC_RTC_FB_NO_DIO_WQ);
 		return nfs_ok;
 	}
@@ -3713,7 +3726,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 		 * because of IOCB_NOWAIT (-EOPNOTSUPP on a !bdev_nowait()
 		 * stack).  A read has no side effect to undo.
 		 */
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		svc_rtc_miss(rqstp, host_err == -EAGAIN ?
 				    SVC_RTC_FB_EAGAIN_SUBMIT :
 				    SVC_RTC_FB_NOWAIT_ERR);
@@ -3724,7 +3737,7 @@ VISIBLE_IF_KUNIT __be32 nfsd_rtc_read_file(struct svc_rqst *rqstp,
 	trace_nfsd_read_start(rqstp, fhp, offset, *count);
 	err = nfsd_direct_read_end(rqstp, fhp, nf, offset, c->dio_start,
 				   count, eof, host_err, c->storage_start);
-	nfsd_file_put(nf);
+	nfsd_rtc_file_put(fhp, nf);
 	trace_nfsd_read_done(rqstp, fhp, offset, *count);
 	return err;
 }
@@ -3749,7 +3762,7 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	c->nf = NULL;
 	if (c->res < 0) {
 		/* As at submit; svc_rtc_run_completions() counts -EAGAIN. */
-		nfsd_file_put(nf);
+		nfsd_rtc_file_put(fhp, nf);
 		if (c->res != -EAGAIN)
 			svc_rtc_miss(rqstp, SVC_RTC_FB_NOWAIT_ERR);
 		return -EAGAIN;
@@ -3759,7 +3772,7 @@ int nfsd_rtc_read_finish(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	*status = nfsd_direct_read_end(rqstp, fhp, nf, c->offset,
 				       c->dio_start, count, eof, c->res,
 				       c->storage_start);
-	nfsd_file_put(nf);
+	nfsd_rtc_file_put(fhp, nf);
 	trace_nfsd_read_done(rqstp, fhp, c->offset, *count);
 	return 0;
 }

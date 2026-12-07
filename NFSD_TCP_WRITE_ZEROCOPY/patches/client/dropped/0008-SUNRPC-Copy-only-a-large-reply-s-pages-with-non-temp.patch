@@ -1,0 +1,75 @@
+From 5c8076a33bd917bcd661311878085064fa05b155 Mon Sep 17 00:00:00 2001
+From: Mike Snitzer <snitzer@kernel.org>
+Date: Wed, 2 Dec 2026 14:11:41 +0000
+Subject: [PATCH 8/8] SUNRPC: Copy only a large reply's pages with non-temporal
+ stores
+
+A reply's copy is waited on by the next locked instruction however its
+stores are made, and memcpy_flushcache() costs more to issue than the
+cached copy, so for a small reply the non-temporal copy is a loss: a
+client issuing 4 KiB READs spends more CPU on each.  For a large one
+the wait comes once after many lines, and the destination lines the
+cached copy would fetch from memory only to overwrite are most of its
+cost.
+
+Copy a reply's pages with non-temporal stores only when they hold at
+least xs_tcp_nt_copy_min bytes, 64 KiB by default; 0 copies every
+reply through the cache.  The size is the iterator's over the reply's
+page data whole, taken before the seek, so each part of a reply is
+copied the same way.
+
+Signed-off-by: Mike Snitzer <snitzer@kernel.org>
+---
+ net/sunrpc/xprtsock.c | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/net/sunrpc/xprtsock.c b/net/sunrpc/xprtsock.c
+index 7409bcb6b4143..1beef0618b819 100644
+--- a/net/sunrpc/xprtsock.c
++++ b/net/sunrpc/xprtsock.c
+@@ -481,17 +481,41 @@ static int xs_skb_copy_to_bvec_nt(struct sk_buff *skb, unsigned int offset,
+ 	return consumed == n ? 0 : -EFAULT;
+ }
+ 
++/*
++ * A small reply's copy is waited on by the next locked instruction,
++ * however its stores are made, and non-temporal stores cost more to
++ * issue: only a reply with at least this many bytes in its pages is
++ * copied with them.  0 copies every reply through the cache.
++ */
++static unsigned int xs_tcp_nt_copy_min __read_mostly = 65536;
++module_param(xs_tcp_nt_copy_min, uint, 0644);
++MODULE_PARM_DESC(xs_tcp_nt_copy_min,
++		 "Smallest reply page data copied with non-temporal stores (0: never)");
++
++static bool xs_skb_copy_nt(const struct iov_iter *iter)
++{
++	unsigned int min = READ_ONCE(xs_tcp_nt_copy_min);
++
++	/* The iterator covers the reply's page data whole, whatever part
++	 * of it this skb holds, so a reply is copied one way throughout.
++	 */
++	return IS_ENABLED(CONFIG_X86_64) && iov_iter_is_bvec(iter) &&
++	       min && iov_iter_count(iter) >= min;
++}
++
+ static ssize_t
+ xs_skb_cursor_copy(struct xs_skb_cursor *c, struct msghdr *msg, size_t seek)
+ {
++	bool nt;
+ 	size_t n;
+ 
+ 	if (!c->len)
+ 		return -EAGAIN;
++	nt = xs_skb_copy_nt(&msg->msg_iter);
+ 	if (seek != 0)
+ 		iov_iter_advance(&msg->msg_iter, seek);
+ 	n = min(iov_iter_count(&msg->msg_iter), c->len);
+-	if (IS_ENABLED(CONFIG_X86_64) && iov_iter_is_bvec(&msg->msg_iter)) {
++	if (nt) {
+ 		if (xs_skb_copy_to_bvec_nt(c->skb, c->offset, &msg->msg_iter, n))
+ 			return -EFAULT;
+ 	} else if (skb_copy_datagram_iter(c->skb, c->offset, &msg->msg_iter, n)) {
+-- 
+2.52.0
+

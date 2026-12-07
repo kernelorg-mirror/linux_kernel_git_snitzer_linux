@@ -390,10 +390,17 @@ nfsd_file_put(struct nfsd_file *nf)
 	might_sleep();
 	trace_nfsd_file_put(nf);
 
+	/*
+	 * Write the flags only when one is clear: a file read from many
+	 * CPUs has them set already, and an atomic set of a set bit still
+	 * takes the line from the CPU that last wrote it.
+	 */
 	if (test_bit(NFSD_FILE_GC, &nf->nf_flags) &&
 	    test_bit(NFSD_FILE_HASHED, &nf->nf_flags)) {
-		set_bit(NFSD_FILE_REFERENCED, &nf->nf_flags);
-		set_bit(NFSD_FILE_RECENT, &nf->nf_flags);
+		if (!test_bit(NFSD_FILE_REFERENCED, &nf->nf_flags))
+			set_bit(NFSD_FILE_REFERENCED, &nf->nf_flags);
+		if (!test_bit(NFSD_FILE_RECENT, &nf->nf_flags))
+			set_bit(NFSD_FILE_RECENT, &nf->nf_flags);
 	}
 
 	if (refcount_dec_and_test(&nf->nf_ref))
@@ -470,20 +477,15 @@ nfsd_file_dispose_list_delayed(struct list_head *dispose)
 		struct nfsd_file *nf = list_first_entry(dispose,
 						struct nfsd_file, nf_gc);
 		struct nfsd_net *nn = net_generic(nf->nf_net, nfsd_net_id);
-		struct svc_serv *serv;
-
-		spin_lock(&nn->fcache_dispose_lock);
-		list_move_tail(&nf->nf_gc, &nn->fcache_dispose_list);
-		spin_unlock(&nn->fcache_dispose_lock);
 
 		/*
 		 * The filecache laundrette is shut down after the
 		 * nn->nfsd_serv pointer is cleared, but before the
 		 * svc_serv is freed.
 		 */
-		serv = nn->nfsd_serv;
-		if (serv)
-			svc_wake_up(serv);
+		nfsd_dispose_queue(&nn->fcache_dispose_lock,
+				   &nn->fcache_dispose_list, &nf->nf_gc,
+				   nn->nfsd_serv);
 	}
 }
 
@@ -500,13 +502,9 @@ void nfsd_file_net_dispose(struct nfsd_net *nn)
 {
 	if (!list_empty(&nn->fcache_dispose_list)) {
 		LIST_HEAD(dispose);
-		int i;
 
-		spin_lock(&nn->fcache_dispose_lock);
-		for (i = 0; i < 8 && !list_empty(&nn->fcache_dispose_list); i++)
-			list_move(nn->fcache_dispose_list.next, &dispose);
-		spin_unlock(&nn->fcache_dispose_lock);
-		if (!list_empty(&nn->fcache_dispose_list)) {
+		if (nfsd_dispose_take(&nn->fcache_dispose_lock,
+				      &nn->fcache_dispose_list, &dispose, 8)) {
 			/*
 			 * Wake up another thread to share the work
 			 * *before* doing any actual disposing.
@@ -1217,6 +1215,26 @@ __be32 nfsd_file_lookup_cached(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		return status;
 	inode = d_inode(fhp->fh_dentry);
 
+	/*
+	 * A READ whose dentry the fh borrow lent: the file kept with it,
+	 * lent the same way, while it is still the one the lookup below
+	 * would return.  Its leases are checked as the lookup's are.
+	 */
+	nf = (may_flags & NFSD_MAY_WRITE) ? NULL : nfsd_fh_borrow_file(fhp);
+	if (nf && nf->nf_may == need && nf->nf_net == net &&
+	    nfsd_match_cred(nf->nf_cred, current_cred()) &&
+	    test_bit(NFSD_FILE_GC, &nf->nf_flags) &&
+	    test_bit(NFSD_FILE_HASHED, &nf->nf_flags) &&
+	    !test_bit(NFSD_FILE_PENDING, &nf->nf_flags) && nf->nf_file &&
+	    file_inode(nf->nf_file) == inode) {
+		if (nfsd_open_break_lease(inode, may_flags))
+			return nfs_ok;
+		nfsd_file_check_write_error(nf);
+		fhp->fh_file_lent = true;
+		*pnf = nf;
+		return nfs_ok;
+	}
+
 	rcu_read_lock();
 	nf = nfsd_file_lookup_locked(net, current_cred(), inode, need, true);
 	rcu_read_unlock();
@@ -1229,6 +1247,9 @@ __be32 nfsd_file_lookup_cached(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		return nfs_ok;
 	}
 	nfsd_file_check_write_error(nf);
+	/* keep it with the lent dentry, for the next READ of the file */
+	if (!(may_flags & NFSD_MAY_WRITE))
+		nfsd_fh_borrow_keep_file(fhp, nf);
 	*pnf = nf;
 	return nfs_ok;
 }

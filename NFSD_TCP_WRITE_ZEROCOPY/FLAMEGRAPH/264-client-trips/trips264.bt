@@ -1,0 +1,14 @@
+// trips264.bt: FLAMEGRAPH round 264, step 1, on the client during an
+// IOPS run: every work item queued, by workqueue and function, the
+// context switches, and the RPC tasks run inline or queued.
+tracepoint:workqueue:workqueue_queue_work
+{
+	@queued[str(args.workqueue), ksym(args.function)] = count();
+}
+tracepoint:sched:sched_switch { @switches = count(); }
+kprobe:rpc_run_task { @rpc_run_task = count(); }
+kprobe:rpc_async_schedule { @rpc_async_schedule = count(); }
+kprobe:rpc_async_release { @rpc_async_release = count(); }
+kprobe:xs_stream_data_receive_workfn { @xprtiod_receive = count(); }
+kprobe:io_wq_submit_work { @io_wq_submit_work = count(); }
+interval:s:8 { exit(); }

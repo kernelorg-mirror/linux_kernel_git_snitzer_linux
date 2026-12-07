@@ -1,0 +1,87 @@
+From 50eace2fb506ea784c62c640ab540af29f679c63 Mon Sep 17 00:00:00 2001
+From: Mike Snitzer <snitzer@kernel.org>
+Date: Wed, 2 Dec 2026 14:11:41 +0000
+Subject: [PATCH 7/8] SUNRPC: Clip a non-temporal reply copy to the bytes
+ requested
+
+skb_seq_read() returns the rest of the current block, the skb's head
+or a whole frag, not clipped to the end the read was prepared for.
+xs_skb_copy_to_bvec_nt() copied every byte it returned, so a reply
+whose data ends inside a block was copied past the end of the
+reply's bvec array, into pages that are not the request's.  Clip each
+block to the bytes still wanted, stop there, release the sequential
+read's mapping, and fail the copy if the skb gives fewer bytes than
+asked for.
+
+Fixes: 2fedbd1dfca44 ("SUNRPC: Copy a TCP reply's pages with non-temporal stores on x86-64")
+Signed-off-by: Mike Snitzer <snitzer@kernel.org>
+---
+ net/sunrpc/xprtsock.c | 27 ++++++++++++++++++++-------
+ 1 file changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/net/sunrpc/xprtsock.c b/net/sunrpc/xprtsock.c
+index 42668671040bd..7409bcb6b4143 100644
+--- a/net/sunrpc/xprtsock.c
++++ b/net/sunrpc/xprtsock.c
+@@ -434,16 +434,25 @@ struct xs_skb_cursor {
+  * instruction waits for all of them.  On x86-64 copy into the pages
+  * with non-temporal stores instead, which do not fetch the lines.
+  */
+-static void xs_skb_copy_to_bvec_nt(struct sk_buff *skb, unsigned int offset,
+-				   struct iov_iter *iter, size_t n)
++static int xs_skb_copy_to_bvec_nt(struct sk_buff *skb, unsigned int offset,
++				  struct iov_iter *iter, size_t n)
+ {
+ 	struct skb_seq_state st;
+ 	unsigned int consumed = 0, len;
+ 	const u8 *data;
+ 
+ 	skb_prepare_seq_read(skb, offset, offset + n, &st);
+-	while ((len = skb_seq_read(consumed, &data, &st)) != 0) {
+-		unsigned int left = len;
++	while (consumed < n) {
++		unsigned int left;
++
++		/* skb_seq_read() returns the rest of the current block,
++		 * which can run past the end the read was prepared for.
++		 */
++		len = skb_seq_read(consumed, &data, &st);
++		if (!len)
++			break;
++		len = min_t(unsigned int, len, n - consumed);
++		left = len;
+ 
+ 		while (left) {
+ 			const struct bio_vec *bv = iter->bvec;
+@@ -464,10 +473,12 @@ static void xs_skb_copy_to_bvec_nt(struct sk_buff *skb, unsigned int offset,
+ 		}
+ 		consumed += len;
+ 	}
++	skb_abort_seq_read(&st);
+ 	/* Non-temporal stores are weakly ordered: the reply's pages are to
+ 	 * be seen before its request is completed.
+ 	 */
+ 	wmb();
++	return consumed == n ? 0 : -EFAULT;
+ }
+ 
+ static ssize_t
+@@ -480,10 +491,12 @@ xs_skb_cursor_copy(struct xs_skb_cursor *c, struct msghdr *msg, size_t seek)
+ 	if (seek != 0)
+ 		iov_iter_advance(&msg->msg_iter, seek);
+ 	n = min(iov_iter_count(&msg->msg_iter), c->len);
+-	if (IS_ENABLED(CONFIG_X86_64) && iov_iter_is_bvec(&msg->msg_iter))
+-		xs_skb_copy_to_bvec_nt(c->skb, c->offset, &msg->msg_iter, n);
+-	else if (skb_copy_datagram_iter(c->skb, c->offset, &msg->msg_iter, n))
++	if (IS_ENABLED(CONFIG_X86_64) && iov_iter_is_bvec(&msg->msg_iter)) {
++		if (xs_skb_copy_to_bvec_nt(c->skb, c->offset, &msg->msg_iter, n))
++			return -EFAULT;
++	} else if (skb_copy_datagram_iter(c->skb, c->offset, &msg->msg_iter, n)) {
+ 		return -EFAULT;
++	}
+ 	c->offset += n;
+ 	c->len -= n;
+ 	c->used += n;
+-- 
+2.52.0
+

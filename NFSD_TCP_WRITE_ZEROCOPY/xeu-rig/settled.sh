@@ -39,6 +39,8 @@
 # EXP_NETAVARK=present holds a run to podman's netavark table with no container
 # (FLAMEGRAPH round 37's replay of round 01, whose host had it).
 # EXP_GRO_MAX holds the server ports' GRO max sizes to a run's GRO_MAX=.
+# EXP_GSO_MAX holds the server ports' GSO max sizes (and apply sets them)
+# to another size than GSO_MAX (FLAMEGRAPH round 243).
 # EXP_RINGS holds the ports' ring count to a run's RINGS= (with EXP_LAYOUT).
 # EXP_REFILL holds xeu's rx_refill_thresh to a run's REFILL= instead of 8,
 # and EXP_XEU_<parameter> (exported) holds any xeu parameter to a value, for
@@ -146,6 +148,10 @@
 NFSD_CPUSET=8-55
 NFSD_THREADS=512
 NFSD_POOLS=512	# one pool: pools_per_node was dropped from the series on 15 October
+# EXP_NFSD_THREADS holds a run (and apply) to another thread count, in the
+# one pool (settled-iops.sh: David Flynn's 768 for 4 KiB READ IOPS).
+NFSD_THREADS_SETTLED=$NFSD_THREADS
+[ -n "${EXP_NFSD_THREADS:-}" ] && NFSD_THREADS=$EXP_NFSD_THREADS && NFSD_POOLS=$EXP_NFSD_THREADS
 # With David's per-CPU pools (canary 3fe6000275d8) "auto" is one pool per
 # online CPU, and the threads are spread evenly over them: on tardis2, 64
 # pools of 8.  Any other pool_mode keeps one pool of NFSD_POOLS.
@@ -208,6 +214,31 @@ RX_REGION_STACK=96
 # or inode writeback.  apply remounts each mounted one.  EXP_LAZYTIME=nolazytime
 # holds a run without it.
 LAZYTIME=lazytime
+# Each data drive's NVMe interrupt coalescing, feature 0x08 (changeable, not
+# saveable: a controller reset puts it back to 0): 0 at rest, an interrupt a
+# completion.  FLAMEGRAPH round 177: at 0x0102 (an interrupt at 3
+# completions, or at 100 us) every drive is held in the state its mount's
+# replies batch in, 3.49 M IOPS against 3.13 to 3.17 at 0 (t2-r1431 to
+# r1443).  EXP_NVME_COAL holds a run to another (settled-iops.sh: 0x0102);
+# apply sets it on each data drive.
+NVME_COAL=0x0000
+NVME_COAL_SETTLED=$NVME_COAL
+[ -n "${EXP_NVME_COAL:-}" ] && NVME_COAL=$(printf '0x%04x' $((EXP_NVME_COAL)))
+nvme_ctrl() { echo "${1%n[0-9]*}"; }	# nvme_ctrl nvme3n1: nvme3
+nvme_coal() {	# nvme_coal <disk>: its controller's feature 0x08, as 0x%04x
+	local v
+	v=$(nvme get-feature /dev/$(nvme_ctrl $1) --feature-id=8 2>/dev/null |
+		sed -n 's/.*Current value: *\(0x\)\{0,1\}\([0-9a-fA-F]*\)$/\2/p')
+	[ -n "$v" ] && printf '0x%04x' $((16#$v)) || echo unreadable
+}
+set_nvme_coal() {	# set_nvme_coal: NVME_COAL on each data drive that differs
+	local k drv
+	drv=$(data_drives) || return 0
+	for k in $drv; do
+		[ "$(nvme_coal $k)" = "$NVME_COAL" ] ||
+			nvme set-feature /dev/$(nvme_ctrl $k) --feature-id=8 --value=$NVME_COAL > /dev/null 2>&1
+	done
+}
 # The NFSv3 duplicate reply cache's entries (nfsd's drc_max_entries):
 # FLAMEGRAPH round 12 (25 October), nfsd -3.4 us a loaned WRITE against the
 # 262144 nfsd sizes itself to here, and the latency the same; it never hits
@@ -223,6 +254,20 @@ DRC_MAX_ENTRIES=4096
 # 1048576 unless /run/zc-max-block-size holds another (a run's).
 # EXP_MAX_BLOCK_SIZE holds a run to another.
 MAX_BLOCK_SIZE=1048576
+# NFSv3 only, and nfsdcld never runs (Mike, 17 November: "turn off
+# NFSv4 and make it so that nfsdcld never ever runs!").  Every mount the
+# rig makes is vers=3, but nfsd had v4 on, so nfs-server started nfsdcld,
+# the NFSv4 client tracking daemon; it spun all day on a broken pipe
+# after an nfs-server restart (FLAMEGRAPH round 109).  The drop-in
+# EXP_NFSD_V4=on holds one run to an nfsd serving NFSv4 too (FLAMEGRAPH
+# round 264's NFSv4.2 arm, v42-264.sh, which puts NFSv3 only back).
+# V3ONLY_CONF turns v4 off for nfsdctl at each start (apply restarts
+# nfs-server when /proc/fs/nfsd/versions still has it), and
+# nfsdcld.service is masked and stopped, so nfs-server's Wants= of it
+# starts nothing.
+V3ONLY_CONF=/etc/nfs.conf.d/zc-nfsv3-only.conf
+nfsd_v4() { grep -qE '(^| )\+4' /proc/fs/nfsd/versions 2>/dev/null && echo on || echo off; }
+nfsdcld_state() { echo "$(systemctl is-enabled nfsdcld 2>/dev/null || true), $(pgrep -x nfsdcld > /dev/null && echo running || echo not running)"; }
 # The sunrpc module's settings that a run may change, and their values at
 # rest.  A mode changes some of them (mode_expect below).
 declare -A REST=(
@@ -240,7 +285,7 @@ declare -A REST=(
 	[svc_tcp_rx_copy_below]=1024
 	[svc_tcp_spare_bytes_max]=67108864
 	[svc_tcp_rx_want_eighths]=6	# FLAMEGRAPH round 25 (26 October): three quarters of the open window
-	[svc_tcp_rx_target_window]=0	# at rest; a two-port loan run's is common.sh's TWO_WINDOW (10 on tardis2)
+	[svc_tcp_rx_target_window]=0	# at rest; a two-port loan run's is common.sh's TWO_WINDOW (20 on tardis2)
 )
 # Settings a later kernel no longer has: held where the kernel has them, and
 # reported, not failed, where it does not.  svc_tcp_rx_copy_unlocked was
@@ -329,6 +374,9 @@ RODATA=noalias
 # xeu without it is not held to it.
 declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_indir_size]=128 [irq_msix_mask]=Y [rx_prefetch]=Y [rx_gro_frags]=Y [rx_refill_mid]=0)
 [ $HOST = tardis2 ] && XEU[rx_refill_mid]=16
+# tso_max_size (kmod-xsight Release 18, FLAMEGRAPH round 243): the largest
+# TSO skb the port takes; 256 KiB on tardis2, where GSO_MAX uses it.
+[ $HOST = tardis2 ] && XEU[tso_max_size]=262144
 # num_rings, the ring pairs a port can have (the driver's own, read only at
 # load; /etc/modprobe.d/xeu.conf): 4 on tardis2 since 11 November (Mike),
 # the four a port the setting uses.  At the driver's default of eight, each
@@ -336,6 +384,11 @@ declare -A XEU=([rx_buf_size]=8192 [rx_ip_align]=2 [rx_refill_thresh]=8 [rss_ind
 # four, and at Release 15's reload they ran the region dry for about 30 s
 # (alloc_fail 13).  Eight rings now take a reload.  Not held elsewhere.
 [ $HOST = tardis2 ] && XEU[num_rings]=4
+# tx_in_rx_napi (kmod-xsight Release 18, FLAMEGRAPH round 153, dropped:
+# patches/dropped/0029): RX ring i's poll reaps TX ring i's completions,
+# one NAPI context a ring pair.  N, the driver's default; an xeu without
+# it, Release 17 and every kmod-xsight since the drop, is not held to it.
+XEU[tx_in_rx_napi]=N
 XP=/sys/module/xeu/parameters/rx_prefetch
 XG=/sys/module/xeu/parameters/rx_gro_frags
 XR=/sys/module/xeu/parameters/rx_refill_mid
@@ -369,6 +422,97 @@ RTC_CPUS=
 [ $HOST = tardis2 ] && RTC_CPUS=$NFSD_CPUSET
 RTC_CPUS_SETTLED=$RTC_CPUS
 [ -n "${EXP_RTC_CPUS:-}" ] && { [ "$EXP_RTC_CPUS" = none ] && RTC_CPUS= || RTC_CPUS=$EXP_RTC_CPUS; }
+# The unbound workqueues' CPUs (/sys/devices/virtual/workqueue/cpumask):
+# nfsd's CPUs on tardis2 since 21 November (Mike: "we need to exert
+# control such that XFS avoids ring cpus").  FLAMEGRAPH round 175's
+# t2-r1344: nfsd's file handle borrow sweep, on the unbound system_dfl_wq,
+# dropped the last references of 48 deleted files on ring CPU 1, and XFS,
+# which queues an inode's inactivation on the releasing CPU, freed them
+# all there beside the ring.  Every unbound worker (that sweep, the file
+# cache's laundrette, the export stats reaper and any other subsystem's)
+# then runs off the rings; per-CPU work still runs where it is queued.
+# EXP_WQ_CPUS holds a run to another cpulist, "all" to every CPU (the
+# kernel's default); elsewhere it is not held.
+WQ_CPUS=
+[ $HOST = tardis2 ] && WQ_CPUS=$NFSD_CPUSET
+[ -n "${EXP_WQ_CPUS:-}" ] && WQ_CPUS=$EXP_WQ_CPUS
+WQM=/sys/devices/virtual/workqueue/cpumask
+wq_mask() {	# wq_mask <cpulist|all>: the mask as the kernel prints it
+	python3 -I -c '
+import sys
+n = int(open("/sys/devices/system/cpu/possible").read().split("-")[-1]) + 1
+m = 0
+for r in sys.argv[1].split(","):
+    if r == "all": m = (1 << n) - 1; continue
+    a, _, b = r.partition("-"); b = b or a
+    for c in range(int(a), int(b) + 1): m |= 1 << c
+w = (n + 31) // 32
+print(",".join("%08x" % ((m >> (32 * i)) & 0xffffffff) for i in reversed(range(w))))' "$1"
+}
+# sunrpc's svc_rtc_spill_cpus and svc_rtc_spill_weight ("SUNRPC: Let the
+# rtc balance spill onto other CPUs as a last resort", 219a15abdd219;
+# FLAMEGRAPH round 116): CPUs the balance places work items on after
+# svc_rtc_cpus, each counting as holding the weight.  Settled: none, and
+# the default weight 2.  EXP_RTC_SPILL_CPUS ("none" for empty) and
+# EXP_RTC_SPILL_WEIGHT hold a run to others.  A sunrpc without them is not
+# BAD while none are wanted.  The code is gone at the tip since 19 November
+# (143e3df791c88, Mike: "please revert all code changes associated with the
+# spill at the tip of the tree"; FLAMEGRAPH round 154): a sunrpc built from
+# it has neither parameter.
+RTC_SPILL_CPUS=
+RTC_SPILL_WEIGHT=2
+RTC_SPILL_CPUS_SETTLED=$RTC_SPILL_CPUS
+RTC_SPILL_WEIGHT_SETTLED=$RTC_SPILL_WEIGHT
+[ -n "${EXP_RTC_SPILL_CPUS:-}" ] && { [ "$EXP_RTC_SPILL_CPUS" = none ] && RTC_SPILL_CPUS= || RTC_SPILL_CPUS=$EXP_RTC_SPILL_CPUS; }
+[ -n "${EXP_RTC_SPILL_WEIGHT:-}" ] && RTC_SPILL_WEIGHT=$EXP_RTC_SPILL_WEIGHT
+# sunrpc's svc_rtc_send_more ("SUNRPC: Let the rtc send FIFO batch replies
+# with MSG_MORE", 852fb67105d5b; FLAMEGRAPH round 120): N, its default,
+# at rest; EXP_RTC_SEND_MORE holds a run to Y.  A sunrpc without it is not
+# BAD while N is wanted.
+RTC_SEND_MORE=N
+RTC_SEND_MORE_SETTLED=$RTC_SEND_MORE
+[ -n "${EXP_RTC_SEND_MORE:-}" ] && RTC_SEND_MORE=$EXP_RTC_SEND_MORE
+# sunrpc's svc_rtc_rebalance_ms ("SUNRPC: Move rtc connections off the
+# busiest CPU as they run", 4c084f9754fe1; FLAMEGRAPH round 126): 250 at
+# rest since FLAMEGRAPH round 177 (Mike, 22 November: "having the
+# rebalancer on (250ms) and rebalance_count Y is suitable for settled.sh,
+# so for all test modes it would default to one: WRITE, READ and IOPS"),
+# with svc_rtc_rebalance_count Y below: the WRITE and READ passes at both
+# read 77.72 and 82.72 GB/s (t2-r1463, r1464; 77.87 and 82.56 off,
+# r1461, r1462).  0, off, until then.  EXP_RTC_REBALANCE_MS holds a run
+# to another.  A sunrpc without it is not BAD while 0 is wanted.
+RTC_REBALANCE_MS=250
+RTC_REBALANCE_MS_SETTLED=$RTC_REBALANCE_MS
+[ -n "${EXP_RTC_REBALANCE_MS:-}" ] && RTC_REBALANCE_MS=$EXP_RTC_REBALANCE_MS
+# sunrpc's svc_rtc_rebalance_count ("SUNRPC: Rebalance rtc connections by
+# count when busy cannot tell", 8d133a8f23603; FLAMEGRAPH round 177): each
+# rebalance pass first evens the CPUs' connection counts to within one.  It
+# acts only while svc_rtc_rebalance_ms is not 0.  Y at rest since round
+# 177, with the rebalancer above: at settled-iops.sh every CPU at two of
+# the 96 connections from the load's fourth second, 3.64 to 3.68 M IOPS
+# against 3.44 to 3.49 at N (t2-r1455 to r1460).  EXP_RTC_REBALANCE_COUNT
+# holds a run to another.  A sunrpc without it is not BAD while N is
+# wanted.
+RTC_REBALANCE_COUNT=Y
+RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
+[ -n "${EXP_RTC_REBALANCE_COUNT:-}" ] && RTC_REBALANCE_COUNT=$EXP_RTC_REBALANCE_COUNT
+# sunrpc's svc_reply_recycle ("SUNRPC: Recycle a reply's pages on the CPU
+# that released them", 702d0bc4e9134, with its shrinker, aa8e665450a89;
+# FLAMEGRAPH round 178): the reply pages each CPU keeps for its next
+# calls once TCP lets them go.  128 at rest since FLAMEGRAPH round 181
+# (Mike, 24 November: "if 128 holds, settle it at 128 in settled.sh"),
+# in every mode: the IOPS sweep (t2-r1540 to r1548) kept the gain from
+# 64 on, 3.77 M at 128 against 3.68 and 3.69 at 0, 94% of the pages
+# reused; READ passes at 128 read 82.21 and 82.45 GB/s with the rings 20
+# and 21% (t2-r1549, r1551), at 0 82.11 and 82.09.  It was 1024 from
+# round 178 (Mike, 23 November: "hold it at 1024"; t2-r1483 to r1488),
+# which made READ passes run slow: 80.90 and 81.70 with the rings 26 to
+# 30% and twice the qdisc's requeues (t2-r1537, r1539).  0, off, before
+# round 178.  EXP_REPLY_RECYCLE holds a run to another.  A sunrpc without
+# it is not BAD while 0 is wanted.
+REPLY_RECYCLE=128
+REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
+[ -n "${EXP_REPLY_RECYCLE:-}" ] && REPLY_RECYCLE=$EXP_REPLY_RECYCLE
 # sunrpc's svc_rtc_balance, placing each rtc work item on the eligible CPU
 # holding the fewest rather than by a hash ("SUNRPC: Optionally place each
 # rtc work item on the least-loaded CPU", fe25e474fa3de; FLAMEGRAPH round
@@ -381,6 +525,23 @@ RTC_BALANCE=N
 [ $HOST = tardis2 ] && RTC_BALANCE=Y
 RTC_BALANCE_SETTLED=$RTC_BALANCE
 [ -n "${EXP_RTC_BALANCE:-}" ] && RTC_BALANCE=$EXP_RTC_BALANCE
+# sunrpc's svcauth_borrow (the AUTH_SYS borrow, d8161366f11b2 and its
+# fixes; FLAMEGRAPH round 111: 2.4% more 4 KiB READ IOPS at Y) and nfsd's
+# export_borrow_slots (the export borrow's entries a thread, bbcc6e8d1389d;
+# round 110) are not held at rest: their defaults, Y and 16, run there
+# unaudited.  EXP_SVCAUTH_BORROW (Y or N) and EXP_EXPORT_BORROW_SLOTS (0
+# to 64) hold a run (and apply) to them; settled-iops.sh holds Y and 16
+# (Mike, 18 November: "add both to settled-iops.sh").  A sunrpc or nfsd
+# without them is BAD when they are held.
+SVCAUTH_BORROW=${EXP_SVCAUTH_BORROW:-}
+EXPORT_BORROW_SLOTS=${EXP_EXPORT_BORROW_SLOTS:-}
+# nfsd's fh_borrow_slots, the decoded file handles each thread keeps
+# (ecd2a7522e0ee; FLAMEGRAPH round 114), is not held at rest either (its
+# default is 16).  EXP_FH_BORROW_SLOTS (0 to 64) holds a run (and apply)
+# to it; settled-iops.sh holds 48 (Mike, 18 November: "keep
+# fh_borrow_slots at 48").  It is read only as a thread or rtc rqst
+# starts, so a change is written with nfs-server restarted after.
+FH_BORROW_SLOTS=${EXP_FH_BORROW_SLOTS:-}
 # sunrpc's svc_rtc_send_max, the bytes a connection's send queue may hold
 # before its rtc work item takes another call ("SUNRPC: Bound the replies
 # a run-to-completion connection holds", f379dad69c793).  1.5 MiB on
@@ -398,21 +559,33 @@ RTC_BALANCE_SETTLED=$RTC_BALANCE
 # what reached the socket (t2-r840: 67.75 at 512 KiB).  A sunrpc whose
 # rtc_stats has no send_nospace lacks the write-space fix, and audits BAD
 # with the bound set.  0 elsewhere.
+# 1.25 MiB on tardis2 since 26 November (Mike: "yes, run WRITE and IOPS
+# at 1.25 MiB, then settle it"; FLAMEGRAPH round 201), with
+# tcp_limit_output_bytes 128 KiB and the client's RX rings at 256: the
+# READ pass's Send-Q a socket 0.38 to 0.47 MB against 0.83 to 0.87, the
+# memory 1.21 to 1.30 bytes a byte sent against 1.50 to 1.52, the drives
+# 12.6 to 14.3 deep against 10.7, at the same rate (82.99 and 81.55
+# against 82.24 and 81.96); WRITE 78.82, IOPS 3.96 and 3.96 M at it
+# (t2-r1734 to r1740).
 # EXP_RTC_SEND_MAX holds a run (and apply) to other bytes, 0 for none.
 RTC_SEND_MAX=0
-[ $HOST = tardis2 ] && RTC_SEND_MAX=1572864
+[ $HOST = tardis2 ] && RTC_SEND_MAX=1310720
 RTC_SEND_MAX_SETTLED=$RTC_SEND_MAX
 [ -n "${EXP_RTC_SEND_MAX:-}" ] && RTC_SEND_MAX=$EXP_RTC_SEND_MAX
-# Receive Flow Steering: a flow table of 32768 on tardis2 since 17
-# November (Mike; round 105's base), off elsewhere (no RPS on any
-# queue, no flow table).
+# Receive Flow Steering: off everywhere (no RPS on any queue, no flow
+# table), on tardis2 too since 27 November (Mike: "yes, settle RFS off
+# in settled.sh"; FLAMEGRAPH round 206: IOPS 4.34 and 4.42 M against
+# 3.81 and 3.96 at 32768, READ 81.54 and 82.90 GB/s against 79.77 and
+# 81.66, WRITE 78.73, and 0 to 1 retransmits a pass against up to
+# 1,307: TCP's receive stays on the ring CPUs, off nfsd's full ones, and
+# the IPI a hand-off is gone).  From 17 November it was a flow table of
+# 32768 on tardis2 (round 105's base).
 # EXP_RFS=<flow table entries> holds a run (and apply) to RFS with every
 # receive queue's rps_cpus at nfsd's CPUs and an eighth of the entries
 # as its rps_flow_cnt, so a connection's frames are processed on the CPU
 # that last sent on it (FLAMEGRAPH round 104: the READ pages' frees on
 # the CPU that allocated them).
 RFS_SETTLED=0
-[ $HOST = tardis2 ] && RFS_SETTLED=32768
 RFS=${EXP_RFS:-$RFS_SETTLED}
 # EXP_RPS=<cpulist> holds a run (and apply) to plain RPS, no flow table:
 # every receive queue's rps_cpus at those CPUs, so the ring CPUs keep the
@@ -489,11 +662,27 @@ declare -A SYSCTL=(
 # EXP_TCP_LOB holds a run (and apply) to another net.ipv4.tcp_limit_output_bytes:
 # the bytes a socket may have below TCP, in the qdisc and the NIC (TCP small
 # queues; FLAMEGRAPH round 105: READs on the base held 2.75 MB a socket there).
-# 256 KiB on tardis2 since 17 November (Mike; round 105's base), 4 MiB
-# elsewhere.
-[ $HOST = tardis2 ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=262144
+# 128 KiB on tardis2 since 26 November (Mike: "yes, run WRITE and IOPS
+# at 128K, then settle it"; FLAMEGRAPH round 201): with the client's RX
+# rings at 256 the READ pass's rings run 26 to 28% busy against 30 to
+# 35% at 256 KiB, at the same rate (82.32 and 81.84 against 82.34 and
+# 80.46), the bytes below TCP waiting in the socket instead; WRITE 78.89,
+# IOPS 3.89 and 3.95 M at it (t2-r1731 to r1733).  256 KiB from 17
+# November (round 105's base), 4 MiB elsewhere.
+[ $HOST = tardis2 ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=131072
 TCP_LOB_SETTLED=${SYSCTL[net.ipv4.tcp_limit_output_bytes]}
 [ -n "${EXP_TCP_LOB:-}" ] && SYSCTL[net.ipv4.tcp_limit_output_bytes]=$EXP_TCP_LOB
+# EXP_SYSCTL holds a run (and apply) to other values of any of the sysctls
+# above, as "name=value;name=value" (settled-iops.sh: David Flynn's socket
+# buffers).  Each one that differs is named in the audit's OFF.
+declare -A SYSCTL_SETTLED; for k in "${!SYSCTL[@]}"; do SYSCTL_SETTLED[$k]=${SYSCTL[$k]}; done
+if [ -n "${EXP_SYSCTL:-}" ]; then
+	IFS=';' read -ra _xs <<< "$EXP_SYSCTL"
+	for _x in "${_xs[@]}"; do
+		[ -n "${SYSCTL[${_x%%=*}]+y}" ] || { echo "EXP_SYSCTL: ${_x%%=*} is not a sysctl settled.sh holds"; exit 2; }
+		SYSCTL[${_x%%=*}]=${_x#*=}
+	done
+fi
 # The client's, read over its management address and never changed from
 # here ("the client untouched"): what bears on how it receives and sends.
 declare -A CLI_SYSCTL=(
@@ -502,6 +691,7 @@ declare -A CLI_SYSCTL=(
 	[net.core.rmem_max]=4194304
 	[net.core.wmem_max]=4194304
 	[net.ipv4.tcp_congestion_control]=cubic
+	[kernel.io_uring_disabled]=0
 	[net.core.netdev_max_backlog]=1000
 	[net.core.netdev_budget]=300
 	[net.core.netdev_budget_usecs]=2000
@@ -514,10 +704,84 @@ declare -A CLI_SYSCTL=(
 	[net.ipv4.tcp_ecn]=2
 )
 declare -A CLI_DEV=([a]=ens3np0 [b]=ens6np0)	# the client's end of each port
+# The client's kernel and what it brings, also read only (Mike, 17
+# November: "add the client audit"; FLAMEGRAPH round 109).  Build 541,
+# the canary-WIP tip, since 17 November (build 469 before): its rpciod
+# is per-CPU (David Flynn's ccaaf769083fe) and its WRITE pass reads 75
+# GB/s against 77.8 on 469 (WRITE.md).  twoport.sh holds xprtiod strict
+# (and leaves it so), and for a run sets the workqueue scope to numa and
+# stops irqbalance, putting both back after: at rest they read as below.
+# AUDIT_CLIENT=0 leaves the client out, for a run on tardis2 alone (by
+# loopback, FLAMEGRAPH round 264: Mike lent 106 to a coworker for the day
+# on 3 December, booted into another kernel, and it is not to be touched).
+# EXP_CLI_KERNEL holds a run to another client kernel, and EXP_CLI_WQ
+# ("rpciod/per_cpu=0 ...") its workqueues to what that kernel has
+# (build 469's rpciod is not per-CPU: FLAMEGRAPH round 136).
+# Build 545 since 20 November (Mike rebooted the client into it), with
+# the tip's 17 NFS client modules in its updates/.  Its sunrpc has the
+# per-CPU transport choice behind nconnect_percpu, which is N: the
+# balanced round-robin, as the reverted stack in build 541's updates/
+# ran (FLAMEGRAPH round 136).  xprt_numa_map needs nconnect_percpu=Y,
+# so it is held at its default N; the reverted stack had neither.
+# EXP_CLI_MOD ("sunrpc/nconnect_percpu=Y ...") holds a run to other
+# client module parameters (FLAMEGRAPH round 211).
+# Build 554 since 29 November (Mike: "yes, settle 554"; FLAMEGRAPH round
+# 213): the tip after round 212 (ee74e02f9fee3), its NFS client stack its
+# own, nothing in its updates/; 4.53, 4.59 and 4.48 M IOPS
+# (t2-r1904..r1906).
+# Build 559 since 1 December (Mike: "yes, update CLI_KERNEL to 559"):
+# the gitlab build rebased onto upstream 7.3-stable v7.3.7, its NFS
+# client stack its own (sunrpc 85BF), nothing in its updates/.
+# Since 2 December its updates/ holds FLAMEGRAPH round 250's stack (Mike:
+# "keep this code ... and add using it to the settled.sh"): 559's own
+# source with 9acb465704eae, an O_DIRECT READ's pages in one header over
+# RPC (nfs 44B7, sunrpc 4CA9), and /etc/modprobe.d/zc-nfs.conf sets
+# nfs.direct_read_batching=1 at every load: the client's CPU a 256 KiB
+# READ 89.5 us against 107.7.  Since 2 December, late, round 255's (nfs
+# 9092, H255: NOWAIT READs from io_uring's registered buffers batched too,
+# an I/O of one page not; IOPS, READ and WRITE passes held).  Since 3
+# December, round 258's (nfs A21E, H258: a batch's pages extracted
+# without a reference; the client 3.7 us less a READ).  Since 3
+# December, late, round 259's (nfs 1CE3, H259: O_DIRECT WRITEs batched
+# into one header by RPC; the client 49.0 us a 256 KiB WRITE against
+# 90.1), and zc-nfs.conf also sets nfs.direct_write_batching=1, audited
+# at Y.  Since 4 December, rounds 264 and 265's (nfs 9836, H265: an
+# O_DIRECT READ, and a flexfiles DS READ, completed without a trip to
+# nfsiod; IOPS +2.1%, the client 3.0% less a READ), the parameters the
+# same.  Nothing here writes to the client, so the
+# audit reads it: a loaded module without the parameter (559's own nfs)
+# is BAD, not "not loaded".
+CLI_KERNEL=7.3.7-18.hs.559.canary.el9.x86_64
+CLI_CMDLINE="idle=poll processor.max_cstate=1 intel_idle.max_cstate=0 iommu=off selinux=0"
+declare -A CLI_MOD=([sunrpc/nconnect_percpu]=N [sunrpc/xprt_numa_map]=N [nfs/nowait_writable]=N [nfs/direct_read_batching]=Y [nfs/direct_write_batching]=Y)
+declare -A CLI_WQ=([rpciod/per_cpu]=1 [xprtiod/per_cpu]=0 [xprtiod/affinity_strict]=1)
+CLI_MTU=9000
+CLI_WQ_SCOPE_REST=cache_shard
+# The client ports' RX rings, 256 entries a channel since 26 November
+# (Mike: "settle the client's rx rings at 256"; FLAMEGRAPH round 199):
+# against mlx5's 1024 the READ pass costs the client 99 us of CPU a
+# 256 KiB READ against 119 and 2.75 bytes of its memory a byte read
+# against 4.0, its drops all but end, for a rate about 1.1 GB/s lower
+# (81.56 to 81.93 against 82.70 and 82.72); WRITEs and IOPS are as at
+# 1024.  Set on the client by its udev rule
+# /etc/udev/rules.d/99-zc-rx-ring.rules (at boot); EXP_CLI_RX_RING
+# holds a run to another size.
+CLI_RX_RING=256
 SRV_QDISC=fq_codel	# under the mq of each server port; apply puts it back (round 07 tries pfifo_fast)
 GRO_MAX=65536	# each server port's gro_max_size and gro_ipv4_max_size (round 09 tries BIG TCP)
 gro_max() { ip -d link show $1 | grep -oE 'gro_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
 set_gro_max() { ip link set dev $1 gro_max_size $2 gro_ipv4_max_size $2; }
+# each server port's gso_max_size and gso_ipv4_max_size: the largest skb TCP
+# builds to send.  Above 64 KiB it needs an xeu with tso_max_size (FLAMEGRAPH
+# round 243); EXP_GSO_MAX holds a run, and apply, to another size.
+GSO_MAX=65536
+# tardis2 at 256 KiB since 2 December (FLAMEGRAPH round 243, Mike: "keep
+# it"): kmod-xsight Release 18's xeu (tso_max_size), installed from its
+# RPM, takes it.
+[ $HOST = tardis2 ] && GSO_MAX=262144
+GSO=${EXP_GSO_MAX:-$GSO_MAX}
+gso_max() { ip -d link show $1 | grep -oE 'gso_(ipv4_)?max_size [0-9]+' | awk '{print $2}' | sort -u | paste -sd,; }
+set_gso_max() { ip link set dev $1 gso_max_size $2 gso_ipv4_max_size $2; }
 # NAPI's deferral of a port's receive interrupts, as napi_defer_hard_irqs
 # and gro_flush_timeout in ns: a poll that completes leaves the ring masked
 # and NAPI polls again from the timer, unmasking only after that many polls
@@ -577,7 +841,12 @@ xeu_release() {	# the loaded xeu's kmod-xsight release, or why it cannot be told
 	local f; f=$(modinfo -n xeu 2>/dev/null) || { echo "no xeu"; return; }
 	[ "$(cat /sys/module/xeu/srcversion 2>/dev/null)" = "$(modinfo -F srcversion "$f")" ] ||
 		{ echo "loaded xeu is not $f"; return; }
-	rpm -qf --qf '%{RELEASE}\n' "$f" 2>/dev/null | head -1 | sed 's/\..*//'
+	# EXP_XEU_RELEASE: an xeu built from kernel-rpmtree's spec but not
+	# installed from its RPM (FLAMEGRAPH round 153's Release 18 in updates/)
+	# (rpm -qf prints "not owned" on stdout, so its status decides)
+	local r; r=$(rpm -qf --qf '%{RELEASE}\n' "$f" 2>/dev/null) &&
+		{ echo "$r" | head -1 | sed 's/\..*//'; return; }
+	[ -n "${EXP_XEU_RELEASE:-}" ] && echo "$EXP_XEU_RELEASE" || echo "$f not from an RPM"
 }
 nfsd_cpus() {	# how many of nfsd's threads are allowed which CPUs
 	for t in $(pgrep -x nfsd); do taskset -cp $t 2> /dev/null | awk '{print $NF}'; done | sort | uniq -c | awk '{printf "%s%s on %s", (NR > 1 ? ", " : ""), $1, $2}'
@@ -625,7 +894,16 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ -n "${EXP_NFSD_CPUS:-}" ] && OFF="$OFF nfsd_cpus=$EXP_NFSD_CPUS"
 	[ -n "${EXP_RTC_READ:-}" ] && [ "$EXP_RTC_READ" != "$RTC_READ_SETTLED" ] && OFF="$OFF rtc_read=$EXP_RTC_READ"
 	[ "$RTC_CPUS" != "$RTC_CPUS_SETTLED" ] && OFF="$OFF svc_rtc_cpus=${RTC_CPUS:-none}"
+	[ "$RTC_SPILL_CPUS" != "$RTC_SPILL_CPUS_SETTLED" ] && OFF="$OFF svc_rtc_spill_cpus=${RTC_SPILL_CPUS:-none}"
+	[ "$RTC_SPILL_WEIGHT" != "$RTC_SPILL_WEIGHT_SETTLED" ] && OFF="$OFF svc_rtc_spill_weight=$RTC_SPILL_WEIGHT"
+	[ "$RTC_SEND_MORE" != "$RTC_SEND_MORE_SETTLED" ] && OFF="$OFF svc_rtc_send_more=$RTC_SEND_MORE"
+	[ "$RTC_REBALANCE_MS" != "$RTC_REBALANCE_MS_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_ms=$RTC_REBALANCE_MS"
+	[ "$RTC_REBALANCE_COUNT" != "$RTC_REBALANCE_COUNT_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_count=$RTC_REBALANCE_COUNT"
+	[ "$REPLY_RECYCLE" != "$REPLY_RECYCLE_SETTLED" ] && OFF="$OFF svc_reply_recycle=$REPLY_RECYCLE"
 	[ "$RTC_BALANCE" != "$RTC_BALANCE_SETTLED" ] && OFF="$OFF svc_rtc_balance=$RTC_BALANCE"
+	[ -n "$SVCAUTH_BORROW" ] && OFF="$OFF svcauth_borrow=$SVCAUTH_BORROW"
+	[ -n "$EXPORT_BORROW_SLOTS" ] && OFF="$OFF export_borrow_slots=$EXPORT_BORROW_SLOTS"
+	[ -n "$FH_BORROW_SLOTS" ] && OFF="$OFF fh_borrow_slots=$FH_BORROW_SLOTS"
 	[ "$RTC_SEND_MAX" != "$RTC_SEND_MAX_SETTLED" ] && OFF="$OFF svc_rtc_send_max=$RTC_SEND_MAX"
 	[ "$RFS" != "$RFS_SETTLED" ] && OFF="$OFF rfs=$RFS"
 	[ -n "$RPS_CPUS" ] && OFF="$OFF rps=$RPS_CPUS"
@@ -634,10 +912,17 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ "${EXP_NOTRACK:-}" = absent ] && OFF="$OFF zc_notrack=absent"
 	[ "${EXP_NETAVARK:-}" = present ] && OFF="$OFF netavark=present"
 	[ -n "${EXP_GRO_MAX:-}" ] && [ "$EXP_GRO_MAX" != "$GRO_MAX" ] && OFF="$OFF gro_max=$EXP_GRO_MAX"
+	[ "$GSO" != "$GSO_MAX" ] && OFF="$OFF gso_max=$GSO"
 	for k in $PORTS; do [ -n "${EXP_DEFER:-}" ] && [ "$EXP_DEFER" != "${DEFER[$k]}" ] && OFF="$OFF defer_$k=$EXP_DEFER"; done
 	[ -n "${EXP_SRV_QDISC:-}" ] && [ "$EXP_SRV_QDISC" != "$SRV_QDISC" ] && OFF="$OFF srv_qdisc=$EXP_SRV_QDISC"
 	[ -n "${EXP_SKB_DEFER_MAX:-}" ] && [ "$EXP_SKB_DEFER_MAX" != "${SYSCTL[net.core.skb_defer_max]}" ] && OFF="$OFF skb_defer_max=$EXP_SKB_DEFER_MAX"
 	[ -n "${EXP_TCP_LOB:-}" ] && [ "$EXP_TCP_LOB" != "$TCP_LOB_SETTLED" ] && OFF="$OFF tcp_limit_output_bytes=$EXP_TCP_LOB"
+	[ "$NFSD_THREADS" != "$NFSD_THREADS_SETTLED" ] && OFF="$OFF nfsd_threads=$NFSD_THREADS"
+	[ "$NVME_COAL" != "$NVME_COAL_SETTLED" ] && OFF="$OFF nvme_coal=$NVME_COAL"
+	for k in $(printf '%s\n' "${!SYSCTL[@]}" | sort); do
+		[ $k = net.ipv4.tcp_limit_output_bytes ] && continue
+		[ "${SYSCTL[$k]}" = "${SYSCTL_SETTLED[$k]}" ] || OFF="$OFF $k=${SYSCTL[$k]// /,}"
+	done
 	[ -n "${EXP_RODATA:-}" ] && [ "$EXP_RODATA" != "$RODATA" ] && OFF="$OFF rodata=$EXP_RODATA"
 	[ -n "${EXP_RX_REGION_STACK:-}" ] && [ "$EXP_RX_REGION_STACK" != "$RX_REGION_STACK" ] && OFF="$OFF rx_region_stack=$EXP_RX_REGION_STACK"
 	[ -n "${EXP_REGION_PAGES:-}" ] && [ "$EXP_REGION_PAGES" != "$REGION_PAGES" ] && OFF="$OFF region_pages=$EXP_REGION_PAGES"
@@ -648,7 +933,10 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 		[ -n "${!xv:-}" ] && [ "${!xv}" != "${XEU[$xk]}" ] && OFF="$OFF $xk=${!xv}"
 	done
 	[ -n "${EXP_LAYOUT:-}" ] && OFF="$OFF layout=$EXP_LAYOUT"
+	[ -n "${EXP_XEU_RELEASE:-}" ] && OFF="$OFF xeu_release=$EXP_XEU_RELEASE"
+	[ -n "${EXP_RINGS:-}" ] && [ "$EXP_RINGS" != "$RINGS" ] && OFF="$OFF rings=$EXP_RINGS"
 	[ -n "${EXP_QDISC:-}" ] && [ "$EXP_QDISC" != fq_codel ] && OFF="$OFF client_qdisc=$EXP_QDISC"
+	[ -n "${EXP_CLI_RX_RING:-}" ] && [ "$EXP_CLI_RX_RING" != "$CLI_RX_RING" ] && OFF="$OFF client_rx_ring=$EXP_CLI_RX_RING"
 	[ -n "${EXP_QDISC_A:-}" ] && [ "$EXP_QDISC_A" != fq_codel ] && OFF="$OFF client_qdisc_a=$EXP_QDISC_A"
 	[ -n "${EXP_QDISC_B:-}" ] && [ "$EXP_QDISC_B" != fq_codel ] && OFF="$OFF client_qdisc_b=$EXP_QDISC_B"
 	return 0
@@ -668,10 +956,57 @@ audit_nfsd() {
 	elif [ -n "$RTC_CPUS_SETTLED" ]; then
 		bad "sunrpc svc_rtc_cpus" "not in this sunrpc" "a sunrpc with 2e2811d21f8c4"
 	fi
+	if [ -e $SUNRPC/svc_rtc_spill_cpus ]; then
+		want "sunrpc svc_rtc_spill_cpus" "$(cat $SUNRPC/svc_rtc_spill_cpus)" "$RTC_SPILL_CPUS"
+		want "sunrpc svc_rtc_spill_weight" "$(cat $SUNRPC/svc_rtc_spill_weight)" "$RTC_SPILL_WEIGHT"
+	elif [ -n "$RTC_SPILL_CPUS" ]; then
+		bad "sunrpc svc_rtc_spill_cpus" "not in this sunrpc" "a sunrpc with 219a15abdd219"
+	fi
+	if [ -e $SUNRPC/svc_rtc_send_more ]; then
+		want "sunrpc svc_rtc_send_more" "$(cat $SUNRPC/svc_rtc_send_more)" "$RTC_SEND_MORE"
+	elif [ "$RTC_SEND_MORE" = Y ]; then
+		bad "sunrpc svc_rtc_send_more" "not in this sunrpc" "a sunrpc with 852fb67105d5b"
+	fi
+	if [ -e $SUNRPC/svc_rtc_rebalance_ms ]; then
+		want "sunrpc svc_rtc_rebalance_ms" "$(cat $SUNRPC/svc_rtc_rebalance_ms)" "$RTC_REBALANCE_MS"
+	elif [ "$RTC_REBALANCE_MS" != 0 ]; then
+		bad "sunrpc svc_rtc_rebalance_ms" "not in this sunrpc" "a sunrpc with 4c084f9754fe1"
+	fi
+	if [ -e $SUNRPC/svc_rtc_rebalance_count ]; then
+		want "sunrpc svc_rtc_rebalance_count" "$(cat $SUNRPC/svc_rtc_rebalance_count)" "$RTC_REBALANCE_COUNT"
+	elif [ "$RTC_REBALANCE_COUNT" != N ]; then
+		bad "sunrpc svc_rtc_rebalance_count" "not in this sunrpc" "a sunrpc with 8d133a8f23603"
+	fi
+	if [ -e $SUNRPC/svc_reply_recycle ]; then
+		want "sunrpc svc_reply_recycle" "$(cat $SUNRPC/svc_reply_recycle)" "$REPLY_RECYCLE"
+	elif [ "$REPLY_RECYCLE" != 0 ]; then
+		bad "sunrpc svc_reply_recycle" "not in this sunrpc" "a sunrpc with 702d0bc4e9134"
+	fi
 	if [ -e $SUNRPC/svc_rtc_balance ]; then
 		want "sunrpc svc_rtc_balance" "$(cat $SUNRPC/svc_rtc_balance)" "$RTC_BALANCE"
 	elif [ "$RTC_BALANCE" = Y ]; then
 		bad "sunrpc svc_rtc_balance" "not in this sunrpc" "a sunrpc with fe25e474fa3de"
+	fi
+	if [ -n "$SVCAUTH_BORROW" ]; then
+		if [ -e $SUNRPC/svcauth_borrow ]; then
+			want "sunrpc svcauth_borrow" "$(cat $SUNRPC/svcauth_borrow)" "$SVCAUTH_BORROW"
+		else
+			bad "sunrpc svcauth_borrow" "not in this sunrpc" "a sunrpc with d8161366f11b2"
+		fi
+	fi
+	if [ -n "$EXPORT_BORROW_SLOTS" ]; then
+		if [ -e /sys/module/nfsd/parameters/export_borrow_slots ]; then
+			want "nfsd export_borrow_slots" "$(cat /sys/module/nfsd/parameters/export_borrow_slots)" "$EXPORT_BORROW_SLOTS"
+		else
+			bad "nfsd export_borrow_slots" "not in this nfsd" "an nfsd with bbcc6e8d1389d"
+		fi
+	fi
+	if [ -n "$FH_BORROW_SLOTS" ]; then
+		if [ -e /sys/module/nfsd/parameters/fh_borrow_slots ]; then
+			want "nfsd fh_borrow_slots" "$(cat /sys/module/nfsd/parameters/fh_borrow_slots)" "$FH_BORROW_SLOTS"
+		else
+			bad "nfsd fh_borrow_slots" "not in this nfsd" "an nfsd with ecd2a7522e0ee"
+		fi
 	fi
 	if [ -e $SUNRPC/svc_rtc_send_max ]; then
 		want "sunrpc svc_rtc_send_max" "$(cat $SUNRPC/svc_rtc_send_max)" "$RTC_SEND_MAX"
@@ -696,6 +1031,8 @@ audit_nfsd() {
 		fi
 	done
 	want "nfsd max_block_size" "$(cat /proc/fs/nfsd/max_block_size 2>/dev/null)" "${EXP_MAX_BLOCK_SIZE:-$MAX_BLOCK_SIZE}"
+	want "nfsd NFSv4" "$(nfsd_v4)" "${EXP_NFSD_V4:-off}"
+	want "nfsdcld" "$(nfsdcld_state)" "masked, not running"
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES}
 	if [ -e $DRC ]; then
 		want "nfsd drc_max_entries" "$(cat $DRC)" "$drc"
@@ -723,7 +1060,7 @@ audit_sysctl() {
 
 audit_client() {	# read only: nothing on the client is changed from here
 	local out k p
-	out=$($SSHC "for k in ${!CLI_SYSCTL[*]}; do echo \"\$k \$(sysctl -n \$k | tr -s ' \\t' '  ')\"; done; for d in ${CLI_DEV[*]}; do echo \"qdisc_\$d \$(tc qdisc show dev \$d | awk '\$1 == \"qdisc\" && \$2 != \"mq\" {print \$2}' | sort -u | paste -sd,)\"; echo \"pause_\$d \$(ethtool -a \$d | awk '/^RX:/ {r = \$2} /^TX:/ {t = \$2} END {print r \"/\" t}')\"; done" 2>/dev/null) ||
+	out=$($SSHC "for k in ${!CLI_SYSCTL[*]}; do echo \"\$k \$(sysctl -n \$k | tr -s ' \\t' '  ')\"; done; for d in ${CLI_DEV[*]}; do echo \"qdisc_\$d \$(tc qdisc show dev \$d | awk '\$1 == \"qdisc\" && \$2 != \"mq\" {print \$2}' | sort -u | paste -sd,)\"; echo \"pause_\$d \$(ethtool -a \$d | awk '/^RX:/ {r = \$2} /^TX:/ {t = \$2} END {print r \"/\" t}')\"; echo \"ring_\$d \$(ethtool -g \$d | awk '/^RX:/ {v = \$2} END {print v}')\"; done" 2>/dev/null) ||
 		{ bad "client reachable at $CLIMGMT" no yes; return; }
 	for k in $(printf '%s\n' "${!CLI_SYSCTL[@]}" | sort); do
 		want "client sysctl $k" "$(awk -v k=$k '$1 == k {$1 = ""; sub(/^ /, ""); print}' <<< "$out")" "${CLI_SYSCTL[$k]}"
@@ -732,7 +1069,39 @@ audit_client() {	# read only: nothing on the client is changed from here
 		local eq=EXP_QDISC_$(tr a-z A-Z <<< $p)
 		want "client ${CLI_DEV[$p]} qdisc" "$(awk -v k=qdisc_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "${!eq:-${EXP_QDISC:-fq_codel}}"
 		want "client ${CLI_DEV[$p]} pause rx/tx" "$(awk -v k=pause_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" off/off
+		want "client ${CLI_DEV[$p]} RX ring" "$(awk -v k=ring_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "${EXP_CLI_RX_RING:-$CLI_RX_RING}"
 	done
+	# the kernel, its command line, workqueues and modules (CLI_KERNEL above)
+	out=$($SSHC "echo kernel \$(uname -r); echo cmdline \$(cat /proc/cmdline); \
+		for k in ${!CLI_WQ[*]}; do echo wq_\$k \$(cat /sys/devices/virtual/workqueue/\$k 2>/dev/null || echo absent); done; \
+		for k in ${!CLI_MOD[*]}; do echo mod_\$k \$( [ -d /sys/module/\${k%%/*} ] && { cat /sys/module/\${k%%/*}/parameters/\${k#*/} 2>/dev/null || echo absent; } || echo unloaded); done; \
+		echo scope \$(cat /sys/module/workqueue/parameters/default_affinity_scope); echo irqbalance \$(systemctl is-active irqbalance); \
+		for d in ${CLI_DEV[*]}; do echo mtu_\$d \$(cat /sys/class/net/\$d/mtu); done" 2>/dev/null) ||
+		{ bad "client reachable at $CLIMGMT" no yes; return; }
+	want "client kernel" "$(awk '$1 == "kernel" {print $2}' <<< "$out")" "${EXP_CLI_KERNEL:-$CLI_KERNEL}"
+	local cl miss=; cl=$(awk '$1 == "cmdline" {$1 = ""; print}' <<< "$out")
+	for k in $CLI_CMDLINE; do [[ " $cl " == *" $k "* ]] || miss="$miss $k"; done
+	want "client kernel command line" "${miss:+missing$miss}${miss:-has $CLI_CMDLINE}" "has $CLI_CMDLINE"
+	for k in $(printf '%s\n' "${!CLI_WQ[@]}" | sort); do
+		local w=${CLI_WQ[$k]} e
+		for e in ${EXP_CLI_WQ:-}; do [ "${e%%=*}" = "$k" ] && w=${e#*=}; done
+		want "client workqueue $k" "$(awk -v k=wq_$k '$1 == k {print $2}' <<< "$out")" "$w"
+	done
+	for k in $(printf '%s\n' "${!CLI_MOD[@]}" | sort); do
+		local v; v=$(awk -v k=mod_$k '$1 == k {print $2}' <<< "$out")
+		local m=${CLI_MOD[$k]}
+		for e in ${EXP_CLI_MOD:-}; do [ "${e%%=*}" = "$k" ] && m=${e#*=}; done
+		if [ "$v" = unloaded ]; then printf '  --   %-34s %s\n' "client ${k%%/*}.${k#*/}" "module not loaded"; else want "client ${k%%/*}.${k#*/}" "$v" "$m"; fi
+	done
+	for p in $PORTS; do
+		want "client ${CLI_DEV[$p]} MTU" "$(awk -v k=mtu_${CLI_DEV[$p]} '$1 == k {print $2}' <<< "$out")" "$CLI_MTU"
+	done
+	if [ "${mode:-}" = rest ]; then	# a run sets these, and puts them back after
+		want "client workqueue scope" "$(awk '$1 == "scope" {print $2}' <<< "$out")" "$CLI_WQ_SCOPE_REST"
+		want "client irqbalance" "$(awk '$1 == "irqbalance" {print $2}' <<< "$out")" active
+		# twoport.sh's SRV_ALIAS addresses, removed after each run
+		want "server alias addresses (SRV_ALIAS)" "$(for p in $PORTS; do ip -br -4 addr show dev ${PDEV[$p]}; done | grep -oE '192\.168\.[01]\.23[0-9]' | paste -sd ' ' | grep . || echo none)" none
+	fi
 }
 
 audit_netfilter() {
@@ -748,12 +1117,30 @@ audit_netfilter() {
 	fi
 }
 
+# No trim of the data drives (Mike, 2 December: "we need to disable all
+# trims"; FLAMEGRAPH round 256): the rig's scripts trim only with TRIM=1,
+# and systemd's weekly fstrim.timer (fstrim -a, every mounted drive) is
+# held disabled.  Each fstrim discards a drive's whole free space again,
+# and the passes after trims read slow.
+audit_fstrim() {
+	want "fstrim.timer disabled" "$(systemctl is-enabled fstrim.timer 2>/dev/null)" disabled
+	want "fstrim.timer inactive" "$(systemctl is-active fstrim.timer 2>/dev/null)" inactive
+}
+
 audit_irqbalance() {
 	local p; p=$(pidof irqbalance)
 	want "irqbalance running" "${p:+yes}" yes
 	[ -n "$p" ] || return
 	want "irqbalance leaves xeu alone" "$(tr '\0' '\n' < /proc/$p/cmdline | grep -cx -- --banmod=xeu)" 1
 	want "irqbalance kept off nfsd's CPUs" "$(tr '\0' '\n' < /proc/$p/environ | sed -n 's/^IRQBALANCE_BANNED_CPULIST=//p')" "$NFSD_CPUSET"
+}
+
+audit_wq() {
+	if [ -n "$WQ_CPUS" ]; then
+		want "unbound workqueues on CPUs $WQ_CPUS" "$(cat $WQM)" "$(wq_mask $WQ_CPUS)"
+	else
+		printf '  --   %-34s %s\n' "unbound workqueue CPUs" "$(cat $WQM) (not held on $HOST)"
+	fi
 }
 
 srv_qdisc() {	# srv_qdisc <dev>: the qdiscs under the port's mq, one name if all alike
@@ -775,6 +1162,7 @@ audit_port() {	# audit_port <a|b>
 	want "$d mtu" "$(cat /sys/class/net/$d/mtu)" $MTU
 	want "$d qdisc" "$(srv_qdisc $d)" "${EXP_SRV_QDISC:-$SRV_QDISC}"
 	want "$d GRO max size" "$(gro_max $d)" "${EXP_GRO_MAX:-$GRO_MAX}"
+	want "$d GSO max size" "$(gso_max $d)" "$GSO"
 	want "$d NAPI deferral" "$(defer $d)" "${EXP_DEFER:-${DEFER[$p]}}"
 	want "$d rings" "$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')" ${EXP_RINGS:-$RINGS}
 	want "$d ring depth" "$(ethtool -g $d | awk '/^RX:/ {v = $2} END {print v}')" "${ENTRIES[$p]}"
@@ -797,8 +1185,9 @@ audit_port() {	# audit_port <a|b>
 	[ -n "${EXP_LAYOUT:-}" ] && { echo "  --   $d interrupts and XPS: not held ($EXP_LAYOUT)"; return; }
 	while read -r irq name; do
 		case "$name" in
-		$d-Rx-*) i=${name##*-}; want_cpu=$(( c0 + 2 * i )) ;;
-		$d-Tx-*) i=${name##*-}; want_cpu=$(( c0 + 2 * i + 1 )) ;;
+		# More than four rings: ring-irqs.sh puts Rx-i and Tx-i on c0 + i
+		$d-Rx-*) i=${name##*-}; [ ${EXP_RINGS:-$RINGS} -gt 4 ] && want_cpu=$(( c0 + i )) || want_cpu=$(( c0 + 2 * i )) ;;
+		$d-Tx-*) i=${name##*-}; [ ${EXP_RINGS:-$RINGS} -gt 4 ] && want_cpu=$(( c0 + i )) || want_cpu=$(( c0 + 2 * i + 1 )) ;;
 		$d-async) want_cpu=$(( c0 + 1 )) ;;	# with Tx-0
 		*) continue ;;
 		esac
@@ -828,9 +1217,15 @@ audit() {
 	fi
 	audit_nfsd
 	audit_irqbalance
+	audit_fstrim
+	audit_wq
 	audit_netfilter
 	audit_sysctl
-	audit_client
+	if [ "${AUDIT_CLIENT:-1}" = 0 ]; then
+		printf '  --   %-34s %s\n' "client" "not audited (AUDIT_CLIENT=0)"
+	else
+		audit_client
+	fi
 	for k in $PORTS; do audit_port $k; done
 	for k in $(printf '%s\n' "${!EXPECT[@]}" | sort); do
 		if [ ! -e $SUNRPC/$k ] && [ -n "${GONE_LATER[$k]:-}${NEW_LATER[$k]:-}" ]; then
@@ -850,7 +1245,8 @@ audit() {
 	for k in $(printf '%s\n' "${!XEU[@]}" | sort); do
 		w=${XEU[$k]}; [ $k = rx_refill_thresh ] && w=${EXP_REFILL:-$w}
 		v=EXP_XEU_$k; w=${!v:-$w}
-		if [ $k = rx_refill_mid ] && [ "$w" = 0 ] && [ ! -e /sys/module/xeu/parameters/$k ]; then
+		if { { [ $k = rx_refill_mid ] && [ "$w" = 0 ]; } || { [ $k = tx_in_rx_napi ] && [ "$w" = N ]; }; } &&
+		   [ ! -e /sys/module/xeu/parameters/$k ]; then
 			printf '  --   %-34s %s\n' "xeu $k" "not in this xeu"
 			continue
 		fi
@@ -874,6 +1270,7 @@ audit() {
 		want "$k cache" "$(cat /sys/block/$k/queue/write_cache)" "write through"
 		[ "$(mounted_lazytime $k)" = unmounted ] || want "$k mount" "$(mounted_lazytime $k)" "${EXP_LAZYTIME:-$LAZYTIME}"
 		want "$k PCIe MaxReadReq" "$(mrrs $(pci_of /sys/block/$k/device/device))" $MRRS
+		want "$k interrupt coalescing" "$(nvme_coal $k)" "$NVME_COAL"
 	done
 	for k in $PORTS; do
 		want "${PDEV[$k]} PCIe MaxReadReq" "$(mrrs $(pci_of /sys/class/net/${PDEV[$k]}/device))" $MRRS
@@ -903,8 +1300,8 @@ place() {	# place [a] [b]: the CPU layout of nfsd and of the ports named (both)
 	for t in $(pgrep -x nfsd); do taskset -pc $NFSD_CPUSET $t > /dev/null; done
 	for p in ${*:-$PORTS}; do
 		d=${PDEV[$p]:?port a or b}; c0=${PCPU[$p]}
-		[ "$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')" = $RINGS ] ||
-			{ echo "$d does not have $RINGS rings: port-setup.sh (bringup.sh for port a on a fresh boot)"; return 1; }
+		[ "$(ethtool -l $d | awk '/^Combined:/ {v = $2} END {print v}')" = ${EXP_RINGS:-$RINGS} ] ||
+			{ echo "$d does not have ${EXP_RINGS:-$RINGS} rings: port-setup.sh (bringup.sh for port a on a fresh boot)"; return 1; }
 		# The driver puts a port's interrupts, the async one too, back on
 		# CPUs 0-7 at every open; XPS, RPS and threading outlive an open
 		# but are set here all the same.
@@ -948,6 +1345,37 @@ drc_live() { awk -F: '/^max entries/ {print $2 + 0}' /proc/fs/nfsd/reply_cache_s
 sizes() {
 	local drc=${EXP_DRC_MAX_ENTRIES:-$DRC_MAX_ENTRIES} stk=${EXP_RX_REGION_STACK:-$RX_REGION_STACK} p
 	local idle; [ "$(ss -Htn state established '( sport = :2049 )' | wc -l)" = 0 ] && idle=1
+	# NFSv3 only, nfsdcld masked and stopped (above, V3ONLY_CONF), but
+	# for a run held to NFSv4 (EXP_NFSD_V4=on), whose v4 is left on
+	if [ "${EXP_NFSD_V4:-off}" = on ]; then
+		echo "nfsd's NFSv4 left on for this run (EXP_NFSD_V4=on)"
+	elif [ ! -s $V3ONLY_CONF ]; then
+		mkdir -p ${V3ONLY_CONF%/*} && printf '[nfsd]\nvers4=n\nvers4.0=n\nvers4.1=n\nvers4.2=n\n' > $V3ONLY_CONF || return 1
+		echo "NFSv4 off at nfs-server's next start: $V3ONLY_CONF"
+	fi
+	if [ "$(systemctl is-enabled nfsdcld 2>/dev/null)" != masked ]; then
+		echo "nfsdcld: masked"
+		systemctl mask nfsdcld > /dev/null 2>&1 || return 1
+	fi
+	pgrep -x nfsdcld > /dev/null && { echo "nfsdcld: stopped"; systemctl stop nfsdcld; pkill -x nfsdcld; }
+	if [ "$(nfsd_v4)" = on ] && [ "${EXP_NFSD_V4:-off}" != on ]; then
+		if [ -n "${idle:-}" ]; then
+			echo "nfsd has NFSv4 on: restarting nfs-server, v3 only"
+			systemctl restart nfs-server || return 1
+		else
+			echo "NFS connections are up: nfsd's NFSv4 is left on"
+		fi
+	fi
+	local fhb=/sys/module/nfsd/parameters/fh_borrow_slots
+	if [ -n "$FH_BORROW_SLOTS" ] && [ -w $fhb ] && [ "$(cat $fhb)" != "$FH_BORROW_SLOTS" ]; then
+		if [ -n "${idle:-}" ]; then
+			# read as each thread and rtc rqst starts: restart them
+			echo "nfsd fh_borrow_slots $FH_BORROW_SLOTS (was $(cat $fhb)): restarting nfs-server"
+			echo "$FH_BORROW_SLOTS" > $fhb && systemctl restart nfs-server || return 1
+		else
+			echo "NFS connections are up: nfsd fh_borrow_slots is left at $(cat $fhb)"
+		fi
+	fi
 	local pm=${EXP_POOL_MODE:-$POOL_MODE} cur; cur=$(cat $PM 2>/dev/null)
 	if [ -n "$cur" ] && [ "$cur" != "$pm" ]; then
 		if [ -n "${idle:-}" ]; then
@@ -1017,8 +1445,10 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		[ "$(sysctl -n $k | tr -s ' \t' '  ')" = "${SYSCTL[$k]}" ] || sysctl -qw "$k=${SYSCTL[$k]}"
 	done
 	[ -w /proc/sys/net/core/skb_tx_defer_max ] && echo $TX_DEFER > /proc/sys/net/core/skb_tx_defer_max
+	[ -n "$WQ_CPUS" ] && [ "$(cat $WQM)" != "$(wq_mask $WQ_CPUS)" ] && echo "$(wq_mask $WQ_CPUS)" > $WQM
 	for k in $PORTS; do [ "$(srv_qdisc ${PDEV[$k]})" = "$SRV_QDISC" ] || set_srv_qdisc ${PDEV[$k]} $SRV_QDISC; done
 	for k in $PORTS; do [ "$(gro_max ${PDEV[$k]})" = "$GRO_MAX" ] || set_gro_max ${PDEV[$k]} $GRO_MAX; done
+	for k in $PORTS; do [ "$(gso_max ${PDEV[$k]})" = "$GSO" ] || set_gso_max ${PDEV[$k]} $GSO; done
 	k=${EXP_XEU_rx_prefetch:-${XEU[rx_prefetch]}}
 	[ -w $XP ] && [ "$(cat $XP)" != "$k" ] && echo "$k" > $XP
 	k=${EXP_XEU_rx_gro_frags:-${XEU[rx_gro_frags]}}
@@ -1040,6 +1470,15 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		done
 		[ -w $SUNRPC/svc_rtc_cpus ] && [ "$(cat $SUNRPC/svc_rtc_cpus)" != "$RTC_CPUS" ] && echo "${RTC_CPUS:-}" > $SUNRPC/svc_rtc_cpus
 		[ -w $SUNRPC/svc_rtc_balance ] && [ "$(cat $SUNRPC/svc_rtc_balance)" != "$RTC_BALANCE" ] && echo $RTC_BALANCE > $SUNRPC/svc_rtc_balance
+		[ -w $SUNRPC/svc_rtc_spill_cpus ] && [ "$(cat $SUNRPC/svc_rtc_spill_cpus)" != "$RTC_SPILL_CPUS" ] && echo "${RTC_SPILL_CPUS:-}" > $SUNRPC/svc_rtc_spill_cpus
+		[ -w $SUNRPC/svc_rtc_spill_weight ] && [ "$(cat $SUNRPC/svc_rtc_spill_weight)" != "$RTC_SPILL_WEIGHT" ] && echo $RTC_SPILL_WEIGHT > $SUNRPC/svc_rtc_spill_weight
+		[ -w $SUNRPC/svc_rtc_send_more ] && [ "$(cat $SUNRPC/svc_rtc_send_more)" != "$RTC_SEND_MORE" ] && echo $RTC_SEND_MORE > $SUNRPC/svc_rtc_send_more
+		[ -w $SUNRPC/svc_rtc_rebalance_ms ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_ms)" != "$RTC_REBALANCE_MS" ] && echo $RTC_REBALANCE_MS > $SUNRPC/svc_rtc_rebalance_ms
+		[ -w $SUNRPC/svc_rtc_rebalance_count ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_count)" != "$RTC_REBALANCE_COUNT" ] && echo $RTC_REBALANCE_COUNT > $SUNRPC/svc_rtc_rebalance_count
+		[ -w $SUNRPC/svc_reply_recycle ] && [ "$(cat $SUNRPC/svc_reply_recycle)" != "$REPLY_RECYCLE" ] && echo $REPLY_RECYCLE > $SUNRPC/svc_reply_recycle
+		[ -n "$SVCAUTH_BORROW" ] && [ -w $SUNRPC/svcauth_borrow ] && [ "$(cat $SUNRPC/svcauth_borrow)" != "$SVCAUTH_BORROW" ] && echo $SVCAUTH_BORROW > $SUNRPC/svcauth_borrow
+		_ebs=/sys/module/nfsd/parameters/export_borrow_slots
+		[ -n "$EXPORT_BORROW_SLOTS" ] && [ -w $_ebs ] && [ "$(cat $_ebs)" != "$EXPORT_BORROW_SLOTS" ] && echo $EXPORT_BORROW_SLOTS > $_ebs
 		[ -w $SUNRPC/svc_rtc_send_max ] && [ "$(cat $SUNRPC/svc_rtc_send_max)" != "$RTC_SEND_MAX" ] && echo $RTC_SEND_MAX > $SUNRPC/svc_rtc_send_max
 		for k in "${!NFSD_DBG_OPT[@]}"; do
 			[ -e /sys/kernel/debug/nfsd/$k ] || continue
@@ -1049,6 +1488,8 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		echo "NFS connections are up: the sunrpc settings are left as they are"
 	fi
 	set_lazytime
+	[ "$(systemctl is-enabled fstrim.timer 2>/dev/null)" = disabled ] || systemctl disable --now fstrim.timer > /dev/null 2>&1
+	set_nvme_coal
 	audit rest
 }
 
