@@ -26,6 +26,7 @@
 #include <linux/xattr.h>
 #include <linux/jhash.h>
 #include <linux/pagemap.h>
+#include <linux/nfs_dio.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/exportfs.h>
@@ -1433,147 +1434,65 @@ static int wait_for_concurrent_writes(struct file *file)
 	return err;
 }
 
-struct nfsd_write_dio_seg {
-	struct iov_iter			iter;
-	int				flags;
-};
-
-static unsigned long
-iov_iter_bvec_offset(const struct iov_iter *iter)
+/* Report nfs_dio_split()'s decision on a WRITE: one event per outcome */
+static void nfsd_trace_write_dio(struct svc_rqst *rqstp, struct svc_fh *fhp,
+				 loff_t offset, unsigned long total,
+				 const struct nfs_dio_policy *policy,
+				 const struct nfs_dio_split *split)
 {
-	return (unsigned long)(iter->bvec->bv_offset + iter->iov_offset);
-}
+	u32 oa = policy->offset_align, ma = policy->mem_align;
 
-static void
-nfsd_write_dio_seg_init(struct nfsd_write_dio_seg *segment,
-			struct bio_vec *bvec, unsigned int nvecs,
-			unsigned long total, size_t start, size_t len,
-			struct kiocb *iocb)
-{
-	iov_iter_bvec(&segment->iter, ITER_SOURCE, bvec, nvecs, total);
-	if (start)
-		iov_iter_advance(&segment->iter, start);
-	iov_iter_truncate(&segment->iter, len);
-	segment->flags = iocb->ki_flags;
+	switch (split->disposition) {
+	case NFS_DIO_DIRECT:
+		trace_nfsd_write_dio_direct(rqstp, fhp, offset, total, oa, ma,
+					    split->mem_offset, split->prefix,
+					    split->middle, split->suffix);
+		break;
+	case NFS_DIO_NO_ALIGNMENT:
+		trace_nfsd_write_dio_no_alignment(rqstp, fhp, offset, total,
+						  oa, ma, split->mem_offset,
+						  split->prefix, split->middle,
+						  split->suffix);
+		break;
+	case NFS_DIO_TOO_SMALL:
+		trace_nfsd_write_dio_too_small(rqstp, fhp, offset, total, oa,
+					       ma, split->mem_offset,
+					       split->prefix, split->middle,
+					       split->suffix);
+		break;
+	case NFS_DIO_NO_MIDDLE:
+		trace_nfsd_write_dio_no_middle(rqstp, fhp, offset, total, oa,
+					       ma, split->mem_offset,
+					       split->prefix, split->middle,
+					       split->suffix);
+		break;
+	case NFS_DIO_MEM_MISALIGNED:
+		trace_nfsd_write_dio_mem_misaligned(rqstp, fhp, offset, total,
+						    oa, ma, split->mem_offset,
+						    split->prefix,
+						    split->middle,
+						    split->suffix);
+		break;
+	}
 }
 
 static unsigned int
 nfsd_write_dio_iters_init(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			  struct nfsd_file *nf, struct bio_vec *bvec,
 			  unsigned int nvecs, struct kiocb *iocb,
-			  unsigned long total,
-			  struct nfsd_write_dio_seg segments[3])
+			  unsigned long total, struct nfs_dio_split *split)
 {
-	u32 offset_align = nf->nf_dio_offset_align;
-	loff_t prefix_end, orig_end, middle_end;
-	u32 mem_align = nf->nf_dio_mem_align;
-	u32 mem_offset = nvecs ? bvec->bv_offset : 0;
-	size_t prefix, middle, suffix;
-	loff_t offset = iocb->ki_pos;
-	unsigned int dontcache_flags = 0;
-	unsigned int buffered_flags;
-	unsigned int nsegs = 0;
-	unsigned long cut;
+	struct nfs_dio_policy policy = {
+		.mem_align = nf->nf_dio_mem_align,
+		.offset_align = nf->nf_dio_offset_align,
+		.min_middle_bytes = nfsd_direct_misaligned_min_bytes,
+		.dontcache = nfsd_direct_misaligned_dontcache,
+	};
 
-	if (nf->nf_file->f_op->fop_flags & FOP_DONTCACHE)
-		dontcache_flags = IOCB_DONTCACHE;
-	buffered_flags = nfsd_direct_misaligned_dontcache ? dontcache_flags : 0;
-
-	/*
-	 * Check if direct I/O is feasible for this write request.
-	 * If alignments are not available, the write is too small,
-	 * or no alignment can be found, fall back to buffered I/O.
-	 */
-	if (unlikely(!mem_align || !offset_align)) {
-		trace_nfsd_write_dio_no_alignment(rqstp, fhp, offset, total,
-						  offset_align, mem_align,
-						  mem_offset, 0, 0, 0);
-		goto no_dio;
-	}
-	if (unlikely(total < max(offset_align, mem_align))) {
-		trace_nfsd_write_dio_too_small(rqstp, fhp, offset, total,
-					       offset_align, mem_align,
-					       mem_offset, 0, 0, 0);
-		goto no_dio;
-	}
-
-	orig_end = offset + total;
-
-	/*
-	 * The direct middle invalidates the page cache over its range. A
-	 * middle that starts or stops inside the folio of a buffered end
-	 * drops that folio, and the neighboring WRITE reads the folio back.
-	 */
-	cut = max_t(unsigned long, offset_align,
-		    mapping_min_folio_nrbytes(nf->nf_file->f_mapping));
-	/* round_up(offset, cut) can wrap at OFFSET_MAX, so take a distance. */
-	prefix_end = offset;
-	if (!IS_ALIGNED(offset, offset_align))
-		prefix_end += min_t(loff_t, cut - (offset & (cut - 1)), total);
-	middle_end = orig_end;
-	if (!IS_ALIGNED(orig_end, offset_align))
-		middle_end = max(round_down(orig_end, cut), prefix_end);
-
-	prefix = prefix_end - offset;
-	middle = middle_end - prefix_end;
-	suffix = orig_end - middle_end;
-
-	if (!middle ||
-	    ((prefix || suffix) &&
-	     middle < nfsd_direct_misaligned_min_bytes)) {
-		trace_nfsd_write_dio_no_middle(rqstp, fhp, offset, total,
-					       offset_align, mem_align,
-					       mem_offset, prefix, middle,
-					       suffix);
-		goto no_dio;
-	}
-
-	if (prefix) {
-		nfsd_write_dio_seg_init(&segments[nsegs], bvec,
-					nvecs, total, 0, prefix, iocb);
-		segments[nsegs++].flags |= buffered_flags;
-	}
-
-	nfsd_write_dio_seg_init(&segments[nsegs], bvec, nvecs,
-				total, prefix, middle, iocb);
-
-	/*
-	 * Check if the bvec iterator is aligned for direct I/O.
-	 *
-	 * bvecs generated from RPC receive buffers are contiguous: After
-	 * the first bvec, all subsequent bvecs start at bv_offset zero
-	 * (page-aligned). Therefore, only the first bvec is checked.
-	 */
-	mem_offset = iov_iter_bvec_offset(&segments[nsegs].iter);
-	if (mem_offset & (mem_align - 1)) {
-		trace_nfsd_write_dio_mem_misaligned(rqstp, fhp, offset, total,
-						    offset_align, mem_align,
-						    mem_offset, prefix, middle,
-						    suffix);
-		goto no_dio;
-	}
-	/*
-	 * IOCB_DONTCACHE matters only if the file system falls back to
-	 * buffered I/O (-ENOTBLK).
-	 */
-	segments[nsegs++].flags |= IOCB_DIRECT | dontcache_flags;
-	trace_nfsd_write_dio_direct(rqstp, fhp, offset, total, offset_align,
-				    mem_align, mem_offset, prefix, middle,
-				    suffix);
-
-	if (suffix) {
-		nfsd_write_dio_seg_init(&segments[nsegs], bvec, nvecs, total,
-					prefix + middle, suffix, iocb);
-		segments[nsegs++].flags |= buffered_flags;
-	}
-	return nsegs;
-
-no_dio:
-	/* Issue the whole WRITE as a single buffered segment. */
-	nfsd_write_dio_seg_init(&segments[0], bvec, nvecs, total, 0,
-				total, iocb);
-	segments[0].flags |= buffered_flags;
-	return 1;
+	nfs_dio_split(nf->nf_file, &policy, ITER_SOURCE, bvec, nvecs,
+		      iocb->ki_pos, total, iocb->ki_flags, split);
+	nfsd_trace_write_dio(rqstp, fhp, iocb->ki_pos, total, &policy, split);
+	return split->nsegs;
 }
 
 static noinline_for_stack int
@@ -1581,7 +1500,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		  struct nfsd_file *nf, unsigned int nvecs,
 		  unsigned long *cnt, struct kiocb *kiocb)
 {
-	struct nfsd_write_dio_seg segments[3];
+	struct nfs_dio_split split;
 	struct file *file = nf->nf_file;
 	loff_t start = kiocb->ki_pos;
 	unsigned int nsegs, i;
@@ -1590,7 +1509,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	size_t expected;
 
 	nsegs = nfsd_write_dio_iters_init(rqstp, fhp, nf, rqstp->rq_bvec,
-					  nvecs, kiocb, *cnt, segments);
+					  nvecs, kiocb, *cnt, &split);
 
 	/*
 	 * Sync a split WRITE once, after its last segment, instead of after
@@ -1599,13 +1518,13 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * flush. The sync writes back the buffered DONTCACHE segments, so
 	 * they do not kick DONTCACHE writeback.
 	 */
-	sync_flags = kiocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC);
-	if (nsegs == 1)
-		sync_flags = 0;
+	sync_flags = nfs_dio_sync_flags(&split, kiocb->ki_flags);
 
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
-		kiocb->ki_flags = segments[i].flags & ~sync_flags;
+		struct nfs_dio_seg *seg = &split.segs[i];
+
+		kiocb->ki_flags = seg->flags & ~sync_flags;
 		if (kiocb->ki_flags & IOCB_DONTCACHE) {
 			/*
 			 * Briefly keep a page this segment may share with a
@@ -1616,18 +1535,15 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
 		}
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
-					segments[i].iter.count,
-					kiocb->ki_flags);
+					seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
-					   segments[i].iter.count,
-					   kiocb->ki_flags);
+					   seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
-					segments[i].iter.count,
-					kiocb->ki_flags);
+					seg->iter.count, kiocb->ki_flags);
 
-		expected = iov_iter_count(&segments[i].iter);
+		expected = iov_iter_count(&seg->iter);
 
-		host_err = vfs_iocb_iter_write(file, kiocb, &segments[i].iter);
+		host_err = vfs_iocb_iter_write(file, kiocb, &seg->iter);
 		if (host_err < 0)
 			return host_err;
 		*cnt += host_err;
