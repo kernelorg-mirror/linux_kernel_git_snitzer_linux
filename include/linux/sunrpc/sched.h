@@ -199,6 +199,7 @@ enum {
 	RPC_TASK_LEG_HANDOFF,	/* NOWAIT leg hit a would-block point */
 	RPC_TASK_XMIT_PARKED,	/* call_transmit waits on xprt->pending */
 	RPC_TASK_XMIT_KICKED,	/* woken unsent from the park: owes a lock try */
+	RPC_TASK_LEG_SOCKBUSY,	/* LEG_HANDOFF because the socket was owned */
 	RPC_TASK_SLEEP_LOCKLESS,	/* queued on a lockless queue: __rpc_execute commits lock-free */
 };
 

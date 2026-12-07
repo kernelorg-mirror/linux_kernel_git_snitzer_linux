@@ -1424,6 +1424,13 @@ static bool __rpc_execute(struct rpc_task *task, bool hold)
 		     do_action == rpc_exit_task ||
 		     (task->tk_rqstp &&
 		      READ_ONCE(task->tk_rqstp->rq_reply_bytes_recvd)))) {
+			/* the receive pass owning the socket runs the transmit */
+			if (test_bit(RPC_TASK_LEG_SOCKBUSY, &task->tk_runstate) &&
+			    test_and_clear_bit(RPC_TASK_LEG_SOCKBUSY,
+					       &task->tk_runstate) &&
+			    task->tk_rqstp &&
+			    xprt_leg_defer(task->tk_rqstp->rq_xprt, task))
+				goto out;
 			rpc_queue_runnable(rpciod_workqueue, task);
 			goto out;
 		}
@@ -1631,6 +1638,7 @@ void rpc_execute(struct rpc_task *task)
 		if (test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate)) {
 			clear_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate);
 			clear_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+			clear_bit(RPC_TASK_LEG_SOCKBUSY, &task->tk_runstate);
 		}
 		return;
 	}

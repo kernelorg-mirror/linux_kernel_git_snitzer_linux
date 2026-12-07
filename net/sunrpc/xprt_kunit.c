@@ -3135,7 +3135,164 @@ static void xk_tcp_nowait_moved(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->slot_worker);
 }
 
+/*
+ * xprt_leg_defer(): a NOWAIT leg that missed the socket goes to a running
+ * receive pass (one slot), else back to the caller; a leg deferred before
+ * the pass ends is returned by xprt_recv_pass_end(), never stranded.
+ */
+static void xk_leg_defer(struct kunit *test)
+{
+	struct rpc_xprt *xprt = kunit_kzalloc(test, sizeof(*xprt), GFP_KERNEL);
+	struct rpc_task *t1 = kunit_kzalloc(test, sizeof(*t1), GFP_KERNEL);
+	struct rpc_task *t2 = kunit_kzalloc(test, sizeof(*t2), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	KUNIT_ASSERT_NOT_NULL(test, t1);
+	KUNIT_ASSERT_NOT_NULL(test, t2);
+
+	/* no pass running: the caller keeps it, the slot stays empty */
+	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t1));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(xprt->leg_owed));
+
+	/* pass running: taken at a round end; one slot */
+	xprt_recv_pass_begin(xprt);
+	KUNIT_EXPECT_NULL(test, xprt_leg_owed_take(xprt));
+	KUNIT_EXPECT_TRUE(test, xprt_leg_defer(xprt, t1));
+	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t2));
+	KUNIT_EXPECT_PTR_EQ(test, xprt_leg_owed_take(xprt), t1);
+	KUNIT_EXPECT_NULL(test, xprt_leg_owed_take(xprt));
+
+	/* deferred after the last round: the pass exit takes it */
+	KUNIT_EXPECT_TRUE(test, xprt_leg_defer(xprt, t2));
+	KUNIT_EXPECT_PTR_EQ(test, xprt_recv_pass_end(xprt), t2);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(xprt->leg_owed));
+
+	/* after the exit: back to the caller */
+	KUNIT_EXPECT_FALSE(test, xprt_leg_defer(xprt, t1));
+	KUNIT_EXPECT_NULL(test, xprt_recv_pass_end(xprt));
+}
+
+/*
+ * The race: a deferrer's cmpxchg() against the pass's round-end take and
+ * exit xchg(), on two CPUs, in whichever order they land.  Each iteration
+ * the task is run exactly once: by the pass iff the defer returned true.
+ */
+#define XK_LEG_RACE_ITERS	10000
+
+struct xk_leg_race {
+	struct rpc_xprt *xprt;
+	struct rpc_task *task;
+	atomic_t go, done;
+	unsigned long end;
+	bool owned;
+	unsigned int bad, won, lost, timeout;
+	struct completion pass_done;
+};
+
+static bool xk_leg_race_wait(struct xk_leg_race *r, atomic_t *v, int i)
+{
+	while (atomic_read_acquire(v) != i) {
+		if (time_after(jiffies, r->end))
+			return false;
+		cpu_relax();
+	}
+	return true;
+}
+
+static int xk_leg_race_deferrer(void *data)
+{
+	struct xk_leg_race *r = data;
+	int i;
+
+	for (i = 1; i <= XK_LEG_RACE_ITERS; i++) {
+		if (!xk_leg_race_wait(r, &r->go, i))
+			break;
+		WRITE_ONCE(r->owned, xprt_leg_defer(r->xprt, r->task));
+		atomic_set_release(&r->done, i);
+	}
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(1);
+	return 0;
+}
+
+static int xk_leg_race_pass(void *data)
+{
+	struct xk_leg_race *r = data;
+	struct rpc_task *got;
+	unsigned int runs;
+	int i, j;
+
+	for (i = 1; i <= XK_LEG_RACE_ITERS; i++) {
+		xprt_recv_pass_begin(r->xprt);
+		atomic_set_release(&r->go, i);
+		udelay(i & 3);		/* vary where the take lands */
+		for (j = 0; j < (i & 0x1c); j++)
+			cpu_relax();
+		got = (i & 1) ? xprt_leg_owed_take(r->xprt) : NULL;
+		runs = got == r->task;
+		got = xprt_recv_pass_end(r->xprt);
+		runs += got == r->task;
+		if (!xk_leg_race_wait(r, &r->done, i)) {
+			r->timeout = i;
+			break;
+		}
+		if (runs != READ_ONCE(r->owned) || READ_ONCE(r->xprt->leg_owed))
+			r->bad++;
+		if (READ_ONCE(r->owned))
+			r->won++;
+		else
+			r->lost++;
+	}
+	complete(&r->pass_done);
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(1);
+	return 0;
+}
+
+static void xk_leg_defer_race(struct kunit *test)
+{
+	struct xk_leg_race *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	struct task_struct *deferrer, *pass;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two CPUs");
+	r->xprt = kunit_kzalloc(test, sizeof(*r->xprt), GFP_KERNEL);
+	r->task = kunit_kzalloc(test, sizeof(*r->task), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->xprt);
+	KUNIT_ASSERT_NOT_NULL(test, r->task);
+	atomic_set(&r->go, 0);
+	atomic_set(&r->done, 0);
+	init_completion(&r->pass_done);
+	r->end = jiffies + 30 * HZ;
+
+	deferrer = kthread_create(xk_leg_race_deferrer, r, "xk_leg_defer");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(deferrer));
+	pass = kthread_create(xk_leg_race_pass, r, "xk_leg_pass");
+	if (IS_ERR(pass)) {
+		kthread_stop(deferrer);
+		KUNIT_FAIL(test, "kthread_create pass");
+		return;
+	}
+	kthread_bind(deferrer, cpumask_first(cpu_online_mask));
+	kthread_bind(pass, cpumask_next(cpumask_first(cpu_online_mask),
+					cpu_online_mask));
+	wake_up_process(deferrer);
+	wake_up_process(pass);
+	wait_for_completion(&r->pass_done);
+	kthread_stop(pass);
+	kthread_stop(deferrer);
+
+	KUNIT_EXPECT_EQ_MSG(test, r->timeout, 0, "handshake timed out");
+	KUNIT_EXPECT_EQ(test, r->bad, 0);
+	KUNIT_EXPECT_EQ(test, r->won + r->lost, XK_LEG_RACE_ITERS);
+	kunit_info(test, "defer to the pass %u, to the caller %u",
+		   r->won, r->lost);
+}
+
 static struct kunit_case xk_cases[] = {
+	KUNIT_CASE(xk_leg_defer),
+	KUNIT_CASE(xk_leg_defer_race),
 	KUNIT_CASE_PARAM(xk_tcp_queue, xk_queue_gen_params),
 	KUNIT_CASE(xk_tcp_eagain_head),
 	KUNIT_CASE(xk_tcp_enotconn),
@@ -4417,6 +4574,7 @@ static void inl_l3_cpu_map(struct kunit *test)
 #if IS_ENABLED(CONFIG_KPROBES) && IS_ENABLED(CONFIG_HAVE_FUNCTION_ARG_ACCESS_API)
 static atomic_t inl_shard_locks;
 
+#if IS_ENABLED(CONFIG_KPROBES)
 static int inl_shard_lock_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct inl_fixture *fx = READ_ONCE(inl_fx);

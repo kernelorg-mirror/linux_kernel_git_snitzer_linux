@@ -1008,12 +1008,13 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
 static void xs_stream_data_receive(struct sock_xprt *transport)
 {
 	struct xs_recv_run run;
-	struct rpc_task *own[RPC_LEG_BATCH_MAX];
+	struct rpc_task *owed, *own[RPC_LEG_BATCH_MAX];
 	unsigned int i, nown, rounds = 0;
 	size_t read = 0;
 	ssize_t ret = 0;
 	bool more;
 
+	xprt_recv_pass_begin(&transport->xprt);
 	do {
 		run.n = 0;
 		more = false;
@@ -1025,7 +1026,9 @@ static void xs_stream_data_receive(struct sock_xprt *transport)
 			if (ret < 0)
 				break;
 			read += ret;
-			if (run.n == XS_RECV_RUN_MAX) {
+			/* a leg is owed: end the round and run it */
+			if (run.n == XS_RECV_RUN_MAX ||
+			    READ_ONCE(transport->xprt.leg_owed) != XPRT_LEG_PASS) {
 				more = ++rounds < XS_RECV_RUN_MAX;
 				if (!more)
 					xprt_queue_work(&transport->xprt,
@@ -1045,6 +1048,10 @@ out:
 		mutex_unlock(&transport->recv_mutex);
 		if (!more)
 			trace_xs_stream_read_data(&transport->xprt, ret, read);
+		/* a leg handed off on our socket ownership, before the round's */
+		owed = xprt_leg_owed_take(&transport->xprt);
+		if (owed && !rpc_execute_deferred(owed, true))
+			owed = NULL;
 		if (run.n)
 			WRITE_ONCE(transport->xprt.leg_batch.owner, current);
 		for (i = 0; i < run.n; i++) {
@@ -1085,7 +1092,12 @@ out:
 		for (i = 0; i < nown; i++)
 			if (own[i])
 				rpc_free_task(own[i]);
+		if (owed)
+			rpc_free_task(owed);
 	} while (more);
+	owed = xprt_recv_pass_end(&transport->xprt);
+	if (owed && rpc_execute_deferred(owed, true))
+		rpc_free_task(owed);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)
@@ -1412,8 +1424,14 @@ static bool xs_tcp_leg_begin(struct sock_xprt *transport)
 {
 	struct sock *sk = transport->inet;
 
-	if (mem_cgroup_from_sk(sk) || !lock_sock_try(sk))
+	if (mem_cgroup_from_sk(sk))
 		return false;
+	if (!lock_sock_try(sk)) {
+		/* owned: the receive pass, if running, takes the leg */
+		set_bit(RPC_TASK_LEG_SOCKBUSY,
+			&transport->xprt.snd_task->tk_runstate);
+		return false;
+	}
 	transport->leg_owned = true;
 	transport->leg_allocation = sk->sk_allocation;
 	transport->leg_sndbuf = sk->sk_sndbuf;

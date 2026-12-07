@@ -1542,6 +1542,70 @@ void xprt_complete_rqst(struct rpc_task *task, int copied)
 EXPORT_SYMBOL_GPL(xprt_complete_rqst);
 
 /**
+ * xprt_leg_defer - leave a handed-off NOWAIT leg to the running receive pass
+ * @xprt: transport @task transmits on (xprt_end_transmit() has released
+ *        its send lock)
+ * @task: task at its leg end, RPC_TASK_RUNNING set (the caller owns the run)
+ *
+ * For a leg that missed lock_sock_try() (RPC_TASK_LEG_SOCKBUSY): the owner
+ * is normally the receive pass, which ends its read round and runs @task's
+ * next leg (its transmit) instead of an rpciod work item.  One slot: a
+ * second miss while it is full fails the cmpxchg() and goes to rpciod.
+ *
+ * One word: NULL (no pass), XPRT_LEG_PASS (pass running, slot empty) or the
+ * task.  The cmpxchg() succeeds only between the pass's begin and its exit
+ * xchg(), which then returns @task, so @task runs exactly once.
+ *
+ * Returns true if the pass owns @task now; false: the caller queues it.
+ */
+bool xprt_leg_defer(struct rpc_xprt *xprt, struct rpc_task *task)
+{
+	return cmpxchg(&xprt->leg_owed, XPRT_LEG_PASS, task) == XPRT_LEG_PASS;
+}
+EXPORT_SYMBOL_IF_KUNIT(xprt_leg_defer);
+
+/**
+ * xprt_leg_owed_take - take the leg xprt_leg_defer() left, if any
+ * @xprt: transport
+ *
+ * The receive pass only; it runs the task with rpc_execute_deferred().
+ */
+struct rpc_task *xprt_leg_owed_take(struct rpc_xprt *xprt)
+{
+	struct rpc_task *task;
+
+	if (READ_ONCE(xprt->leg_owed) == XPRT_LEG_PASS)
+		return NULL;
+	task = xchg(&xprt->leg_owed, XPRT_LEG_PASS);
+	return task == XPRT_LEG_PASS ? NULL : task;
+}
+EXPORT_SYMBOL_IF_KUNIT(xprt_leg_owed_take);
+
+/**
+ * xprt_recv_pass_begin - open leg_owed for xprt_leg_defer()
+ * @xprt: transport; one receive pass at a time (recv_worker)
+ */
+void xprt_recv_pass_begin(struct rpc_xprt *xprt)
+{
+	WRITE_ONCE(xprt->leg_owed, XPRT_LEG_PASS);
+}
+EXPORT_SYMBOL_IF_KUNIT(xprt_recv_pass_begin);
+
+/**
+ * xprt_recv_pass_end - close leg_owed
+ * @xprt: transport
+ *
+ * Returns a leg deferred since the last take, which the caller runs.
+ */
+struct rpc_task *xprt_recv_pass_end(struct rpc_xprt *xprt)
+{
+	struct rpc_task *task = xchg(&xprt->leg_owed, NULL);
+
+	return task == XPRT_LEG_PASS ? NULL : task;
+}
+EXPORT_SYMBOL_IF_KUNIT(xprt_recv_pass_end);
+
+/**
  * xprt_complete_rqst_deferred - complete a request, maybe leaving its next leg to the caller
  * @task: RPC request that recently completed
  * @copied: actual number of bytes received from the transport
