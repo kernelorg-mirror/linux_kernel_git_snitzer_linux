@@ -275,8 +275,9 @@ nfs_file_fsync_commit(struct file *file, int datasync)
 	return ret;
 }
 
-int
-nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+static int
+__nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync,
+		 bool dio_wait)
 {
 	struct inode *inode = file_inode(file);
 	struct nfs_inode *nfsi = NFS_I(inode);
@@ -285,9 +286,11 @@ nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	int ret;
 
 	trace_nfs_fsync_enter(inode);
-	inode_lock(inode);
-	inode_dio_wait(inode);
-	inode_unlock(inode);
+	if (dio_wait) {
+		inode_lock(inode);
+		inode_dio_wait(inode);
+		inode_unlock(inode);
+	}
 
 	for (;;) {
 		ret = file_write_and_wait_range(file, start, end);
@@ -311,7 +314,37 @@ nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	trace_nfs_fsync_exit(inode, ret);
 	return ret;
 }
+
+int
+nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	return __nfs_file_fsync(file, start, end, datasync, true);
+}
 EXPORT_SYMBOL_GPL(nfs_file_fsync);
+
+/**
+ * nfs_file_fsync_direct - the O_DSYNC sync after an O_DIRECT write
+ * @file: file written
+ * @start: first byte written
+ * @end: last byte written
+ *
+ * The O_DIRECT write has finished: each WRITE it sent came back
+ * FILE_SYNC or DATA_SYNC, or the direct request sent its own COMMIT
+ * (and resent its WRITEs if the verifier changed) before completing.
+ * Its data is already stable on the server.  What O_DSYNC still asks
+ * of the range is what nfs_file_fsync() does after its barrier:
+ * cached writes, commits, layoutcommit and the error report.
+ *
+ * Skip the barrier.  It takes the inode lock and waits for all direct
+ * I/O on the file, that of other writers too, which O_DSYNC does not
+ * promise to cover.  With many writers on one file, each write waited
+ * for every other one in flight.
+ */
+int
+nfs_file_fsync_direct(struct file *file, loff_t start, loff_t end)
+{
+	return __nfs_file_fsync(file, start, end, 1, false);
+}
 
 void nfs_truncate_last_folio(struct address_space *mapping, loff_t from,
 			     loff_t to)
