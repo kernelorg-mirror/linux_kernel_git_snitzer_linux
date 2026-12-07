@@ -20,6 +20,7 @@
 #include <net/page_pool/cfg.h>
 #include <net/page_pool/helpers.h>
 #include <net/page_pool/memory_provider.h>
+#include <net/rx_loan.h>
 #include <net/xdp.h>
 
 #include <linux/dma-direction.h>
@@ -56,11 +57,18 @@ DEFINE_STATIC_KEY_FALSE(page_pool_mem_providers);
  * pool created for a listed device allocates only from one physically
  * contiguous region that all listed devices share, allocated when the first
  * such pool is created, and its pages return to the region instead of the
- * page allocator.  rx_region_read_pages splits the last pages of the region
- * off as a read partition for NFSD READ payloads; the listed devices' pools
- * use the rest (the write partition).  Without a split both directions share
- * the one partition.  Each partition has its own free list, lock and
- * statistics.  An empty partition fails the allocation: that is the stall.
+ * page allocator.  The last pages of the region are split off as a read
+ * partition for READ payloads (kNFSd's and nvmet-tcp's); the listed
+ * devices' pools use the rest (the write partition).  The split is computed
+ * from the READ floors the consumers register (rx_region_read_want()), or
+ * set by rx_region_read_pages, a test override.  Without either both
+ * directions share the one partition.  Each partition has its own free
+ * list, lock and statistics.  When the write partition is empty a pool's
+ * refill takes one system page instead of failing: the page is the pool's
+ * and is loaned and credited like a region page (the pool decides, see
+ * page_pool_page_in_rx_region()), but it never enters the region, nor the
+ * pool's cache or ring: when released it goes back to the page allocator.
+ * Only the write partition has this fallback, never the read partition.
  * A page another holder still references when it is returned leaves the
  * region for good and is counted as escaped; it is never replaced.
  *
@@ -79,10 +87,13 @@ DEFINE_STATIC_KEY_FALSE(page_pool_mem_providers);
  */
 #define RX_REGION_DEV_LEN	256
 /*
- * The region is off unless rx_region_dev is set or
- * sunrpc.svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in,
- * it does not enable one.  With neither, no pool binds a region, no carve
- * makes one, and nothing is loaned from one.
+ * The region is off unless rx_region_dev is set or kNFSd carves one for
+ * its READs (sunrpc.svc_tcp_rx_region_reads=Y); autosize sizes a region
+ * once opted in, it does not enable one.  With neither, no pool binds a
+ * region, no carve makes one, and nothing is loaned from one.  nvmet-tcp
+ * has no switch of its own: it sends READs from the region only once a
+ * device is listed or a region exists (rx_loan_region_reads_on()), so
+ * svc_tcp_rx_region_reads=Y alone turns them on only after kNFSd carves.
  *
  * Supported tunings: module parameters (page_pool.rx_region_* on the kernel
  * command line, /sys/module/page_pool/parameters/ at run time) and the same
@@ -113,6 +124,12 @@ static unsigned int rx_region_read_pages;
  */
 static unsigned long rx_region_demand;
 static unsigned long rx_region_nic;
+/*
+ * What the registered READ consumers can have out at once
+ * (page_pool_rx_region_read_demand()), under rx_region_mutex: the computed
+ * read split is sized from it.
+ */
+static unsigned long rx_region_read_demand;
 static DEFINE_XARRAY(rx_region_waiting);
 /* Of memory, the most the region takes: 1/RX_REGION_RAM_DIV. */
 #define RX_REGION_RAM_DIV	64
@@ -150,6 +167,15 @@ struct rx_region_pcp {
  * the region.  A pool bound to the region keeps a ring of 64 entries,
  * refills 16 pages at a time and caches at most twice that; recycling
  * beyond these bounds returns pages to the region.
+ *
+ * A pool with no device slot also parks and refills in bulk only while its
+ * CPU's home write shard is not low (rx_region_shard_low()); while it is, a
+ * put returns the page and a refill takes one.  So the bounds times the
+ * number of pools do not decide whether idle pools can empty the partition:
+ * after the last healthy gate read an idle pool holds what that read
+ * allowed (refills pending at it, at most one keep per CPU) plus its frag
+ * page, and pages still out in rings or defer lists.  It is a per-CPU
+ * heuristic on one shard: other shards and caches may hold pages.
  */
 #define RX_REGION_POOL_RING	64
 #define RX_REGION_POOL_REFILL	(PP_ALLOC_CACHE_REFILL < 16 ? \
@@ -178,6 +204,9 @@ struct page_pool_rx_region_part {
 	atomic_long_t alloc_fail;
 	atomic_long_t escaped;
 	struct rx_region_pcp __percpu *pcp;
+	/* Kept only while rx_region_held_key is on: rx_region_held(). */
+	atomic_long_t held ____cacheline_aligned_in_smp;
+	atomic_long_t held_max;
 	struct rx_region_shard shard[RX_REGION_SHARDS_MAX];
 };
 
@@ -217,7 +246,7 @@ struct page_pool_rx_region {
 	u8 *owner;			/* each page's slot + 1, or 0: unmapped */
 	unsigned long base_pfn;
 	unsigned long nr;
-	unsigned int pools;		/* bound to this region; rx_region_mutex */
+	unsigned int pools;	/* bound to it; rx_region_mutex, READ_ONCE */
 	struct dentry *debugfs;
 	char dev[RX_REGION_DEV_LEN];
 };
@@ -270,6 +299,44 @@ static unsigned long rx_region_min_free(const struct page_pool_rx_region_part *p
 }
 
 /*
+ * The shards' low-water marks do not give a partition's peak: a page free in
+ * a CPU cache or on a device's slot counts as taken from its shard, and each
+ * shard reaches its low at its own moment.  While rx_region_held_mark is set,
+ * each partition counts instead the pages it has out (in a pool, a ring, an
+ * skb or a consumer's hands: in no shard, cache or slot) and the most it has
+ * had out since the debugfs file was last written: the peak, exactly but for
+ * the pages of takes and returns in flight on other CPUs at that moment (the
+ * count moves just after the pages do, at most a refill each), and with no
+ * drift.  Pages moving between the shards, the caches and the slots do not
+ * count.
+ * That is a shared count on every take and every return, which the receive
+ * path otherwise does without, so it is behind a static key, off by default.
+ */
+static DEFINE_STATIC_KEY_FALSE(rx_region_held_key);
+
+static void rx_region_held_add(struct page_pool_rx_region_part *p, long n)
+{
+	long held = atomic_long_add_return(n, &p->held);
+	long max;
+
+	/* Each value the count takes is seen by the add that made it. */
+	if (n < 0)
+		return;
+	max = atomic_long_read(&p->held_max);
+	while (held > max &&
+	       !atomic_long_try_cmpxchg(&p->held_max, &max, held))
+		;
+}
+
+/* @n pages of @p left the free lists (or came back, @n < 0). */
+static __always_inline void rx_region_held(struct page_pool_rx_region_part *p,
+					   long n)
+{
+	if (static_branch_unlikely(&rx_region_held_key) && n)
+		rx_region_held_add(p, n);
+}
+
+/*
  * free counts the shards and the CPU caches; min_free sums the shards'
  * low-water marks (pages a cache holds count as taken from its shard).
  */
@@ -284,6 +351,10 @@ static void rx_region_part_show(struct seq_file *m, const char *prefix,
 		   prefix, atomic_long_read(&p->alloc_fail),
 		   prefix, atomic_long_read(&p->escaped),
 		   prefix, cached, prefix, p->nshards);
+	if (static_branch_unlikely(&rx_region_held_key))
+		seq_printf(m, "%sheld %ld\n%smax_held %ld\n",
+			   prefix, atomic_long_read(&p->held),
+			   prefix, atomic_long_read(&p->held_max));
 }
 
 /*
@@ -328,7 +399,7 @@ static int rx_region_open(struct inode *inode, struct file *file)
 	return single_open(file, rx_region_show, inode->i_private);
 }
 
-/* Restart each shard's low-water mark at its free count. */
+/* Restart each shard's low-water mark at its free count, and the held mark. */
 static void rx_region_reset_min_free(struct page_pool_rx_region *r)
 {
 	unsigned long flags;
@@ -337,6 +408,7 @@ static void rx_region_reset_min_free(struct page_pool_rx_region *r)
 	for (i = 0; i < RX_REGION_PARTS; i++) {
 		struct page_pool_rx_region_part *p = &r->part[i];
 
+		atomic_long_set(&p->held_max, atomic_long_read(&p->held));
 		for (j = 0; j < p->nshards; j++) {
 			struct rx_region_shard *sh = &p->shard[j];
 
@@ -399,6 +471,56 @@ static unsigned long rx_region_size_for(unsigned long nic,
 	return min(roundup_pow_of_two(nr), cap);
 }
 
+/*
+ * The read partition the READ consumers ask for (@read_demand pages out at
+ * once), on a host of @ram pages, when no read_pages override is set: at
+ * least one maximum READ, rounded up to a power of two as the region is,
+ * at most half the region's cap so that a write partition is always left.
+ * 0 while no consumer asks for any, or when half the cap could not hold one
+ * maximum READ.
+ */
+static unsigned long rx_region_read_want(unsigned long read_demand,
+					 unsigned long ram)
+{
+	unsigned long cap = rounddown_pow_of_two(max(ram / RX_REGION_RAM_DIV,
+						     1UL)) / 2;
+
+	if (!read_demand || cap < PAGE_POOL_RX_REGION_READ_MIN)
+		return 0;
+	read_demand = max_t(unsigned long, read_demand,
+			    PAGE_POOL_RX_REGION_READ_MIN);
+	return min(roundup_pow_of_two(read_demand), cap);
+}
+
+/*
+ * The region's computed size: the write partition, sized for rings of @nic
+ * pages and consumers asking @demand as rx_region_size_for() sizes a
+ * region, within what the read partition leaves of the cap, plus the read
+ * partition: the read_pages override when set, else the one for
+ * @read_demand (rx_region_read_want()).  An override that leaves no write
+ * partition within the cap adds nothing: the region is not split
+ * (rx_region_read_split_for()).  0 while nothing asks for a write
+ * partition: every READ consumer is a receive consumer too.
+ */
+static unsigned long rx_region_size_total(unsigned long nic,
+					  unsigned long demand,
+					  unsigned long read_demand,
+					  unsigned long ram)
+{
+	unsigned long cap = rounddown_pow_of_two(max(ram / RX_REGION_RAM_DIV,
+						     1UL));
+	unsigned long nr_read = READ_ONCE(rx_region_read_pages);
+	unsigned long nr = rx_region_size_for(nic, demand, ram);
+
+	if (!nr)
+		return 0;
+	if (!nr_read)
+		nr_read = rx_region_read_want(read_demand, ram);
+	else if (nr_read >= cap)
+		return nr;
+	return min(nr, cap - nr_read) + nr_read;
+}
+
 /* The size a region carved now would have; lockless, may be stale. */
 static unsigned long rx_region_size_now(void)
 {
@@ -406,9 +528,10 @@ static unsigned long rx_region_size_now(void)
 
 	if (pages)
 		return pages;
-	return rx_region_size_for(READ_ONCE(rx_region_nic),
-				  READ_ONCE(rx_region_demand),
-				  totalram_pages());
+	return rx_region_size_total(READ_ONCE(rx_region_nic),
+				    READ_ONCE(rx_region_demand),
+				    READ_ONCE(rx_region_read_demand),
+				    totalram_pages());
 }
 
 /* The ring a pool's pages recycle through: its share of the NIC term. */
@@ -480,12 +603,32 @@ static void rx_region_part_init(struct page_pool_rx_region_part *p,
 	}
 }
 
-/* The read split requested for a region of @nr pages; 0 if it leaves none. */
-static unsigned long rx_region_read_split(unsigned long nr)
+/*
+ * The read split of a region of @nr pages, on a host of @ram pages: the
+ * read_pages override when set (0 if it leaves no write partition), else
+ * the computed split for @read_demand (rx_region_read_want()).  A computed
+ * split always leaves a write partition: within a region sized by pages,
+ * at most half of it, and none if that could not hold one maximum READ.
+ */
+static unsigned long rx_region_read_split_for(unsigned long nr,
+					      unsigned long read_demand,
+					      unsigned long ram)
 {
 	unsigned long nr_read = READ_ONCE(rx_region_read_pages);
 
-	return nr_read < nr ? nr_read : 0;
+	if (nr_read)
+		return nr_read < nr ? nr_read : 0;
+	nr_read = rx_region_read_want(read_demand, ram);
+	if (nr_read >= nr)
+		nr_read = nr / 2;
+	return nr_read >= PAGE_POOL_RX_REGION_READ_MIN ? nr_read : 0;
+}
+
+/* The read split for a region of @nr pages carved now; lockless. */
+static unsigned long rx_region_read_split(unsigned long nr)
+{
+	return rx_region_read_split_for(nr, READ_ONCE(rx_region_read_demand),
+					totalram_pages());
 }
 
 /*
@@ -504,21 +647,33 @@ static struct page_pool_rx_region *rx_region_published(void)
 /* An earlier allocation failed: a device-less consumer does not retry. */
 static bool rx_region_failed;
 
+#if IS_ENABLED(CONFIG_KUNIT)
+/* Called right after a region is published; see _kunit_on_publish(). */
+static void (*rx_region_kunit_published)(void *arg);
+static void *rx_region_kunit_published_arg;
+#endif
+
 /*
  * Lay the region @r out over the @nr pages at @base_pfn, @nr_read of them
  * split off for reads, with @pcp[RX_REGION_WRITE] and @pcp[RX_REGION_READ]
  * as the partitions' CPU caches (a read partition of no pages does not use
- * its own, which may be NULL), and publish it; under rx_region_mutex.
+ * its own, which may be NULL), held by the @pools pools that bind to it, and
+ * publish it; under rx_region_mutex.  The pools are counted before it is
+ * seen: a lockless reader that sees it exist then sees whether it lends
+ * (page_pool_rx_region_pools_bound()), and one that decides once (a queue
+ * at ICReq) is not left stock by a carve it raced.
  */
 static void rx_region_publish(struct page_pool_rx_region *r,
 			      struct page **free,
 			      struct rx_region_pcp __percpu *pcp[RX_REGION_PARTS],
 			      unsigned long base_pfn, unsigned long nr,
-			      unsigned long nr_read, const char *who)
+			      unsigned long nr_read, unsigned int pools,
+			      const char *who)
 {
 	lockdep_assert_held(&rx_region_mutex);
 	r->base_pfn = base_pfn;
 	r->nr = nr;
+	r->pools = pools;
 	rx_region_part_init(&r->part[RX_REGION_WRITE], base_pfn, nr - nr_read,
 			    free, pcp[RX_REGION_WRITE]);
 	rx_region_part_init(&r->part[RX_REGION_READ], base_pfn + nr - nr_read,
@@ -529,6 +684,10 @@ static void rx_region_publish(struct page_pool_rx_region *r,
 	static_branch_inc(&page_pool_rx_region_key);
 	/* Pairs with rx_region_published(). */
 	smp_store_release(&rx_region, r);
+#if IS_ENABLED(CONFIG_KUNIT)
+	if (rx_region_kunit_published)
+		rx_region_kunit_published(rx_region_kunit_published_arg);
+#endif
 	r->debugfs = debugfs_create_file("page_pool_rx_region", 0600, NULL, r,
 					 &rx_region_fops);
 	pr_info("page_pool: fixed rx region for %s: %lu pages (%lu read) at 0x%llx\n",
@@ -579,8 +738,12 @@ static bool rx_region_pcp_alloc(struct rx_region_pcp __percpu *pcp[RX_REGION_PAR
 	return false;
 }
 
-/* Allocate the region of @nr pages on @nid; under rx_region_mutex. */
+/*
+ * Allocate the region of @nr pages on @nid, held by the @pools pools that
+ * bind to it; under rx_region_mutex.
+ */
 static struct page_pool_rx_region *rx_region_create(unsigned long nr, int nid,
+						    unsigned int pools,
 						    const char *who)
 {
 	struct rx_region_pcp __percpu *pcp[RX_REGION_PARTS] = {};
@@ -613,7 +776,8 @@ static struct page_pool_rx_region *rx_region_create(unsigned long nr, int nid,
 		kfree(r);
 		goto fail;
 	}
-	rx_region_publish(r, free, pcp, page_to_pfn(base), nr, nr_read, who);
+	rx_region_publish(r, free, pcp, page_to_pfn(base), nr, nr_read,
+			  pools, who);
 	return r;
 fail:
 	/* Pairs with READ_ONCE() in page_pool_rx_region_bind_reads(). */
@@ -628,6 +792,13 @@ fail:
  * readers (page_pool_rx_region_size(), _read_pages()) hold rcu_read_lock(),
  * so the region is unpublished and a grace period passes before it is freed.
  */
+static void rx_region_retire(struct page_pool_rx_region *r)
+{
+	debugfs_remove(r->debugfs);
+	/* Unpublished: its readers drain, and orphans' credit comes back. */
+	rx_loan_region_retire();
+}
+
 static void page_pool_rx_region_reap(void)
 {
 	struct page_pool_rx_region *r = rx_region;
@@ -638,7 +809,7 @@ static void page_pool_rx_region_reap(void)
 	lockdep_assert_held(&rx_region_mutex);
 	if (!r || r->pools || rx_region_reads_bound)
 		return;
-	if (rx_region_demand ||
+	if (rx_region_demand || rx_region_read_demand ||
 	    (rx_region_dev[0] && rx_region_size_now() == r->nr))
 		return;
 	for (k = 0; k < RX_REGION_PARTS; k++) {
@@ -658,8 +829,7 @@ static void page_pool_rx_region_reap(void)
 		if (WARN_ON_ONCE(r->slots[s].dev))
 			return;
 	WRITE_ONCE(rx_region, NULL);
-	debugfs_remove(r->debugfs);
-	synchronize_rcu();
+	rx_region_retire(r);
 	/* Free pages are in the shards and in the CPU caches. */
 	for (k = 0; k < RX_REGION_PARTS; k++) {
 		struct page_pool_rx_region_part *p = &r->part[k];
@@ -710,7 +880,7 @@ static void page_pool_rx_region_unbind(struct page_pool *pool)
 			   rx_region_nic - rx_region_pool_ring(pool));
 	if (pool->rx_region && pool->rx_region == rx_region &&
 	    !WARN_ON_ONCE(!rx_region->pools))
-		rx_region->pools--;
+		WRITE_ONCE(rx_region->pools, rx_region->pools - 1);
 	pool->rx_region = NULL;
 	page_pool_rx_region_reap();
 	mutex_unlock(&rx_region_mutex);
@@ -744,15 +914,16 @@ page_pool_rx_region_get(const struct page_pool *pool)
 	 * and the first consumer's carve attaches it.
 	 */
 	r = rx_region;
-	if (!r && (READ_ONCE(rx_region_pages) || rx_region_demand) &&
-	    !rx_region_failed)
+	if (r)
+		WRITE_ONCE(r->pools, r->pools + 1);
+	else if ((READ_ONCE(rx_region_pages) || rx_region_demand) &&
+		 !rx_region_failed)
+		/* Published with this pool counted (rx_region_publish()). */
 		r = rx_region_create(rx_region_size_now() ?: 1,
 				     pool->p.nid == NUMA_NO_NODE ?
-				     numa_mem_id() : pool->p.nid, dev);
-	if (r)
-		r->pools++;
-	else if (!xa_insert(&rx_region_waiting, (unsigned long)pool,
-			    (void *)pool, GFP_KERNEL))
+				     numa_mem_id() : pool->p.nid, 1, dev);
+	if (!r && !xa_insert(&rx_region_waiting, (unsigned long)pool,
+			     (void *)pool, GFP_KERNEL))
 		WRITE_ONCE(rx_region_nic,
 			   rx_region_nic + rx_region_pool_ring(pool));
 	mutex_unlock(&rx_region_mutex);
@@ -774,16 +945,19 @@ static struct page_pool_rx_region *rx_region_carve_locked(int nid,
 	unsigned long nr = rx_region_size_now();
 	struct page_pool_rx_region *r;
 	struct page_pool *pool;
+	unsigned int pools = 0;
 	unsigned long idx;
 
 	lockdep_assert_held(&rx_region_mutex);
 	if (rx_region || rx_region_failed || !nr)
 		return rx_region;
-	r = rx_region_create(nr, nid, who);
+	/* Counted in r->pools before it is published (rx_region_publish()). */
+	xa_for_each(&rx_region_waiting, idx, pool)
+		pools++;
+	r = rx_region_create(nr, nid, pools, who);
 	if (!r)
 		return NULL;
 	xa_for_each(&rx_region_waiting, idx, pool) {
-		r->pools++;
 		pool->rx_region_dev = rx_region_dev_get(r, pool);
 		/* The slot is seen before the region: pairs with smp_rmb(). */
 		smp_wmb();
@@ -818,6 +992,64 @@ void page_pool_rx_region_demand(long delta)
 	mutex_unlock(&rx_region_mutex);
 }
 EXPORT_SYMBOL_GPL(page_pool_rx_region_demand);
+
+/**
+ * page_pool_rx_region_read_demand - a READ consumer's floor comes or goes
+ * @delta: READ pages the consumer can have out at once (negative: gives up)
+ *
+ * The computed read split follows the sum (rx_region_read_want()) when no
+ * read_pages override is set, one partition shared by every READ consumer.
+ * Like page_pool_rx_region_demand(), it only counts toward the region a
+ * later carve makes: a region that exists keeps its split.
+ *
+ * Context: process context; may sleep.
+ */
+void page_pool_rx_region_read_demand(long delta)
+{
+	might_sleep();
+	mutex_lock(&rx_region_mutex);
+	WRITE_ONCE(rx_region_read_demand, rx_region_read_demand + delta);
+	if (delta < 0)
+		page_pool_rx_region_reap();
+	mutex_unlock(&rx_region_mutex);
+}
+EXPORT_SYMBOL_GPL(page_pool_rx_region_read_demand);
+
+/**
+ * page_pool_rx_region_listed_any - is a network device listed for the region
+ *
+ * A READ consumer with no switch of its own (nvmet-tcp) carves a region
+ * only when a device is listed, whether or not that device's pools can
+ * attach to it.  sunrpc.svc_tcp_rx_region_reads=Y is kNFSd's switch, not
+ * a listing: it does not count here.  Lockless.
+ */
+bool page_pool_rx_region_listed_any(void)
+{
+	return READ_ONCE(rx_region_dev[0]);
+}
+EXPORT_SYMBOL_GPL(page_pool_rx_region_listed_any);
+
+/**
+ * page_pool_rx_region_pools_bound - is a listed device's pool attached
+ *
+ * Receive loans take region pages only from an attached pool.  On a NIC
+ * that builds no page_pool (AWS ENA) none ever attaches, so a region that
+ * a READ carved there serves READs only.  Lockless.
+ *
+ * Return: true while the region exists and a pool is bound to it.
+ */
+bool page_pool_rx_region_pools_bound(void)
+{
+	struct page_pool_rx_region *r;
+	bool bound;
+
+	rcu_read_lock();
+	r = rx_region_published();
+	bound = r && READ_ONCE(r->pools);
+	rcu_read_unlock();
+	return bound;
+}
+EXPORT_SYMBOL_GPL(page_pool_rx_region_pools_bound);
 
 /**
  * page_pool_rx_region_carve - carve the region for the pools that wait
@@ -880,8 +1112,11 @@ static void page_pool_rx_region_bind(struct page_pool *pool,
  * page_pool_rx_region_bind_reads - make sure the region exists for reads
  *
  * A READ consumer has no listed device, so it creates the region itself,
- * when rx_region_pages is set and no earlier allocation failed (never
- * retried).  Devices listed in rx_region_dev later bind to it.  The region
+ * at its configured or computed size (with the computed read split, when
+ * READ consumers registered floors), unless that is 0 or an earlier
+ * allocation failed (never retried).  On a NIC that builds no page_pool no
+ * pool ever binds, and the region serves READs only.  Devices listed in
+ * rx_region_dev later bind to it.  The region
  * is then placed on the calling thread's memory node (numa_mem_id()); a
  * device on another node that binds later reaches it across nodes, so a
  * READ consumer on a multi-node host should bind from a thread on the
@@ -1009,12 +1244,16 @@ static void rx_region_push(struct page_pool_rx_region_part *p,
 		spin_unlock_irqrestore(&held->lock, flags);
 }
 
-/* This CPU's home shard is down to an eighth of its pages. */
+/* A shard is down to an eighth of its pages: the one definition of "low". */
+static bool rx_region_shard_low(const struct rx_region_shard *sh)
+{
+	return READ_ONCE(sh->nfree) < sh->cap / 8;
+}
+
+/* This CPU's home shard is low. */
 static bool rx_region_home_low(const struct page_pool_rx_region_part *p)
 {
-	const struct rx_region_shard *sh = &p->shard[rx_region_home(p)];
-
-	return READ_ONCE(sh->nfree) < sh->cap / 8;
+	return rx_region_shard_low(&p->shard[rx_region_home(p)]);
 }
 
 /* Plenty free in the shards: worth refilling a CPU cache from them. */
@@ -1093,6 +1332,7 @@ static bool page_pool_rx_region_put(struct page_pool_rx_region_part *p,
 	WRITE_ONCE(c->count, c->count + 1);
 	spin_unlock_irqrestore(&c->lock, flags);
 	migrate_enable();
+	rx_region_held(p, -1);
 	return true;
 }
 
@@ -1239,9 +1479,9 @@ static unsigned int rx_region_get_once(struct page_pool_rx_region_part *p,
  * device refill (not @exact) that finds nothing drains at most once a
  * jiffy, or at exhaustion every poll would lock every CPU's cache.
  */
-static unsigned int rx_region_get(struct page_pool_rx_region_part *p,
-				  struct page **dst, unsigned int n,
-				  bool exact)
+static unsigned int rx_region_get_pages(struct page_pool_rx_region_part *p,
+					struct page **dst, unsigned int n,
+					bool exact)
 {
 	unsigned long now;
 	unsigned int got;
@@ -1261,6 +1501,16 @@ static unsigned int rx_region_get(struct page_pool_rx_region_part *p,
 	return rx_region_get_once(p, dst, n, exact);
 }
 
+static unsigned int rx_region_get(struct page_pool_rx_region_part *p,
+				  struct page **dst, unsigned int n,
+				  bool exact)
+{
+	unsigned int got = rx_region_get_pages(p, dst, n, exact);
+
+	rx_region_held(p, got);
+	return got;
+}
+
 /*
  * Return @n pages of @p: fewer than a batch through this CPU's cache, a
  * batch or more straight to their shards.  A page another holder still
@@ -1269,7 +1519,7 @@ static unsigned int rx_region_get(struct page_pool_rx_region_part *p,
 static void rx_region_give(struct page_pool_rx_region_part *p,
 			   struct page **pages, unsigned int n)
 {
-	unsigned int i, start = 0;
+	unsigned int i, start = 0, escaped = 0;
 
 	if (n < RX_REGION_PCP_BATCH) {
 		for (i = 0; i < n; i++)
@@ -1283,9 +1533,12 @@ static void rx_region_give(struct page_pool_rx_region_part *p,
 		rx_region_push(p, pages + start, i - start, false);
 		atomic_long_inc(&p->escaped);
 		put_page(pages[i]);
+		escaped++;
 		start = i + 1;
 	}
 	rx_region_push(p, pages + start, n - start, false);
+	/* An escaped page stays counted: it is out of the region for good. */
+	rx_region_held(p, -(long)(n - escaped));
 }
 
 /* Slots are made by pools being created, which may sleep. */
@@ -1372,6 +1625,8 @@ static bool rx_region_slot_put(struct page_pool_rx_region *r, u8 o,
 	}
 	spin_unlock_irqrestore(&c->lock, flags);
 	migrate_enable();
+	if (kept)
+		rx_region_held(&r->part[RX_REGION_WRITE], -1);
 	return kept;
 }
 
@@ -1422,6 +1677,7 @@ static unsigned int rx_region_slot_take(struct page_pool_rx_region *r, u8 s,
 			pages[got++] = d->free[--d->nfree];
 		spin_unlock_irqrestore(&d->lock, flags);
 	}
+	rx_region_held(&r->part[RX_REGION_WRITE], got);
 	return got;
 }
 
@@ -1830,10 +2086,35 @@ EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_size_for);
 /* The size a carve now would compute, on a host of @ram pages. */
 unsigned long page_pool_rx_region_kunit_carve_size(unsigned long ram)
 {
-	return rx_region_size_for(READ_ONCE(rx_region_nic),
-				  READ_ONCE(rx_region_demand), ram);
+	return rx_region_size_total(READ_ONCE(rx_region_nic),
+				    READ_ONCE(rx_region_demand),
+				    READ_ONCE(rx_region_read_demand), ram);
 }
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_carve_size);
+
+/*
+ * The computed region for rings of @nic pages, @demand and @read_demand,
+ * on a host of @ram pages: its size, and its read split in *@nr_read.
+ */
+unsigned long page_pool_rx_region_kunit_split_for(unsigned long nic,
+						  unsigned long demand,
+						  unsigned long read_demand,
+						  unsigned long ram,
+						  unsigned long *nr_read)
+{
+	unsigned long nr = rx_region_size_total(nic, demand, read_demand, ram);
+
+	*nr_read = nr ? rx_region_read_split_for(nr, read_demand, ram) : 0;
+	return nr;
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_split_for);
+
+/* The READ demand the registered consumers ask for now. */
+unsigned long page_pool_rx_region_kunit_read_demand(void)
+{
+	return READ_ONCE(rx_region_read_demand);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_read_demand);
 
 /* The overrides and the failure flag, for a test to restore later. */
 void page_pool_rx_region_kunit_params(unsigned int *pages,
@@ -1883,8 +2164,7 @@ int page_pool_rx_region_kunit_install(struct page *base, unsigned long nr,
 		ret = -EBUSY;
 	if (!ret) {
 		rx_region_publish(r, free, pcp, page_to_pfn(base), nr, nr_read,
-				  "kunit");
-		r->pools = 1;
+				  1, "kunit");
 	}
 	mutex_unlock(&rx_region_mutex);
 	if (ret) {
@@ -1898,6 +2178,20 @@ int page_pool_rx_region_kunit_install(struct page *base, unsigned long nr,
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_install);
+
+/*
+ * Call @fn(@arg) under rx_region_mutex as soon as a region is published,
+ * before anything else is done to it (NULL: no call): what @fn sees is what
+ * the first lockless reader that sees the region sees.
+ */
+void page_pool_rx_region_kunit_on_publish(void (*fn)(void *arg), void *arg)
+{
+	mutex_lock(&rx_region_mutex);
+	rx_region_kunit_published = fn;
+	rx_region_kunit_published_arg = arg;
+	mutex_unlock(&rx_region_mutex);
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_on_publish);
 
 /*
  * Unpublish the region; free its pages too when bind_reads() allocated them
@@ -1914,8 +2208,7 @@ void page_pool_rx_region_kunit_remove(bool contig)
 	mutex_unlock(&rx_region_mutex);
 	if (!r)
 		return;
-	debugfs_remove(r->debugfs);
-	synchronize_rcu();
+	rx_region_retire(r);
 #ifdef CONFIG_CONTIG_ALLOC
 	if (contig)
 		free_contig_range(r->base_pfn, r->nr);
@@ -2049,16 +2342,20 @@ void page_pool_rx_region_kunit_reset_min_free(void)
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_reset_min_free);
 
 /*
- * A pool bound to the published region as a listed device's pool is, but
- * with no device and no DMA mapping; ERR_PTR(-ENODEV) without a region.
+ * A pool bound to the published region as a listed device's pool is, with
+ * @dev and its DMA mapping (a slotted pool), or with none (NULL); ERR_PTR(-ENODEV)
+ * without a region.
  * The caller destroys it with page_pool_destroy() before the region goes.
  */
-struct page_pool *page_pool_rx_region_kunit_pool(void)
+struct page_pool *page_pool_rx_region_kunit_pool_dev(struct device *dev)
 {
 	struct page_pool_params params = {
 		.order = 0,
 		.pool_size = 1024,
 		.nid = NUMA_NO_NODE,
+		.dev = dev,
+		.dma_dir = DMA_FROM_DEVICE,
+		.flags = dev ? PP_FLAG_DMA_MAP : 0,
 	};
 	struct page_pool_rx_region *r = rx_region_published();
 	struct page_pool *pool;
@@ -2070,10 +2367,17 @@ struct page_pool *page_pool_rx_region_kunit_pool(void)
 		return pool;
 	/* Counted as page_pool_rx_region_get() counts it; unbind uncounts. */
 	mutex_lock(&rx_region_mutex);
-	r->pools++;
+	WRITE_ONCE(r->pools, r->pools + 1);
 	mutex_unlock(&rx_region_mutex);
 	page_pool_rx_region_bind(pool, r, pool->p.pool_size);
 	return pool;
+}
+EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_pool_dev);
+
+/* A pool with no device, hence no slot. */
+struct page_pool *page_pool_rx_region_kunit_pool(void)
+{
+	return page_pool_rx_region_kunit_pool_dev(NULL);
 }
 EXPORT_SYMBOL_IF_KUNIT(page_pool_rx_region_kunit_pool);
 
@@ -2797,7 +3101,7 @@ static noinline netmem_ref page_pool_rx_region_alloc(struct page_pool *pool,
 	struct page_pool_rx_region_part *r = &region->part[RX_REGION_WRITE];
 	struct page *pages[RX_REGION_POOL_REFILL];
 	unsigned long kept = 0;
-	unsigned int n = 0, got;
+	unsigned int n = 0, got, want;
 	netmem_ref netmem;
 	int i;
 	u8 s;
@@ -2809,6 +3113,8 @@ static noinline netmem_ref page_pool_rx_region_alloc(struct page_pool *pool,
 	/* Pairs with smp_wmb() in rx_region_carve_locked(). */
 	smp_rmb();
 	s = READ_ONCE(pool->rx_region_dev);
+	/* A pool with no slot refills one page while its home shard is low. */
+	want = !s && rx_region_home_low(r) ? 1 : RX_REGION_POOL_REFILL;
 	/* First the pages still mapped for this pool's device, */
 	if (s) {
 		n = rx_region_slot_take(region, s, pages,
@@ -2816,9 +3122,8 @@ static noinline netmem_ref page_pool_rx_region_alloc(struct page_pool *pool,
 		kept = BIT(n) - 1;
 	}
 	/* then those mapped for no device, */
-	if (n < RX_REGION_POOL_REFILL)
-		n += rx_region_get(r, pages + n, RX_REGION_POOL_REFILL - n,
-				   false);
+	if (n < want)
+		n += rx_region_get(r, pages + n, want - n, false);
 	/* then the device's own left in other CPUs' caches, */
 	if (s && n < RX_REGION_POOL_REFILL &&
 	    rx_region_slot_drain(region, s)) {
@@ -2828,11 +3133,17 @@ static noinline netmem_ref page_pool_rx_region_alloc(struct page_pool *pool,
 		n += got;
 	}
 	/* and last those another device has mapped, unmapped for it here. */
-	if (n < RX_REGION_POOL_REFILL)
-		n += rx_region_steal(region, s, pages + n,
-				     RX_REGION_POOL_REFILL - n);
-	if (!n)
+	if (n < want) {
+		got = rx_region_steal(region, s, pages + n, want - n);
+		rx_region_held(r, got);
+		n += got;
+	}
+	if (!n) {
+		/* An empty write partition: counted, and served by one system page. */
 		atomic_long_inc(&r->alloc_fail);
+		return page_to_netmem(__page_pool_alloc_page_order(pool,
+						gfp | __GFP_NOWARN));
+	}
 
 	for (i = 0; i < n; i++) {
 		netmem = page_to_netmem(pages[i]);
@@ -3061,6 +3372,25 @@ static void page_pool_return_netmem(struct page_pool *pool, netmem_ref netmem)
 	 */
 }
 
+/*
+ * A page of a region-bound pool that the pool does not keep goes back to the
+ * allocator or the region: it is never cached, recycled or reused as the frag
+ * page, so every put path asks this before it keeps a page.  That is a
+ * fallback page (an empty write partition was served by a system page), and,
+ * for a pool with no device slot, any page put while this CPU's home write
+ * shard is low: such a pool parks and refills only while the shard is not.
+ */
+static bool page_pool_rx_region_unkept(const struct page_pool *pool,
+				       netmem_ref netmem)
+{
+	const struct page_pool_rx_region *region =
+		page_pool_rx_region_exists() ? READ_ONCE(pool->rx_region) : NULL;
+
+	return region && (!rx_region_has(region, netmem_to_page(netmem)) ||
+			  (!READ_ONCE(pool->rx_region_dev) &&
+			   rx_region_home_low(&region->part[RX_REGION_WRITE])));
+}
+
 static bool page_pool_recycle_in_ring(struct page_pool *pool, netmem_ref netmem)
 {
 	bool in_softirq, ret;
@@ -3128,6 +3458,11 @@ __page_pool_put_page(struct page_pool *pool, netmem_ref netmem,
 	 * some pressure. (page_is_pfmemalloc)
 	 */
 	if (likely(__page_pool_page_can_be_recycled(netmem))) {
+		/* An unkept page is not recycled: it goes back. */
+		if (unlikely(page_pool_rx_region_unkept(pool, netmem))) {
+			page_pool_return_netmem(pool, netmem);
+			return 0;
+		}
 		/* Read barrier done in page_ref_count / READ_ONCE */
 
 		page_pool_dma_sync_for_device(pool, netmem, dma_sync_size);
@@ -3319,7 +3654,9 @@ static netmem_ref page_pool_drain_frag(struct page_pool *pool,
 	if (likely(page_pool_unref_netmem(netmem, drain_count)))
 		return 0;
 
-	if (__page_pool_page_can_be_recycled(netmem)) {
+	/* An unkept page is not reused as the frag page either. */
+	if (__page_pool_page_can_be_recycled(netmem) &&
+	    likely(!page_pool_rx_region_unkept(pool, netmem))) {
 		page_pool_dma_sync_for_device(pool, netmem, -1);
 		return netmem;
 	}
@@ -3723,7 +4060,7 @@ static const struct kernel_param_ops rx_region_dev_ops = {
 };
 module_param_cb(rx_region_dev, &rx_region_dev_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_dev,
-		 "Network devices, comma-separated (parent bus device, else interface name), whose page pools share the fixed receive region; read when a pool is created (default: empty; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one)");
+		 "Network devices, comma-separated (parent bus device, else interface name), whose page pools share the fixed receive region; read when a pool is created (default: empty; the region is off unless rx_region_dev is set or kNFSd carves one for READs (sunrpc.svc_tcp_rx_region_reads=Y); nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one)");
 
 /* 0 is auto: the size a carve computes (rx_region_size_now()). */
 static int rx_region_pages_param_set(const char *val,
@@ -3759,7 +4096,7 @@ static const struct kernel_param_ops rx_region_pages_ops = {
 };
 module_param_cb(rx_region_pages, &rx_region_pages_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_pages,
-		 "Pages in the fixed receive region (0: auto, computed when carved; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one); reads \"<pages> (auto|manual)\": the size the next carve uses, while debugfs page_pool_rx_region shows the carved region; a change takes effect once no pool is bound to the region");
+		 "Pages in the fixed receive region (0: auto, computed when carved; the region is off unless rx_region_dev is set or kNFSd carves one for READs (sunrpc.svc_tcp_rx_region_reads=Y); nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one); reads \"<pages> (auto|manual)\": the size the next carve uses, while debugfs page_pool_rx_region shows the carved region; a change takes effect once no pool is bound to the region");
 
 static int rx_region_stack_param_set(const char *val,
 				     const struct kernel_param *kp)
@@ -3786,8 +4123,82 @@ static const struct kernel_param_ops rx_region_stack_ops = {
 	.get = rx_region_stack_param_get,
 };
 module_param_cb(rx_region_stack, &rx_region_stack_ops, NULL, 0644);
+
+/* Pages of @r's partition @i out now, from the free counts; lockless. */
+static long rx_region_held_now(struct page_pool_rx_region *r, unsigned int i)
+{
+	struct page_pool_rx_region_part *p = &r->part[i];
+	long held = p->nr - rx_region_shards_free(p) - rx_region_cached(p);
+	unsigned int j;
+	int cpu;
+
+	if (i != RX_REGION_WRITE)
+		return held;
+	for (j = 0; j < RX_REGION_DEVS; j++) {
+		struct rx_region_slot *d = &r->slots[j];
+
+		held -= READ_ONCE(d->nfree);
+		if (d->pcp)
+			for_each_possible_cpu(cpu)
+				held -= READ_ONCE(per_cpu_ptr(d->pcp, cpu)->count);
+	}
+	return held;
+}
+
+static bool rx_region_held_mark;
+
+/*
+ * On, the count starts from the region's free counts as they are, and is
+ * exact from then on if no page moved while it was switched on: switch it
+ * on with the region at rest.  A region made while it is on starts at 0.
+ */
+static int rx_region_held_mark_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	struct page_pool_rx_region *r;
+	unsigned int i;
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	mutex_lock(&rx_region_mutex);
+	if (on == rx_region_held_mark)
+		goto out;
+	if (!on) {
+		static_branch_disable(&rx_region_held_key);
+		rx_region_held_mark = false;
+		goto out;
+	}
+	static_branch_enable(&rx_region_held_key);
+	r = rx_region;
+	if (r)
+		for (i = 0; i < RX_REGION_PARTS; i++) {
+			long held = rx_region_held_now(r, i);
+
+			atomic_long_set(&r->part[i].held, held);
+			atomic_long_set(&r->part[i].held_max, held);
+		}
+	rx_region_held_mark = true;
+out:
+	mutex_unlock(&rx_region_mutex);
+	return 0;
+}
+
+static int rx_region_held_mark_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%c\n", READ_ONCE(rx_region_held_mark) ? 'Y' : 'N');
+}
+
+static const struct kernel_param_ops rx_region_held_mark_ops = {
+	.set = rx_region_held_mark_set,
+	.get = rx_region_held_mark_get,
+};
+module_param_cb(rx_region_held_mark, &rx_region_held_mark_ops, NULL, 0644);
+MODULE_PARM_DESC(rx_region_held_mark,
+		 "Count the fixed receive region's pages held and their peak, shown as held and max_held in debugfs page_pool_rx_region (a write there restarts the peak); a shared count on every take and return, so off by default; switch it on with the region at rest");
 MODULE_PARM_DESC(rx_region_stack,
-		 "Pages a pool bound to the fixed receive region keeps for reuse (0: auto, each pool's size, read back as \"0 (auto)\"); read when a pool is created; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one");
+		 "Pages a pool bound to the fixed receive region keeps for reuse (0: auto, each pool's size, read back as \"0 (auto)\"); read when a pool is created; the region is off unless rx_region_dev is set or kNFSd carves one for READs (sunrpc.svc_tcp_rx_region_reads=Y); nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
 
 /*
  * Only while no region exists: budgets are checked against the split.
@@ -3843,7 +4254,7 @@ static const struct kernel_param_ops rx_region_read_pages_ops = {
 };
 module_param_cb(rx_region_read_pages, &rx_region_read_pages_ops, NULL, 0644);
 MODULE_PARM_DESC(rx_region_read_pages,
-		 "Pages of the fixed receive region split off for reads (0: auto, reads and writes share it; else at least one maximum READ); -EBUSY while the region exists; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one");
+		 "Pages of the fixed receive region split off for reads (0: auto, computed from the READ consumers' floors when carved, reads and writes share it while none asks; else at least one maximum READ, a test override); -EBUSY while the region exists; the region is off unless rx_region_dev is set or kNFSd carves one for READs (sunrpc.svc_tcp_rx_region_reads=Y); nvmet-tcp sends READs from it only once a device is listed or a region exists; autosize sizes a region once opted in, it does not enable one");
 
 static ssize_t rx_region_cfg_read(struct file *file, char __user *ubuf,
 				  size_t count, loff_t *ppos)
