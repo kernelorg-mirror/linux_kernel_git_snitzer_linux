@@ -1596,7 +1596,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * Sync a split WRITE once, after its last segment, instead of after
 	 * each segment that carries IOCB_DSYNC. A single segment keeps the
 	 * flag so a direct overwrite can complete with FUA instead of a cache
-	 * flush.
+	 * flush. The sync writes back the buffered DONTCACHE segments, so
+	 * they do not kick DONTCACHE writeback.
 	 */
 	sync_flags = kiocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC);
 	if (nsegs == 1)
@@ -1605,6 +1606,15 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
 		kiocb->ki_flags = segments[i].flags & ~sync_flags;
+		if (kiocb->ki_flags & IOCB_DONTCACHE) {
+			/*
+			 * Briefly keep a page this segment may share with a
+			 * subsequent WRITE, so that WRITE need not read it back.
+			 */
+			kiocb->ki_flags |= IOCB_DONTCACHE_DELAYED;
+			if (sync_flags)
+				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+		}
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					segments[i].iter.count,
 					kiocb->ki_flags);

@@ -197,6 +197,14 @@ Misaligned WRITE:
     above. Set it to N for a workload that reads back or rewrites what
     it just wrote.
 
+    If the buffered segments are DONTCACHE and the filesystem does its
+    buffered writes through iomap, as XFS does, a page that a start or
+    end segment shares with a subsequent WRITE is kept briefly, so that
+    WRITE need not read it back.
+
+    A split FILE_SYNC or DATA_SYNC WRITE does not kick DONTCACHE
+    writeback: its own sync writes the segments back.
+
 Tracing:
     The nfsd_read_direct trace event marks a READ that NFSD issues as
     O_DIRECT. It records the offset and length the client requested.
