@@ -1318,6 +1318,11 @@ void nfs_init_cinfo_from_dreq(struct nfs_commit_info *cinfo,
 			      struct nfs_direct_req *dreq);
 extern ssize_t nfs_dreq_bytes_left(struct nfs_direct_req *dreq, loff_t offset);
 void nfs_direct_set_error(struct nfs_direct_req *dreq, int error, loff_t pos);
+ssize_t nfs_direct_batch_pages(struct iov_iter *iter, size_t size,
+			       struct page ***pagesp, size_t *pgbase,
+			       bool *pinned, gfp_t gfp);
+void nfs_direct_release_batch(struct page **pages, unsigned int npages,
+			      bool pinned);
 
 /* nfs4proc.c */
 extern struct nfs_client *nfs4_init_client(struct nfs_client *clp,
@@ -1594,6 +1599,8 @@ struct nfs_direct_req {
 	bool			nowait_rpc;
 	struct list_head	nowait_reqs;
 	struct work_struct	nowait_work;
+	/* Batched WRITEs by RPC, kept until the write finishes. */
+	struct list_head	write_batches;
 	/* for write */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
 #define NFS_ODIRECT_RESCHED_WRITES	(2)	/* write verification failed */
