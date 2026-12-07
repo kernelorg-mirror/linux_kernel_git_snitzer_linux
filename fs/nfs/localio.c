@@ -1001,10 +1001,18 @@ static void nfs_local_call_write(struct work_struct *work)
 		size_t expected;
 
 		iocb->kiocb.ki_flags = seg->flags & ~(IOCB_DSYNC | IOCB_SYNC);
-		if (iocb->sync)
-			iocb->kiocb.ki_flags |= IOCB_DONTCACHE_NOKICK;
-		else
+		if (!iocb->sync)
 			iocb->kiocb.ki_flags |= stable;
+		if (seg->flags & IOCB_DONTCACHE) {
+			/*
+			 * Briefly keep a page this segment may share with a
+			 * subsequent write, so that write need not read it
+			 * back, as nfsd_direct_write() does.
+			 */
+			iocb->kiocb.ki_flags |= IOCB_DONTCACHE_DELAYED;
+			if (iocb->sync)
+				iocb->kiocb.ki_flags |= IOCB_DONTCACHE_NOKICK;
+		}
 		/* write_iter() advances the iterator: measure it beforehand */
 		expected = iov_iter_count(&seg->iter);
 		/*

@@ -34,8 +34,9 @@ struct nfs_dio_policy {
 	unsigned int	min_middle_bytes;
 	/*
 	 * Buffered segments carry IOCB_DONTCACHE, when the file system
-	 * supports it; the page cache keeps the page each shares with the
-	 * other writes that cover the rest of it until a write completes it.
+	 * supports it; with IOCB_DONTCACHE_DELAYED the page cache briefly
+	 * keeps the page each shares with the other writes that cover the rest
+	 * of it, until a subsequent write fully writes it.
 	 * Otherwise they are ordinary cached writes and their pages stay
 	 * until reclaim.
 	 */
