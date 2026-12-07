@@ -39,6 +39,7 @@
 #include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
+#include <linux/prandom.h>
 #include <linux/random.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/signal.h>
@@ -5955,7 +5956,7 @@ static void slot_top_disarm(void)
 static void slot_top_release(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
 {
 	if (!nfs4_slot_offer(tbl, slot) && nfs4_slot_put(tbl, slot->slot_nr))
-		nfs4_slot_top_shrink(tbl);
+		nfs4_slot_top_shrink(tbl, slot->slot_nr);
 }
 
 #define SLOT_TEST_TOP	600U	/* top in the queue cases: N = 600 / 32 = 18 */
@@ -6008,30 +6009,33 @@ static void slot_top_release_all(struct nfs4_slot_table *tbl, struct nfs4_slot *
 }
 
 /*
- * Shrink: from min(top, max_slotid) (M2), down one, past the clear bits below
- * in that word, stopping above a set bit, never under the floor (cascade clamp
- * at 511, bit 63 of word 7). Raise row (N5): the bound is
- * min(max_slotid, max(top, 511)) and a raise stores no top.
+ * Shrink: from min(top, max_slotid) (M2), down exactly one per idle release,
+ * whatever the bits below (no cascade), never under the floor 511. Raise
+ * row (N5): the bound is min(max_slotid, max(top, 511)) and a raise stores
+ * no top.
  */
 static void slot_top_shrink_rule_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_top_table(test, NFS4_MAX_SLOTID, 0, NULL);
 
 	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), SLOT_TEST_TOP_SLOTS - 1);
+	nfs4_slot_top_shrink(tbl, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP_SLOTS - 2);	/* from max_slotid, not 65535 */
 	set_bit(1000, tbl->used_slots);
-	nfs4_slot_top_shrink(tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 1001U);	/* from max_slotid, not 65535 */
-	nfs4_slot_top_shrink(tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 1000U);	/* a set bit at top stops it */
-	nfs4_slot_top_shrink(tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 960U);	/* word base: 960..999 clear */
+	WRITE_ONCE(tbl->top, 1001);
+	nfs4_slot_top_shrink(tbl, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 1000U);
+	nfs4_slot_top_shrink(tbl, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 999U);	/* one step, not to the word base 960 */
+	nfs4_slot_top_shrink(tbl, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 998U);
 	clear_bit(1000, tbl->used_slots);
-	WRITE_ONCE(tbl->top, 520);
-	nfs4_slot_top_shrink(tbl);
+	WRITE_ONCE(tbl->top, 513);
+	nfs4_slot_top_shrink(tbl, 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 512U);
-	nfs4_slot_top_shrink(tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);	/* not 448 */
-	nfs4_slot_top_shrink(tbl);
+	nfs4_slot_top_shrink(tbl, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);
+	nfs4_slot_top_shrink(tbl, 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_SLOT_TOP_FLOOR);
 
 	WRITE_ONCE(tbl->top, 300);			/* below the floor: the reader applies it */
@@ -6046,8 +6050,8 @@ static void slot_top_shrink_rule_test(struct kunit *test)
 
 /*
  * Shrink to the floor through the sequence path (nfs41_release_slot): idle
- * releases walk top from NFS4_MAX_SLOTID down to 511, and then exactly 512
- * slots can be claimed.
+ * releases walk top one at a time from min(NFS4_MAX_SLOTID, max_slotid) down
+ * to 511, and then exactly 512 slots can be claimed.
  */
 static void slot_top_shrink_to_floor_test(struct kunit *test)
 {
@@ -6059,8 +6063,8 @@ static void slot_top_shrink_to_floor_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), NFS4_MAX_SLOTID);
 	st->res.sr_slot = slot_test_claim(test, tbl);
 	slot_test_exit(st);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), 960U);
-	for (i = 0; i < 16; i++) {
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP_SLOTS - 2);
+	for (i = 0; i < SLOT_TEST_TOP_SLOTS - 2 - NFS4_SLOT_TOP_FLOOR; i++) {
 		st->res.sr_slot = slot_test_claim(test, tbl);
 		slot_test_exit(st);
 	}
@@ -6076,6 +6080,136 @@ static void slot_top_shrink_to_floor_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/* Idle-release @slotid with no waiter (nfs41_release_slot's put and shrink); return the new top. */
+static u32 slot_top_idle_release(struct kunit *test, struct nfs4_slot_table *tbl, u32 slotid)
+{
+	KUNIT_EXPECT_TRUE(test, nfs4_slot_put(tbl, slotid));
+	nfs4_slot_top_shrink(tbl, slotid);
+	return READ_ONCE(tbl->top);
+}
+
+/* Put every slot still in use in [0, n) and check the table is empty. */
+static void slot_top_put_all(struct kunit *test, struct nfs4_slot_table *tbl, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		if (test_bit(i, tbl->used_slots))
+			nfs4_slot_put(tbl, i);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	slot_test_put_table(tbl);
+}
+
+/* top 1000 with slots 0..1000 in use and no waiter: the fixture of the unit cases. */
+static struct nfs4_slot_table *slot_top_full_1000(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_table(test, 1000, 1001, NULL);
+
+	KUNIT_ASSERT_GE(test, READ_ONCE(tbl->max_slotid), 1000U);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	return tbl;
+}
+
+/*
+ * One unit per idle release (David's example): releasing 998, 997, 996 takes
+ * top 1000 to 999, 998, 997. The slots freed below top already paid their
+ * own step, so no release cascades past them (the sealed law gave 997, 996).
+ */
+static void slot_top_shrink_one_per_idle_release_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_full_1000(test);
+
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 998), 999U);
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 997), 998U);	/* not 997 */
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 996), 997U);
+	slot_top_put_all(test, tbl, 1001);
+}
+
+/*
+ * A run of idle releases ending below top, ascending: 990..995 give 999 down
+ * to 994, one each. The sealed law dropped to 990 on the sixth release (the
+ * whole run counted twice).
+ */
+static void slot_top_shrink_run_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_full_1000(test);
+	u32 k;
+
+	for (k = 0; k < 6; k++)
+		KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 990 + k), 999U - k);
+	slot_top_put_all(test, tbl, 1001);
+}
+
+/*
+ * An idle release of a slot above the bound does not shrink: the shrink that
+ * excluded it already paid. Release 5 gives 999 and a claim takes 5 back;
+ * releasing 1000 (above 999) leaves 999; releasing 999 (at the bound) gives 998.
+ */
+static void slot_top_shrink_above_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_full_1000(test);
+	struct nfs4_slot *slot;
+
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 5), 999U);
+	slot = nfs4_slot_claim(tbl);
+	KUNIT_ASSERT_NOT_NULL(test, slot);
+	KUNIT_EXPECT_EQ(test, slot->slot_nr, 5U);
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 1000), 999U);	/* sealed: 998 */
+	KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 999), 998U);
+	slot_top_put_all(test, tbl, 1001);
+}
+
+/*
+ * A batch's leftover puts (nfs41_release_batch): 992..999 in order give 999,
+ * 998, 997, 996, 995, then 997..999 are above the bound and leave it at 995.
+ * The sealed law ended at 989 (cascade, then shrinks above the bound).
+ */
+static void slot_top_shrink_batch_test(struct kunit *test)
+{
+	static const u32 want[8] = { 999, 998, 997, 996, 995, 995, 995, 995 };
+	struct nfs4_slot_table *tbl = slot_top_full_1000(test);
+	u32 k;
+
+	for (k = 0; k < 8; k++)
+		KUNIT_EXPECT_EQ(test, slot_top_idle_release(test, tbl, 992 + k), want[k]);
+	slot_top_put_all(test, tbl, 1001);
+}
+
+/*
+ * Conservation: with no waiter (so no grow) top falls by exactly one per idle
+ * release of a slot at or below min(top, max_slotid) while that is above the
+ * floor, and by nothing else. Seeded random claims and releases, 2000 steps
+ * from top 900 with 0..799 in use; checked at every step.
+ */
+static void slot_top_shrink_conserved_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_top_table(test, 900, 800, NULL);
+	const u32 nslots = SLOT_TEST_TOP_SLOTS;
+	u32 start = READ_ONCE(tbl->top), paid = 0, step, id;
+	struct rnd_state rs;
+
+	prandom_seed_state(&rs, 0x70b1a3);
+	for (step = 0; step < 2000; step++) {
+		u32 r = prandom_u32_state(&rs);
+
+		if (r & 1) {
+			nfs4_slot_claim(tbl);		/* NULL when every slot to the bound is in use */
+		} else {
+			u32 te = min(READ_ONCE(tbl->top), READ_ONCE(tbl->max_slotid));
+
+			id = find_next_bit(tbl->used_slots, nslots, (r >> 1) % nslots);
+			if (id >= nslots)
+				id = find_first_bit(tbl->used_slots, nslots);
+			if (id >= nslots)
+				continue;
+			if (id <= te && te > NFS4_SLOT_TOP_FLOOR)
+				paid++;
+			slot_top_idle_release(test, tbl, id);
+		}
+		KUNIT_ASSERT_EQ(test, start - READ_ONCE(tbl->top), paid);
+	}
+	slot_top_put_all(test, tbl, nslots);
+}
 
 /*
  * Grow under a queue, site 2 (B-3a): a get behind qlen waiters raises top by
@@ -6430,7 +6564,7 @@ static void slot_top_offer_many_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, left, 2U);
 	for (k = 0; k < left; k++)		/* nfs41_release_batch's leftover loop */
 		if (nfs4_slot_put(tbl, batch[k]->slot_nr))
-			nfs4_slot_top_shrink(tbl);
+			nfs4_slot_top_shrink(tbl, batch[k]->slot_nr);
 	KUNIT_ASSERT_NOT_NULL(test, w1->res.sr_slot);
 	KUNIT_EXPECT_EQ(test, w1->res.sr_slot->slot_nr, 3U);
 	KUNIT_EXPECT_NULL(test, w2->res.sr_slot);
@@ -6510,6 +6644,11 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k16_lower_parked_test),
 	KUNIT_CASE(slot_top_shrink_rule_test),
 	KUNIT_CASE(slot_top_shrink_to_floor_test),
+	KUNIT_CASE(slot_top_shrink_one_per_idle_release_test),
+	KUNIT_CASE(slot_top_shrink_run_test),
+	KUNIT_CASE(slot_top_shrink_above_test),
+	KUNIT_CASE(slot_top_shrink_batch_test),
+	KUNIT_CASE(slot_top_shrink_conserved_test),
 	KUNIT_CASE(slot_top_grow_under_queue_test),
 	KUNIT_CASE(slot_top_grow_site1_test),
 	KUNIT_CASE(slot_top_grow_races_test),

@@ -842,7 +842,7 @@ static void nfs41_release_batch(struct rpc_leg_batch *b)
 		bool last = notify & BIT(i);
 
 		if (nfs4_slot_put(tbl, slots[i]->slot_nr))
-			nfs4_slot_top_shrink(tbl);	/* idle: the top law */
+			nfs4_slot_top_shrink(tbl, slots[i]->slot_nr);	/* idle: the top law */
 		if (last && nfs4_slot_tbl_empty(tbl))
 			nfs41_notify_server(tbl->session->clp);
 	}
@@ -881,7 +881,7 @@ static void nfs41_release_slot(struct nfs4_slot *slot, struct rpc_leg_batch *b,
 		return;
 	}
 	if (nfs4_slot_put(tbl, slot->slot_nr))
-		nfs4_slot_top_shrink(tbl);	/* idle: the top law */
+		nfs4_slot_top_shrink(tbl, slot->slot_nr);	/* idle: the top law */
 	if (notify && nfs4_slot_tbl_empty(tbl))
 		nfs41_notify_server(tbl->session->clp);
 }

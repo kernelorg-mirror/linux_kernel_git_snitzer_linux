@@ -193,7 +193,7 @@ extern bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot)
 extern unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
 		struct nfs4_slot **slots, unsigned int n);
 extern bool nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
-extern void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl);
+extern void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl, u32 slotid);
 extern bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,
 		const struct nfs4_sequence_args *args, bool *may_grow);
 extern struct nfs4_slot *nfs4_slot_get(struct nfs4_slot_table *tbl,

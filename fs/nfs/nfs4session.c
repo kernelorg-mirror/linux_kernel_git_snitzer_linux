@@ -186,7 +186,7 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_kunit_hook);
 enum {
 	NFS4_SLOT_TS_SHRINK,		/* top lowered by an idle put */
 	NFS4_SLOT_TS_SHRINK_LOST,	/* shrink cmpxchg lost, or undone for a waiter */
-	NFS4_SLOT_TS_SHRINK_DROP,	/* slots the cascade dropped beyond the one */
+	NFS4_SLOT_TS_SHRINK_ABOVE,	/* idle puts of a slot above the bound: no shrink */
 	NFS4_SLOT_TS_GROW,		/* top raised by a sleeper */
 	NFS4_SLOT_TS_GROW_LOST,		/* grow cmpxchg lost: parked */
 	NFS4_SLOT_TS_GROW_BIT_SET,	/* grow found the new slot's bit still set */
@@ -199,7 +199,7 @@ enum {
 	NFS4_SLOT_TS_NR,
 };
 static const char * const nfs4_slot_ts_names[NFS4_SLOT_TS_NR] = {
-	"shrinks", "shrink_lost", "shrink_drop", "grows", "grow_lost", "grow_bit_set",
+	"shrinks", "shrink_lost", "shrink_above", "grows", "grow_lost", "grow_bit_set",
 	"puts", "puts_idle", "scan_claims", "give_backs", "parks", "refused_top",
 };
 static DEFINE_PER_CPU(unsigned long [NFS4_SLOT_TS_NR], nfs4_slot_ts);
@@ -599,10 +599,12 @@ bool nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid)
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_put);
 
 /*
- * Shrink: one idle release lowers top by one, from min(top, max_slotid), then
- * past the free slots just below in the same bitmap word, never under the
- * floor. A lost cmpxchg does nothing: the next idle release tries again. A bit
- * read transiently clear (a put between B8 and a re-claim) may let top fall
+ * Shrink: one idle release of @slotid, a slot at or below min(top,
+ * max_slotid), lowers top by exactly one, never under the floor. One unit per
+ * release: no cascade past free slots below (each paid its own step at its
+ * release), and no shrink for a slot above the bound (the shrink that
+ * excluded it paid). So top changes only by -1 per shrink and +1 per grow. A
+ * lost cmpxchg does nothing: the next idle release tries again. top may fall
  * below a slot in flight; that slot is cleared at its release, not handed on.
  *
  * top never falls while a task is parked (M3). The put's serve pass read no
@@ -615,23 +617,18 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_put);
  * fell before it parked. A sleeper that parked against the lowered bound had
  * every slot at or below it in flight; each is handed on at its release.
  */
-void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl)
+void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl, u32 slotid)
 {
 	u32 t = READ_ONCE(tbl->top);
 	u32 te = min(t, READ_ONCE(tbl->max_slotid));
-	unsigned long v;
-	u32 n, w;
+	u32 n = te - 1;		/* te > floor below, so n >= floor */
 
 	if (te <= NFS4_SLOT_TOP_FLOOR)
 		return;
-	n = te - 1;
-	w = n / BITS_PER_LONG;
-	v = READ_ONCE(tbl->used_slots[w]) & BITMAP_LAST_WORD_MASK(n + 1);
-	if (!v)
-		n = w * BITS_PER_LONG;
-	else
-		n = min(n, w * BITS_PER_LONG + __fls(v) + 1);
-	n = max(n, NFS4_SLOT_TOP_FLOOR);	/* 511 is bit 63 of word 7 */
+	if (slotid > te) {
+		nfs4_slot_ts_add(NFS4_SLOT_TS_SHRINK_ABOVE, 1);
+		return;
+	}
 	if (cmpxchg(&tbl->top, t, n) != t) {
 		nfs4_slot_ts_add(NFS4_SLOT_TS_SHRINK_LOST, 1);
 		return;
@@ -645,7 +642,6 @@ void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl)
 		return;
 	}
 	nfs4_slot_ts_add(NFS4_SLOT_TS_SHRINK, 1);
-	nfs4_slot_ts_add(NFS4_SLOT_TS_SHRINK_DROP, te - 1 - n);
 	if (unlikely(READ_ONCE(slot_top_stats)))
 		WRITE_ONCE(slot_top_now, n);
 }
