@@ -1755,8 +1755,15 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		loff_t saved_pos = kiocb->ki_pos;
 
 		kiocb->ki_flags = seg->flags & ~sync_flags;
-		if (sync_flags)
-			kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+		if (kiocb->ki_flags & IOCB_DONTCACHE) {
+			/*
+			 * Briefly keep a page this segment may share with a
+			 * subsequent WRITE, so that WRITE need not read it back.
+			 */
+			kiocb->ki_flags |= IOCB_DONTCACHE_DELAYED;
+			if (sync_flags)
+				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+		}
 		if ((kiocb->ki_flags & IOCB_DIRECT) && is_sync_kiocb(kiocb) &&
 		    !(kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) &&
 		    !(file->f_flags & O_APPEND))
@@ -1789,7 +1796,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			 * The lower device rejected this segment's bvec
 			 * geometry: write it buffered instead.  Its only
 			 * edges inside a page are the ends of the WRITE,
-			 * which the page cache keeps for the neighbouring
+			 * which the page cache briefly keeps for subsequent
 			 * WRITEs as it does a buffered end's.  The drained
 			 * attempt may have written earlier split bios.
 			 */
@@ -1810,9 +1817,15 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 #endif
 			seg->iter = saved_iter;
 			kiocb->ki_flags &= ~(IOCB_DIRECT | IOCB_DONTCACHE |
+					     IOCB_DONTCACHE_DELAYED |
+					     IOCB_DONTCACHE_NOKICK |
 					     IOCB_DIO_GEOMETRY);
-			if (split.dontcache)
-				kiocb->ki_flags |= IOCB_DONTCACHE;
+			if (split.dontcache) {
+				kiocb->ki_flags |= IOCB_DONTCACHE |
+						   IOCB_DONTCACHE_DELAYED;
+				if (sync_flags)
+					kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
+			}
 			trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
 						   expected, kiocb->ki_flags);
 			trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,

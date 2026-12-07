@@ -1,4 +1,4 @@
-* Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-20.canary]
+* Sun Dec 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-21.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.7-20: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.7-21: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -202,26 +202,47 @@
   transport on a core of the NUMA node of the NIC its route leaves by, a
   switch's transports on distinct cores, and xprtrdma interrupts a homed
   transport's completions on its home core
-- The topics are adapted to 7.3.7-20 where it changed under them, each
-  such commit saying so.  On v13 of the DONTCACHE series, which drops
-  the per-segment shared-page holds and replaces IOCB_DONTCACHE_DEFER
-  with IOCB_DONTCACHE_NOKICK, the async DIO middle, LOCALIO's IOLOCK
-  release, NOWAIT admission and per-CPU admission, the geometry
-  refusal's buffered retry and the run-to-completion WRITE hold and
-  release no pages, IOCB_NOSERIAL takes bit 25 beside
-  IOCB_DONTCACHE_NOKICK, a refused retry returns its error from the
-  loop, the direct-write bounce is returned on every path through a
-  single exit again, and the receive-bvec KUnit suite checks neither a
-  claim nor IOCB_DONTCACHE_DEFER.  On nfsd-testing-canary's LOCALIO
-  delegation fix, nfs_open_local_fh() passes the NFSv4 client ID through
-  per-CPU admission to nfsd_open_local_fh(), dropping it unless its
-  client talks to the admitted server, and each LOCALIO open the canary
-  adds passes its own client.  nfs-testing-canary's "NFS/localio:
-  complete a write outside of file_start_write()" is kept: the
-  submitter token's completion runs after file_end_write(), and once
-  freeze protection lasts until completion, nfs_local_write_iocb_done()
-  drops it before it can restart a short write; the write worker
-  restores its flags with memalloc_flags_restore() after that completion
+- Add xfs-IOLOCK-NFSD_DIRECT-canary, built on
+  nfs-client-transport-percpu-with-nconnect: the code commits at the end
+  of hs-gitlab's kernel-7.3/canary-WIP10.  XFS lets IOCB_NOSERIAL
+  buffered writes to a file run beside each other: it tracks the ranges
+  of those in progress and of the synchronous direct writes in flight
+  under a spinlock, a buffered write takes the IOLOCK exclusive only if
+  its range overlaps a direct write's, and a synchronous direct write
+  waits only for the buffered writes that overlap it, or returns -EAGAIN
+  if it is NOWAIT.  The test-only xfs.noserial_mode (0 serial, 1
+  file-wide, 2 range, the default) selects the earlier behaviours for
+  A/B runs.  nfs_common treats an end of a direct write as aligned only
+  if it is a multiple of both offset_align and the file system block
+  size, so the direct middle covers whole blocks, and XFS with blocks
+  larger than the device's sectors no longer reads a block back to zero
+  its tail
+- The topics are adapted to 7.3.7-21 where it changed under them, each
+  such commit saying so.  v14 of the DONTCACHE series adds
+  IOCB_DONTCACHE_DELAYED at bit 25, so IOCB_NOSERIAL moves to bit 26 and
+  IOCB_DIO_GEOMETRY to bit 27, which the geometry KUnit test expects;
+  the geometry refusal's buffered retry sets IOCB_DONTCACHE_DELAYED, and
+  for a synced WRITE IOCB_DONTCACHE_NOKICK, again only when it is
+  DONTCACHE, as NFSD's other DONTCACHE segments get them
+
+* Sun Dec 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-21]
+- nfsd-testing-canary-dontcache is v14 of the series: a plain
+  RWF_DONTCACHE write again drops every folio at writeback; the new
+  IOCB_DONTCACHE_DELAYED lets a caller opt in to keeping a folio that a
+  write only partially writes, until a subsequent write fully writes it,
+  and NFSD sets it on the buffered DONTCACHE start and end segments of a
+  split direct-mode WRITE; a kept folio that no write fully writes is
+  dropped after two passes at the periodic writeback interval in which
+  its file was written, or once writes to the file stop, and the kept
+  folios are bounded by the background dirty threshold;
+  IOCB_DONTCACHE_NOKICK is set only on DONTCACHE segments, and
+  folio_mark_dropbehind() also leaves a pinned folio unmarked
+- nfsd-testing-canary-dontcache-LOCALIO is rebased on it: LOCALIO sets
+  IOCB_DONTCACHE_DELAYED on its DONTCACHE segments as NFSD does, and
+  IOCB_DONTCACHE_NOKICK only on those of a synchronous write it persists
+  once; its base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+
 * Fri Dec 04 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-20]
 - nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
   outside of file_start_write()" as posted

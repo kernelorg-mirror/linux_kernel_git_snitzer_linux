@@ -360,13 +360,18 @@ struct readahead_control;
 /* With IOCB_DONTCACHE: the caller writes the range back itself, no kick */
 #define IOCB_DONTCACHE_NOKICK	(1 << 24)
 /*
+ * With IOCB_DONTCACHE: briefly keep a folio that a write only partially
+ * writes, so that a subsequent write need not read it back.
+ */
+#define IOCB_DONTCACHE_DELAYED	(1 << 25)
+/*
  * The caller does not need this write serialised against other writes and
  * reads of the file beyond what the folio lock gives: the file system may
  * take its inode lock shared where it can.
  */
-#define IOCB_NOSERIAL		(1 << 25)
+#define IOCB_NOSERIAL		(1 << 26)
 /* Cooperating kernel caller accepts an internal geometry result. */
-#define IOCB_DIO_GEOMETRY	(1 << 26)
+#define IOCB_DIO_GEOMETRY	(1 << 27)
 
 /* for use in trace events */
 #define TRACE_IOCB_STRINGS \
@@ -386,6 +391,7 @@ struct readahead_control;
 	{ IOCB_AIO_RW,		"AIO_RW" }, \
 	{ IOCB_HAS_METADATA,	"AIO_HAS_METADATA" }, \
 	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }, \
+	{ IOCB_DONTCACHE_DELAYED, "DONTCACHE_DELAYED" }, \
 	{ IOCB_NOSERIAL,	"NOSERIAL" }
 
 struct kiocb {

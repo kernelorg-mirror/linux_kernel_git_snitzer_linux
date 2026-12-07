@@ -181,16 +181,16 @@ Misaligned WRITE:
     folio the mapping allows, not just to the nearest DIO-aligned
     offset, so the O_DIRECT segment does not share a folio of that size
     with a buffered one. A larger folio already in the page cache can
-    still span the cut. A start or end that is already DIO-aligned gets
-    no buffered segment at all. If the filesystem supports
-    FOP_DONTCACHE, the O_DIRECT segment is marked DONTCACHE, and so are
-    the misaligned segments unless direct_misaligned_dontcache is N
-    (below). The flag has no effect on the O_DIRECT segment unless the
-    filesystem services it with buffered IO instead, as XFS does when it
-    cannot invalidate page cache that overlaps the segment (see
-    iomap_dio_invalidate_fail under Tracing). A split FILE_SYNC or
-    DATA_SYNC WRITE is persisted once, after all of its segments are
-    written, not once per segment.
+    still span the cut. A start or end that is already aligned to both
+    the DIO alignment and the filesystem block size gets no buffered
+    segment at all. If the filesystem supports FOP_DONTCACHE, the
+    O_DIRECT segment is marked DONTCACHE, and so are the misaligned
+    segments unless direct_misaligned_dontcache is N (below). The flag
+    has no effect on the O_DIRECT segment unless the filesystem services
+    it with buffered IO instead, as XFS does when it cannot invalidate
+    page cache that overlaps the segment (see iomap_dio_invalidate_fail
+    under Tracing). A split FILE_SYNC or DATA_SYNC WRITE is persisted
+    once, after all of its segments are written, not once per segment.
 
     If NFSD does not split a WRITE, it issues the whole WRITE
     as a single DONTCACHE buffered IO (normal buffered IO if the
@@ -245,21 +245,13 @@ Misaligned WRITE:
     above. Set it to N for a workload that reads back or rewrites what
     it just wrote.
 
-    The page holding a start or end segment is shared with the other
-    WRITEs that cover the rest of the page, which may arrive before,
-    after or at the same time, from any client. So that the later WRITEs
-    to such a page do not have to read it back from disk, the page cache
-    keeps a page that a DONTCACHE write covers only partially until a
-    write completes it, and drops it once it is written back. A page
-    that no other WRITE completes stays cached until it is reclaimed.
-    The first and last pages of a WRITE that is not split are handled
-    the same way. A split FILE_SYNC or DATA_SYNC WRITE does not kick
-    DONTCACHE writeback for its buffered segments: its own sync writes
-    them back.
+    If the buffered segments are DONTCACHE and the filesystem does its
+    buffered writes through iomap, as XFS does, a page that a start or
+    end segment shares with a subsequent WRITE is kept briefly, so that
+    WRITE need not read it back.
 
-    None of this applies when the start and end segments are normal
-    buffered IO, or for a filesystem that does not use iomap for
-    buffered writes.
+    A split FILE_SYNC or DATA_SYNC WRITE does not kick DONTCACHE
+    writeback: its own sync writes the segments back.
 
 LOCALIO:
     A LOCALIO client (see Documentation/filesystems/nfs/localio.rst)

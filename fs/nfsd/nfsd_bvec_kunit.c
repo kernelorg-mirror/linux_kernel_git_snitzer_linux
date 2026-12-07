@@ -1575,7 +1575,7 @@ static void nfsd_dio_geometry_iomap_test(struct kunit *test)
 	unsigned int completions = 0;
 	unsigned int i, order;
 
-	KUNIT_EXPECT_EQ(test, IOCB_DIO_GEOMETRY, 1 << 26);
+	KUNIT_EXPECT_EQ(test, IOCB_DIO_GEOMETRY, 1 << 27);
 	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, -EDIOALIGN),
 			-EDIOALIGN);
 	KUNIT_EXPECT_EQ(test, iomap_dio_kunit_result(&iocb, LONG_MAX),
