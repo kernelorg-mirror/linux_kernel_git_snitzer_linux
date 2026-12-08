@@ -1642,6 +1642,31 @@ static bool xfs_buffered_write_noserial(struct kiocb *iocb,
 }
 
 /*
+ * The range of the folio an IOCB_NOSERIAL buffered write at @pos dirties.
+ * The write lies within one unit of the smallest folio size (see
+ * xfs_buffered_write_noserial()).  A folio already cached there may be
+ * larger: take its range.  A folio the write adds itself starts at the
+ * write's page and is no larger than the write, as iomap sizes it by the
+ * write's length, so it lies within the unit.  A larger folio added there
+ * by readahead after the lookup is not covered.
+ */
+static void xfs_noserial_range(struct address_space *mapping, loff_t pos,
+			       struct xfs_noserial_range *br)
+{
+	size_t			unit = mapping_min_folio_nrbytes(mapping);
+	struct folio		*folio;
+
+	br->start = round_down(pos, unit);
+	br->end = br->start + unit;
+	folio = filemap_get_folio(mapping, pos >> PAGE_SHIFT);
+	if (!IS_ERR(folio)) {
+		br->start = min(br->start, folio_pos(folio));
+		br->end = max(br->end, folio_next_pos(folio));
+		folio_put(folio);
+	}
+}
+
+/*
  * Full metadata checks have already selected the public limit in @from.
  * Space retries have consumed no input: iomap reverts rejected copies and
  * returns accepted bytes in preference to a later mapping error.
@@ -1723,17 +1748,13 @@ write_retry:
 	 * (ILOCK), there is no delalloc to punch after a short write, and
 	 * i_size does not move.  List this write's range in i_noserial_bws
 	 * unless a synchronous direct write in flight overlaps it, see
-	 * xfs_file_dio_write().  The range is that of the largest folio the
-	 * mapping allows around the write: a folio already in the page cache
-	 * may be larger than the smallest one, and it is the folio that the
-	 * direct write's invalidation drops.
+	 * xfs_file_dio_write().  The range is that of the folio the write
+	 * dirties, the one the direct write's invalidation drops, see
+	 * xfs_noserial_range().
 	 */
 	noserial = iolock == XFS_IOLOCK_SHARED;
 	if (noserial) {
-		size_t fmax = mapping_max_folio_size(inode->i_mapping);
-
-		br.start = round_down(iocb->ki_pos, fmax);
-		br.end = round_up(iocb->ki_pos + iov_iter_count(from), fmax);
+		xfs_noserial_range(inode->i_mapping, iocb->ki_pos, &br);
 		serial = READ_ONCE(xfs_noserial_mode) == 0;
 		if (serial) {
 			if (iocb->ki_flags & IOCB_NOWAIT) {
