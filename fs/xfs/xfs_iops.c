@@ -1221,8 +1221,13 @@ xfs_vn_update_time(
 			return 0;
 		}
 
-		/* Capture the iversion update that just occurred */
-		log_flags |= XFS_ILOG_CORE;
+		/*
+		 * Log the iversion bump that just occurred as
+		 * xfs_trans_log_inode() logs its own: XFS_ILOG_IVERSION logs
+		 * the inode core, but neither makes the change one fdatasync
+		 * must force nor keeps the update off the shared ILOCK.
+		 */
+		log_flags |= XFS_ILOG_IVERSION;
 	} else {
 		if (flags & IOCB_NOWAIT)
 			return -EAGAIN;
@@ -1232,7 +1237,7 @@ xfs_vn_update_time(
 	if (error)
 		return error;
 
-	if (log_flags == XFS_ILOG_TIMESTAMP)
+	if (!(log_flags & ~(XFS_ILOG_TIMESTAMP | XFS_ILOG_IVERSION)))
 		lock_flags = xfs_ilock_timestamps(ip);
 	else
 		xfs_ilock(ip, XFS_ILOCK_EXCL);
