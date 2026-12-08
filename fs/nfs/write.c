@@ -2079,15 +2079,8 @@ int nfs_wb_folio_reclaim(struct inode *inode, struct folio *folio)
 	return 0;
 }
 
-/**
- * nfs_wb_folio - Write back all requests on one page
- * @inode: pointer to page
- * @folio: pointer to folio
- *
- * Assumes that the folio has been locked by the caller, and will
- * not unlock it.
- */
-int nfs_wb_folio(struct inode *inode, struct folio *folio)
+static int __nfs_wb_folio(struct inode *inode, struct folio *folio,
+			  bool resend)
 {
 	loff_t range_start = folio_pos(folio);
 	size_t len = folio_size(folio);
@@ -2097,6 +2090,7 @@ int nfs_wb_folio(struct inode *inode, struct folio *folio)
 		.range_start = range_start,
 		.range_end = range_start + len - 1,
 	};
+	bool resent = false;
 	int ret;
 
 	trace_nfs_writeback_folio(inode, range_start, len);
@@ -2105,6 +2099,17 @@ int nfs_wb_folio(struct inode *inode, struct folio *folio)
 		folio_wait_writeback(folio);
 		if (folio_clear_dirty_for_io(folio)) {
 			ret = nfs_writepage_locked(folio, &wbc);
+			if (ret == -EAGAIN && resend &&
+			    !(NFS_SERVER(inode)->flags & NFS_MOUNT_SOFTERR)) {
+				if (resent)
+					schedule_timeout_killable(HZ);
+				if (fatal_signal_pending(current)) {
+					ret = -ERESTARTSYS;
+					goto out_error;
+				}
+				resent = true;
+				continue;
+			}
 			if (ret < 0)
 				goto out_error;
 			continue;
@@ -2121,6 +2126,25 @@ out_error:
 	return ret;
 }
 
+/**
+ * nfs_wb_folio - Write back all requests on one page
+ * @inode: pointer to page
+ * @folio: pointer to folio
+ *
+ * Assumes that the folio has been locked by the caller, and will
+ * not unlock it.
+ */
+int nfs_wb_folio(struct inode *inode, struct folio *folio)
+{
+	return __nfs_wb_folio(inode, folio, true);
+}
+
+/* As nfs_wb_folio(), but a folio refused with -EAGAIN isn't resent */
+int nfs_wb_folio_noresend(struct inode *inode, struct folio *folio)
+{
+	return __nfs_wb_folio(inode, folio, false);
+}
+
 #ifdef CONFIG_MIGRATION
 int nfs_migrate_folio(struct address_space *mapping, struct folio *dst,
 		struct folio *src, enum migrate_mode mode)
@@ -2135,7 +2159,7 @@ int nfs_migrate_folio(struct address_space *mapping, struct folio *dst,
 	 */
 	if (folio_test_private(src)) {
 		if (mode == MIGRATE_SYNC)
-			nfs_wb_folio(src->mapping->host, src);
+			__nfs_wb_folio(src->mapping->host, src, false);
 		if (folio_test_private(src))
 			return -EBUSY;
 	}
