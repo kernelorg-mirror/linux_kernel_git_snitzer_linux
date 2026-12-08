@@ -272,6 +272,20 @@ xfs_iomap_eof_align_last_fsb(
 	return end_fsb;
 }
 
+/*
+ * TEST: with extsz_zero_alloc set, a hole in a file with an extent size
+ * hint is allocated as written extents zeroed before the transaction
+ * commits, as for DAX, rather than as unwritten extents converted when each
+ * write completes.  Many writers to one new file otherwise pay a conversion
+ * transaction per write under the inode's ILOCK exclusive.  Blocks beyond
+ * EOF are then written extents, which a later extension must zero:
+ * xfs_zero_eof_gap() zeroes them on the device.
+ */
+static bool xfs_extsz_zero_alloc;
+module_param_named(extsz_zero_alloc, xfs_extsz_zero_alloc, bool, 0644);
+MODULE_PARM_DESC(extsz_zero_alloc,
+		 "TEST: allocate holes under an extent size hint written and zeroed");
+
 int
 xfs_iomap_write_direct(
 	struct xfs_inode	*ip,
@@ -335,6 +349,14 @@ xfs_iomap_write_direct(
 			nr_exts = XFS_IEXT_WRITE_UNWRITTEN_CNT;
 			dblocks = XFS_DIOSTRAT_SPACE_RES(mp, 0) << 1;
 		}
+	} else if (READ_ONCE(xfs_extsz_zero_alloc) && xfs_get_extsz_hint(ip) &&
+		   !XFS_IS_REALTIME_INODE(ip) &&
+		   imap->br_state != XFS_EXT_UNWRITTEN) {
+		/*
+		 * Not XFS_BMAPI_CONVERT: it would drop the extent size hint's
+		 * alignment (xfs_bmap_extsize_align() "convert").
+		 */
+		bmapi_flags = XFS_BMAPI_ZERO;
 	}
 
 	error = xfs_trans_alloc_inode(ip, &M_RES(mp)->tr_write, dblocks,
@@ -964,6 +986,35 @@ relock:
 		}
 		end_fsb = imap.br_startoff + imap.br_blockcount;
 		length = XFS_FSB_TO_B(mp, end_fsb) - offset;
+	}
+
+	/*
+	 * Zeroing a hole in the data fork that COW fork blocks cover: the data
+	 * can be in the page cache, dirty, until COW writeback remaps it into
+	 * the data fork (a buffered write to a reflinked file with an extent
+	 * size hint lands there).  Reported as a hole, iomap_zero_range()
+	 * skips it and leaves what the folio holds, beyond EOF included.
+	 * Report the COW extent: unwritten with dirty cache, iomap flushes and
+	 * maps again, as xfs_buffered_write_iomap_begin() handles a hole that
+	 * COW blocks front in a file without a hint.
+	 */
+	if ((flags & IOMAP_ZERO) && xfs_is_cow_inode(ip) && ip->i_cowfp &&
+	    nimaps && imap.br_startblock == HOLESTARTBLOCK) {
+		struct xfs_iext_cursor	icur;
+		xfs_fileoff_t		hole_end = imap.br_startoff +
+						   imap.br_blockcount;
+
+		if (xfs_iext_lookup_extent(ip, ip->i_cowfp, offset_fsb, &icur,
+				&cmap) && cmap.br_startoff < hole_end) {
+			if (cmap.br_startoff <= offset_fsb) {
+				xfs_trim_extent(&cmap, offset_fsb,
+						hole_end - offset_fsb);
+				goto out_found_cow;
+			}
+			/* the hole up to the COW blocks, then them next time */
+			xfs_trim_extent(&imap, offset_fsb,
+					cmap.br_startoff - offset_fsb);
+		}
 	}
 
 	needs_alloc = imap_needs_alloc(inode, flags, &imap, nimaps);
@@ -2397,6 +2448,110 @@ const struct iomap_ops xfs_xattr_iomap_ops = {
 	.iomap_next		= xfs_xattr_iomap_next,
 };
 
+static int
+xfs_zero_range_iomap(
+	struct xfs_inode	*ip,
+	loff_t			pos,
+	loff_t			len,
+	struct xfs_zone_alloc_ctx *ac,
+	bool			*did_zero)
+{
+	if (len <= 0)
+		return 0;
+	return iomap_zero_range(VFS_I(ip), pos, len, did_zero,
+			&xfs_buffered_write_iomap_ops, &xfs_iomap_write_ops,
+			ac);
+}
+
+/*
+ * TEST, with extsz_zero_alloc: zero a gap at or beyond EOF.  Zeroed
+ * allocation leaves written extents beyond EOF, which iomap_zero_range()
+ * zeroes through the page cache, folios beyond EOF included.  Zero the whole
+ * blocks of written extents that have no page cache on the device instead;
+ * a block wholly beyond EOF is all zeroes to a reader, so the partial block
+ * at the end of the gap is zeroed whole as well: through the page cache it
+ * would need a folio beyond EOF (iomap_zero_iter() warns of those) and, in
+ * a written extent, a read of the block first.  A written extent with
+ * cached folios has its cache dropped first, as zeroing it through the page
+ * cache would make folios beyond EOF.  The partial block holding EOF,
+ * delalloc, and holes and unwritten extents with cached folios (zeroed only
+ * within the gap; a hole may hold dirty COW data) go to iomap_zero_range()
+ * as before, and other holes and unwritten extents are skipped as it skips
+ * them.  The caller holds the IOLOCK and MMAPLOCK
+ * exclusive and has drained direct I/O, so neither page cache nor a direct
+ * write can appear in the range meanwhile.
+ */
+static int
+xfs_zero_eof_gap(
+	struct xfs_inode	*ip,
+	loff_t			pos,
+	loff_t			len,
+	struct xfs_zone_alloc_ctx *ac,
+	bool			*did_zero)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	struct address_space	*mapping = VFS_I(ip)->i_mapping;
+	loff_t			start = round_up(pos, mp->m_sb.sb_blocksize);
+	loff_t			end = round_up(pos + len, mp->m_sb.sb_blocksize);
+	xfs_fileoff_t		off, end_fsb;
+	int			error;
+
+	/* the gap ends in the block holding EOF: only that partial block */
+	if (round_down(pos + len, mp->m_sb.sb_blocksize) < start)
+		return xfs_zero_range_iomap(ip, pos, len, ac, did_zero);
+	error = xfs_zero_range_iomap(ip, pos, start - pos, ac, did_zero);
+	if (error)
+		return error;
+
+	off = XFS_B_TO_FSBT(mp, start);
+	end_fsb = XFS_B_TO_FSBT(mp, end);
+	while (off < end_fsb) {
+		struct xfs_bmbt_irec	imap;
+		int			nimaps = 1;
+		unsigned int		lockmode;
+		loff_t			o, l;
+		bool			written, cached;
+
+		lockmode = xfs_ilock_data_map_shared(ip);
+		error = xfs_bmapi_read(ip, off, end_fsb - off, &imap, &nimaps,
+				0);
+		xfs_iunlock(ip, lockmode);
+		if (error)
+			return error;
+		if (!nimaps)
+			break;
+		o = XFS_FSB_TO_B(mp, imap.br_startoff);
+		l = XFS_FSB_TO_B(mp, imap.br_blockcount);
+		written = imap.br_startblock != HOLESTARTBLOCK &&
+			  imap.br_startblock != DELAYSTARTBLOCK &&
+			  imap.br_state == XFS_EXT_NORM;
+		cached = filemap_range_has_page(mapping, o, o + l - 1);
+		if (imap.br_startblock == DELAYSTARTBLOCK ||
+		    (cached && !written)) {
+			error = xfs_zero_range_iomap(ip, o,
+					min(o + l, pos + len) - o, ac, did_zero);
+		} else if (written) {
+			/*
+			 * Through iomap, a written extent would get a new
+			 * folio for every block, all beyond EOF.  Drop its
+			 * cache instead (the tail of a folio that straddles
+			 * EOF is zeroed in place) and zero it on the device.
+			 */
+			if (cached)
+				truncate_pagecache_range(VFS_I(ip), o,
+						o + l - 1);
+			error = xfs_zero_extent(ip, imap.br_startblock,
+					imap.br_blockcount);
+			if (!error && did_zero)
+				*did_zero = true;
+		}
+		if (error)
+			return error;
+		off = imap.br_startoff + imap.br_blockcount;
+	}
+	return 0;
+}
+
 int
 xfs_zero_range(
 	struct xfs_inode	*ip,
@@ -2412,9 +2567,9 @@ xfs_zero_range(
 	if (IS_DAX(inode))
 		return dax_zero_range(inode, pos, len, did_zero,
 				      &xfs_dax_write_iomap_ops);
-	return iomap_zero_range(inode, pos, len, did_zero,
-			&xfs_buffered_write_iomap_ops, &xfs_iomap_write_ops,
-			ac);
+	if (READ_ONCE(xfs_extsz_zero_alloc) && pos >= i_size_read(inode))
+		return xfs_zero_eof_gap(ip, pos, len, ac, did_zero);
+	return xfs_zero_range_iomap(ip, pos, len, ac, did_zero);
 }
 
 int
