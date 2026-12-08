@@ -50,6 +50,7 @@
 #include "xfs_rtalloc.h"
 #include "xfs_zone_alloc.h"
 #include "xfs_healthmon.h"
+#include "xfs_zero_ahead.h"
 #include "scrub/stats.h"
 #include "scrub/rcbag_btree.h"
 
@@ -764,6 +765,7 @@ xfs_fs_destroy_inode(
 	ASSERT(!rwsem_is_locked(&inode->i_rwsem));
 	XFS_STATS_INC(ip->i_mount, xs_inode_destroy);
 	XFS_STATS_INC(ip->i_mount, xs_inode_destroy2);
+	xfs_zero_ahead_free(ip);
 	xfs_inode_mark_reclaimable(ip);
 }
 

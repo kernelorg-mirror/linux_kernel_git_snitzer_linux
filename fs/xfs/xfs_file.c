@@ -29,6 +29,7 @@
 #include "xfs_zone_alloc.h"
 #include "xfs_error.h"
 #include "xfs_errortag.h"
+#include "xfs_zero_ahead.h"
 
 #include <linux/dax.h>
 #include <linux/falloc.h>
@@ -1976,6 +1977,12 @@ xfs_file_write_iter(
 
 	if (IS_DAX(inode))
 		return xfs_file_dax_write(iocb, from);
+
+	ret = xfs_zero_ahead_enter(ip, (iocb->ki_flags & IOCB_APPEND) ?
+			LLONG_MAX : iocb->ki_pos + ocount,
+			iocb->ki_flags & IOCB_NOWAIT);
+	if (ret)
+		return ret;
 
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		loff_t pos = iocb->ki_pos;
