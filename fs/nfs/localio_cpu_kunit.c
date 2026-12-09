@@ -39,9 +39,9 @@
 #include <linux/debug_locks.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
+#include <linux/lcm.h>
 #include <linux/prandom.h>
 #include <linux/random.h>
-#include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/signal.h>
 #endif
@@ -1925,26 +1925,6 @@ static void slot_test_park(struct kunit *test, struct nfs4_slot_table *tbl,
 	KUNIT_ASSERT_TRUE(test, RPC_IS_QUEUED(&st->task));
 }
 
-/*
- * TB-S recomputes T on the first take or put a period after the last. Tests pin
- * the stamp an hour ahead so T stays at its reset value (512) unless a FAST pick
- * misses (TB-S+R); a case that tests the tick moves the stamp back itself
- * (slot_test_age_t, slot_tb_recompute_test).
- */
-static void slot_test_freeze_t(struct nfs4_slot_table *tbl)
-{
-	WRITE_ONCE(tbl->tb_stamp, local_clock() + 3600 * NSEC_PER_SEC);
-}
-
-/* The next take or put recomputes T; returns the stamp it must replace */
-static u64 slot_test_age_t(struct nfs4_slot_table *tbl)
-{
-	u64 st = local_clock() - NFS4_SLOT_TB_P;
-
-	WRITE_ONCE(tbl->tb_stamp, st);
-	return st;
-}
-
 static struct nfs4_slot_table *slot_test_table(struct kunit *test,
 					       unsigned int slots)
 {
@@ -1952,7 +1932,6 @@ static struct nfs4_slot_table *slot_test_table(struct kunit *test,
 
 	KUNIT_ASSERT_NOT_NULL(test, tbl);
 	KUNIT_ASSERT_EQ(test, nfs4_setup_slot_table(tbl, slots, "slot-test"), 0);
-	slot_test_freeze_t(tbl);
 	return tbl;
 }
 
@@ -1971,22 +1950,27 @@ static struct nfs4_session *slot_test_session(struct kunit *test,
 	KUNIT_ASSERT_EQ(test, nfs4_setup_slot_table(&ses->fc_slot_table, slots,
 						    "slot-test"), 0);
 	ses->fc_slot_table.session = ses;
-	slot_test_freeze_t(&ses->fc_slot_table);
 	return ses;
 }
 
 /*
  * A put without the serve's waiters read (the old nfs4_slot_kunit_free): clear
- * the bit and drop this CPU's inuse.
+ * the bit, drop this CPU's inuse and the home stripe's drift. The drift is not
+ * flushed here (advisory), so tb_count is untouched.
  */
 static bool slot_test_pk_live;	/* mirrors nfs4_slot_pk_key: set by slot_pk_key_on */
 
 static void slot_test_free(struct nfs4_slot_table *tbl, u32 id)
 {
+	struct nfs4_slot *slot = &tbl->chunk[id / BITS_PER_LONG][id % BITS_PER_LONG];
+	u8 home = READ_ONCE(slot->home);
+
 	preempt_disable();
 	WARN_ON_ONCE(!test_and_clear_bit(id, tbl->used_slots));
 	smp_mb__after_atomic();
 	this_cpu_dec(tbl->pc->inuse);
+	if (home < tbl->nws)
+		atomic_dec(&tbl->ws[home].tb_drift);
 	if (READ_ONCE(slot_test_pk_live))	/* the put's pk dec (nfs4_slot_pk_put) */
 		atomic_dec(&tbl->pk.inuse);
 	preempt_enable();
@@ -2422,6 +2406,137 @@ static void slot_k04c_no_bit_after_reset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, find_next_bit(tbl->used_slots, NFS4_MAX_SLOT_TABLE,
 					    SLOT_TEST_SMALL),
 			(unsigned long)NFS4_MAX_SLOT_TABLE);
+	slot_test_put_table(tbl);
+}
+
+struct slot_ask_knob {
+	unsigned short v;
+};
+
+static void slot_ask_restore(void *data)
+{
+	WRITE_ONCE(max_session_slots, ((struct slot_ask_knob *)data)->v);
+}
+
+/* Set max_session_slots (0644) for this case; the case's end restores it. */
+static void slot_ask_set(struct kunit *test, unsigned short v)
+{
+	struct slot_ask_knob *k = kunit_kzalloc(test, sizeof(*k), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, k);
+	k->v = READ_ONCE(max_session_slots);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, slot_ask_restore, k), 0);
+	WRITE_ONCE(max_session_slots, v);
+}
+
+/* A drained reset of the session's tables: CREATE_SESSION's reply, max_reqs granted. */
+static void slot_ask_create_session(struct kunit *test, struct nfs4_session *ses)
+{
+	KUNIT_ASSERT_EQ(test, nfs4_slot_tbl_drain(&ses->fc_slot_table, true), 0);
+	KUNIT_ASSERT_EQ(test, nfs4_setup_session_slot_tables(ses), 0);
+	nfs4_slot_tbl_end_drain(&ses->fc_slot_table);
+}
+
+/*
+ * The ask bounds the fore channel, however far the server grows: nfsd grows a
+ * session's table by a fifth each time the client uses its top slot. With
+ * max_session_slots 128, a 1024-slot grant and a reply raising the target and
+ * highest slotid to 1023 leave max_slotid, and the claim bound, at 127: 128
+ * claims take 0..127 and the next finds nothing. The ask is read live: 512
+ * raises the limit to 511 at the next reply, 100 lowers it to 99, and 1 to 0
+ * (one slot: no floor above the ask). The back channel has no ask. The
+ * target-path sites, each alone: slot_ask_target_cap.
+ * Mutation: drop the ask from the reset (nfs4_reset_slot_table) -> max_slotid
+ * 1023 after CREATE_SESSION -> red.
+ */
+static void slot_ask_caps_grant_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 1024);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	unsigned long got[2] = {};
+	u32 i;
+
+	slot_ask_set(test, 128);
+	slot_ask_create_session(test, ses);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 127U);
+	slot_test_set_limit(tbl, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->server_highest_slotid), 1023U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 127U);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), 127U);
+	for (i = 0; i < 128; i++) {
+		u32 nr = slot_test_claim(test, tbl)->slot_nr;
+
+		KUNIT_ASSERT_LT(test, nr, 128U);
+		__set_bit(nr, got);
+	}
+	KUNIT_EXPECT_TRUE(test, bitmap_full(got, 128));
+	KUNIT_EXPECT_NULL(test, nfs4_slot_claim(tbl, false));
+	for (i = 0; i < 128; i++)
+		nfs4_slot_put(tbl, i);
+
+	slot_ask_set(test, 512);
+	slot_test_set_limit(tbl, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 511U);
+	slot_ask_set(test, 100);
+	slot_test_set_limit(tbl, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 99U);
+	slot_ask_set(test, 1);
+	slot_test_set_limit(tbl, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 0U);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ses->bc_slot_table.ask_live));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * Each target-path site applies the ask by itself. max_session_slots 128, a
+ * 1024-slot grant (target and highest slotid 1023): (a) replies alone (no
+ * CB_RECALL_SLOT), the target kept at 1023, lower the highest slotid to 100
+ * (max_slotid 100) and raise it back to 1023: max_slotid stops at 127
+ * (nfs41_update_target_slotid); (b) then CB_RECALL_SLOT alone to 1023, the
+ * server limit already 1023, leaves it at 127 (nfs41_set_target_slotid).
+ * Mutation: drop the ask from either site's nfs41_set_max_slotid_locked bound
+ * -> that step raises max_slotid to 1023 -> red.
+ */
+static void slot_ask_target_cap_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 1024);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct nfs4_slot reply_slot = {};
+
+	slot_ask_set(test, 128);
+	slot_ask_create_session(test, ses);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 127U);
+	reply_slot.generation = READ_ONCE(tbl->generation);
+	slot_test_reply(tbl, &reply_slot, 1023, 100);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->max_slotid), 100U);
+	reply_slot.generation = READ_ONCE(tbl->generation);
+	slot_test_reply(tbl, &reply_slot, 1023, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->server_highest_slotid), 1023U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 127U);
+	nfs41_set_target_slotid(tbl, 1023);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->target_highest_slotid), 1023U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), 127U);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), 127U);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The default ask: max_session_slots NFS4_DEF_SLOT_TABLE_SIZE (16384). A
+ * 32768-slot grant, then a reply at the ceiling NFS4_SLOT_TOP_FIXED, leave
+ * max_slotid and the bound at 16383; top (the ceiling at init) is above it.
+ */
+static void slot_ask_default_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 32768);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+
+	slot_ask_set(test, NFS4_DEF_SLOT_TABLE_SIZE);
+	slot_ask_create_session(test, ses);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), NFS4_DEF_SLOT_TABLE_SIZE - 1);
+	slot_test_set_limit(tbl, NFS4_SLOT_TOP_FIXED);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->max_slotid), NFS4_DEF_SLOT_TABLE_SIZE - 1);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), NFS4_DEF_SLOT_TABLE_SIZE - 1);
 	slot_test_put_table(tbl);
 }
 
@@ -3518,7 +3633,7 @@ static void slot_k2_plow_check(struct nfs4_slot_table *tbl, u32 s,
 			       const struct slot_k2_snap *sn, const char *what)
 {
 	/*
-	 * tl7 (no-scan claim, MO-015146): P-low is retired; a claim pops a listed id
+	 * No-scan claim: the lowest-first pick is retired; a claim pops a listed id
 	 * and a hand-off passes the freed id, neither lowest-first. The selection
 	 * is still counted, and the above-limit and H checks stay at the call sites.
 	 */
@@ -5404,7 +5519,7 @@ static void slot_kl5_drain_parked_test(struct kunit *test)
 }
 
 /*
- * Wake/sleep stress (MO-015183) for the one rpc_wait_queue user with
+ * Wake/sleep stress for the one rpc_wait_queue user with
  * q->lockless: the CPU hand-off stripes (the privileged stripe and the drain
  * queue keep the locked tail; asserted below). SLOT_KWS_THREADS kthreads on
  * SLOT_KWS_SLOTS slots each run SLOT_KWS_CYCLES gets; a get that parks waits
@@ -6277,8 +6392,10 @@ static void slot_rk_hold(struct kunit *test, struct nfs4_slot_table *tbl, u32 n)
 		KUNIT_ASSERT_LT(test, nr, SLOT_TEST_RK_SLOTS);
 		KUNIT_ASSERT_FALSE(test, __test_and_set_bit(nr, &got));	/* no double claim */
 	}
-	for (i = SLOT_TEST_RK_SLOTS; i-- > n;)
+	for (i = SLOT_TEST_RK_SLOTS; i-- > n;) {
+		tbl->chunk[0][i].home = NFS4_SLOT_WS_CPU0;
 		nfs4_slot_put(tbl, i);
+	}
 }
 
 static void slot_rk_release_all(struct nfs4_slot_table *tbl)
@@ -7525,7 +7642,7 @@ static void slot_top_knob_restore(void *data)
 	WRITE_ONCE(*k->knob, k->v);
 }
 
-/* Set a grow knob (module param) for this case; the case's end restores it. */
+/* Set a grow or hold value for this case; the case's end restores it. */
 static void slot_top_set_knob(struct kunit *test, unsigned int *knob, unsigned int v)
 {
 	struct slot_top_knob *k = kunit_kzalloc(test, sizeof(*k), GFP_KERNEL);
@@ -7539,7 +7656,7 @@ static void slot_top_set_knob(struct kunit *test, unsigned int *knob, unsigned i
 
 /*
  * The grow threshold n = max(@min, ceil(s x @permille / (1000 x CPU stripes))),
- * s = max(64, top / 32) the grow step (MO-015826),
+ * s = max(64, top / 32) the grow step,
  * for this case, and the shrink hold pinned at 0 (shrink on every idle put):
  * the hold cases set it after.
  */
@@ -7593,7 +7710,7 @@ static void slot_top_release_all(struct nfs4_slot_table *tbl, struct nfs4_slot *
 }
 
 /*
- * Shrink, the moving top (MO-015796 v3, MO-015805), hold 0: te = min(top,
+ * Shrink, the moving top, hold 0: te = min(top,
  * max_slotid) = 1023. With bit 1000 in use (D 1, D_prev 0) the target is
  * max(63, 1 + 64) = 65, so top falls by the fixed step to max(65, 1023 - 64)
  * = 959: an in-use bit above the new top stops nothing (it is parked at its
@@ -7629,7 +7746,7 @@ static void slot_top_shrink_rule_test(struct kunit *test)
 }
 
 /*
- * K-PK1/K-PK2 (MO-015835/36): the proof counters. Off (the key's default):
+ * The proof counters. Off (the key's default):
  * takes, puts and a hold leave every pk field 0 and take no snapshot. On
  * (the event's reg): inuse follows the bits, the hold emits peak, max_excess
  * (id - inuse before the take), max_id and the per-tier takes, then resets
@@ -7731,7 +7848,7 @@ static void slot_pk_on_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, slot_pk_snap.ntake[NFS4_SLOT_PK_WIN], 9U);	/* API: a FULL take's ffz counts as WIN: 8 set-up + 1 */
 	KUNIT_EXPECT_EQ(test, slot_pk_snap.ntake[NFS4_SLOT_PK_PROBE], 0U);	/* no FAST take */
 	KUNIT_EXPECT_GE(test, slot_pk_snap.ffz, 1U);			/* the FULL claim above */
-	KUNIT_EXPECT_EQ(test, slot_pk_snap.flushes, 0U);			/* T recomputes: none, the stamp is pinned */
+	KUNIT_EXPECT_EQ(test, slot_pk_snap.flushes, 0U);			/* flushes: 9 takes, 6 frees, |drift| < 16 */
 	/* the xchg reset: peak restarts at inuse, the rest at 0 */
 	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.peak), 3);
 	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.max_excess), 0);
@@ -7792,7 +7909,7 @@ static void slot_top_lowest_tend_test(struct kunit *test)
  * Idle releases through the sequence path (nfs41_release_slot), hold 0: a
  * session table starts at top NFS4_SLOT_TOP_FIXED (te = max_slotid 1023) and
  * each idle release with nothing in use (D = D_prev = 0, target
- * max(63, 0 + max(K, 0)) | 63 = 575, MO-015974) steps top down by 64: 959,
+ * max(63, 0 + max(K, 0)) | 63 = 575) steps top down by 64: 959,
  * 895, ..., 639, 575 (the target), after 7 releases; an 8th keeps 575. The
  * bound is then 575, and exactly the 576 slots 0..575 can be claimed.
  * Mutation: drop the fixed-step term max(target, te - 64) -> the first
@@ -7840,9 +7957,9 @@ static void slot_top_shrink_to_floor_test(struct kunit *test)
 }
 
 /*
- * MO-015849 band law: every target below is | 63, so the grow lands on 703, every
+ * Band law: every target below is | 63, so the grow lands on 703, every
  * release before release_all keeps 703 (each target | 63 >= te) and release_all
- * ends at 575 (MO-015974 headroom max(K, D / 32)); the numbers in the rest of this comment are the pre-band law.
+ * ends at 575 (headroom max(K, D / 32)); the numbers in the rest of this comment are the pre-band law.
  * Grow under a queue, site 2 (B-3a): a get that misses behind waiters raises
  * top by one step to 600 + max(64, 18) = 664, and its retry claims the first
  * issue 601 (no bit set by the grow); a sleep that has used its one grow
@@ -7886,7 +8003,7 @@ static void slot_top_grow_under_queue_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, slot);
 	KUNIT_EXPECT_EQ(test, slot->slot_nr, SLOT_TEST_TOP + 1);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->top), SLOT_TEST_TOP_GROWN);
-	/* MO-015826: the grow stays within the bound max(D_prev, D) + max(64, D / 32) at D 602 */
+	/* the grow stays within the bound max(D_prev, D) + max(64, D / 32) at D 602 */
 	KUNIT_EXPECT_LE(test, READ_ONCE(tbl->top), (SLOT_TEST_TOP + 2 + 64) | 63U);
 	slot_top_check_n3(test, tbl);
 
@@ -8321,7 +8438,7 @@ static void slot_top_offer_many_test(struct kunit *test)
 }
 
 /*
- * Stable top (MO-015101, top-law-stable-plan section 6): closed loops on a
+ * Stable top: closed loops on a
  * table with max_slotid 65534, top starting at the floor. Every slot a get
  * takes is held until the loop releases it (through the fore-channel release
  * and nfs4_slot_top_shrink). With grow on the miss and shrink only when the
@@ -8481,7 +8598,7 @@ static void slot_top_closed_loop_2k_test(struct kunit *test)
 }
 
 /*
- * Demand past the table: NFS4_DEF_SLOT_TABLE_SIZE (49152) requesters, max_slotid
+ * Demand past the table: NFS4_SLOT_TOP_FIXED + 1 (49152) requesters, max_slotid
  * 65534. The ramp from the floor grows top by steps of max(64, t / 32),
  * clamped at the ceiling NFS4_SLOT_TOP_FIXED: 49152 gets claim, a closed loop
  * of 20 x 49152 steps (release a random held slot, get one) never moves top
@@ -8493,7 +8610,7 @@ static void slot_top_closed_loop_2k_test(struct kunit *test)
  */
 static void slot_top_closed_loop_36k_test(struct kunit *test)
 {
-	const u32 d = NFS4_DEF_SLOT_TABLE_SIZE;
+	const u32 d = NFS4_SLOT_TOP_FIXED + 1;
 	struct slot_tl tl;
 	u32 k;
 
@@ -8803,9 +8920,9 @@ static void slot_top_grow_own_stripe_only_test(struct kunit *test)
 }
 
 /*
- * n from the per-mille on the step (MO-015796 v3), min 1, 63 CPU stripes.
- * Permille 6800 at top 703 (a band end), step s = max(64, 703 / 32) = 64
- * (MO-015826): n = ceil(64 x 6800 / 63000) = ceil(6.91) = 7, and again 7 at
+ * n from the per-mille on the step, min 1, 63 CPU stripes.
+ * Permille 6800 at top 703 (a band end), step s = max(64, 703 / 32) = 64,
+ * so n = ceil(64 x 6800 / 63000) = ceil(6.91) = 7, and again 7 at
  * top 767. Table full at top 703: six gets on this CPU's stripe park, the
  * seventh grows to 767 and claims 704. The test claims 705..767 (a grow serves
  * no waiter, so the six stay queued); then the next get, again the 7th on the
@@ -9081,7 +9198,7 @@ static void slot_top_release_high(struct slot_tl *tl)
 }
 
 /*
- * The band (headroom W = max(K, D / 32), MO-015974; K = NFS4_SLOT_TB_K = 512),
+ * The band (headroom W = max(K, D / 32); K = NFS4_SLOT_TB_K = 512),
  * permille 0, min 4, D = 3907: top te = D - 4 = 3903 (63 mod 64) with 3
  * parked, W = max(512, 3903 / 32 = 121) = 512. A demand swing of
  * n - 1 + W - 1 = 514 (release the highest 514 times: 3 hand-offs, then 511
@@ -9161,10 +9278,10 @@ out:
 }
 
 /*
- * tl7 (no-scan slot claim, MO-015146; design o1-claim-r3 s5, review r1 F).
+ * No-scan slot claim.
  * Hook-counted: the per-CPU counters are static in nfs4session.c. Red on
- * abfa1a2d3 by CLAIM_SCAN, PUBLISH or SHRINK_WINDOW hook counts, or by the
- * tbl->hwm stub (declared, never set before c1).
+ * the scanning claim by CLAIM_SCAN, PUBLISH or SHRINK_WINDOW hook counts, or by the
+ * tbl->hwm stub (declared, never set).
  */
 static atomic_t slot_ns_hits[NFS4_SLOT_HOOK_SHRINK_WINDOW + 1];
 
@@ -9310,7 +9427,7 @@ static void slot_ns_ke_no_gate_test(struct kunit *test)
 }
 
 /*
- * K-T1 (MO-015171): two offerers on one stripe with waiters. Offerer A holds
+ * Two offerers on one stripe with waiters. Offerer A holds
  * the stripe, its last pull found nothing; offerer B's put lands then (hook
  * at HAND_UNLOCK): B must not spin (it runs on A's thread, so a spin is a
  * hang), counts a TRYLOCK_FAIL and leaves its slot listed; A's post-unlock
@@ -9646,7 +9763,7 @@ static void slot_ns_kt6_drain_between_pull_assign_test(struct kunit *test)
 /*
  * K-f (M6): a stall stays within the per-waiter bound at depth > 1. Full table;
  * three waiters on stripe X, 48 on the offering CPU's home stripe H; one held
- * slot per pass is handed from H's CPU. With cursor 0 the rotor starts a pass on
+ * slot per pass is handed from H's CPU with home H. With cursor 0 the rotor starts a pass on
  * X once per 8 * (nws - CPU0) passes, so X's waiter at depth d is served
  * within d * 8 * (nws - CPU0) passes. Two CPU stripes on any runner (the
  * bound grows with the stripe count past the 64-slot table). Mutation: never
@@ -9681,6 +9798,7 @@ static void slot_ns_kf_stall_bound_test(struct kunit *test)
 	for (pass = 0; pass < bound && served < SLOT_KF_DEPTH; pass++) {
 		struct nfs4_slot *slot = held[pass];
 
+		KUNIT_ASSERT_EQ(test, slot->home, h);
 		KUNIT_ASSERT_TRUE(test, nfs4_slot_offer(tbl, slot));
 		served = 0;
 		for (q = 0; q < SLOT_KF_DEPTH; q++)
@@ -9701,7 +9819,7 @@ static void slot_ns_kf_stall_bound_test(struct kunit *test)
  * K-T2 (lead decision, 2-CPU runner): the hand-off start is a per-CPU cursor.
  * 8 CPU stripes, all published, each with its hand bit set by the test (another
  * offerer, tl7 B1) so every hand-off skips them (TRYLOCK_FAIL in visit order) and the slot stays the caller's;
- * every pass starts at the rotor. CPU0
+ * the slot's home is not eligible, so every pass starts at the rotor. CPU0
  * (cursor 0) and CPU1 (cursor 32) start on different stripes; 64 passes of
  * one CPU (8 rotor quanta) start on all 8 stripes; CPU0's passes do not move
  * CPU1's start. Mutation: a shared cursor -> CPU1's first start moves, red.
@@ -9747,7 +9865,7 @@ static void slot_ns_kt2_cursor_per_cpu_test(struct kunit *test)
 	struct nfs4_slot_table *tbl = slot_test_table(test, 2);
 	struct slot_kt2_run *r = kunit_kcalloc(test, 2, sizeof(*r), GFP_KERNEL);
 	unsigned long seen;
-	u32 i;
+	u32 i, home;
 	int cpu;
 
 	if (!cpu_online(0) || !cpu_online(1))
@@ -9755,6 +9873,8 @@ static void slot_ns_kt2_cursor_per_cpu_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, r);
 	slot_test_set_stripes(test, tbl, NFS4_SLOT_WS_CPU0 + SLOT_KT2_STRIPES);
 	r[0].slot = slot_test_claim(test, tbl);
+	home = r[0].slot->home;
+	r[0].slot->home = NFS4_SLOT_WS_PRIV;		/* not eligible: every pass starts at the rotor */
 	r[1].slot = r[0].slot;
 	per_cpu(nfs4_slot_offer_cursor, 0) = 0;
 	per_cpu(nfs4_slot_offer_cursor, 1) = 4 * 8;	/* starts SLOT_KT2_STRIPES / 2 stripes on */
@@ -9767,6 +9887,7 @@ static void slot_ns_kt2_cursor_per_cpu_test(struct kunit *test)
 	}
 	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
 	WRITE_ONCE(tbl->waiters, 0);
+	r[0].slot->home = home;
 	for (cpu = 0; cpu < 2; cpu++) {
 		KUNIT_EXPECT_EQ(test, r[cpu].left, SLOT_KT2_PASSES);	/* every stripe skipped */
 		seen = 0;
@@ -9787,8 +9908,7 @@ static void slot_ns_kt2_cursor_per_cpu_test(struct kunit *test)
  * the table empty (hold 0, D 0, target the floor) each call is one hold and
  * lowers top by the fixed NFS4_SLOT_SHRINK_STEP from te, not from top: the
  * first reads the window once (SHRINK_WINDOW hits 1) and sets 959, the second
- * 895. The bound is 895 and exactly 896 ids (highest 895) are claimed again
- * (a FAST miss above T + WIN retries once after a T recompute).
+ * 895. The bound is 895 and exactly 896 ids (highest 895) are claimed again.
  * Mutation: step from top, not te -> top 65470 -> red; lower to the target
  * in one go -> top 64 -> red.
  */
@@ -9810,12 +9930,8 @@ static void slot_ns_kg_shrink_test(struct kunit *test)
 	t = READ_ONCE(tbl->top);
 	KUNIT_EXPECT_EQ(test, t, SLOT_TEST_TOP_SLOTS - 1 - 2 * NFS4_SLOT_SHRINK_STEP);	/* 895 */
 	KUNIT_EXPECT_EQ(test, nfs4_slot_bound(tbl), t);
-	for (n = 0, hi = 0;; n++) {
-		slot = nfs4_slot_claim(tbl, false);	/* a FAST miss raises T itself (TB-S+R) */
-		if (!slot)
-			break;
+	for (n = 0, hi = 0; (slot = nfs4_slot_claim(tbl, false)); n++)
 		hi = max(hi, slot->slot_nr);
-	}
 	KUNIT_EXPECT_EQ(test, n, t + 1);
 	KUNIT_EXPECT_EQ(test, hi, t);
 	slot_ns_put_all(tbl, SLOT_TEST_TOP_SLOTS);
@@ -9878,7 +9994,7 @@ static void slot_ns_kc_concurrent_test(struct kunit *test)
 
 /*
  * K-i drain and reset with ids free: the drain quiesces at once, a free id's
- * seqid is not in use, and a reset puts T back at 512,
+ * seqid is not in use, and a reset puts T back at 512 and tb_count at 0,
  * resets the seqids, and the four ids come back once each.
  */
 static void slot_ns_ki_drain_reset_listed_test(struct kunit *test)
@@ -9901,6 +10017,7 @@ static void slot_ns_ki_drain_reset_listed_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, nfs4_setup_session_slot_tables(ses), 0);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, 8));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), roundup(NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));	/* reset: T 512 */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(slot->seq_nr), 1U);
 	nfs4_slot_tbl_end_drain(tbl);
 	for (i = 0; i < 4; i++)
@@ -9911,19 +10028,29 @@ static void slot_ns_ki_drain_reset_listed_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
-/* K-j a by_id (back-channel) table: claim by id, put; the bit clears. */
+/* A by_id (back-channel) table: claim by id, put; no TB counter moves. */
 static void slot_ns_kj_by_id_never_listed_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_test_table(test, 4);
 	struct nfs4_slot *slot;
+	u32 i;
+
+	int drift0 = 0, drift1 = 0, count0;
 
 	tbl->by_id = true;
+	for (i = 0; i < tbl->nws; i++)
+		drift0 += atomic_read(&tbl->ws[i].tb_drift);
+	count0 = atomic_read(&tbl->tb_count);
 	spin_lock(&tbl->slot_tbl_lock);
 	slot = nfs4_slot_claim_id_locked(tbl, 2);
 	spin_unlock(&tbl->slot_tbl_lock);
 	KUNIT_ASSERT_NOT_NULL(test, slot);
 	nfs4_slot_put(tbl, 2);
 	KUNIT_EXPECT_FALSE(test, test_bit(2, tbl->used_slots));
+	for (i = 0; i < tbl->nws; i++)
+		drift1 += atomic_read(&tbl->ws[i].tb_drift);
+	KUNIT_EXPECT_EQ(test, drift1, drift0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), count0);
 	slot_test_put_table(tbl);
 }
 
@@ -9974,8 +10101,8 @@ static void slot_ns_kk_refusals_test(struct kunit *test)
 }
 
 /*
- * K-n skewed cold start: D ids freed; D claims on this stripe reuse them: D
- * bits set, all below D, no scan.
+ * Skewed cold start: D ids freed with a foreign home (their drift decs go
+ * there); D claims on this stripe reuse them: D bits set, all below D, no scan.
  */
 static void slot_ns_kn_skewed_cold_start_test(struct kunit *test)
 {
@@ -9983,8 +10110,10 @@ static void slot_ns_kn_skewed_cold_start_test(struct kunit *test)
 	struct nfs4_slot *s[SLOT_NS_KC_THREADS];
 	u32 i;
 
-	for (i = 0; i < SLOT_NS_KC_THREADS; i++)
+	for (i = 0; i < SLOT_NS_KC_THREADS; i++) {
 		s[i] = slot_test_claim(test, tbl);
+		s[i]->home = NFS4_SLOT_WS_PRIV;	/* not the local stripe */
+	}
 	for (i = 0; i < SLOT_NS_KC_THREADS; i++)
 		nfs4_slot_put(tbl, s[i]->slot_nr);
 	slot_ns_hook_on();
@@ -9998,7 +10127,7 @@ static void slot_ns_kn_skewed_cold_start_test(struct kunit *test)
 }
 
 /*
- * TB-count free list (notes/tb/DESIGN.md 2-3, 7): a free id is a clear bit;
+ * The token-bucket free list: a free id is a clear bit;
  * T, the hint and the counters only pick candidates. Each case pins its
  * stripe count with nfs4_slot_ws_init (slot_test_set_stripes), so nothing
  * depends on the runner's CPU count. Counters need the pk key on.
@@ -10015,6 +10144,7 @@ static struct nfs4_slot_table *slot_tb_table(struct kunit *test, u32 slots, u32 
 	WRITE_ONCE(slot_test_pk_live, true);
 	slot_test_set_stripes(test, tbl, nws);
 	KUNIT_ASSERT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&tbl->tb_count), 0);
 	return tbl;
 }
 
@@ -10028,9 +10158,29 @@ static u32 slot_tb_words(struct nfs4_slot_table *tbl)	/* takes counted in the hi
 }
 
 /*
- * The probe-range cases model T at T0 over a filled table: nfs4_slot_kunit_fill
- * moves no T and the stamp is pinned (slot_test_freeze_t), so T stays 512.
+ * nfs4_slot_kunit_fill counts its takes, so its flushes raise T to the filled
+ * count (1536 for 1024 ids, clamped to the bound): every id is then in [0, T].
+ * The probe-range cases model a T loaded before those flushes landed (the
+ * count lags by up to b * nws): pin tb_t to T0. The next flush re-stores it.
  */
+static void slot_tb_stale_t(struct kunit *test, struct nfs4_slot_table *tbl)
+{
+	KUNIT_ASSERT_GT(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
+	WRITE_ONCE(tbl->tb_t, SLOT_TB_T0);
+}
+
+/*
+ * Fold every stripe's drift into tb_count, no flush counted and no T store:
+ * a fill of a count not a multiple of B leaves its stripe a residue, which
+ * a case that wants tb_count == inuse settles.
+ */
+static void slot_tb_settle(struct nfs4_slot_table *tbl)
+{
+	u32 j;
+
+	for (j = 0; j < tbl->nws; j++)
+		atomic_add(atomic_xchg(&tbl->ws[j].tb_drift, 0), &tbl->tb_count);
+}
 
 /*
  * The take's first draw (nfs4_slot_tb_rnd, xorshift32) from @seed, so a case
@@ -10088,6 +10238,7 @@ static void slot_tb_random_word_test(struct kunit *test)
 	u32 k, w0, w1;
 
 	nfs4_slot_kunit_fill(tbl, 0, 1023);
+	slot_tb_stale_t(test, tbl);
 	/* word k < 8 frees id 65k; word 8 holds one id <= T, 512 itself */
 	for (k = 0; k < SLOT_TB_T0 / BITS_PER_LONG; k++)
 		clear_bit(k * BITS_PER_LONG + k, tbl->used_slots);
@@ -10152,6 +10303,7 @@ static void slot_tb_two_line_test(struct kunit *test)
 	struct nfs4_slot *s;
 
 	nfs4_slot_kunit_fill(tbl, 0, 1023);
+	slot_tb_stale_t(test, tbl);
 	clear_bit(SLOT_TB_T0, tbl->used_slots);
 	migrate_disable();
 	this_cpu_write(tbl->pc->hint1, 0);
@@ -10177,6 +10329,7 @@ static void slot_tb_window_test(struct kunit *test)
 	u32 n0;
 
 	nfs4_slot_kunit_fill(tbl, 0, 1023);
+	slot_tb_stale_t(test, tbl);
 	clear_bit(600, tbl->used_slots);
 	clear_bit(700, tbl->used_slots);
 	n0 = atomic_read(&tbl->pk.ntake[NFS4_SLOT_PK_WIN]);
@@ -10198,15 +10351,19 @@ static void slot_tb_window_test(struct kunit *test)
 
 /*
  * 6: [0, T + 256] full, 769 free and in bound (1023).
- * (a) TB-S+R: filled as takes would, the inuse sum is 1023, so the FAST miss
- * recomputes T = 1536 and its second pick issues 769, no ffz.
- * (b) With the bits set but the inuse sum 0 the recompute leaves T at 512:
- * FAST misses without ffz and the get's sleep path issues 769. top starts at
+ * (a) Filled as takes would (tb_count 1024), T stale at T0: the FAST miss
+ * raises T (640, clamped up to the formula's 1536) and its second pick
+ * issues 769, no ffz.
+ * (b) 2048 slots, the bits set but tb_count 0: a FAST miss steps T by Q
+ * to 640 and steps do not stack (formula 512 + Q), so the claim and the get's
+ * FAST try miss a free 1500 without ffz (windows to 896) and the get's sleep
+ * path issues it. top starts at
  * NFS4_SLOT_TOP_FIXED, above max_slotid, so the get has no grow room and parks
  * lock-free (nfs4_slot_park_task); its P3 supply read (any_free: ffz) sees 769
  * and hands it to the stripe head, this task: get returns NULL with the task
  * handed, not queued.
  */
+#define SLOT_TB_FAR	1500U
 static void slot_tb_ffz_only_asleep_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_tb_table(test, 1024, 4);
@@ -10215,6 +10372,8 @@ static void slot_tb_ffz_only_asleep_test(struct kunit *test)
 	struct nfs4_slot *s;
 
 	nfs4_slot_kunit_fill(tbl, 0, 1023);
+	slot_tb_settle(tbl);
+	slot_tb_stale_t(test, tbl);
 	clear_bit(id, tbl->used_slots);
 	migrate_disable();
 	this_cpu_write(tbl->pc->hint1, 0);
@@ -10222,145 +10381,283 @@ static void slot_tb_ffz_only_asleep_test(struct kunit *test)
 	migrate_enable();
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	KUNIT_EXPECT_EQ(test, s->slot_nr, id);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), roundup(1023U + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), roundup(1024U + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), 0);
 	slot_test_put_table(tbl);
 
-	tbl = slot_tb_table(test, 1024, 4);
-	bitmap_set(tbl->used_slots, 0, 1024);			/* (b): no inuse */
-	clear_bit(id, tbl->used_slots);
-	KUNIT_ASSERT_EQ(test, nfs4_slot_bound(tbl), 1023U);
+	tbl = slot_tb_table(test, 2048, 4);
+	bitmap_set(tbl->used_slots, 0, 2048);			/* (b): no count */
+	clear_bit(SLOT_TB_FAR, tbl->used_slots);
+	KUNIT_ASSERT_EQ(test, nfs4_slot_bound(tbl), 2047U);
 	migrate_disable();
 	this_cpu_write(tbl->pc->hint1, 0);
 	KUNIT_EXPECT_NULL(test, nfs4_slot_claim(tbl, false));
 	migrate_enable();
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
 	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), 0);
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	migrate_enable();
 	s = nfs4_slot_get(tbl, &st->task, &st->args);
 	if (!s) {				/* the sleep path handed it */
 		KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&st->task));
 		s = st->res.sr_slot;
 	}
 	KUNIT_ASSERT_NOT_NULL(test, s);
-	KUNIT_EXPECT_EQ(test, s->slot_nr, id);
+	KUNIT_EXPECT_EQ(test, s->slot_nr, SLOT_TB_FAR);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);	/* no stack */
 	KUNIT_EXPECT_GE(test, atomic_read(&tbl->pk.ffz), 1);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
 	slot_test_put_table(tbl);
 }
 
 /*
- * 7 (TB-S): with the stamp pinned no take or put moves T. Aging the stamp
- * makes the next take recompute T from the inuse sum before its pick: 40 held
- * -> T = roundup(40 + 512, 128) = 640, one recompute, one store, a newer
- * stamp. Then a put (a fall): all but one put under the pin, T stays 640; the
- * last put with the stamp aged stores T0. A put never raises T: 40 claimed
- * under the pin, an aged put recomputes 640 > 512 and stores nothing.
+ * 7: 40 takes on one stripe flush every B (24: once, tb_count 24, drift 16),
+ * T = roundup(tb_count + 512, 128) = 640; |inuse - tb_count| < B * nws. A put of an id
+ * whose home is another stripe decs THAT stripe's drift, not the local one.
  */
 #define SLOT_TB_T7_N	40U
-static void slot_tb_recompute_test(struct kunit *test)
+static void slot_tb_t_tracks_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_tb_table(test, 2048, 4);
-	struct nfs4_slot *s[SLOT_TB_T7_N + 1];
-	u64 st;
-	u32 i;
+	struct nfs4_slot *s[SLOT_TB_T7_N];
+	u32 i, me, other;
+	int dl, dot;
 
+	migrate_disable();
+	me = slot_g_local_stripe(tbl);
+	other = (me + 1) % tbl->nws;
 	for (i = 0; i < SLOT_TB_T7_N; i++)
 		s[i] = slot_test_claim(test, tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 0);
-	KUNIT_EXPECT_EQ(test, nfs4_slot_inuse_sum(tbl), SLOT_TB_T7_N);
-	st = slot_test_age_t(tbl);
-	s[SLOT_TB_T7_N] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), SLOT_TB_T7_N / NFS4_SLOT_TB_B * NFS4_SLOT_TB_B);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->ws[me].tb_drift), SLOT_TB_T7_N % NFS4_SLOT_TB_B);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t),
-			roundup(SLOT_TB_T7_N + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));	/* 640 */
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 1);
-	KUNIT_EXPECT_GT(test, READ_ONCE(tbl->tb_stamp), st);
-	slot_test_freeze_t(tbl);
-	for (i = 1; i <= SLOT_TB_T7_N; i++)
-		nfs4_slot_put(tbl, s[i]->slot_nr);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), 640U);		/* pinned: puts move no T */
-	slot_test_age_t(tbl);
-	nfs4_slot_put(tbl, s[0]->slot_nr);				/* the fall */
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 2);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 2);
-	slot_test_freeze_t(tbl);
-	for (i = 0; i < SLOT_TB_T7_N; i++)
-		s[i] = slot_test_claim(test, tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
-	slot_test_age_t(tbl);
-	nfs4_slot_put(tbl, s[0]->slot_nr);				/* 39 held: 640 > T, no store */
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 3);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 2);
-	slot_test_freeze_t(tbl);
+			roundup(SLOT_TB_T7_N / NFS4_SLOT_TB_B * NFS4_SLOT_TB_B + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));
+	KUNIT_EXPECT_LT(test, abs((int)nfs4_slot_inuse_sum(tbl) - atomic_read(&tbl->tb_count)),
+			(int)(NFS4_SLOT_TB_B * tbl->nws));
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), SLOT_TB_T7_N / NFS4_SLOT_TB_B);
+	s[0]->home = other;
+	dl = atomic_read(&tbl->ws[me].tb_drift);
+	dot = atomic_read(&tbl->ws[other].tb_drift);
+	nfs4_slot_put(tbl, s[0]->slot_nr);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->ws[other].tb_drift), dot - 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->ws[me].tb_drift), dl);
 	for (i = 1; i < SLOT_TB_T7_N; i++)
 		nfs4_slot_put(tbl, s[i]->slot_nr);
+	migrate_enable();
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
 	slot_test_put_table(tbl);
 }
 
 /*
- * 7b (TB-S, live clock): no forced stamp. A live stamp aged by real sleeps
- * makes the next take recompute T (640 with 40 held) and advance the stamp;
- * after more sleep the last put (a fall to 0) stores T0. Intermediate puts may
- * tick but cannot store: roundup(n + K, Q) > T0 for n > 0. Sleep until
- * local_clock() has moved two periods: UML's sched_clock steps a jiffy at a time.
+ * The fill's flushes count in pk (flushes, t_stores): zero them so a case
+ * counts only its own takes.
  */
-static void slot_tb_sleep_past(struct kunit *test, u64 from)
+static void slot_tb_pk_zero(struct nfs4_slot_table *tbl)
 {
-	unsigned long end = jiffies + 2 * HZ;
-
-	while ((s64)(local_clock() - from) < 2 * NFS4_SLOT_TB_P) {
-		KUNIT_ASSERT_TRUE(test, time_before(jiffies, end));
-		usleep_range(NFS4_SLOT_TB_P / NSEC_PER_USEC, 2 * NFS4_SLOT_TB_P / NSEC_PER_USEC);
-	}
+	atomic_set(&tbl->pk.flushes, 0);
+	atomic_set(&tbl->pk.t_stores, 0);
+	atomic_set(&tbl->pk.raises, 0);
 }
 
-static void slot_tb_live_clock_test(struct kunit *test)
+/*
+ * A window take raises T once per crossing, with one store of the
+ * clamped value. (a) Filled as takes would (tb_count 1024), T stale at T0: a
+ * FAST take of 600 from the window stores T 512 -> 1536 (the step 640 clamped
+ * up to the formula). A second raise still carrying the old 512 is a no-op.
+ * (b) tb_count 0: the formula 512 is below the step, so T is exactly 640; a
+ * raise from the current 640 is already at formula + Q and stores nothing:
+ * steps do not stack.
+ */
+static void slot_tb_raise_once_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 1024, 4);
+	struct nfs4_slot *s;
+
+	nfs4_slot_kunit_fill(tbl, 0, 1023);
+	slot_tb_stale_t(test, tbl);
+	slot_tb_pk_zero(tbl);
+	clear_bit(600, tbl->used_slots);
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	s = nfs4_slot_claim(tbl, false);
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_EXPECT_EQ(test, s->slot_nr, 600U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ntake[NFS4_SLOT_PK_WIN]), 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t),
+			roundup(1024U + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));	/* 1536 */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);	/* one clamped store */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	nfs4_slot_kunit_tb_raise(tbl, SLOT_TB_T0);		/* stale: T moved */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), 1536U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	slot_test_put_table(tbl);
+
+	tbl = slot_tb_table(test, 1024, 4);
+	bitmap_set(tbl->used_slots, 0, 1024);			/* (b): no count */
+	clear_bit(600, tbl->used_slots);
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	s = nfs4_slot_claim(tbl, false);
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_EXPECT_EQ(test, s->slot_nr, 600U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	nfs4_slot_kunit_tb_raise(tbl, SLOT_TB_T0);		/* stale */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
+	nfs4_slot_kunit_tb_raise(tbl, SLOT_TB_T0 + NFS4_SLOT_TB_Q);	/* at formula + Q: no store */
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 0);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * A FAST miss raises T and its retry picks in the raised
+ * window. tb_count 0, [0, 1023] set but 800: T0's probes and window (512, 768]
+ * miss; the raise steps T to 640 (the formula 512 is lower, no store) and the
+ * retry takes 800 from (640, 896]: one raise, no ffz.
+ */
+static void slot_tb_miss_raise_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 1024, 4);
+	struct nfs4_slot *s;
+
+	bitmap_set(tbl->used_slots, 0, 1024);
+	clear_bit(800, tbl->used_slots);
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	s = nfs4_slot_claim(tbl, false);
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_EXPECT_EQ(test, s->slot_nr, 800U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 1);	/* one per take, the retry none */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ntake[NFS4_SLOT_PK_WIN]), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), 0);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * A flush keeps T in [formula, formula + Q]. One stripe, takes flush at +B,
+ * puts at -BN; n = lcm(B, BN) (60 at 20/12) so each phase ends on a flush.
+ * (a) n takes: tb_count n, formula 640; T set to 768 by hand.
+ * (b) n more: tb_count 2n, formula 640, T 768 inside the band stays (no
+ * store). (c) n puts: tb_count n, T stays. (d) n puts: tb_count 0, formula
+ * 512, T 768 above 512 + Q falls to 512 (one store). (e) n takes: tb_count
+ * n, T 512 below the formula 640 rises at once (one store).
+ */
+#define SLOT_TB_BAND_MAX	64U
+static void slot_tb_flush_band_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_tb_table(test, 2048, 4);
-	struct nfs4_slot *s[SLOT_TB_T7_N + 1];
-	u64 st;
+	struct nfs4_slot *s[2 * SLOT_TB_BAND_MAX];
+	const u32 n = lcm(NFS4_SLOT_TB_B, NFS4_SLOT_TB_BN);
+	const u32 f16 = roundup(n + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q);	/* 640 */
 	u32 i;
 
-	for (i = 0; i < SLOT_TB_T7_N; i++)
+	KUNIT_ASSERT_LE(test, n, SLOT_TB_BAND_MAX);
+	KUNIT_ASSERT_EQ(test, roundup(2 * n + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q), f16);
+	migrate_disable();
+	for (i = 0; i < n; i++)			/* (a) */
 		s[i] = slot_test_claim(test, tbl);
-	st = local_clock();
-	WRITE_ONCE(tbl->tb_stamp, st);
-	slot_tb_sleep_past(test, st);
-	s[SLOT_TB_T7_N] = slot_test_claim(test, tbl);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), 640U);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 1);
-	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 1);
-	KUNIT_EXPECT_GE(test, READ_ONCE(tbl->tb_stamp), st + NFS4_SLOT_TB_P);
-	for (i = 1; i <= SLOT_TB_T7_N; i++)
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), (int)n);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), f16);
+	WRITE_ONCE(tbl->tb_t, f16 + NFS4_SLOT_TB_Q);
+	slot_tb_pk_zero(tbl);
+	for (; i < 2 * n; i++)			/* (b) */
+		s[i] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), 2 * (int)n);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), f16 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), (int)(n / NFS4_SLOT_TB_B));
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 0);
+	for (i = 0; i < n; i++)			/* (c) */
 		nfs4_slot_put(tbl, s[i]->slot_nr);
-	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), 640U);
-	slot_tb_sleep_past(test, READ_ONCE(tbl->tb_stamp));
-	nfs4_slot_put(tbl, s[0]->slot_nr);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), (int)n);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), f16 + NFS4_SLOT_TB_Q);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	for (; i < 2 * n; i++)			/* (d) */
+		nfs4_slot_put(tbl, s[i]->slot_nr);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), 0);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_T0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 1);
+	for (i = 0; i < n; i++)			/* (e) */
+		s[i] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), f16);
 	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 0);
+	for (i = 0; i < n; i++)
+		nfs4_slot_put(tbl, s[i]->slot_nr);
+	migrate_enable();
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
 	slot_test_put_table(tbl);
 }
 
 /*
- * 8: the steady excess bound K + Q + WIN (896) is below the table size (4096),
- * so it binds; with T at its pinned value random take/put keeps every issued id
- * within it. (A recompute at a higher inuse can exceed it until the next jiffy.)
+ * At the bound no raise. 512 slots, bound 511 < T0: [0, 511]
+ * full as takes would fill it (tb_count 512, T 1024). A FAST claim misses,
+ * does not raise T (t >= bound) and still picks once more (two picks in the
+ * words histogram), then returns NULL: no store, no ffz.
+ */
+static void slot_tb_bound_edge_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 512, 4);
+
+	KUNIT_ASSERT_LE(test, nfs4_slot_bound(tbl), SLOT_TB_T0);
+	nfs4_slot_kunit_fill(tbl, 0, 511);
+	slot_tb_pk_zero(tbl);
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	KUNIT_EXPECT_NULL(test, nfs4_slot_claim(tbl, false));
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), roundup(512U + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 0);
+	KUNIT_EXPECT_EQ(test, slot_tb_words(tbl), 2U);		/* the miss picked twice */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), 0);
+	slot_test_put_table(tbl);
+}
+
+/* count + sum(drift) == the set bits: the drifts' sum */
+static int slot_tb_drift_sum(struct nfs4_slot_table *tbl)
+{
+	int sum = 0;
+	u32 i;
+
+	for (i = 0; i < tbl->nws; i++)
+		sum += atomic_read(&tbl->ws[i].tb_drift);
+	return sum;
+}
+
+/*
+ * 8: the excess bound (nfs4_slot_excess_bound, 1208 at nws 8 and 2 CPUs) is
+ * below the table size (4096), so it binds; random take/put keeps every issued
+ * id within it. The puts are homed round-robin on all 8 stripes, so every
+ * stripe drifts down: after each op count - inuse is the negated drift sum and
+ * at most nws * (BN - 1) = 56 (a symmetric flush at -16 lets it reach 105).
  */
 #define SLOT_TB_X_SLOTS	4096U
 #define SLOT_TB_X_OPS	20000U
 static void slot_tb_excess_bound_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl = slot_tb_table(test, SLOT_TB_X_SLOTS, 8);
-	u32 xb = nfs4_slot_excess_bound(tbl), held = 0, k, *ids;
-	struct nfs4_slot *s;
+	const int cap = tbl->nws * (NFS4_SLOT_TB_BN - 1);
+	u32 xb = nfs4_slot_excess_bound(tbl), held = 0, k, rr = 0;
+	struct nfs4_slot *s, **ids;
+	int over, mx = 0;
 
-	KUNIT_ASSERT_EQ(test, xb, NFS4_SLOT_TB_K + NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN);
+	KUNIT_ASSERT_EQ(test, xb, NFS4_SLOT_TB_K + 3 * NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN +
+			tbl->nws * (NFS4_SLOT_TB_BN - 1) + nr_cpu_ids * NFS4_SLOT_TB_BN);
 	KUNIT_ASSERT_LT(test, xb, nfs4_slot_bound(tbl));	/* non-vacuous */
 	ids = kunit_kcalloc(test, SLOT_TB_X_SLOTS, sizeof(*ids), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ids);
@@ -10372,17 +10669,217 @@ static void slot_tb_excess_bound_test(struct kunit *test)
 			if (!s)
 				s = slot_test_claim(test, tbl);
 			KUNIT_ASSERT_LE(test, s->slot_nr, held + xb);
-			ids[held++] = s->slot_nr;
+			ids[held++] = s;
 		} else {
 			u32 j = get_random_u32_below(held);
 
-			nfs4_slot_put(tbl, ids[j]);
+			ids[j]->home = rr++ % tbl->nws;	/* puts land on every stripe */
+			nfs4_slot_put(tbl, ids[j]->slot_nr);
 			ids[j] = ids[--held];
 		}
+		over = atomic_read(&tbl->tb_count) - (int)held;
+		KUNIT_ASSERT_EQ(test, over, -slot_tb_drift_sum(tbl));
+		KUNIT_ASSERT_LE(test, over, cap);
+		mx = max(mx, over);
 	}
 	while (held)
-		nfs4_slot_put(tbl, ids[--held]);
+		nfs4_slot_put(tbl, ids[--held]->slot_nr);
+	KUNIT_EXPECT_GT(test, mx, 0);			/* puts did leave the count above inuse */
 	KUNIT_EXPECT_LE(test, atomic_read(&tbl->pk.max_excess), (int)xb);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * A count left short by unflushed takes, at the maximum stripe count. The
+ * CPU stripes each hold B - 1 = 15 takes, one short of their flush: tb_count
+ * 0, in use 63 * 15 = 945, more than K. T sits at the clamp of that count,
+ * 640 (formula 512 + Q), so [0, T + WIN] = [0, 896] cannot hold the set ids
+ * [0, 944]. A FAST take whose hint (id 0, held) misses finds no free id in
+ * [0, T] or (T, T + WIN]; its raise recounts (one xchg per CPU stripe, the
+ * privileged stripe's zero drift only read: count 945, T 1536 in one store)
+ * and the retry takes an id above 944 on the FAST path: the claim does not
+ * return NULL (no sleep) and no ffz (no FULL retry). A raise clamped to the
+ * stale count stores nothing there and the claim returns NULL. 64-bit only:
+ * at 32 stripes 31 * 15 < K.
+ */
+#define SLOT_TB_SHORT_HELD	(NFS4_SLOT_TB_B - 1)
+#define SLOT_TB_SHORT_INUSE	((NFS4_SLOT_NWS_MAX - NFS4_SLOT_WS_CPU0) * SLOT_TB_SHORT_HELD)	/* 945 */
+#define SLOT_TB_SHORT_T		(SLOT_TB_T0 + NFS4_SLOT_TB_Q)				/* 640 */
+static struct nfs4_slot_table *slot_tb_short_count(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 2048, NFS4_SLOT_NWS_MAX);
+	u32 i;
+
+	if (SLOT_TB_SHORT_INUSE <= SLOT_TB_SHORT_T + NFS4_SLOT_TB_WIN)
+		kunit_skip(test, "the count's shortfall fits the window");
+	nfs4_slot_kunit_fill(tbl, 0, SLOT_TB_SHORT_INUSE - 1);
+	/* the fill's takes as every CPU stripe's unflushed drift: count + sum(drift) == inuse */
+	atomic_set(&tbl->tb_count, 0);
+	for (i = 0; i < tbl->nws; i++)
+		atomic_set(&tbl->ws[i].tb_drift, i < NFS4_SLOT_WS_CPU0 ? 0 : SLOT_TB_SHORT_HELD);
+	KUNIT_ASSERT_EQ(test, slot_tb_drift_sum(tbl), (int)SLOT_TB_SHORT_INUSE);
+	WRITE_ONCE(tbl->tb_t, SLOT_TB_SHORT_T);
+	KUNIT_ASSERT_EQ(test, nfs4_slot_bound(tbl), 2047U);
+	return tbl;
+}
+
+static struct nfs4_slot *slot_tb_short_claim(struct nfs4_slot_table *tbl)
+{
+	struct nfs4_slot *s;
+
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0 + 1);			/* id 0: held, so the hint misses */
+	s = nfs4_slot_claim(tbl, false);
+	migrate_enable();
+	return s;
+}
+
+/* The claim after the recount: FAST above the held ids, count and T exact. */
+static void slot_tb_short_recounted(struct kunit *test, struct nfs4_slot_table *tbl,
+				    struct nfs4_slot *s)
+{
+	KUNIT_ASSERT_NOT_NULL(test, s);				/* FAST: no sleep */
+	KUNIT_EXPECT_GE(test, s->slot_nr, SLOT_TB_SHORT_INUSE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), 0);	/* no FULL retry */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), (int)SLOT_TB_SHORT_INUSE);	/* recounted */
+	KUNIT_EXPECT_EQ(test, slot_tb_drift_sum(tbl), 1);	/* the take's own +1 */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes),
+			(int)(NFS4_SLOT_NWS_MAX - NFS4_SLOT_WS_CPU0));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t),
+			roundup(SLOT_TB_SHORT_INUSE + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q));	/* 1536 */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.t_stores), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.raises), 0);	/* T moved under the raise */
+}
+
+static void slot_tb_short_count_nws_max_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_short_count(test);
+
+	slot_tb_pk_zero(tbl);
+	slot_tb_short_recounted(test, tbl, slot_tb_short_claim(tbl));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The same short count with the recount gate (NFS4_SLOT_TB_RECOUNTED) entered
+ * set at T = 640: an earlier miss recounted at this T, then the count went
+ * stale again with no flush and so no store of T to re-arm the gate. The
+ * first claim skips the recount, its raise stores nothing (T is at the clamp
+ * of the stale count), its retry misses and it returns NULL for the sleep
+ * path; that double miss re-arms the gate. The second claim recounts and
+ * takes FAST as above. A gate re-armed only by a store of T stays set, and
+ * every FAST claim returns NULL until a stripe flushes.
+ */
+static void slot_tb_recount_gate_stuck_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_short_count(test);
+
+	set_bit(NFS4_SLOT_TB_RECOUNTED, &tbl->sweep_armed);
+	slot_tb_pk_zero(tbl);
+	KUNIT_EXPECT_NULL(test, slot_tb_short_claim(tbl));	/* no recount: the retry misses */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.flushes), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->tb_t), SLOT_TB_SHORT_T);	/* no store */
+	KUNIT_EXPECT_FALSE(test, test_bit(NFS4_SLOT_TB_RECOUNTED, &tbl->sweep_armed));
+	slot_tb_pk_zero(tbl);
+	slot_tb_short_recounted(test, tbl, slot_tb_short_claim(tbl));
+	slot_test_put_table(tbl);
+}
+
+/*
+ * A session reset keeps tb_count and the stripe drifts, so count +
+ * sum(drift) == the set bits across it (zeroing the count alone biased T by the
+ * kept drifts). 40 takes on the local stripe, 5 puts homed on another stripe
+ * (drift -5), 35 local: every id is put, so count == -sum(drift), and the
+ * other stripe's -5 is never flushed (at 20/12: sum -16, count 16). After the
+ * reset the next FAST take hits, no FULL retry (no ffz).
+ */
+
+static void slot_tb_reset_drift_test(struct kunit *test)
+{
+	struct nfs4_session *ses = slot_test_session(test, 2048);
+	struct nfs4_slot_table *tbl = &ses->fc_slot_table;
+	struct nfs4_slot *s[SLOT_TB_T7_N], *a;
+	u32 i, me, other;
+	int ffz0, sum;
+
+	slot_pk_arm(test);
+	KUNIT_ASSERT_EQ(test, nfs4_slot_pk_reg(), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, slot_pk_key_off, NULL), 0);
+	WRITE_ONCE(slot_test_pk_live, true);
+	slot_test_set_stripes(test, tbl, 4);
+	migrate_disable();
+	me = slot_g_local_stripe(tbl);
+	other = (me + 1) % tbl->nws;
+	for (i = 0; i < SLOT_TB_T7_N; i++)
+		s[i] = slot_test_claim(test, tbl);
+	for (i = 0; i < 5; i++)
+		s[i]->home = other;
+	for (i = 0; i < SLOT_TB_T7_N; i++)
+		nfs4_slot_put(tbl, s[i]->slot_nr);
+	migrate_enable();
+	sum = slot_tb_drift_sum(tbl);
+	KUNIT_EXPECT_LE(test, sum, -5);			/* the reset has drifts to keep */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), -sum);
+	KUNIT_ASSERT_EQ(test, nfs4_slot_tbl_drain(tbl, true), 0);
+	KUNIT_ASSERT_EQ(test, nfs4_setup_session_slot_tables(ses), 0);
+	nfs4_slot_tbl_end_drain(tbl);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count) + slot_tb_drift_sum(tbl),
+			(int)bitmap_weight(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	migrate_disable();
+	this_cpu_write(tbl->pc->hint1, 0);
+	ffz0 = atomic_read(&tbl->pk.ffz);
+	a = nfs4_slot_claim(tbl, false);
+	migrate_enable();
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->pk.ffz), ffz0);	/* FAST hit: no FULL retry */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count) + slot_tb_drift_sum(tbl), 1);
+	nfs4_slot_put(tbl, a->slot_nr);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * Asymmetric flush: a falling burst. 1024 / B * B takes (1020 at B 20) on one
+ * stripe of an 8-stripe table flush every B (tb_count = takes, drift 0); the puts are homed
+ * round-robin on all 8 stripes, so every stripe drifts down together. Each
+ * put flushes at -BN, so after every put each drift is > -BN, count - inuse
+ * (the negated drift sum) <= nws * (BN - 1) and reaches it (all stripes at
+ * -(BN - 1) after 8 * (BN - 1) puts), and T + WIN -
+ * inuse stays below the excess bound.
+ */
+#define SLOT_TB_FB_N	(1024U / NFS4_SLOT_TB_B * NFS4_SLOT_TB_B)
+static void slot_tb_falling_burst_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 4096, 8);
+	struct nfs4_slot **s = kunit_kcalloc(test, SLOT_TB_FB_N, sizeof(*s), GFP_KERNEL);
+	const int cap = tbl->nws * (NFS4_SLOT_TB_BN - 1);
+	u32 xb = nfs4_slot_excess_bound(tbl), i, j, held;
+	int over, mx = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_EQ(test, tbl->nws, 8U);
+	migrate_disable();
+	for (i = 0; i < SLOT_TB_FB_N; i++)
+		s[i] = slot_test_claim(test, tbl);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count), (int)SLOT_TB_FB_N);
+	KUNIT_EXPECT_EQ(test, slot_tb_drift_sum(tbl), 0);
+	for (i = 0; i < SLOT_TB_FB_N; i++)
+		s[i]->home = i % tbl->nws;
+	for (i = 0; i < SLOT_TB_FB_N; i++) {
+		nfs4_slot_put(tbl, s[i]->slot_nr);
+		held = nfs4_slot_inuse_sum(tbl);
+		KUNIT_ASSERT_EQ(test, held, SLOT_TB_FB_N - 1 - i);
+		for (j = 0; j < tbl->nws; j++)
+			KUNIT_ASSERT_GT(test, atomic_read(&tbl->ws[j].tb_drift),
+					-NFS4_SLOT_TB_BN);
+		over = atomic_read(&tbl->tb_count) - (int)held;
+		KUNIT_ASSERT_EQ(test, over, -slot_tb_drift_sum(tbl));
+		KUNIT_ASSERT_LE(test, over, cap);
+		mx = max(mx, over);
+		KUNIT_ASSERT_LT(test, READ_ONCE(tbl->tb_t) + NFS4_SLOT_TB_WIN - held, xb);
+	}
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, mx, cap);				/* the bound is reached */
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
 	slot_test_put_table(tbl);
 }
 
@@ -10590,17 +11087,21 @@ static void slot_tb_cpu32_independent_test(struct kunit *test)
  * slot_stress: SLOT_TB_S_THREADS unpinned kthreads, random get/put on a
  * 4096-slot, 8-stripe table (FAST, then FULL on a miss), each holding up
  * to 64. After: no id held twice, every held id set, used_slots popcount =
- * the held count = the inuse sum, and pk.max_excess <= K + Q + WIN + nws * B
- * (512 + 128 + 256 + 8 * 16 = 1024 < bound 4095: binding).
+ * the held count = the inuse sum, pk.max_excess <= nfs4_slot_excess_bound
+ * (K + 3Q + WIN + nws * (BN - 1) + nr_cpu_ids * BN: 1224 at 2 CPUs < bound
+ * 4095, so it binds), and count + sum(drift) == the held count. No take
+ * misses here (4 x 64 held of 4096), so no recount runs: slot_tb_stress_recount_test.
  */
 #define SLOT_TB_S_THREADS	4U
 #define SLOT_TB_S_OPS		20000U
 #define SLOT_TB_S_HOLD		64U
+#define SLOT_TB_R_HOLD		254U	/* 4 x 254 = 1016 of 1024 */
 struct slot_tb_s {
 	struct nfs4_slot_table *tbl;
 	struct completion done;
-	u32 ids[SLOT_TB_S_HOLD];
-	u32 held, misses;
+	u32 ids[SLOT_TB_R_HOLD];
+	u32 hold, held, misses;
+	bool fill;	/* take 7 of 8 below hold, not 1 of 2: the table stays near full */
 };
 
 static int slot_tb_s_thread(void *data)
@@ -10610,7 +11111,8 @@ static int slot_tb_s_thread(void *data)
 	u32 k;
 
 	for (k = 0; k < SLOT_TB_S_OPS; k++) {
-		if (t->held < 8 || (t->held < SLOT_TB_S_HOLD && (get_random_u32() & 1))) {
+		if (t->held < 8 ||
+		    (t->held < t->hold && (get_random_u32() & (t->fill ? 7 : 1)))) {
 			s = nfs4_slot_claim(t->tbl, false);
 			if (!s)
 				s = nfs4_slot_claim(t->tbl, true);
@@ -10632,27 +11134,32 @@ static int slot_tb_s_thread(void *data)
 	return 0;
 }
 
-static void slot_tb_stress_test(struct kunit *test)
+/*
+ * Runs SLOT_TB_S_THREADS workers holding up to @hold each, near it if @fill
+ * (then a take may miss); checks ownership and conservation.
+ */
+static void slot_tb_stress_run(struct kunit *test, struct nfs4_slot_table *tbl, u32 hold,
+			       bool fill)
 {
-	struct nfs4_slot_table *tbl = slot_tb_table(test, SLOT_TB_X_SLOTS, 8);
 	struct slot_tb_s *t = kunit_kcalloc(test, SLOT_TB_S_THREADS, sizeof(*t), GFP_KERNEL);
-	unsigned long *seen = kunit_kcalloc(test, BITS_TO_LONGS(SLOT_TB_X_SLOTS), sizeof(long),
+	unsigned long *seen = kunit_kcalloc(test, BITS_TO_LONGS(NFS4_MAX_SLOT_TABLE), sizeof(long),
 					    GFP_KERNEL);
-	u32 xb = nfs4_slot_excess_bound(tbl), held = 0, i, k;
+	u32 held = 0, i, k;
 
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	KUNIT_ASSERT_NOT_NULL(test, seen);
-	KUNIT_ASSERT_EQ(test, xb, NFS4_SLOT_TB_K + 128U + 256U);
-	KUNIT_ASSERT_LT(test, xb, nfs4_slot_bound(tbl));	/* non-vacuous */
 	for (i = 0; i < SLOT_TB_S_THREADS; i++) {
 		t[i].tbl = tbl;
+		t[i].hold = hold;
+		t[i].fill = fill;
 		init_completion(&t[i].done);
 		KUNIT_ASSERT_FALSE(test, IS_ERR(kthread_run(slot_tb_s_thread, &t[i], "slot-tb-s")));
 	}
 	for (i = 0; i < SLOT_TB_S_THREADS; i++)
 		KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&t[i].done, SLOT_TEST_WAIT), 0UL);
 	for (i = 0; i < SLOT_TB_S_THREADS; i++) {
-		KUNIT_EXPECT_EQ(test, t[i].misses, 0U);	/* 4 x 64 held never fills 4096 */
+		if (!fill)
+			KUNIT_EXPECT_EQ(test, t[i].misses, 0U);
 		for (k = 0; k < t[i].held; k++) {
 			KUNIT_EXPECT_FALSE_MSG(test, __test_and_set_bit(t[i].ids[k], seen),
 					       "id %u held twice", t[i].ids[k]);
@@ -10662,11 +11169,86 @@ static void slot_tb_stress_test(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, bitmap_weight(tbl->used_slots, NFS4_MAX_SLOT_TABLE), held);
 	KUNIT_EXPECT_EQ(test, nfs4_slot_inuse_sum(tbl), held);
-	KUNIT_EXPECT_LE(test, atomic_read(&tbl->pk.max_excess), (int)xb);
+	/* conservation: no flush or recount lost or applied twice under concurrency */
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count) + slot_tb_drift_sum(tbl), (int)held);
 	for (i = 0; i < SLOT_TB_S_THREADS; i++)
 		for (k = 0; k < t[i].held; k++)
 			nfs4_slot_put(tbl, t[i].ids[k]);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(tbl->used_slots, NFS4_MAX_SLOT_TABLE));
+	KUNIT_EXPECT_EQ(test, atomic_read(&tbl->tb_count) + slot_tb_drift_sum(tbl), 0);
+}
+
+static void slot_tb_stress_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, SLOT_TB_X_SLOTS, 8);
+	u32 xb = nfs4_slot_excess_bound(tbl);
+
+	KUNIT_ASSERT_EQ(test, xb, NFS4_SLOT_TB_K + 3 * NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN +
+			tbl->nws * (NFS4_SLOT_TB_BN - 1) + nr_cpu_ids * NFS4_SLOT_TB_BN);
+	KUNIT_ASSERT_LT(test, xb, nfs4_slot_bound(tbl));	/* non-vacuous */
+	slot_tb_stress_run(test, tbl, SLOT_TB_S_HOLD, false);	/* 4 x 64 held never fills 4096 */
+	KUNIT_EXPECT_LE(test, atomic_read(&tbl->pk.max_excess), (int)xb);
+	slot_test_put_table(tbl);
+}
+
+/*
+ * The recount under concurrency: the same workers at NFS4_SLOT_NWS_MAX
+ * stripes on a 1024-slot table, holding near 1016 of it, and a pinner that
+ * keeps T stale low: it stores T0 (512) and re-arms the gate whenever T is
+ * above it, as a count lagging by unflushed takes leaves T. Probe range and
+ * window then fill below the bound, FAST takes miss, and their raises
+ * recount (counted by the TB_RECOUNT hook) while the other workers take and
+ * put on the same stripes. Ownership and conservation as in the stress.
+ */
+static atomic_t slot_tb_recounts;
+static void slot_tb_recount_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	if (point == NFS4_SLOT_HOOK_TB_RECOUNT)
+		atomic_inc(&slot_tb_recounts);
+}
+
+static void slot_tb_hook_off(void *unused)
+{
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+}
+
+static void slot_tb_pin_stop(void *pin)	/* also on an aborting assert: no pinner outlives the case */
+{
+	kthread_stop(pin);
+	put_task_struct(pin);
+}
+
+static int slot_tb_pin_thread(void *data)
+{
+	struct nfs4_slot_table *tbl = data;
+
+	while (!kthread_should_stop()) {
+		if (READ_ONCE(tbl->tb_t) > SLOT_TB_T0) {
+			WRITE_ONCE(tbl->tb_t, SLOT_TB_T0);
+			clear_bit(NFS4_SLOT_TB_RECOUNTED, &tbl->sweep_armed);
+		}
+		cond_resched();
+	}
+	return 0;
+}
+
+static void slot_tb_stress_recount_test(struct kunit *test)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 1024, NFS4_SLOT_NWS_MAX);
+	struct task_struct *pin;
+
+	atomic_set(&slot_tb_recounts, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, slot_tb_hook_off, NULL), 0);
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_tb_recount_hook);
+	pin = kthread_run(slot_tb_pin_thread, tbl, "slot-tb-pin");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pin));
+	get_task_struct(pin);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, slot_tb_pin_stop, pin), 0);
+	slot_tb_stress_run(test, tbl, SLOT_TB_R_HOLD, true);
+	kunit_release_action(test, slot_tb_pin_stop, pin);
+	slot_tb_hook_off(NULL);
+	KUNIT_EXPECT_GT(test, atomic_read(&slot_tb_recounts), 0);
+	KUNIT_EXPECT_GT(test, atomic_read(&tbl->pk.flushes), 0);
 	slot_test_put_table(tbl);
 }
 
@@ -10693,6 +11275,133 @@ static void slot_tb_lockdep_nws_max_test(struct kunit *test)
 	slot_test_put_table(tbl);
 }
 
+/*
+ * The drift flush rate under batched submits (L23: 0.029 flushes per put at
+ * 16/8, 64 stripes). Closed loop through the counter rule alone, on L23's
+ * staircase: qd 112, 56, 11, 1 x 32 ids in flight. Each round one CPU stripe
+ * takes k ids right after k completions from random stripes put theirs (the
+ * rig's submit burst after a reply batch); between steps the load falls by
+ * puts alone, which leaves each stripe a put residue in (-BN, 0]. Takers are
+ * @ntake stripes (all CPU stripes, or 8: few submitters, L23's qd 11 step).
+ * Last the load rises back from qd 1 to qd 112 by bursts of takes alone and
+ * holds there: each taker stripe keeps up to B - 1 unflushed takes, so the
+ * count falls short of in-use until the stripes flush. Asserts, per step,
+ * the flushes per put (ppm); over the run the count's excess over in-use
+ * within C - (K + Q + WIN) = 688 (judge C 1584 less the window's own reach),
+ * its shortfall above K (T at or below in-use) in under 0.1% of rounds, and
+ * after the rise above K for fewer than ntake * B / k rounds (the takes that
+ * cross B once on every taker stripe).
+ */
+#define SLOT_TB_RATE_STEPS	4
+#define SLOT_TB_RATE_PUTS	150000U	/* per step */
+#define SLOT_TB_RATE_EXCESS	(1584 - (int)(NFS4_SLOT_TB_K + NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN))
+static const u32 slot_tb_rate_d[SLOT_TB_RATE_STEPS] = { 3585, 1793, 353, 33 };
+
+static void slot_tb_rate_cnt(struct nfs4_slot_table *tbl, u32 n, int *ex, int *sh)
+{
+	int err = atomic_read(&tbl->tb_count) - (int)n;
+
+	*ex = max(*ex, err);
+	*sh = max(*sh, -err);
+}
+
+static void slot_tb_rate_run(struct kunit *test, u32 k, u32 ntake, u32 max_ppm)
+{
+	struct nfs4_slot_table *tbl = slot_tb_table(test, 4096, NFS4_SLOT_NWS_MAX);
+	u8 *home = kunit_kmalloc(test, slot_tb_rate_d[0], GFP_KERNEL);
+	u32 n = 0, i, s, st, x = SLOT_TB_SEED, puts, rounds = 0, low = 0, ppm, f0;
+	u32 rlow = 0;
+	int ex = 0, sh = 0, err;
+
+	KUNIT_ASSERT_NOT_NULL(test, home);
+	KUNIT_ASSERT_LE(test, ntake, tbl->nws - NFS4_SLOT_WS_CPU0);
+	while (n < slot_tb_rate_d[0]) {		/* the ramp: bursts of takes */
+		x = slot_tb_draw(x);
+		s = NFS4_SLOT_WS_CPU0 + x % ntake;
+		for (i = 0; i < k && n < slot_tb_rate_d[0]; i++) {
+			home[n++] = s;
+			nfs4_slot_kunit_tb_cnt(tbl, s, 1);
+		}
+	}
+	for (st = 0; st <= SLOT_TB_RATE_STEPS; st++) {
+		u32 d = slot_tb_rate_d[st % SLOT_TB_RATE_STEPS];
+
+		f0 = atomic_read(&tbl->pk.flushes);
+		puts = 0;
+		while (n < d) {			/* the rise: bursts of takes alone */
+			x = slot_tb_draw(x);
+			s = NFS4_SLOT_WS_CPU0 + x % ntake;
+			for (i = 0; i < k && n < d; i++) {
+				home[n++] = s;
+				nfs4_slot_kunit_tb_cnt(tbl, s, 1);
+			}
+			slot_tb_rate_cnt(tbl, n, &ex, &sh);
+		}
+		while (n > d) {	/* the fall: puts alone */
+			x = slot_tb_draw(x);
+			i = x % n;
+			nfs4_slot_kunit_tb_cnt(tbl, home[i], -1);
+			home[i] = home[--n];
+			puts++;
+			slot_tb_rate_cnt(tbl, n, &ex, &sh);
+		}
+		while (puts < SLOT_TB_RATE_PUTS) {
+			u32 kk = min(k, n);
+
+			for (i = 0; i < kk; i++) {	/* kk puts, swap-removed */
+				x = slot_tb_draw(x);
+				s = x % n;
+				nfs4_slot_kunit_tb_cnt(tbl, home[s], -1);
+				home[s] = home[--n];
+			}
+			x = slot_tb_draw(x);
+			s = NFS4_SLOT_WS_CPU0 + x % ntake;
+			for (i = 0; i < kk; i++) {
+				home[n++] = s;
+				nfs4_slot_kunit_tb_cnt(tbl, s, 1);
+			}
+			puts += kk;
+			rounds++;
+			err = atomic_read(&tbl->tb_count) - (int)n;
+			low += -err > (int)NFS4_SLOT_TB_K;
+			rlow += st == SLOT_TB_RATE_STEPS && -err > (int)NFS4_SLOT_TB_K;
+			slot_tb_rate_cnt(tbl, n, &ex, &sh);
+		}
+		ppm = div_u64((u64)(atomic_read(&tbl->pk.flushes) - f0) * 1000000, puts);
+		kunit_info(test, "rate: B %d BN %d k %u takers %u step %u inflight %u puts %u flushes %u ppm",
+			   NFS4_SLOT_TB_B, NFS4_SLOT_TB_BN, k, ntake, st, n, puts, ppm);
+		KUNIT_EXPECT_LE(test, ppm, max_ppm);
+	}
+	kunit_info(test, "rate: B %d BN %d k %u takers %u excess %d (+%u = %d vs C 1584) shortfall %d, > K in %u of %u rounds (%u after the rise), t_stores %d",
+		   NFS4_SLOT_TB_B, NFS4_SLOT_TB_BN, k, ntake, ex, NFS4_SLOT_TB_K + NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN,
+		   ex + (int)(NFS4_SLOT_TB_K + NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN), sh, low, rounds, rlow,
+		   atomic_read(&tbl->pk.t_stores));
+	KUNIT_EXPECT_LE(test, ex, (int)(tbl->nws * (NFS4_SLOT_TB_BN - 1)));
+	KUNIT_EXPECT_LE(test, ex, SLOT_TB_RATE_EXCESS);
+	KUNIT_EXPECT_LE(test, sh, (int)(tbl->nws * (NFS4_SLOT_TB_B - 1)));
+	KUNIT_EXPECT_LT(test, low * 1000, rounds);
+	KUNIT_EXPECT_LT(test, rlow, ntake * NFS4_SLOT_TB_B / k);
+	slot_test_put_table(tbl);
+}
+
+/* Bursts of 4 (the model's match to L23's 0.029 at 16/8): every step within 0.018 per put */
+static void slot_tb_flush_rate4_test(struct kunit *test)
+{
+	slot_tb_rate_run(test, 4, NFS4_SLOT_NWS_MAX - NFS4_SLOT_WS_CPU0, 18000);
+}
+
+/* Bursts of 4 from 8 submitters (L23's worst step, qd 11, 0.037 at 16/8): every step within the judge's 0.025 */
+static void slot_tb_flush_rate4_few_test(struct kunit *test)
+{
+	slot_tb_rate_run(test, 4, 8, 25000);
+}
+
+/* Bursts of 8 (twice the rig's): every step within 0.032, 0.6x of 16/8's 0.054 */
+static void slot_tb_flush_rate8_test(struct kunit *test)
+{
+	slot_tb_rate_run(test, 8, NFS4_SLOT_NWS_MAX - NFS4_SLOT_WS_CPU0, 32000);
+}
+
 static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_noop_reply_test),
 	KUNIT_CASE(slot_target_clause_test),
@@ -10710,6 +11419,9 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k01_lowest_free_test),
 	KUNIT_CASE(slot_k03_highest_slotid_bounds_test),
 	KUNIT_CASE(slot_k04c_no_bit_after_reset_test),
+	KUNIT_CASE(slot_ask_caps_grant_test),
+	KUNIT_CASE(slot_ask_target_cap_test),
+	KUNIT_CASE(slot_ask_default_test),
 	KUNIT_CASE(slot_k05_sleeping_drain_test),
 	KUNIT_CASE(slot_k06_no_handoff_above_limit_test),
 	KUNIT_CASE(slot_k07_retire_test),
@@ -10835,13 +11547,24 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_tb_two_line_test),
 	KUNIT_CASE(slot_tb_window_test),
 	KUNIT_CASE(slot_tb_ffz_only_asleep_test),
-	KUNIT_CASE(slot_tb_recompute_test),
-	KUNIT_CASE(slot_tb_live_clock_test),
+	KUNIT_CASE(slot_tb_t_tracks_test),
+	KUNIT_CASE(slot_tb_raise_once_test),
+	KUNIT_CASE(slot_tb_miss_raise_test),
+	KUNIT_CASE(slot_tb_flush_band_test),
+	KUNIT_CASE(slot_tb_bound_edge_test),
 	KUNIT_CASE(slot_tb_excess_bound_test),
+	KUNIT_CASE(slot_tb_short_count_nws_max_test),
+	KUNIT_CASE(slot_tb_recount_gate_stuck_test),
+	KUNIT_CASE(slot_tb_reset_drift_test),
+	KUNIT_CASE(slot_tb_falling_burst_test),
 	KUNIT_CASE(slot_tb_handoff_waiters_test),
 	KUNIT_CASE(slot_tb_lost_wake_test),
 	KUNIT_CASE(slot_tb_cpu32_independent_test),
 	KUNIT_CASE(slot_tb_stress_test),
+	KUNIT_CASE(slot_tb_stress_recount_test),
+	KUNIT_CASE(slot_tb_flush_rate4_test),
+	KUNIT_CASE(slot_tb_flush_rate4_few_test),
+	KUNIT_CASE(slot_tb_flush_rate8_test),
 	KUNIT_CASE(slot_tb_lockdep_nws_max_test),
 	KUNIT_CASE(slot_k04b_claim_in_own_section_test),	/* keep last: it checks debug_locks at the suite end */
 	{}

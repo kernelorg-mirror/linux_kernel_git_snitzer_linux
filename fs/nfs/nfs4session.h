@@ -9,9 +9,9 @@
 #define __LINUX_FS_NFS_NFS4SESSION_H
 
 /* maximum number of slots to use */
-/* The ceiling of top (s64ktl6f): the highest top slotid, and the slots CREATE_SESSION asks for */
+/* The ceiling of top: the highest top slotid */
 #define NFS4_SLOT_TOP_FIXED 49151U
-#define NFS4_DEF_SLOT_TABLE_SIZE (NFS4_SLOT_TOP_FIXED + 1)
+#define NFS4_DEF_SLOT_TABLE_SIZE 16384U	/* max_session_slots default: CREATE_SESSION's ask, the default in-flight bound */
 #define NFS4_DEF_CB_SLOT_TABLE_SIZE (16U)
 /*
  * The most slots one session uses, whatever the server grants.  One session
@@ -25,43 +25,52 @@
  * (nfs41_set_max_slotid_locked), so memory follows the grant: 4 MiB of slots
  * at a full 65536-slot grant on 64-byte cachelines.
  * Inside that grant the fore channel claims at or below top, the stepped
- * demand bound (MO-015796 v3): once per hold an idle release lowers top toward
+ * demand bound: once per hold an idle release lowers top toward
  * max(D_prev, D) + max(NFS4_SLOT_TB_K, D / 32), D the slots in use, by at most a fixed
  * NFS4_SLOT_SHRINK_STEP (nfs4_slot_top_shrink); a get whose stripe queues enough
  * raises it by one step max(64, top / 32) up to the ceiling
  * min(NFS4_SLOT_TOP_FIXED, max_slotid) (nfs4_slot_top_grow); claims never go
  * above min(max_slotid, max(top, NFS4_SLOT_TOP_FLOOR)) (nfs4_slot_bound).
  * Below the bound a free id is a clear bit in used_slots and nothing else
- * (TB-count, MO-015969): test_and_set_bit is the only arbiter of a take. A
+ * (the token-bucket count): test_and_set_bit is the only arbiter of a take. A
  * take tries its CPU's hint (the id this CPU last put), one random word of
  * [0, T], the rest of that word's cacheline, a second random line, then the
  * window (T, T + NFS4_SLOT_TB_WIN]; ids are clamped to the bound. T =
- * roundup(D + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q), D the per-CPU inuse sum,
- * recomputed by the first take or put NFS4_SLOT_TB_P after the last recompute
- * (a put stores only a lower T) and by a take whose pick missed (TB-S). T and
- * the hint are advisory: no correctness rests on them. A sleeper's supply
- * read and its FULL retry use find_first_zero_bit. Steady excess: id - inuse
- * <= K + Q + WIN (nfs4_slot_excess_bound) plus the in-use fall within one
- * NFS4_SLOT_TB_P.
+ * roundup(count + NFS4_SLOT_TB_K, NFS4_SLOT_TB_Q), count the in-use estimate
+ * flushed from a stripe's drift when it reaches +NFS4_SLOT_TB_B (takes) or
+ * -NFS4_SLOT_TB_BN (puts); a flush raises T to the formula at once but
+ * lowers it only when T is more than Q above it. A FAST take that went to
+ * the window or missed raises T: one take per crossing wins the store of T
+ * from the value it read to that + Q clamped to [formula, formula + Q]. A
+ * miss first recounts, once per value of T: every stripe's drift goes into
+ * the count (nfs4_slot_tb_recount), since unflushed takes can leave it up to
+ * nws * (B - 1) below inuse, more than K at 64 stripes. T,
+ * the hint and the counts are advisory: no correctness rests on them. A sleeper's supply read
+ * and its FULL retry use find_first_zero_bit. A take's id stays within
+ * nfs4_slot_excess_bound of inuse: only unflushed puts (negative drift) leave
+ * the count above inuse.
  */
 #define NFS4_MAX_SLOT_TABLE (65536U)
 #define NFS4_MAX_SLOTID (NFS4_MAX_SLOT_TABLE - 1U)
-/* The lowest top the bound honours: 64 slots (MO-015796 v3) */
+/* The lowest top the bound honours: 64 slots */
 #define NFS4_SLOT_TOP_FLOOR (63U)
 /*
- * MO-015805: one hold lowers top by at most this many ids, so the put-back
+ * One hold lowers top by at most this many ids, so the put-back
  * re-lists at most this many; SETTLE at the 10 ms hold: 24575 -> 96 ~3.83 s
  * (ceil(24479 / 64) holds); from the 49151 ceiling ~7.67 s.
  */
 #define NFS4_SLOT_SHRINK_STEP (64U)
-/* MO-015826: one grow from top @t, the bound's headroom max(64, D / 32) at D = t */
+/* One grow from top @t, the bound's headroom max(64, D / 32) at D = t */
 #define NFS4_SLOT_GROW_STEP(t) max(64U, (u32)(t) / 32)
-/* TB-count: T's headroom K over the in-use sum, T's quantum Q, the window above T */
+/*
+ * T's headroom K over the count, T's quantum Q, the drift flush at
+ * +B (takes) and at -BN (puts), the window above T
+ */
 #define NFS4_SLOT_TB_K		512U
 #define NFS4_SLOT_TB_Q		128U
+#define NFS4_SLOT_TB_B		20
+#define NFS4_SLOT_TB_BN		12
 #define NFS4_SLOT_TB_WIN	256U
-/* TB-S: the recompute period, local_clock() ns */
-#define NFS4_SLOT_TB_P		(500U * NSEC_PER_USEC)
 #define NFS4_NO_SLOT ((u32)-1)
 /* NFSv4.0 has no session: its transport slot table is fully populated at setup */
 #define NFS40_SLOT_TABLE_SIZE (1024U)
@@ -76,6 +85,7 @@ struct nfs4_slot {
 	u32		 	seq_nr;
 	u32		 	seq_nr_last_acked;
 	u32		 	seq_nr_highest_sent;
+	u8			home;		/* the taker's stripe: the put decs its tb_drift */
 	unsigned int		privileged : 1,
 				seq_done : 1;
 } ____cacheline_aligned;
@@ -99,6 +109,7 @@ enum nfs4_slot_tbl_state {
 #define NFS4_SLOT_WS_CPU0	(NFS4_SLOT_WS_PRIV + 1U)
 #define NFS4_SLOT_WS_HANDING	0	/* bit in nfs4_slot_ws.hand */
 #define NFS4_SLOT_SWEEP_ARMED	0	/* bit in nfs4_slot_table.sweep_armed */
+#define NFS4_SLOT_TB_RECOUNTED	1	/* bit in sweep_armed: a FAST miss recounted at this T */
 
 /*
  * One wait stripe: a plain FIFO whose waiters-mask bit tracks queue emptiness.
@@ -120,6 +131,11 @@ struct nfs4_slot_ws {
 	 * hand owner and only when q's FIFO is empty.
 	 */
 	struct llist_head	in ____cacheline_aligned;
+	/*
+	 * takes on this stripe less puts of ids whose home is this
+	 * stripe, not yet flushed to tbl->tb_count. Own line.
+	 */
+	atomic_t		tb_drift ____cacheline_aligned;
 } ____cacheline_aligned;
 
 #define SLOT_TABLE_SZ DIV_ROUND_UP(NFS4_MAX_SLOT_TABLE, BITS_PER_LONG)
@@ -132,15 +148,15 @@ struct nfs4_slot_pcpu {
 };
 
 /*
- * MO-015835/36 proof counters (nfs4_slot_pk_key, on only while the
+ * Proof counters (nfs4_slot_pk_key, on only while the
  * nfs4_slot_hold event is enabled; enable it before the mount, or inuse
  * misses the slots held at the enable). inuse: +1 per bit set, -1 per bit
  * clear, one shared atomic; a take inc's it before its T load. Per hold,
  * reset by xchg at the evaluation: peak, max_excess (max of id - (inuse at
- * the take's T load - 1), floor 0), max_id, the takes by source, the T
- * recomputes, the T stores, the ffz runs (FULL takes and supply reads) and the
+ * the take's T load - 1), floor 0), max_id, the takes by source, the drift
+ * flushes, the T stores, the ffz runs (FULL takes and supply reads) and the
  * words each take read (w[]: 1, 2, 3-8, 9-16, more; a tried hint is one word,
- * an empty or unused hint none).
+ * an empty or unused hint none) and the forced T steps (raises).
  */
 enum {
 	NFS4_SLOT_PK_HINT,	/* the CPU's hint (trace takes_low) */
@@ -159,13 +175,15 @@ struct nfs4_slot_pk {
 	atomic_t	t_stores;
 	atomic_t	ffz;
 	atomic_t	w[NFS4_SLOT_PK_NW];
+	atomic_t	raises;		/* forced T steps (nfs4_slot_tb_raise) */
 };
 /* One hold's snapshot, as nfs4_slot_hold emits it */
 struct nfs4_slot_pk_snap {
 	int		inuse, peak, max_excess, max_id;
 	unsigned int	ntake[NFS4_SLOT_PK_NTIER], flushes;
-	unsigned int	tb_count;	/* trace pool_n: the per-CPU inuse sum at the hold */
+	unsigned int	tb_count;	/* the flushed in-use estimate, floor 0 */
 	unsigned int	t_stores, ffz, w[NFS4_SLOT_PK_NW];
+	unsigned int	raises;
 };
 extern int nfs4_slot_pk_reg(void);
 extern void nfs4_slot_pk_unreg(void);
@@ -178,6 +196,7 @@ struct nfs4_slot_table {
 	u32		server_highest_slotid;	/* Server highest slotid */
 	s32		d_target_highest_slotid; /* Derivative */
 	s32		d2_target_highest_slotid; /* 2nd derivative */
+	bool		ask_live;		/* fore channel: max_slotid <= max_session_slots - 1, read live (nfs4_slot_ask) */
 	unsigned long	generation;		/* Generation counter for
 						   target_highest_slotid */
 	struct nfs4_slot_pcpu __percpu *pc;	/* per CPU: inuse (D = the sum), hint1, rnd */
@@ -197,14 +216,20 @@ struct nfs4_slot_table {
 	/* waiters and top share this line: waiters written when a stripe goes empty <-> non-empty, top at release/grow rate */
 	unsigned long	waiters ____cacheline_aligned; /* bit i: ws[i] may have a sleeper */
 	u32		top;			/* max-free-slot law; with waiters: read by every gate, stored by idle puts */
-	/* T: ids <= tb_t are a take's probe range; read by every take and put, stored by a recompute that moves it */
+	/* T: ids <= tb_t are a take's probe range; read by every take and put, stored at a flush that moves it */
 	u32		tb_t;
-	u64		tb_stamp;		/* TB-S: local_clock() of the last T recompute; one cmpxchg per NFS4_SLOT_TB_P */
-	unsigned long	sweep_armed;		/* bit NFS4_SLOT_SWEEP_ARMED: sweep queued; set by a gated release that read waiters */
+	/*
+	 * bit NFS4_SLOT_SWEEP_ARMED: sweep queued; set by a gated release that read waiters.
+	 * bit NFS4_SLOT_TB_RECOUNTED: set by a FAST miss's recount, cleared by a store of
+	 *   tb_t or by a FAST take whose retry also missed.
+	 */
+	unsigned long	sweep_armed;
 	unsigned long	top_stamp;		/* jiffies of the last top change or hold evaluation, at most one store per jiffy: the shrink hold */
 	u32		d_prev;			/* D sampled by the previous hold evaluation (nfs4_slot_top_shrink) */
 	wait_queue_head_t	slot_waitq;	/* drain and referring-call sleepers */
-	bool		by_id;			/* back channel: claimed by id, no counter, no hint (M1) */
+	bool		by_id;			/* back channel: claimed by id, no counter, no hint */
+	/* the flushed in-use estimate; written at the flush rate, never on tb_t's line */
+	atomic_t	tb_count ____cacheline_aligned;
 	/* own lines: written per op only below a full table */
 	unsigned long   used_slots[SLOT_TABLE_SZ] ____cacheline_aligned; /* used/unused bitmap */
 	/* cold */
@@ -216,10 +241,28 @@ struct nfs4_slot_table {
 	struct nfs4_slot_pk pk ____cacheline_aligned;
 };
 
-/* The steady per-take excess bound K + Q + WIN (pk trace c_bound); a jiffy's in-use change adds to it */
+/*
+ * The per-take excess bound (pk trace excess_bound): a take's id - inuse <
+ * K + 3Q + WIN + nws * (BN - 1) + nr_cpu_ids * BN. Every tb_cnt caller runs
+ * in task context with preemption off, so a CPU has at most one put in flight.
+ * - formula < count + K + Q, and T <= formula + Q once no flush or raise is
+ *   in flight; a raise whose count read went stale (flushes landed between its
+ *   read and its cmpxchg) leaves T at most one more Q above until it or the
+ *   next flush re-stores T (nfs4_slot_tb_raise). A take reaches T + WIN.
+ * - count - inuse is the negated sum of the put drifts not yet in the count:
+ *   at most BN - 1 on each stripe, and per CPU inside a put's flush (from its
+ *   drift add past -BN until its count add) at most BN more, the drift it
+ *   carries off and the one put that crossed. A FAST miss's recount
+ *   (nfs4_slot_tb_recount) carries one stripe's drift at a time, like a
+ *   put's flush, within its CPU's BN: it runs inside a take, so that CPU has
+ *   no put in flight; a drift at or past -BN it takes is one a crossing put
+ *   would have carried, and that put's xchg then carries none. A positive
+ *   drift only lowers it.
+ */
 static inline u32 nfs4_slot_excess_bound(const struct nfs4_slot_table *tbl)
 {
-	return NFS4_SLOT_TB_K + NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN;
+	return NFS4_SLOT_TB_K + 3 * NFS4_SLOT_TB_Q + NFS4_SLOT_TB_WIN +
+	       tbl->nws * (NFS4_SLOT_TB_BN - 1) + nr_cpu_ids * NFS4_SLOT_TB_BN;
 }
 
 /* top shares the waiters line: the gate already loads it, the shrinking put has just read it (B9) */
@@ -276,23 +319,25 @@ extern int nfs4_slot_wait_on_seqid(struct nfs4_slot_table *tbl,
 		unsigned long timeout);
 extern int nfs4_slot_tbl_drain(struct nfs4_slot_table *tbl, bool quiesce_claimers);
 extern void nfs4_slot_tbl_end_drain(struct nfs4_slot_table *tbl);
-extern unsigned int nfs4_slot_grow_permille;	/* module param slot_grow_permille */
-extern unsigned int nfs4_slot_grow_min;	/* module param slot_grow_min */
-extern unsigned int nfs4_slot_shrink_hold_ms;	/* module param slot_shrink_hold_ms */
 
 /*
  * K16: KUnit test hook points. Compiles to nothing unless CONFIG_KUNIT; the
  * hook is NULL outside a test.
  */
 #if IS_ENABLED(CONFIG_KUNIT)
+/* Grow threshold and shrink hold (nfs4session.c): fixed, written only by KUnit */
+extern unsigned int nfs4_slot_grow_permille;
+extern unsigned int nfs4_slot_grow_min;
+extern unsigned int nfs4_slot_shrink_hold_ms;
+
 enum nfs4_slot_hook_point {
 	NFS4_SLOT_HOOK_AFTER_SCAN,	/* nfs4_slot_claim: between the take of an id and its set */
 	NFS4_SLOT_HOOK_AFTER_LOWER_BEGIN,	/* C1c: after nfs4_slot_lower_begin */
 	/* K2 oracle points; @arg is the slot or the task named below */
 	NFS4_SLOT_HOOK_CLAIM_SCAN,	/* before a claim's scan (B4, B7): the selection snapshot */
-	NFS4_SLOT_HOOK_CLAIM_SET,	/* after a claim's bit set (B4, B7), @arg slot: take count, ghost mark, P-low check */
-	NFS4_SLOT_HOOK_PUBLISH,		/* nfs4_slot_sleep, under ws->q.lock before the B-3a check and the publish, @arg task: the waiter's snapshot */
-	NFS4_SLOT_HOOK_ASSIGN,		/* nfs41_assign_slot success, under ws->q.lock, @arg task: P-low at the assign instant, ghost keep */
+	NFS4_SLOT_HOOK_CLAIM_SET,	/* after a claim's bit set (B4, B7), @arg slot: take count, ghost mark, lowest-first check */
+	NFS4_SLOT_HOOK_PUBLISH,		/* nfs4_slot_sleep, under ws->q.lock before the behind-a-waiter check and the publish, @arg task: the waiter's snapshot */
+	NFS4_SLOT_HOOK_ASSIGN,		/* nfs41_assign_slot success, under ws->q.lock, @arg task: lowest-first at the assign instant, ghost keep */
 	NFS4_SLOT_HOOK_SERVE_REFUSED,	/* nfs4_slot_serve: the claimed bit found no waiter, @arg slot: ghost give-up */
 	NFS4_SLOT_HOOK_BEFORE_FINISH,	/* K18: nfs4_slot_event_end, a woken task collected and not yet finished, @arg task */
 	NFS4_SLOT_HOOK_CLAIM_RECHECK,	/* K20: lock-free claim, bit set, before the limit is read again (B26) */
@@ -300,24 +345,27 @@ enum nfs4_slot_hook_point {
 	NFS4_SLOT_HOOK_GROW_READ,	/* top: nfs4_slot_top_grow read top, before its cmpxchg */
 	NFS4_SLOT_HOOK_GROWN,		/* top: nfs4_slot_sleep's grow returned true (raised top, or saw it risen), stripe unlocked, before the retry; @arg task */
 	NFS4_SLOT_HOOK_SHRINK_WINDOW,	/* top: nfs4_slot_top_shrink chose a lower top, before its cmpxchg */
-	NFS4_SLOT_HOOK_PARK_FIRST,	/* c2: nfs4_slot_sleep parks a task first on its stripe, stripe locked, @arg task */
-	NFS4_SLOT_HOOK_TRYLOCK_FAIL,	/* c2: an unheld hand-off skipped a stripe whose hand bit another offerer holds (tl7 B1), @arg stripe index */
-	NFS4_SLOT_HOOK_HAND_LOCKED,	/* c2: an unheld hand-off holds a stripe lock, before its first wake, @arg stripe index */
-	NFS4_SLOT_HOOK_HAND_UNLOCK,	/* c2: an unheld hand-off, its last pull done, before the stripe unlock (K-T1), @arg stripe index */
-	NFS4_SLOT_HOOK_PUT_CLEARED,	/* tl7 M1: a put cleared its bit (B8) and woke the drain, before its hint and counter, @arg slot */
-	NFS4_SLOT_HOOK_PARK_ADDED,	/* tl10: nfs4_slot_park_task pushed @arg task on ws->in, before the publish (K-C1) */
-	NFS4_SLOT_HOOK_SERVE_BEFORE_WAITERS,	/* tl10: nfs4_slot_serve: id cleared (B8), before the waiters read (B9) (K-L2), @arg slot */
-	NFS4_SLOT_HOOK_PARK_PUBLISHED,	/* tl10: nfs4_slot_park_task published its waiters bit, before the drain and supply reads, @arg task */
-	NFS4_SLOT_HOOK_PULLED,		/* tl7 N1: an unheld hand-off pulled @arg slot, stripe locked, before its assign (K-T6) */
-	NFS4_SLOT_HOOK_SA_SCANNED,	/* tl11: nfs4_slot_sa_rescan's first scan done, before its cmpxchg down (K-SA3) */
-	NFS4_SLOT_HOOK_PK_HOLD,		/* pk: a hold evaluation took its snapshot, @arg the nfs4_slot_pk_snap (K-PK2) */
+	NFS4_SLOT_HOOK_PARK_FIRST,	/* nfs4_slot_sleep parks a task first on its stripe, stripe locked, @arg task */
+	NFS4_SLOT_HOOK_TRYLOCK_FAIL,	/* an unheld hand-off skipped a stripe whose hand bit another offerer holds, @arg stripe index */
+	NFS4_SLOT_HOOK_HAND_LOCKED,	/* an unheld hand-off holds a stripe lock, before its first wake, @arg stripe index */
+	NFS4_SLOT_HOOK_HAND_UNLOCK,	/* an unheld hand-off, its last pull done, before the stripe unlock, @arg stripe index */
+	NFS4_SLOT_HOOK_PUT_CLEARED,	/* a put cleared its bit (B8) and woke the drain, before its hint and counter, @arg slot */
+	NFS4_SLOT_HOOK_PARK_ADDED,	/* nfs4_slot_park_task pushed @arg task on ws->in, before the publish */
+	NFS4_SLOT_HOOK_SERVE_BEFORE_WAITERS,	/* nfs4_slot_serve: id cleared (B8), before the waiters read (B9), @arg slot */
+	NFS4_SLOT_HOOK_PARK_PUBLISHED,	/* nfs4_slot_park_task published its waiters bit, before the drain and supply reads, @arg task */
+	NFS4_SLOT_HOOK_PULLED,		/* an unheld hand-off pulled @arg slot, stripe locked, before its assign */
+	NFS4_SLOT_HOOK_SA_SCANNED,	/* nfs4_slot_sa_rescan's first scan done, before its cmpxchg down */
+	NFS4_SLOT_HOOK_PK_HOLD,		/* pk: a hold evaluation took its snapshot, @arg the nfs4_slot_pk_snap */
 	NFS4_SLOT_HOOK_PUT_WINDOW,	/* nfs4_slot_serve: inside the put window (preempt off), after the bit clear, before the hint; must not sleep (K-C9), @arg slot */
+	NFS4_SLOT_HOOK_TB_RECOUNT,	/* nfs4_slot_tb_recount entry: a FAST miss took the recount gate (take window, preempt off) */
 };
 DECLARE_PER_CPU(u32, nfs4_slot_offer_cursor);
 extern bool nfs4_slot_kunit_every_turn;	/* KUnit only: every release pass is a hand turn */
 extern void (*nfs4_slot_kunit_hook)(struct nfs4_slot_table *tbl, unsigned int point,
 				    const void *arg);
 extern void nfs4_slot_kunit_fill(struct nfs4_slot_table *tbl, u32 lo, u32 hi);
+extern void nfs4_slot_kunit_tb_raise(struct nfs4_slot_table *tbl, u32 cur);
+extern void nfs4_slot_kunit_tb_cnt(struct nfs4_slot_table *tbl, u32 stripe, int delta);
 extern u32 nfs4_slot_inuse_sum(const struct nfs4_slot_table *tbl);
 #define NFS4_SLOT_KUNIT_HOOK(tbl, point, arg) do {			\
 	void (*__h)(struct nfs4_slot_table *, unsigned int,		\
@@ -351,7 +399,7 @@ extern void nfs4_slot_tbl_wake_all(struct nfs4_slot_table *tbl);
  * seq_nr), so the plain waiter check cannot be ordered before that change; this pairs
  * with the sleeper's queue-then-test in wait_event (SB pair). The barrier per caller:
  * nfs4_slot_serve B8, nfs4_slot_event_end B13 then B8, nfs41_release_slot B26,
- * nfs4_slot_hand's M3 refusal clear (test_and_clear_bit).
+ * nfs4_slot_hand's refusal clear (test_and_clear_bit).
  */
 static inline void nfs4_slot_waitq_wake(struct nfs4_slot_table *tbl)
 {
