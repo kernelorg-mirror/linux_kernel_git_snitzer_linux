@@ -280,3 +280,16 @@ config NFS_DIRECT_DSYNC_KUNIT_TEST
 	  server.
 
 	  If unsure, say N.
+
+config NFS_NOWAIT_AUTO_KUNIT_TEST
+	tristate "KUnit tests for the nfs.nowait_writable auto path choice" if !KUNIT_ALL_TESTS
+	depends on NFS_LOCALIO && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an io_uring NOWAIT direct write on a file opened
+	  under nfs.nowait_writable=auto is sent to io-wq when LOCALIO may
+	  serve it and stays inline over RPC, that Y and N keep their
+	  meaning, and how the parameter parses.  These tests need no
+	  server.
+
+	  If unsure, say N.
