@@ -816,6 +816,8 @@ xs_read_stream_call(struct sock_xprt *transport, struct msghdr *msg, int flags)
  * empty, as every pass did before rounds.
  */
 #define XS_RECV_RUN_MAX	8
+/* B-1: woken send legs one pass-end flush keeps for the pass to run */
+#define XS_B1_OWN_MAX	1
 
 struct xs_recv_run {
 	unsigned int n;
@@ -1006,7 +1008,8 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
 static void xs_stream_data_receive(struct sock_xprt *transport)
 {
 	struct xs_recv_run run;
-	unsigned int i, rounds = 0;
+	struct rpc_task *own[RPC_LEG_BATCH_MAX];
+	unsigned int i, nown, rounds = 0;
 	size_t read = 0;
 	ssize_t ret = 0;
 	bool more;
@@ -1055,14 +1058,33 @@ out:
 			if (!rpc_execute_deferred(run.task[i], true))
 				run.task[i] = NULL;
 		}
+		nown = 0;
 		if (run.n) {
-			/* the legs' completions, done together: one queue-lock take per stripe */
-			rpc_leg_batch_flush(&transport->xprt.leg_batch);
-			WRITE_ONCE(transport->xprt.leg_batch.owner, NULL);
+			struct rpc_leg_batch *b = &transport->xprt.leg_batch;
+
+			/*
+			 * The legs' completions, done together: one queue-lock
+			 * take per stripe. B-1: the pass owns both edges of
+			 * own_max, so only this flush hands it woken legs.
+			 */
+			b->own_max = XS_B1_OWN_MAX;
+			b->nown = 0;
+			rpc_leg_batch_flush(b);
+			b->own_max = 0;
+			nown = b->nown;
+			memcpy(own, b->own, nown * sizeof(*own));
+			WRITE_ONCE(b->owner, NULL);
 		}
+		/* woken send legs, before the frees: the pass owns no task while one runs */
+		for (i = 0; i < nown; i++)
+			if (!rpc_execute_deferred(own[i], true))
+				own[i] = NULL;
 		for (i = 0; i < run.n; i++)
 			if (run.task[i])
 				rpc_free_task(run.task[i]);
+		for (i = 0; i < nown; i++)
+			if (own[i])
+				rpc_free_task(own[i]);
 	} while (more);
 }
 

@@ -833,7 +833,7 @@ static void nfs41_release_batch(struct rpc_leg_batch *b)
 	for (i = 0; i < n; i++)
 		if (slots[i]->slot_nr > READ_ONCE(tbl->target_highest_slotid))
 			notify |= BIT(i);
-	left = nfs4_slot_offer_many(tbl, slots, n);
+	left = nfs4_slot_offer_many(tbl, slots, n, b->own_max ? b : NULL);
 	if (left < n) {
 		smp_mb();	/* B26: SB8; the seq_nr++ before the waiter check */
 		nfs4_slot_waitq_wake(tbl);	/* seq_nr changed: referring-call waiters */

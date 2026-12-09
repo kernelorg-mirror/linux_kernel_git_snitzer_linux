@@ -2787,7 +2787,7 @@ static void slot_rxb_offer_many_test(struct kunit *test)
 	migrate_enable();
 
 	/* three slots, two waiters: both served in order, one slot left over */
-	KUNIT_ASSERT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s)), 1U);
+	KUNIT_ASSERT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s), NULL), 1U);
 	for (i = 0; i < ARRAY_SIZE(w); i++) {
 		KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w[i]->task));
 		KUNIT_EXPECT_PTR_EQ(test, w[i]->res.sr_slot, s[ARRAY_SIZE(s) - 1 - i]);
@@ -2804,7 +2804,7 @@ static void slot_rxb_offer_many_test(struct kunit *test)
 	/* no waiter: nothing is taken */
 	for (i = 0; i < ARRAY_SIZE(s); i++)
 		s[i] = slot_test_claim(test, tbl);
-	KUNIT_EXPECT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s)), 3U);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_offer_many(tbl, s, ARRAY_SIZE(s), NULL), 3U);
 	for (i = 0; i < ARRAY_SIZE(s); i++)
 		nfs4_slot_put(tbl, s[i]->slot_nr);
 	slot_test_put_table(tbl);
@@ -2826,6 +2826,130 @@ static struct slot_test_task *slot_rxb_task(struct kunit *test, struct rpc_xprt 
 	atomic_set(&st->task.tk_count, 1);	/* the pass's own reference only */
 	st->res.sr_slot = slot;
 	return st;
+}
+
+/*
+ * B-1: nfs4_slot_offer_many() with a pass batch gives the first b->own_max
+ * eligible woken starts (no-sleep, async, INLINE_OK, not a swapper) to b->own
+ * in wake order and chains the rest to rpciod.  K18 sees every start, own
+ * included, before any is queued.  An own task is never queued: it keeps the
+ * test's extra reference, while each queued one runs its (empty) leg on
+ * rpciod and drops it.
+ */
+#define SLOT_OWN_N	9U
+static const struct rpc_task *slot_own_seen[SLOT_OWN_N];
+static unsigned int slot_own_nseen;
+
+static void slot_own_hook(struct nfs4_slot_table *tbl, unsigned int point, const void *arg)
+{
+	if (point == NFS4_SLOT_HOOK_BEFORE_FINISH && slot_own_nseen < SLOT_OWN_N)
+		slot_own_seen[slot_own_nseen++] = arg;
+}
+
+/* A parked async waiter of @ops and extra @flags; tk_count 2 so an rpciod leg frees nothing */
+static struct slot_test_task *slot_own_waiter(struct kunit *test, struct nfs4_slot_table *tbl,
+					      const struct rpc_call_ops *ops,
+					      unsigned short flags)
+{
+	struct slot_test_task *st = slot_test_task(test, 1, false);
+
+	st->task.tk_ops = ops;
+	st->task.tk_flags = RPC_TASK_ASYNC | flags;
+	atomic_set(&st->task.tk_count, 2);
+	slot_test_park(test, tbl, st);
+	return st;
+}
+
+/* Offer the @n claimed slots @s to the @n parked waiters @w with own_max @m; check own */
+static void slot_own_offer(struct kunit *test, struct nfs4_slot_table *tbl,
+			   struct nfs4_slot **s, struct slot_test_task **w, unsigned int n,
+			   unsigned int m, unsigned int want_nown, struct rpc_leg_batch *b)
+{
+	unsigned int i, j;
+	bool own;
+
+	b->own_max = m;
+	b->nown = 99;
+	slot_own_nseen = 0;
+	WRITE_ONCE(nfs4_slot_kunit_hook, slot_own_hook);
+	KUNIT_EXPECT_EQ(test, nfs4_slot_offer_many(tbl, s, n, b), 0U);
+	WRITE_ONCE(nfs4_slot_kunit_hook, NULL);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(tbl->waiters), 0UL);
+	KUNIT_EXPECT_EQ(test, slot_own_nseen, n);	/* K18 saw every start, own too */
+	KUNIT_ASSERT_EQ(test, b->nown, want_nown);
+	for (i = 0; i < n; i++) {
+		own = false;
+		for (j = 0; j < b->nown; j++)
+			own |= b->own[j] == &w[i]->task;
+		KUNIT_EXPECT_FALSE(test, RPC_IS_QUEUED(&w[i]->task));
+		KUNIT_ASSERT_NOT_NULL(test, w[i]->res.sr_slot);
+		if (own) {	/* never queued: holds its count, no work */
+			KUNIT_EXPECT_FALSE(test, work_pending(&w[i]->task.u.tk_work));
+			KUNIT_EXPECT_EQ(test, atomic_read(&w[i]->task.tk_count), 2);
+		} else {	/* queued to rpciod: its leg ran and dropped one count */
+			unsigned long end = jiffies + SLOT_TEST_WAIT;
+
+			while (atomic_read(&w[i]->task.tk_count) != 1 && time_before(jiffies, end))
+				usleep_range(1000, 2000);
+			KUNIT_EXPECT_EQ(test, atomic_read(&w[i]->task.tk_count), 1);
+		}
+	}
+	for (i = 0; i < n; i++)
+		nfs4_slot_put(tbl, w[i]->res.sr_slot->slot_nr);
+}
+
+/* m = 0/1/4/8: nown = min(m, eligible); own[] are the first m starts K18 saw, in order */
+static void slot_rxb_own_bound_test(struct kunit *test)
+{
+	static const unsigned int ms[] = { 0, 1, 4, 8 };
+	struct rpc_leg_batch *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct slot_test_task *w[SLOT_OWN_N];
+	struct nfs4_slot *s[SLOT_OWN_N];
+	struct nfs4_slot_table *tbl;
+	unsigned int k, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (k = 0; k < ARRAY_SIZE(ms); k++) {
+		tbl = slot_test_table(test, SLOT_OWN_N);
+		for (i = 0; i < SLOT_OWN_N; i++)	/* full: waiters park */
+			s[i] = slot_test_claim(test, tbl);
+		migrate_disable();			/* one stripe: FIFO is per stripe */
+		for (i = 0; i < SLOT_OWN_N; i++)
+			w[i] = slot_own_waiter(test, tbl, &slot_rxb_nosleep_ops, RPC_TASK_INLINE_OK);
+		migrate_enable();
+		slot_own_offer(test, tbl, s, w, SLOT_OWN_N, ms[k], ms[k], b);
+		for (i = 0; i < b->nown; i++)
+			KUNIT_EXPECT_PTR_EQ_MSG(test, b->own[i], slot_own_seen[i], "m %u own %u", ms[k], i);
+		slot_test_put_table(tbl);
+	}
+}
+
+/*
+ * Ineligible starts ahead in the stripe (swapper, leg that may sleep, no
+ * INLINE_OK) are passed over, not counted: the next eligible one is own.
+ */
+static void slot_rxb_own_skip_test(struct kunit *test)
+{
+	struct rpc_leg_batch *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct nfs4_slot_table *tbl = slot_test_table(test, 5);
+	struct slot_test_task *w[5];
+	struct nfs4_slot *s[5];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (i = 0; i < ARRAY_SIZE(s); i++)	/* full: waiters park */
+		s[i] = slot_test_claim(test, tbl);
+	migrate_disable();
+	w[0] = slot_own_waiter(test, tbl, &slot_rxb_nosleep_ops,
+			       RPC_TASK_INLINE_OK | RPC_TASK_SWAPPER);
+	w[1] = slot_own_waiter(test, tbl, &slot_rxb_sleep_ops, RPC_TASK_INLINE_OK);
+	w[2] = slot_own_waiter(test, tbl, &slot_rxb_nosleep_ops, 0);
+	w[3] = slot_own_waiter(test, tbl, &slot_rxb_nosleep_ops, RPC_TASK_INLINE_OK);
+	w[4] = slot_own_waiter(test, tbl, &slot_rxb_nosleep_ops, RPC_TASK_INLINE_OK);
+	migrate_enable();
+	slot_own_offer(test, tbl, s, w, 5, 1, 1, b);
+	KUNIT_EXPECT_PTR_EQ(test, b->own[0], &w[3]->task);
+	slot_test_put_table(tbl);
 }
 
 /*
@@ -8175,7 +8299,7 @@ static void slot_top_offer_many_test(struct kunit *test)
 	migrate_enable();
 	batch[0] = s[3];
 	batch[1] = s[SLOT_TEST_TOP];
-	left = nfs4_slot_offer_many(tbl, batch, 2);
+	left = nfs4_slot_offer_many(tbl, batch, 2, NULL);
 	KUNIT_EXPECT_EQ(test, left, 2U);
 	for (k = 0; k < left; k++)		/* nfs41_release_batch's leftover loop */
 		if (nfs4_slot_put(tbl, batch[k]->slot_nr))
@@ -10596,6 +10720,8 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k12_refused_offer_test),
 	KUNIT_CASE(slot_k21_stripe_queue_lock_test),
 	KUNIT_CASE(slot_rxb_offer_many_test),
+	KUNIT_CASE(slot_rxb_own_bound_test),
+	KUNIT_CASE(slot_rxb_own_skip_test),
 	KUNIT_CASE(slot_rxb_batch_gate_test),
 	KUNIT_CASE(slot_rxb_release_batch_test),
 	KUNIT_CASE(slot_rxb_flush_serves_waiter_test),

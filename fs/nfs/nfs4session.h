@@ -333,8 +333,9 @@ extern struct nfs4_slot *nfs4_slot_claim(struct nfs4_slot_table *tbl, bool full)
 extern struct nfs4_slot *nfs4_slot_claim_locked(struct nfs4_slot_table *tbl);
 extern struct nfs4_slot *nfs4_slot_claim_id_locked(struct nfs4_slot_table *tbl, u32 slotid);
 extern bool nfs4_slot_offer(struct nfs4_slot_table *tbl, struct nfs4_slot *slot);
+struct rpc_leg_batch;
 extern unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
-		struct nfs4_slot **slots, unsigned int n);
+		struct nfs4_slot **slots, unsigned int n, struct rpc_leg_batch *b);
 extern bool nfs4_slot_put(struct nfs4_slot_table *tbl, u32 slotid);
 extern void nfs4_slot_top_shrink(struct nfs4_slot_table *tbl, u32 slotid);
 extern bool nfs4_slot_sleep(struct nfs4_slot_table *tbl, struct rpc_task *task,

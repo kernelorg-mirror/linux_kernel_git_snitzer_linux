@@ -1244,6 +1244,187 @@ static void xk_tcp_deferred_wake(struct kunit *test)
 }
 
 /*
+ * W: rpc_wake_up_finish_deferred_many() end to end.  Real async tasks park on
+ * one queue; the test drops its reference, wakes them deferred onto a list
+ * under the queue lock and hands the list over.  Each woken leg runs once, a
+ * chain's legs in wake order, and each leg frees its own task.
+ */
+#define XK_CHAIN_MAX	6
+
+struct xk_chain;
+
+struct xk_chain_task {
+	struct xk_chain *c;
+	int sleeps;		/* times the task still parks before it exits */
+	int legs;		/* prepare calls after the first */
+	int seq;		/* order of the leg that exited */
+};
+
+struct xk_chain {
+	struct rpc_wait_queue q;
+	atomic_t seq;
+	atomic_t freed;
+	struct xk_chain_task t[XK_CHAIN_MAX];
+};
+
+static void xk_chain_prepare(struct rpc_task *task, void *calldata)
+{
+	struct xk_chain_task *t = calldata;
+
+	if (t->sleeps < 0)	/* not the first call */
+		t->legs++;
+	if (t->sleeps != 0 && t->sleeps != -1) {
+		t->sleeps = t->sleeps > 0 ? -t->sleeps : t->sleeps + 1;
+		rpc_sleep_on(&t->c->q, task, NULL);
+		return;
+	}
+	WRITE_ONCE(t->seq, atomic_inc_return(&t->c->seq));
+	rpc_exit(task, 0);
+}
+
+static void xk_chain_release(void *calldata)
+{
+	atomic_inc(&((struct xk_chain_task *)calldata)->c->freed);
+}
+
+static const struct rpc_call_ops xk_chain_nosleep_ops = {
+	.rpc_call_prepare	= xk_chain_prepare,
+	.rpc_release		= xk_chain_release,
+	.rpc_leg_nosleep	= true,
+};
+
+static const struct rpc_call_ops xk_chain_sleep_ops = {
+	.rpc_call_prepare	= xk_chain_prepare,
+	.rpc_release		= xk_chain_release,
+};
+
+static bool xk_chain_any(struct rpc_task *task, void *data)
+{
+	return true;
+}
+
+/* Start a task that parks @parks times; returns once it is parked, the test's reference dropped. */
+static void xk_chain_start(struct kunit *test, struct xk_chain *c, int i, int parks,
+			   const struct rpc_call_ops *ops, unsigned short flags)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= ops,
+		.callback_data	= &c->t[i],
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT | flags,
+	};
+	struct rpc_task *task;
+
+	c->t[i].c = c;
+	c->t[i].sleeps = parks;	/* first call: >0; later calls count up from -parks to -1 */
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(RPC_IS_QUEUED(task) &&
+					    !test_bit(RPC_TASK_RUNNING, &task->tk_runstate)));
+	rpc_put_task(task);	/* the leg that exits frees it */
+}
+
+/* Wake @n parked tasks deferred, in queue order, and hand them over; @order gets their indexes. */
+static unsigned int xk_chain_wake(struct kunit *test, struct xk_chain *c, unsigned int n,
+				  bool own_runs, int *order)
+{
+	struct rpc_task *task, *def;
+	LIST_HEAD(woken);
+	unsigned int i, ret;
+
+	spin_lock(&c->q.lock);
+	for (i = 0; i < n; i++) {
+		def = NULL;
+		task = rpc_wake_up_first_deferred_locked(&c->q, xk_chain_any, NULL, &def);
+		if (!task || def != task)
+			break;
+		order[i] = (struct xk_chain_task *)def->tk_calldata - c->t;
+		list_add_tail(&def->u.tk_wait.list, &woken);
+	}
+	spin_unlock(&c->q.lock);
+	KUNIT_ASSERT_EQ(test, i, n);
+	ret = rpc_wake_up_finish_deferred_many(&woken, own_runs);
+	KUNIT_EXPECT_TRUE(test, list_empty(&woken));
+	return ret;
+}
+
+/* @kinds: 'n' no-sleep leg, 's' leg that may sleep, 'w' no-sleep swapper, 'r' no-sleep that parks twice */
+static void xk_chain_case(struct kunit *test, const char *kinds, bool own_runs,
+			  unsigned int items, bool ordered)
+{
+	struct xk_chain *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	unsigned int n = strlen(kinds), i, nreq = 0, legs;
+	int order[XK_CHAIN_MAX], last = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_LE(test, n, XK_CHAIN_MAX);
+	rpc_init_wait_queue(&c->q, "xk_chain");
+	for (i = 0; i < n; i++) {
+		nreq += kinds[i] == 'r';
+		xk_chain_start(test, c, i, kinds[i] == 'r' ? 2 : 1,
+			       kinds[i] == 's' ? &xk_chain_sleep_ops : &xk_chain_nosleep_ops,
+			       kinds[i] == 'w' ? RPC_TASK_SWAPPER : 0);
+	}
+	KUNIT_EXPECT_EQ(test, xk_chain_wake(test, c, n, own_runs, order), items);
+	if (nreq) {	/* each requeued task parks again, then is woken alone */
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(atomic_read(&c->freed) == n - nreq &&
+						    READ_ONCE(c->q.qlen) == nreq));
+		KUNIT_EXPECT_EQ(test, xk_chain_wake(test, c, nreq, false, order), nreq);
+	}
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(atomic_read(&c->freed) == n));
+	for (i = 0; i < n; i++) {
+		legs = kinds[i] == 'r' ? 2 : 1;
+		KUNIT_EXPECT_EQ_MSG(test, c->t[i].legs, legs, "task %u", i);
+	}
+	if (ordered) {	/* one chain: its legs ran in wake order */
+		for (i = 0; i < n; i++) {
+			KUNIT_EXPECT_GT_MSG(test, c->t[order[i]].seq, last, "wake %u", i);
+			last = c->t[order[i]].seq;
+		}
+	}
+	rpc_destroy_wait_queue(&c->q);
+}
+
+/* Four chainable, the pass runs one leg: one item carries all four, in wake order */
+static void xk_chain_one(struct kunit *test)
+{
+	xk_chain_case(test, "nnnn", true, 1, true);
+}
+
+/* Five chainable, nobody runs a leg: two items (3 + 2); all legs run once, all free */
+static void xk_chain_split(struct kunit *test)
+{
+	xk_chain_case(test, "nnnnn", false, 2, false);
+}
+
+/* A swapper goes alone: 2 chainable + swapper -> 2 items, not 1 */
+static void xk_chain_swapper(struct kunit *test)
+{
+	xk_chain_case(test, "nwn", true, 2, false);
+}
+
+/* A leg that may sleep goes alone: 2 chainable + sleeper -> 2 items, not 1 */
+static void xk_chain_sleeper(struct kunit *test)
+{
+	xk_chain_case(test, "nsn", true, 2, false);
+}
+
+/* Mixed: chain of 2 + swapper + sleeper -> 3 items */
+static void xk_chain_mixed(struct kunit *test)
+{
+	xk_chain_case(test, "nwsn", true, 3, false);
+}
+
+/* A chained member parks again from its leg; woken again, it runs and frees once */
+static void xk_chain_requeue(struct kunit *test)
+{
+	xk_chain_case(test, "nrn", true, 1, false);
+}
+
+/*
  * Where a task's reply leg and its final release ran, in a sequence shared
  * by the tasks of one case.  @releases is published last (release).
  */
@@ -1587,6 +1768,310 @@ static void xk_tcp_held_release(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, r.rel_in_recv);
 	KUNIT_EXPECT_TRUE(test, r.rel_in_own);
 	ctx->nrec = 0;
+}
+
+/*
+ * B-1 on the real receive pass: the pass sets b->own_max around its
+ * pass-end flush only and clears it itself, whether or not the flush
+ * callback runs; the woken legs it takes run in the pass after the owner
+ * clear and before the frees.  A test flush callback stands in for
+ * nfs41_release_batch(): one parked waiter woken per item, the first
+ * own_max of them kept in b->own, the rest handed over as work items.
+ */
+struct xk_b1_w {
+	struct rpc_wait_queue *q;
+	struct rpc_xprt *xprt;
+	const struct work_struct *recv_worker;
+	bool parked;
+	bool in_recv;		/* its woken leg ran in the receive work */
+	bool owner_clear;	/* ... with the batch owner already cleared */
+	bool rel_in_recv;
+	int seq, rel_seq;	/* xk_seq */
+	int releases;
+};
+
+static struct {
+	struct rpc_wait_queue *q;
+	unsigned int flushes, own_max, nown, k;
+	struct rpc_task *own[RPC_LEG_BATCH_MAX];
+} xk_b1;
+
+static void xk_b1_wprepare(struct rpc_task *task, void *calldata)
+{
+	struct xk_b1_w *w = calldata;
+
+	if (!w->parked) {
+		w->parked = true;
+		rpc_sleep_on(w->q, task, NULL);
+		return;
+	}
+	w->in_recv = current_work() == w->recv_worker;
+	w->owner_clear = !READ_ONCE(w->xprt->leg_batch.owner);
+	w->seq = atomic_inc_return(&xk_seq);
+	rpc_exit(task, 0);
+}
+
+static void xk_b1_wrelease(void *calldata)
+{
+	struct xk_b1_w *w = calldata;
+
+	w->rel_in_recv = current_work() == w->recv_worker;
+	w->rel_seq = atomic_inc_return(&xk_seq);
+	smp_store_release(&w->releases, w->releases + 1);
+}
+
+static const struct rpc_call_ops xk_b1_wait_ops = {
+	.rpc_call_prepare	= xk_b1_wprepare,
+	.rpc_release		= xk_b1_wrelease,
+	.rpc_leg_nosleep	= true,
+};
+
+static void xk_b1_flush(struct rpc_leg_batch *b)
+{
+	struct rpc_task *task, *def;
+	unsigned int n = b->n, i;
+	LIST_HEAD(woken);
+
+	b->n = 0;
+	b->nown = 0;
+	xk_b1.flushes++;
+	xk_b1.own_max = b->own_max;
+	spin_lock(&xk_b1.q->lock);
+	for (i = 0; i < n; i++) {
+		def = NULL;
+		if (!rpc_wake_up_first_deferred_locked(xk_b1.q, xk_chain_any, NULL, &def))
+			break;
+		if (def)
+			list_add_tail(&def->u.tk_wait.list, &woken);
+	}
+	spin_unlock(&xk_b1.q->lock);
+	list_for_each_entry_safe(task, def, &woken, u.tk_wait.list)
+		if (b->nown < b->own_max) {
+			list_del(&task->u.tk_wait.list);
+			b->own[b->nown++] = task;
+		}
+	xk_b1.nown = b->nown;
+	memcpy(xk_b1.own, b->own, b->nown * sizeof(*b->own));
+	xk_b1.k = list_empty(&woken) ? 0 :
+		  rpc_wake_up_finish_deferred_many(&woken, b->nown);
+}
+
+/* A reply whose no-sleep leg puts @add items into the pass's batch */
+struct xk_b1_rep {
+	struct xk_rel r;	/* first: xk_rel_done()/xk_rel_release() calldata */
+	unsigned int add;
+	bool batched;		/* rpc_leg_batch_get() gave the leg the batch */
+};
+
+static void xk_b1_done(struct rpc_task *task, void *calldata)
+{
+	struct xk_b1_rep *p = calldata;
+	struct rpc_leg_batch *b = rpc_leg_batch_get(task);
+	unsigned int i;
+
+	xk_rel_done(task, calldata);
+	p->batched = b;
+	for (i = 0; b && i < p->add && b->n < RPC_LEG_BATCH_MAX; i++) {
+		b->flush = xk_b1_flush;
+		rpc_leg_batch_add(b, task, p);
+	}
+}
+
+static const struct rpc_call_ops xk_b1_rep_ops = {
+	.rpc_call_done		= xk_b1_done,
+	.rpc_release		= xk_rel_release,
+	.rpc_leg_nosleep	= true,
+};
+
+static void xk_b1_park(struct kunit *test, struct rpc_wait_queue *q,
+		       struct xk_b1_w *w, unsigned int n)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= &xk_b1_wait_ops,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task;
+	unsigned int i;
+
+	memset(&xk_b1, 0, sizeof(xk_b1));
+	xk_b1.q = q;
+	rpc_init_wait_queue(q, "xk_b1");
+	for (i = 0; i < n; i++) {
+		w[i].q = q;
+		w[i].xprt = ctx->xprt;
+		w[i].recv_worker =
+			&container_of(ctx->xprt, struct sock_xprt, xprt)->recv_worker;
+		setup.callback_data = &w[i];
+		task = rpc_run_task(&setup);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(RPC_IS_QUEUED(task) &&
+				!test_bit(RPC_TASK_RUNNING, &task->tk_runstate)));
+		rpc_put_task(task);	/* its woken leg frees it */
+	}
+	KUNIT_ASSERT_EQ(test, READ_ONCE(q->qlen), n);
+}
+
+/* Start an INLINE_OK reply task: a B-1 adder (@p) or, with @p NULL, a leg that may sleep (@r) */
+static struct rpc_task *xk_b1_start(struct kunit *test, struct xk_b1_rep *p,
+				    struct xk_rel *r)
+{
+	struct xk_ctx *ctx = test->priv;
+	unsigned int sent = READ_ONCE(ctx->xprt->pending.qlen);
+	struct rpc_message msg = { .rpc_proc = &xk_procs[XK_PROC_NULL] };
+	struct rpc_task_setup setup = {
+		.rpc_client	= ctx->clnt,
+		.rpc_message	= &msg,
+		.callback_ops	= p ? &xk_b1_rep_ops : &xk_rel_ops,
+		.callback_data	= p ? &p->r : r,
+		.workqueue	= rpciod_workqueue,
+		.flags		= RPC_TASK_ASYNC | RPC_TASK_SOFT,
+	};
+	struct rpc_task *task;
+
+	if (p)
+		r = &p->r;
+	r->recv_worker =
+		&container_of(ctx->xprt, struct sock_xprt, xprt)->recv_worker;
+	KUNIT_ASSERT_TRUE(test, rpc_inline_ok(&setup, RPC_INLINE_DIRECT, NULL));
+	setup.flags |= RPC_TASK_INLINE_OK;
+	task = rpc_run_task(&setup);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	r->task = task;
+	/* sent in start order: replies are read in this order */
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(READ_ONCE(ctx->xprt->pending.qlen) == sent + 1));
+	return task;
+}
+
+/* Serve @n replies so one pass reads them all in one run */
+static void xk_b1_serve(struct kunit *test, struct rpc_task **task, unsigned int n)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	const struct tcp_sock *tp = tcp_sk(ctx->sk);
+	unsigned int i;
+	bool queued;
+
+	for (i = 0; i < n; i++)
+		rpc_put_task(task[i]);
+	mutex_lock(&transport->recv_mutex);
+	xk_serve(test, ctx, n);
+	queued = xk_wait_for(READ_ONCE(tp->rcv_nxt) - READ_ONCE(tp->copied_seq) >=
+			     n * 7 * sizeof(__be32));
+	mutex_unlock(&transport->recv_mutex);
+	KUNIT_ASSERT_TRUE(test, queued);
+}
+
+/*
+ * N1: a pass whose pass-end flush has nothing (b->n == 0, the callback does
+ * not run) still clears own_max, so a later mid-run flush (before a leg
+ * that may sleep) takes no own leg: both waiters go out as two work items.
+ */
+static void xk_tcp_b1_empty_then_mid(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	struct rpc_wait_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	struct xk_b1_w *w = kunit_kcalloc(test, 2, sizeof(*w), GFP_KERNEL);
+	struct xk_b1_rep *p = kunit_kcalloc(test, 2, sizeof(*p), GFP_KERNEL);
+	struct xk_rel *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rpc_task *task[2];
+	unsigned int i;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	xk_b1_park(test, q, w, 2);
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+
+	/* pass 1: one no-sleep leg that batches nothing */
+	task[0] = xk_b1_start(test, &p[0], NULL);
+	xk_b1_serve(test, task, 1);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&p[0].r.releases)));
+	flush_work(&transport->recv_worker);
+	KUNIT_EXPECT_TRUE(test, p[0].r.done_in_recv);	/* in the run: a pass-end flush */
+	KUNIT_EXPECT_TRUE(test, p[0].batched);
+	KUNIT_EXPECT_EQ(test, xk_b1.flushes, 0);
+	KUNIT_EXPECT_EQ(test, ctx->xprt->leg_batch.own_max, 0);
+
+	/* pass 2: a leg batching two items, then a leg that may sleep */
+	p[1].add = 2;
+	task[0] = xk_b1_start(test, &p[1], NULL);
+	task[1] = xk_b1_start(test, NULL, s);
+	xk_b1_serve(test, task, 2);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&p[1].r.releases) &&
+					    smp_load_acquire(&s->releases)));
+	flush_work(&transport->recv_worker);
+	KUNIT_EXPECT_TRUE(test, p[1].batched);
+	KUNIT_EXPECT_TRUE(test, s->done_in_recv);
+	KUNIT_EXPECT_EQ(test, xk_b1.flushes, 1);
+	KUNIT_EXPECT_EQ(test, xk_b1.own_max, 0);
+	KUNIT_EXPECT_EQ(test, xk_b1.nown, 0);
+	KUNIT_EXPECT_EQ(test, xk_b1.k, 2);
+	KUNIT_EXPECT_EQ(test, ctx->xprt->leg_batch.own_max, 0);
+	/* a mid-run own leg is one nobody runs: run it so the case ends */
+	for (i = 0; i < xk_b1.nown; i++)
+		if (rpc_execute_deferred(xk_b1.own[i], true))
+			rpc_free_task(xk_b1.own[i]);
+	for (i = 0; i < 2; i++) {
+		KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&w[i].releases)));
+		KUNIT_EXPECT_FALSE_MSG(test, w[i].in_recv, "waiter %u", i);
+	}
+	rpc_destroy_wait_queue(q);
+}
+
+/*
+ * The pass-end flush hands the pass own_max woken legs; the pass runs each
+ * after it clears the batch owner and before it frees its run, frees the
+ * one whose leg released it, and leaves own_max clear.
+ */
+static void xk_tcp_b1_own_leg(struct kunit *test)
+{
+	struct xk_ctx *ctx = test->priv;
+	struct sock_xprt *transport =
+		container_of(ctx->xprt, struct sock_xprt, xprt);
+	struct rpc_wait_queue *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	struct xk_b1_w *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct xk_b1_rep *p = kunit_kzalloc(test, sizeof(*p), GFP_KERNEL);
+	struct rpc_task *task;
+
+	KUNIT_ASSERT_TRUE_MSG(test, IS_ENABLED(CONFIG_PREEMPT_COUNT),
+			      "no inline leg without CONFIG_PREEMPT_COUNT");
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	xk_b1_park(test, q, w, 1);
+	xk_hold_peer(ctx);
+	release_sock(ctx->peer->sk);
+	p->add = 1;
+	task = xk_b1_start(test, p, NULL);
+	xk_b1_serve(test, &task, 1);
+	KUNIT_ASSERT_TRUE(test, xk_wait_for(smp_load_acquire(&p->r.releases) &&
+					    smp_load_acquire(&w->releases)));
+	flush_work(&transport->recv_worker);
+	KUNIT_EXPECT_TRUE(test, p->batched);
+	KUNIT_EXPECT_EQ(test, xk_b1.flushes, 1);
+	KUNIT_EXPECT_NE(test, xk_b1.own_max, 0);
+	KUNIT_EXPECT_EQ(test, xk_b1.nown, 1);
+	KUNIT_EXPECT_EQ(test, xk_b1.k, 0);
+	KUNIT_EXPECT_TRUE(test, w->in_recv);
+	KUNIT_EXPECT_TRUE(test, w->owner_clear);
+	KUNIT_EXPECT_LT(test, w->seq, p->r.rel_seq);	/* before the run's frees */
+	KUNIT_EXPECT_EQ(test, w->releases, 1);
+	KUNIT_EXPECT_TRUE(test, w->rel_in_recv);	/* the pass freed it */
+	KUNIT_EXPECT_TRUE(test, p->r.rel_in_recv);
+	KUNIT_EXPECT_EQ(test, ctx->xprt->leg_batch.own_max, 0);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(ctx->xprt->leg_batch.owner));
+	rpc_destroy_wait_queue(q);
 }
 
 /*
@@ -2591,9 +3076,17 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_tcp_park_timeout),
 	KUNIT_CASE(xk_tcp_reply_leg_worker),
 	KUNIT_CASE(xk_tcp_deferred_wake),
+	KUNIT_CASE(xk_chain_one),
+	KUNIT_CASE(xk_chain_split),
+	KUNIT_CASE(xk_chain_swapper),
+	KUNIT_CASE(xk_chain_sleeper),
+	KUNIT_CASE(xk_chain_mixed),
+	KUNIT_CASE(xk_chain_requeue),
 	KUNIT_CASE(xk_tcp_inline_release),
 	KUNIT_CASE(xk_tcp_release_shutdown),
 	KUNIT_CASE(xk_tcp_held_release),
+	KUNIT_CASE(xk_tcp_b1_empty_then_mid),
+	KUNIT_CASE(xk_tcp_b1_own_leg),
 	KUNIT_CASE(xk_tcp_reply_run_overflow),
 	KUNIT_CASE(xk_tcp_reply_run_mixed),
 	KUNIT_CASE(xk_tcp_reply_run_bound),

@@ -1051,6 +1051,92 @@ void rpc_wake_up_finish_deferred(struct rpc_task *task)
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_finish_deferred);
 
+#define RPC_WAKE_CHAIN_MAX	4	/* W: legs one chained work item runs */
+static_assert(IS_ENABLED(CONFIG_LOCKDEP) ||
+	      sizeof(((struct rpc_task *)0)->u) == sizeof(struct rpc_wait));
+
+/* Followers in wake order, then the carrier: nothing is touched after its leg starts. */
+static void rpc_async_schedule_chain(struct work_struct *work)
+{
+	struct rpc_task *c = container_of(work, struct rpc_task, u.tk_work);
+	struct rpc_task *t = c->u.tk_chain.next, *next;	/* before any leg runs */
+
+	for (; t; t = next) {
+		next = t->u.tk_chain.next;	/* before t runs: its leg reuses u */
+		rpc_execute_deferred(t, false);
+	}
+	rpc_execute_deferred(c, false);
+}
+
+static struct rpc_task *rpc_wake_pop(struct list_head *woken)
+{
+	struct rpc_task *t = list_first_entry(woken, struct rpc_task, u.tk_wait.list);
+
+	list_del(&t->u.tk_wait.list);
+	return t;
+}
+
+/* Work items for @n chainable tasks: one each up to two, then at most W legs per item. */
+VISIBLE_IF_KUNIT unsigned int rpc_wake_chain_count(unsigned int n, bool own_runs)
+{
+	if (n <= 1)
+		return n;
+	return max(own_runs ? 1U : 2U, DIV_ROUND_UP(n, RPC_WAKE_CHAIN_MAX));
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_wake_chain_count);
+
+/**
+ * rpc_wake_up_finish_deferred_many - queue the tasks of several deferred wakes
+ * @woken: tasks from the @deferred of a wake, linked by u.tk_wait.list
+ * @own_runs: the caller's context runs one woken leg itself (B-1)
+ *
+ * Only links and queues: takes no lock and runs no leg, so the caller may hold
+ * any lock but an rpc_wait_queue's.  A swapper task, and one whose leg may
+ * sleep, is queued alone.  The rest (n) go out as rpc_wake_chain_count() work
+ * items of near-equal length in list order, each of which runs its tasks' legs
+ * one after the other (rpc_async_schedule_chain); a chain of one is queued as
+ * rpc_wake_up_finish_deferred() does.  @woken is empty on return.  Returns the
+ * number of work items queued.
+ */
+unsigned int rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_runs)
+{
+	struct rpc_task *t, *tmp, *first, *prev;
+	unsigned int n = 0, k, j, len, queued = 0;
+
+	list_for_each_entry_safe(t, tmp, woken, u.tk_wait.list) {
+		if (RPC_IS_SWAPPER(t) || !rpc_leg_nosleep(t)) {
+			list_del(&t->u.tk_wait.list);
+			rpc_queue_runnable(rpciod_workqueue, t);
+			queued++;
+		} else {
+			n++;
+		}
+	}
+	k = rpc_wake_chain_count(n, own_runs);
+	for (j = 0; j < k; j++, queued++) {
+		len = n / k + (j < n % k);
+		t = rpc_wake_pop(woken);
+		if (len == 1) {
+			rpc_queue_runnable(rpciod_workqueue, t);
+			continue;
+		}
+		/* followers linked forward, the carrier last and pointing at the first */
+		first = prev = t;
+		while (--len > 1) {
+			t = rpc_wake_pop(woken);
+			prev->u.tk_chain.next = t;
+			prev = t;
+		}
+		prev->u.tk_chain.next = NULL;
+		t = rpc_wake_pop(woken);
+		INIT_WORK(&t->u.tk_work, rpc_async_schedule_chain);
+		t->u.tk_chain.next = first;
+		queue_work(rpciod_workqueue, &t->u.tk_work);
+	}
+	return queued;
+}
+EXPORT_SYMBOL_GPL(rpc_wake_up_finish_deferred_many);
+
 static bool rpc_wake_up_next_func(struct rpc_task *task, void *data)
 {
 	return true;

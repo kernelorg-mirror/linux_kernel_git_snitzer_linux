@@ -628,15 +628,11 @@ static struct nfs4_slot *nfs4_slot_pull(struct nfs4_slot_table *tbl, u32 i)
 	return slot;
 }
 
-/* Finish the starts a hand-off woke, after the stripe unlocks. */
+/* Finish the starts a hand-off woke, after the stripe unlocks (W: chained). */
 static void nfs4_slot_finish(struct list_head *woken)
 {
-	struct rpc_task *task, *next;
-
-	list_for_each_entry_safe(task, next, woken, u.tk_wait.list) {
-		list_del(&task->u.tk_wait.list);
-		rpc_wake_up_finish_deferred(task);
-	}
+	if (!list_empty(woken))
+		rpc_wake_up_finish_deferred_many(woken, false);
 }
 
 /*
@@ -841,12 +837,20 @@ EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_offer);
  * Returns how many slots are left, always slots[0..ret): the caller gives each
  * back with nfs4_slot_put(), as for a false nfs4_slot_offer(). Gate: the
  * batch counts n passes and hands at most its turns, ceil(n / 8).
+ *
+ * B-1: with @b (a receive pass's batch, b->own_max != 0), the first
+ * b->own_max woken starts whose leg the pass may run (nosleep, async,
+ * INLINE_OK, not a swapper) go to b->own[0..b->nown) in wake order; the pass
+ * runs them. Every start is seen by K18 before any is queued or run.
  */
 unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
-		struct nfs4_slot **slots, unsigned int n)
+		struct nfs4_slot **slots, unsigned int n, struct rpc_leg_batch *b)
 {
 	struct rpc_task *start, *next;
 	LIST_HEAD(woken);
+
+	if (b)
+		b->nown = 0;
 
 	if (n) {
 		unsigned long m = nfs4_slot_eligible(tbl);
@@ -860,9 +864,15 @@ unsigned int nfs4_slot_offer_many(struct nfs4_slot_table *tbl,
 	}
 	list_for_each_entry_safe(start, next, &woken, u.tk_wait.list) {
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_BEFORE_FINISH, start);	/* K18 */
-		list_del(&start->u.tk_wait.list);
-		rpc_wake_up_finish_deferred(start);
+		if (b && b->nown < b->own_max && rpc_leg_nosleep(start) &&
+		    RPC_IS_ASYNC(start) && (start->tk_flags & RPC_TASK_INLINE_OK) &&
+		    !RPC_IS_SWAPPER(start)) {
+			list_del(&start->u.tk_wait.list);
+			b->own[b->nown++] = start;
+		}
 	}
+	if (!list_empty(&woken))
+		rpc_wake_up_finish_deferred_many(&woken, b && b->nown);
 	return n;
 }
 EXPORT_SYMBOL_IF_KUNIT(nfs4_slot_offer_many);
@@ -1552,7 +1562,7 @@ void nfs4_slot_event_begin(struct nfs4_slot_table *tbl)
 
 void nfs4_slot_event_end(struct nfs4_slot_table *tbl)
 {
-	struct rpc_task *task, *n;
+	struct rpc_task *task;
 	LIST_HEAD(woken);
 	u32 i, max;
 
@@ -1571,11 +1581,10 @@ void nfs4_slot_event_end(struct nfs4_slot_table *tbl)
 	if (nfs4_slot_eligible(tbl) &&
 	    nfs4_slot_any_free(tbl, max))
 		nfs4_slot_hand(tbl, NULL, 0, nfs4_slot_local_stripe(tbl), &woken);
-	list_for_each_entry_safe(task, n, &woken, u.tk_wait.list) {	/* m14: after the stripe unlocks */
+	list_for_each_entry(task, &woken, u.tk_wait.list)	/* m14: after the stripe unlocks */
 		NFS4_SLOT_KUNIT_HOOK(tbl, NFS4_SLOT_HOOK_BEFORE_FINISH, task);	/* K18 */
-		list_del(&task->u.tk_wait.list);
-		rpc_wake_up_finish_deferred(task);
-	}
+	if (!list_empty(&woken))
+		rpc_wake_up_finish_deferred_many(&woken, false);
 	nfs4_slot_waitq_wake(tbl);	/* the event's change (barrier B13), the held serve's clears (B8) */
 }
 

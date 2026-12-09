@@ -242,6 +242,9 @@ struct rpc_leg_batch {
 	unsigned int		n;
 	void			*item[RPC_LEG_BATCH_MAX];
 	const struct rpc_task	*cur;
+	unsigned int		own_max;	/* B-1: set by the pass around its pass-end flush only */
+	unsigned int		nown;
+	struct rpc_task		*own[RPC_LEG_BATCH_MAX];
 };
 
 struct rpc_xprt {

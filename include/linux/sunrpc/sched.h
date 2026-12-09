@@ -74,6 +74,10 @@ struct rpc_task {
 	union {
 		struct work_struct	tk_work;	/* Async task work queue */
 		struct rpc_wait		tk_wait;	/* RPC wait */
+		struct {				/* rpc_wake_up_finish_deferred_many() */
+			struct work_struct work;	/* aliases tk_work */
+			struct rpc_task	*next;		/* over tk_wait.timer_list.next */
+		} tk_chain;
 	} u;
 
 	/*
@@ -347,6 +351,10 @@ struct rpc_task *rpc_wake_up_first_deferred_locked(struct rpc_wait_queue *,
 					bool (*)(struct rpc_task *, void *),
 					void *, struct rpc_task **);
 void		rpc_wake_up_finish_deferred(struct rpc_task *);
+unsigned int	rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_runs);
+#if IS_ENABLED(CONFIG_KUNIT)
+unsigned int	rpc_wake_chain_count(unsigned int n, bool own_runs);
+#endif
 void		rpc_wake_up_status(struct rpc_wait_queue *, int);
 void		rpc_delay(struct rpc_task *, unsigned long);
 int		rpc_malloc(struct rpc_task *);

@@ -218,12 +218,31 @@ static void rpc_lockless_locked_sleep_fifo(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, q.qlen, 0U);
 }
 
+/*
+ * W: rpc_wake_up_finish_deferred_many() cuts n chainable tasks into this many
+ * work items (W = 4). Without own_runs, n >= 2 is never one item; with it,
+ * n in 2..W is one chain and W + 1 is two.
+ */
+static void rpc_wake_chain_count_cut(struct kunit *test)
+{
+	static const unsigned int n[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 33 };
+	static const unsigned int k[] = { 0, 1, 2, 2, 2, 2, 2, 2, 3, 9 };
+	static const unsigned int k_own[] = { 0, 1, 1, 1, 1, 2, 2, 2, 3, 9 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(n); i++) {
+		KUNIT_EXPECT_EQ(test, rpc_wake_chain_count(n[i], false), k[i]);
+		KUNIT_EXPECT_EQ(test, rpc_wake_chain_count(n[i], true), k_own[i]);
+	}
+}
+
 static struct kunit_case rpciod_test_cases[] = {
 	KUNIT_CASE(rpc_lockless_locked_sleep_cancel),
 	KUNIT_CASE(rpc_lockless_locked_sleep_fifo),
 	KUNIT_CASE(rpc_lockless_commit_vs_wake),
 	KUNIT_CASE(rpc_lockless_fifo_and_unpark),
 	KUNIT_CASE(rpciod_work_is_not_pinned_to_one_cpu),
+	KUNIT_CASE(rpc_wake_chain_count_cut),
 	{}
 };
 
