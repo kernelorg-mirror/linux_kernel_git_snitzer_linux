@@ -293,3 +293,16 @@ config NFS_NOWAIT_AUTO_KUNIT_TEST
 	  server.
 
 	  If unsure, say N.
+
+config NFS_FSYNC_COMMIT_KUNIT_TEST
+	tristate "KUnit tests for the COMMIT count of an NFS fsync" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an fsync which already sent a whole-file COMMIT
+	  sends no second, page-less one, that a COMMIT older than the fsync
+	  or a direct-I/O COMMIT is not counted, and that fdatasync and an
+	  fsync with nothing committed keep their COMMIT.  These tests need
+	  no server.
+
+	  If unsure, say N.
