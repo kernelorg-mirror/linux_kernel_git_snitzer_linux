@@ -20,6 +20,7 @@ obj-$(CONFIG_NFS_V4_TRUNK_KUNIT_TEST) += nfs4_trunk_kunit.o
 obj-$(CONFIG_NFS_DIRECT_DSYNC_KUNIT_TEST) += nfs_direct_dsync_kunit.o
 obj-$(CONFIG_NFS_NOWAIT_AUTO_KUNIT_TEST) += nfs_nowait_auto_kunit.o
 obj-$(CONFIG_NFS_FSYNC_COMMIT_KUNIT_TEST) += nfs_fsync_commit_kunit.o
+obj-$(CONFIG_NFS_FSYNC_DELEG_TIME_KUNIT_TEST) += nfs_fsync_deleg_time_kunit.o
 
 obj-$(CONFIG_NFS_V2) += nfsv2.o
 nfsv2-y := nfs2super.o proc.o nfs2xdr.o

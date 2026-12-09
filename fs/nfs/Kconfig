@@ -306,3 +306,15 @@ config NFS_FSYNC_COMMIT_KUNIT_TEST
 	  no server.
 
 	  If unsure, say N.
+
+config NFS_FSYNC_DELEG_TIME_KUNIT_TEST
+	tristate "KUnit tests for the delegated-timestamp push of an NFS fsync" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an fsync under a write delegation with delegated
+	  timestamps pushes the cached mtime to the server only when it
+	  differs from the last value pushed, and that fdatasync and a file
+	  without that delegation never push.  These tests need no server.
+
+	  If unsure, say N.
