@@ -850,6 +850,12 @@ static_assert(ARRAY_SIZE(((struct nfs_client *)0)->cl_trunk) ==
  * rpc_create()'s, to cl_addr; the rest enter the switch through
  * rpc_clnt_add_xprt() as rpc_create()'s nconnect loop adds them.  A transport
  * that cannot be added costs the client that one transport.
+ *
+ * Each is joined by rpc_clnt_test_and_add_xprt(): a NULL ping on the new
+ * transport, which enters the switch only if it answers.  A dead member is
+ * dropped (logged by rpc_cb_add_xprt_done()), so it never carries an RPC and
+ * never blocks the post-MOUNT probe.  count_addr is false: the set, not
+ * max_connect, bounds the addresses, and nconnect repeats stay tested.
  */
 static void nfs_add_trunk_xprts(struct nfs_client *clp)
 {
@@ -858,6 +864,7 @@ static void nfs_add_trunk_xprts(struct nfs_client *clp)
 		.ident		= clp->cl_proto,
 		.servername	= clp->cl_hostname,
 	};
+	struct rpc_add_xprt_ctl ctl = { };	/* count_addr false: no limit here */
 	unsigned int i, k = clp->cl_ntrunk + 1;
 
 	for (i = 1; i < clp->cl_nconnect; i++) {
@@ -867,7 +874,8 @@ static void nfs_add_trunk_xprts(struct nfs_client *clp)
 		args.addrlen = clp->cl_addrlen;
 		args.dstaddr = a ? (struct sockaddr *)&clp->cl_trunk[a - 1] :
 				   (struct sockaddr *)&clp->cl_addr;
-		if (rpc_clnt_add_xprt(clp->cl_rpcclient, &args, NULL, NULL) ==
+		if (rpc_clnt_add_xprt(clp->cl_rpcclient, &args,
+				      rpc_clnt_test_and_add_xprt, &ctl) ==
 		    -EAGAIN)
 			break;
 	}

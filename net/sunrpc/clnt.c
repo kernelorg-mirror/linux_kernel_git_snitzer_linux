@@ -3445,6 +3445,10 @@ static void rpc_cb_add_xprt_done(struct rpc_task *task, void *calldata)
 
 	if (task->tk_status == 0)
 		rpc_xprt_switch_add_xprt(data->xps, data->xprt);
+	else
+		pr_info_ratelimited("SUNRPC: transport to %s did not answer (%d), not added\n",
+				    data->xprt->address_strings[RPC_DISPLAY_ADDR],
+				    task->tk_status);
 }
 
 static void rpc_cb_add_xprt_release(void *calldata)
