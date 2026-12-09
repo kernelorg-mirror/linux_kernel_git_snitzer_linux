@@ -1589,6 +1589,11 @@ static int nfs_writeback_done(struct rpc_task *task,
 	if (task->tk_status >= 0) {
 		enum nfs3_stable_how committed = hdr->res.verf->committed;
 
+		/*
+		 * Buffered, direct and LOCALIO WRITEs all complete here,
+		 * before ->rpc_release completes the write to its caller.
+		 */
+		nfs_write_note_reply(hdr);
 		if (committed == NFS_UNSTABLE) {
 			/*
 			 * We have some uncommitted data on the server at
@@ -1863,6 +1868,8 @@ static int nfs_submit_commit(struct nfs_commit_data *data, int how)
 				    data->context->mode);
 	/* Before the COMMIT is sent: nfs_file_fsync() never counts an older one. */
 	nfs_commit_note_sent(data);
+	/* Every reply in the count it reads was answered before it is sent. */
+	nfs_commit_note_unstable_seq(data);
 	return nfs_initiate_commit(NFS_CLIENT(inode), data, NFS_PROTO(inode),
 				   data->mds_ops, how,
 				   RPC_TASK_CRED_NOREF | task_flags, localio);
@@ -1933,6 +1940,7 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 	int status = data->task.tk_status;
 	struct nfs_commit_info cinfo;
 	struct folio *folio;
+	bool mismatch = false;
 
 	if (status < 0 && list_empty(&data->pages))
 		mapping_set_error(data->inode->i_mapping, status);
@@ -1969,6 +1977,7 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 		}
 		/* We have a mismatch. Write the page again */
 		dprintk(" mismatch\n");
+		mismatch = true;
 		nfs_mark_request_dirty(req);
 		set_bit(NFS_CONTEXT_WRITE_SYNC,
 			&req->wb_lock_context->open_context->flags);
@@ -1979,6 +1988,11 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 		cond_resched();
 	}
 
+	/*
+	 * Before nfs_commit_end()'s fully ordered atomic_dec_and_test() drops
+	 * rpcs_out and wakes wait_on_commit(): the waiter reads the coverage.
+	 */
+	nfs_commit_note_done(data, mismatch);
 	nfs_init_cinfo(&cinfo, data->inode, data->dreq);
 	nfs_commit_end(cinfo.mds);
 }

@@ -293,22 +293,31 @@ nfs_file_fsync_commit(struct file *file, int datasync)
 	ret2 = file_check_and_advance_wb_err(file);
 	if (ret2 < 0)
 		return ret2;
+	if (ret)
+		return ret;
 	/*
 	 * The metadata COMMIT for earlier DATA_SYNC writes.  When a whole-file
 	 * COMMIT was already sent since this pass began, wait for it (it may
 	 * be another thread's, still in flight: rpcs_out was raised before the
 	 * bit was set) instead of sending a second one; its error reaches the
-	 * mapping.
+	 * mapping.  None is sent when every WRITE reply since the last
+	 * successful whole-file COMMIT was FILE_SYNC.
 	 */
-	if (!ret && nfs_fsync_dsync_applies(datasync, nfs_local_dsync_enabled())) {
-		if (nfs_fsync_commit_counted(nfs_file_open_context(file)))
-			ret = nfs_commit_inode(inode, FLUSH_SYNC);
-		else
-			ret = nfs_commit_file(file);
-		ret2 = file_check_and_advance_wb_err(file);
-		if (ret2 < 0)
-			return ret2;
+	switch (nfs_fsync_metadata_commit(datasync, nfs_local_dsync_enabled(),
+					  nfs_file_open_context(file),
+					  NFS_I(inode))) {
+	case NFS_FSYNC_METADATA_NONE:
+		return 0;
+	case NFS_FSYNC_METADATA_WAIT:
+		ret = nfs_commit_inode(inode, FLUSH_SYNC);
+		break;
+	case NFS_FSYNC_METADATA_SEND:
+		ret = nfs_commit_file(file);
+		break;
 	}
+	ret2 = file_check_and_advance_wb_err(file);
+	if (ret2 < 0)
+		return ret2;
 	return ret;
 }
 

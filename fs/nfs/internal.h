@@ -1264,6 +1264,120 @@ static inline bool nfs_fsync_commit_counted(const struct nfs_open_context *ctx)
 	return test_bit_acquire(NFS_CONTEXT_COMMIT_SENT, &ctx->flags);
 }
 
+/*
+ * Is a WRITE reply below FILE_SYNC (DATA_SYNC or UNSTABLE) outstanding on the
+ * inode, not covered by a successful whole-file COMMIT?  Two counters in the
+ * nfs_inode: ->unstable_replies counts those replies, ->unstable_committed is
+ * the highest ->unstable_replies value read before sending a whole-file COMMIT
+ * that then succeeded with no verifier mismatch.  Only such a COMMIT advances
+ * it, and only to the count it read, so a COMMIT sent before a reply, a failed
+ * COMMIT or a mismatched one never covers that reply.
+ *
+ * Ordering needs no barrier of its own; three call-site rules carry it:
+ *  - a reply is counted in ->rpc_call_done, before the ->rpc_release that
+ *    completes the write to its caller (inode_dio_end(), the completion
+ *    wake-up, folio writeback end: each an ordered atomic or a lock that the
+ *    caller's wait pairs with), so an fsync that saw the write complete
+ *    reads a count that includes it;
+ *  - the count is read before the COMMIT is sent, in the sending thread, so
+ *    every reply it includes was answered before the server saw the COMMIT;
+ *  - the covered value advances before nfs_commit_end() drops rpcs_out with
+ *    a fully ordered atomic_dec_and_test(), so an fsync woken from
+ *    wait_on_commit() by that COMMIT reads the advance.
+ * Any other stale read can only find the counters unequal and send a
+ * redundant COMMIT, never skip one that is owed.
+ *
+ * Coverage is per client inode: a page-less COMMIT goes to the MDS, so under
+ * pNFS it also marks DS replies covered that it never reached, as the single
+ * page-less MDS COMMIT before this change did; DS stability stays with the
+ * layout driver's own COMMITs.
+ *
+ * nfs_commit_data::flags, private to fs/nfs (the NFS_IOHDR_* bits are in
+ * linux/nfs_xdr.h): ->unstable_seq holds the count this COMMIT covers.
+ */
+#define NFS_COMMIT_UNSTABLE_SEQ		(31)
+
+/*
+ * A freshly instantiated inode cannot know what replies an earlier instance
+ * (evicted, or on another superblock of the export) left uncovered, so it
+ * starts with one outstanding: its first full fsync sends the COMMIT, as
+ * before this change, and later ones skip it once that COMMIT succeeds.
+ */
+static inline void nfs_inode_init_unstable(struct nfs_inode *nfsi)
+{
+	atomic_long_set(&nfsi->unstable_replies, 1);
+	atomic_long_set(&nfsi->unstable_committed, 0);
+}
+
+/* A WRITE reply, judged by the stability the server reported, not asked for. */
+static inline void nfs_write_note_reply(const struct nfs_pgio_header *hdr)
+{
+	if (hdr->res.verf->committed == NFS_FILE_SYNC)
+		return;
+	atomic_long_inc(&NFS_I(hdr->inode)->unstable_replies);
+}
+
+/* A whole-file COMMIT is about to be sent: the replies it covers. */
+static inline void nfs_commit_note_unstable_seq(struct nfs_commit_data *data)
+{
+	/* A direct-I/O COMMIT completes through the dreq: never counted. */
+	if (data->dreq)
+		return;
+	data->unstable_seq =
+		atomic_long_read(&NFS_I(data->inode)->unstable_replies);
+	__set_bit(NFS_COMMIT_UNSTABLE_SEQ, &data->flags);
+}
+
+/* A COMMIT completed: a successful, matched counted one covers its count. */
+static inline void nfs_commit_note_done(struct nfs_commit_data *data,
+					bool mismatch)
+{
+	atomic_long_t *covered = &NFS_I(data->inode)->unstable_committed;
+	long old;
+
+	if (!test_bit(NFS_COMMIT_UNSTABLE_SEQ, &data->flags) ||
+	    data->task.tk_status < 0 || mismatch)
+		return;
+	old = atomic_long_read(covered);
+	do {
+		/* Concurrent COMMITs: never move it back (wrap-safe). */
+		if ((long)(data->unstable_seq - old) <= 0)
+			return;
+	} while (!atomic_long_try_cmpxchg(covered, &old, data->unstable_seq));
+}
+
+static inline bool nfs_fsync_unstable_outstanding(struct nfs_inode *nfsi)
+{
+	return atomic_long_read(&nfsi->unstable_replies) !=
+	       atomic_long_read(&nfsi->unstable_committed);
+}
+
+/* What the metadata COMMIT step of an fsync pass does. */
+enum nfs_fsync_metadata_commit {
+	NFS_FSYNC_METADATA_NONE,	/* nothing owed */
+	NFS_FSYNC_METADATA_WAIT,	/* wait for the pass's counted COMMIT */
+	NFS_FSYNC_METADATA_SEND,	/* send the page-less COMMIT */
+};
+
+/*
+ * nfs_file_fsync_commit()'s decision.  The page-less COMMIT is owed only when
+ * a reply below FILE_SYNC is outstanding: a FILE_SYNC reply already put data
+ * and all file metadata on stable storage (RFC 1813 s3.3.7, RFC 8881 s18.32).
+ */
+static inline enum nfs_fsync_metadata_commit
+nfs_fsync_metadata_commit(int datasync, bool dsync_policy,
+			  const struct nfs_open_context *ctx,
+			  struct nfs_inode *nfsi)
+{
+	if (!nfs_fsync_dsync_applies(datasync, dsync_policy))
+		return NFS_FSYNC_METADATA_NONE;
+	if (nfs_fsync_commit_counted(ctx))
+		return NFS_FSYNC_METADATA_WAIT;
+	if (nfs_fsync_unstable_outstanding(nfsi))
+		return NFS_FSYNC_METADATA_SEND;
+	return NFS_FSYNC_METADATA_NONE;
+}
+
 int nfs_commit_file(struct file *file);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,

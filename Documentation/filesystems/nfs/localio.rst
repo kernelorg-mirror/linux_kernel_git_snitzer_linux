@@ -389,9 +389,14 @@ the open file (dirty or unstable pages): that COMMIT also makes the timestamps o
 earlier DATA_SYNC writes durable, so the fsync waits for it (a concurrent
 thread's COMMIT on the same open file counts too) instead of sending the
 page-less one. It is still sent when nothing was committed in the pass, for
-example after DATA_SYNC-only direct writes. Existing writeback or protocol
-retries can add more. Synchronous
-O_SYNC direct writes may also call full fsync. O_DSYNC and fdatasync do not
+example after DATA_SYNC-only direct writes. It is not sent when every WRITE
+reply to the inode since the last successful whole-file COMMIT was FILE_SYNC,
+which already made data and metadata stable: a synchronous O_SYNC direct write
+is one FILE_SYNC WRITE and no COMMIT. A freshly instantiated inode does not
+know its earlier replies, so its first full fsync still sends the COMMIT. Under
+pNFS that page-less COMMIT goes to the MDS and is taken to cover data-server
+replies it does not reach, as before. Existing writeback or protocol
+retries can add more. O_DSYNC and fdatasync do not
 request the extra metadata COMMIT. A crash after DATA_SYNC completion but before
 full fsync can lose timestamp changes, while completed data remains stable.
 

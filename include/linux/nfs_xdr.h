@@ -1747,6 +1747,7 @@ struct nfs_commit_data {
 	const struct nfs_commit_completion_ops *completion_ops;
 	int (*commit_done_cb) (struct rpc_task *task, struct nfs_commit_data *data);
 	unsigned long		flags;
+	unsigned long		unstable_seq;	/* replies covered, see fs/nfs/internal.h */
 };
 
 struct nfs_pgio_completion_ops {

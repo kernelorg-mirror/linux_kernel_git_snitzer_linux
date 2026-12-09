@@ -232,6 +232,13 @@ struct nfs_inode {
 		struct {
 			atomic_long_t	nrequests;
 			atomic_long_t	redirtied_pages;
+			/*
+			 * WRITE replies below FILE_SYNC, and how many of
+			 * them a successful whole-file COMMIT covered; see
+			 * fs/nfs/internal.h.
+			 */
+			atomic_long_t	unstable_replies;
+			atomic_long_t	unstable_committed;
 			struct nfs_mds_commit_info commit_info;
 			struct mutex	commit_mutex;
 		};
