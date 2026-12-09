@@ -12,6 +12,7 @@
 #include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/mempool.h>
+#include <linux/percpu.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/auth.h>
 #include <linux/user_namespace.h>
@@ -24,6 +25,16 @@
 static struct rpc_auth		unix_auth;
 static const struct rpc_credops	unix_credops;
 static mempool_t		*unix_pool;
+
+/*
+ * The cred this CPU last built. An rpc_cred holds nothing but its struct
+ * cred, and unx_match() compares every cred field unx_marshal() encodes,
+ * so calls with a matching identity share it, not one per RPC.
+ * Each slot owns one reference.
+ */
+static DEFINE_PER_CPU(struct rpc_cred __rcu *, unix_cred_cache);
+
+static int unx_match(struct auth_cred *acred, struct rpc_cred *cred, int flags);
 
 static struct rpc_auth *
 unx_create(const struct rpc_auth_create_args *args, struct rpc_clnt *clnt)
@@ -43,7 +54,18 @@ unx_destroy(struct rpc_auth *auth)
 static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 					struct auth_cred *acred, int flags)
 {
+	struct rpc_cred __rcu **slot = raw_cpu_ptr(&unix_cred_cache);
 	struct rpc_cred *ret;
+	bool from_reserve = false;
+
+	rcu_read_lock();
+	ret = rcu_dereference(*slot);
+	if (ret && unx_match(acred, ret, flags) &&
+	    refcount_inc_not_zero(&ret->cr_count)) {
+		rcu_read_unlock();
+		return ret;
+	}
+	rcu_read_unlock();
 
 	ret = kmalloc_obj(*ret, (flags & RPCAUTH_LOOKUP_NOWAIT) ?
 			  GFP_NOWAIT | __GFP_NOWARN : rpc_task_gfp_mask());
@@ -53,9 +75,16 @@ static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 		ret = mempool_alloc(unix_pool, GFP_NOWAIT);
 		if (!ret)
 			return ERR_PTR(-ENOMEM);
+		from_reserve = true;
 	}
 	rpcauth_init_cred(ret, acred, auth, &unix_credops);
 	ret->cr_flags = 1UL << RPCAUTH_CRED_UPTODATE;
+	/* A reserve element is the caller's alone: never park it in a slot */
+	if (from_reserve)
+		return ret;
+	/* one reference for the caller, one for the slot */
+	refcount_set(&ret->cr_count, 2);
+	put_rpccred(unrcu_pointer(xchg(slot, RCU_INITIALIZER(ret))));
 	return ret;
 }
 
@@ -218,6 +247,12 @@ int __init rpc_init_authunix(void)
 
 void rpc_destroy_authunix(void)
 {
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		put_rpccred(unrcu_pointer(xchg(per_cpu_ptr(&unix_cred_cache, cpu),
+					       NULL)));
+	rcu_barrier();	/* unx_free_cred_callback() uses unix_pool */
 	mempool_destroy(unix_pool);
 }
 

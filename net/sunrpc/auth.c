@@ -854,7 +854,12 @@ rpcauth_invalcred(struct rpc_task *task)
 {
 	struct rpc_cred *cred = task->tk_rqstp->rq_cred;
 
-	if (cred)
+	/*
+	 * An AUTH_UNIX rpc_cred is shared by every call of its identity and
+	 * unx_refresh() cannot fail, so it is always up to date: a timeout
+	 * on one call must not make a sibling's refresh look incomplete.
+	 */
+	if (cred && cred->cr_auth->au_flavor != RPC_AUTH_UNIX)
 		clear_bit(RPCAUTH_CRED_UPTODATE, &cred->cr_flags);
 }
 
