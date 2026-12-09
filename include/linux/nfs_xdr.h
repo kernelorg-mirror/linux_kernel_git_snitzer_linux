@@ -840,6 +840,7 @@ struct nfs_setattrargs {
 	const struct nfs_server *	server; /* Needed for name mapping */
 	const u32 *			bitmask;
 	const struct nfs4_label		*label;
+	const struct nfs4_delegattr	*delegattr; /* if set: TIME_DELEG SETATTR, no GETATTR */
 };
 
 struct nfs_setaclargs {

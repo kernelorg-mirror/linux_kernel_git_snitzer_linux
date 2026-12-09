@@ -3329,6 +3329,115 @@ static struct nfs4_state *nfs4_do_open(struct inode *dir,
 	return res;
 }
 
+/* Private: a stateid error raced a stateid change; never leaves the pusher. */
+#define NFS4_PUSH_MTIME_RESEND 1
+
+static int _nfs4_push_delegated_mtime(struct inode *inode);
+
+/**
+ * nfs4_push_delegated_mtime - send the delegated mtime after a full fsync
+ * @inode: inode that was just fsync'd successfully
+ * @datasync: true for fdatasync (nothing is sent)
+ *
+ * A write delegation with delegated timestamps makes the server stop
+ * updating mtime/ctime on WRITE, so the server only learns the client's
+ * mtime from SETATTR or DELEGRETURN. POSIX fsync covers the timestamps, so
+ * send one SETATTR(TIME_DELEG_MODIFY) under the delegation stateid when the
+ * inode mtime differs from the one the server holds. No GETATTR is asked
+ * for: the client owns the times under the delegation and a reply (the
+ * server clamps and sets ctime) must not move them backwards.
+ *
+ * A stateid error means the delegation is being returned, recalled or
+ * revoked; DELEGRETURN or state recovery then owns the timestamps, so it is
+ * ignored and not an fsync error (no recovery is started from fsync). If
+ * the inode holds a write delegation with a different stateid than the one
+ * sent (seqid bump or reclaim after a server reboot), the push is resent
+ * once with the current stateid and mtime.
+ * NFS4ERR_DELAY and NFS4ERR_GRACE back off and retry, re-reading the stateid
+ * and mtime each time; every other error is mapped to an errno. On a hard
+ * mount fsync waits while they are retried, e.g. when the client clock is
+ * ahead of the server's, in backoff steps of at most 15 s. The backoff is
+ * killable only, not interruptible: this path also serves O_SYNC writes
+ * through generic_write_sync, and -ERESTARTSYS there would fail or restart
+ * a write whose data is already committed (O_APPEND would append twice).
+ *
+ * Return: 0, or a negative errno.
+ */
+int nfs4_push_delegated_mtime(struct inode *inode, bool datasync)
+{
+	struct nfs_server *server = NFS_SERVER(inode);
+	struct nfs4_exception exception = { };
+	bool resent = false;
+	int err;
+
+	if (datasync)
+		return 0;
+	do {
+		err = _nfs4_push_delegated_mtime(inode);
+		if (err == NFS4_PUSH_MTIME_RESEND) {
+			if (!resent) {
+				resent = true;
+				exception.retry = 1;
+				continue;
+			}
+			err = 0;
+			break;
+		}
+		err = nfs4_handle_exception(server, err, &exception);
+	} while (exception.retry);
+	return err;
+}
+
+static int _nfs4_push_delegated_mtime(struct inode *inode)
+{
+	struct nfs_server *server = NFS_SERVER(inode);
+	struct nfs4_delegattr dattr = { .mtime_set = true };
+	struct nfs_setattrargs arg = {
+		.fh		= NFS_FH(inode),
+		.server		= server,
+		.delegattr	= &dattr,
+	};
+	struct nfs_setattrres res = { .server = server };
+	struct rpc_message msg = {
+		.rpc_proc	= &nfs4_procedures[NFSPROC4_CLNT_SETATTR],
+		.rpc_argp	= &arg,
+		.rpc_resp	= &res,
+	};
+	const struct cred *cred = NULL;
+	int status;
+
+	if (!nfs4_delegation_time_to_push(inode, false, &arg.stateid,
+					  &dattr.mtime, &cred))
+		return 0;
+	/* A write delegation implies read: send atime too, as DELEGRETURN does. */
+	dattr.atime = inode_get_atime(inode);
+	dattr.atime_set = true;
+	msg.rpc_cred = cred;
+	status = nfs4_call_sync(server->client, server, &msg, &arg.seq_args,
+				&res.seq_res, 1);
+	put_cred(cred);
+	trace_nfs4_setattr(inode, &arg.stateid, status);
+	switch (status) {
+	case 0:
+		nfs4_delegation_time_pushed(inode, &arg.stateid, &dattr.mtime);
+		break;
+	case -NFS4ERR_BAD_STATEID:
+	case -NFS4ERR_OLD_STATEID:
+	case -NFS4ERR_STALE_STATEID:
+	case -NFS4ERR_EXPIRED:
+	case -NFS4ERR_ADMIN_REVOKED:
+	case -NFS4ERR_DELEG_REVOKED: {
+		nfs4_stateid cur;
+
+		status = 0;
+		if (nfs4_copy_delegation_stateid(inode, FMODE_WRITE, &cur, NULL) &&
+		    !nfs4_stateid_match(&cur, &arg.stateid))
+			status = NFS4_PUSH_MTIME_RESEND;
+	}
+	}
+	return status;
+}
+
 static int _nfs4_do_setattr(struct inode *inode,
 			    struct nfs_setattrargs *arg,
 			    struct nfs_setattrres *res,
