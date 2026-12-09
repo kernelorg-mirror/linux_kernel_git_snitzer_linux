@@ -51,4 +51,8 @@ iperf3 `-Z`.
 
 ## Results
 
-(as the runs come in)
+`/var/tmp/zc-run-logs/ab266.log`; the frame's columns from `frame.sh`.
+
+| run | mode | what | result | DMA | server memory, a byte | cache fills | Send-Q / not sent | drives' reads in flight |
+|---|---|---|---|---|---|---|---|---|
+| t2-r2251 | N | READ | 77.15 FAIL | 154.3 | 91.3, 1.18 | 87.7 | 0.30 / 0.12 | 15.8 |
