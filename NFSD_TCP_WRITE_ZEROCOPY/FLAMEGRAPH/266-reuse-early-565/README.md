@@ -56,3 +56,4 @@ iperf3 `-Z`.
 | run | mode | what | result | DMA | server memory, a byte | cache fills | Send-Q / not sent | drives' reads in flight |
 |---|---|---|---|---|---|---|---|---|
 | t2-r2251 | N | READ | 77.15 FAIL | 154.3 | 91.3, 1.18 | 87.7 | 0.30 / 0.12 | 15.8 |
+| t2-r2252 | Y | READ | 78.21 FAIL | 156.4 | 76.3, **0.98** | 88.7 | 0.29 / 0.14 | 15.2 |
