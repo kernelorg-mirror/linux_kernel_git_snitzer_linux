@@ -293,8 +293,18 @@ nfs_file_fsync_commit(struct file *file, int datasync)
 	ret2 = file_check_and_advance_wb_err(file);
 	if (ret2 < 0)
 		return ret2;
-	if (!ret && !datasync && nfs_local_dsync_enabled()) {
-		ret = nfs_commit_file(file);
+	/*
+	 * The metadata COMMIT for earlier DATA_SYNC writes.  When a whole-file
+	 * COMMIT was already sent since this pass began, wait for it (it may
+	 * be another thread's, still in flight: rpcs_out was raised before the
+	 * bit was set) instead of sending a second one; its error reaches the
+	 * mapping.
+	 */
+	if (!ret && nfs_fsync_dsync_applies(datasync, nfs_local_dsync_enabled())) {
+		if (nfs_fsync_commit_counted(nfs_file_open_context(file)))
+			ret = nfs_commit_inode(inode, FLUSH_SYNC);
+		else
+			ret = nfs_commit_file(file);
 		ret2 = file_check_and_advance_wb_err(file);
 		if (ret2 < 0)
 			return ret2;
@@ -320,6 +330,8 @@ __nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync,
 	}
 
 	for (;;) {
+		/* Direct writes are drained: a COMMIT sent from here covers them */
+		nfs_fsync_pass_begin(nfs_file_open_context(file));
 		ret = file_write_and_wait_range(file, start, end);
 		if (ret != 0)
 			break;

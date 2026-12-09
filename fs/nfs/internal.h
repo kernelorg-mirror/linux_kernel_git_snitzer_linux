@@ -1217,6 +1217,53 @@ int  nfs_show_stats(struct seq_file *, struct dentry *);
 int  nfs_reconfigure(struct fs_context *);
 
 /* write.c */
+/*
+ * nfs_open_context::flags, private to fs/nfs (the public bits 2-6 are in
+ * linux/nfs_fs.h): a whole-file COMMIT to the MDS for this context's
+ * requests has been sent since nfs_file_fsync() last cleared the bit.
+ */
+#define NFS_CONTEXT_COMMIT_SENT		(31)
+
+/* A COMMIT is about to be sent: count it, unless it is a direct-I/O one. */
+static inline void nfs_commit_note_sent(struct nfs_commit_data *data)
+{
+	/*
+	 * A direct-I/O COMMIT reports its errors to the dreq, not to the
+	 * mapping fsync checks: not counted.
+	 */
+	if (data->dreq)
+		return;
+	/*
+	 * rpcs_out was raised (nfs_commit_begin(), atomic_inc, unordered)
+	 * before this call.  Make it visible before the bit, so a waiter that
+	 * reads the bit set and then rpcs_out (acquire, below) cannot see 0.
+	 */
+	smp_mb__before_atomic();
+	set_bit(NFS_CONTEXT_COMMIT_SENT, &data->context->flags);
+}
+
+/* Start of an fsync pass, after the direct writes are drained. */
+static inline void nfs_fsync_pass_begin(struct nfs_open_context *ctx)
+{
+	clear_bit(NFS_CONTEXT_COMMIT_SENT, &ctx->flags);
+}
+
+/* Does fsync owe a metadata COMMIT for earlier DATA_SYNC writes at all? */
+static inline bool nfs_fsync_dsync_applies(int datasync, bool dsync_policy)
+{
+	return !datasync && dsync_policy;
+}
+
+/*
+ * Was a whole-file COMMIT sent since the pass began?  Then fsync waits for it
+ * (nfs_commit_inode(FLUSH_SYNC) waits for rpcs_out == 0) instead of sending a
+ * second.  Acquire: the wait's read of rpcs_out is ordered after this read.
+ */
+static inline bool nfs_fsync_commit_counted(const struct nfs_open_context *ctx)
+{
+	return test_bit_acquire(NFS_CONTEXT_COMMIT_SENT, &ctx->flags);
+}
+
 int nfs_commit_file(struct file *file);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,

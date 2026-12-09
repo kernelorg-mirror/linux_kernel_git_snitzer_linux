@@ -1850,6 +1850,8 @@ static int nfs_submit_commit(struct nfs_commit_data *data, int how)
 				    NFS_SERVER(inode)->nfs_client, data->cred,
 				    data->args.fh, &data->context->nfl,
 				    data->context->mode);
+	/* Before the COMMIT is sent: nfs_file_fsync() never counts an older one. */
+	nfs_commit_note_sent(data);
 	return nfs_initiate_commit(NFS_CLIENT(inode), data, NFS_PROTO(inode),
 				   data->mds_ops, how,
 				   RPC_TASK_CRED_NOREF | task_flags, localio);

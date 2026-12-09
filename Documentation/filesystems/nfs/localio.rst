@@ -381,14 +381,19 @@ handling and verifier-driven replay can require additional durability work.
 Under dsync, a successful full fsync issues a whole-file COMMIT even with no
 pending client pages. It uses the ordinary LOCALIO or RPC COMMIT path, so the
 metadata boundary survives close/reopen, inode eviction, disabling LOCALIO, or
-nfsd restart. Because the policy is global, this adds a COMMIT to full fsync
+nfsd restart. Because the policy is global, this applies to full fsync
 on RPC-only mounts too. NFSv2 is excluded because all its writes are FILE_SYNC.
 The existing writeback-error reporting and killable COMMIT wait remain in use.
-Each successful full-fsync pass adds one COMMIT; existing writeback or protocol
-retries can add more. Synchronous O_SYNC direct writes may also call full fsync
-and incur this additional COMMIT. O_DSYNC and fdatasync do not request the extra
-metadata COMMIT. A crash after DATA_SYNC completion but before full fsync can
-lose timestamp changes, while completed data remains stable.
+A full fsync sends one COMMIT when its pass already sent a whole-file COMMIT for
+the open file (dirty or unstable pages): that COMMIT also makes the timestamps of
+earlier DATA_SYNC writes durable, so the fsync waits for it (a concurrent
+thread's COMMIT on the same open file counts too) instead of sending the
+page-less one. It is still sent when nothing was committed in the pass, for
+example after DATA_SYNC-only direct writes. Existing writeback or protocol
+retries can add more. Synchronous
+O_SYNC direct writes may also call full fsync. O_DSYNC and fdatasync do not
+request the extra metadata COMMIT. A crash after DATA_SYNC completion but before
+full fsync can lose timestamp changes, while completed data remains stable.
 
 All policies preserve data durability, including O_SYNC and O_DSYNC.
 The unstable policy does not provide the weaker durability of native unsynced
