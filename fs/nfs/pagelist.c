@@ -716,14 +716,23 @@ static void nfs_pgio_data_destroy(struct nfs_pgio_header *hdr)
 		kvfree(hdr->page_array.pagevec);
 }
 
+static void nfs_pgio_header_free_mem(void *p)
+{
+	struct nfs_pgio_header *hdr = p;
+
+	hdr->rw_ops->rw_free_header(hdr);
+}
+
 /*
  * nfs_pgio_header_free - Free a read or write header
  * @hdr: The header to free
+ *
+ * In a held task's release, the header's memory goes to its node.
  */
 void nfs_pgio_header_free(struct nfs_pgio_header *hdr)
 {
 	nfs_pgio_data_destroy(hdr);
-	hdr->rw_ops->rw_free_header(hdr);
+	rpc_task_free_owner(&hdr->task, hdr, nfs_pgio_header_free_mem);
 }
 EXPORT_SYMBOL_GPL(nfs_pgio_header_free);
 

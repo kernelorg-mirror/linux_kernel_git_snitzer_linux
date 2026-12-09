@@ -3292,7 +3292,311 @@ static void xk_leg_defer_race(struct kunit *test)
 		   r->won, r->lost);
 }
 
+struct xk_nf {
+	atomic_t	releases;
+	atomic_t	in_worker;
+	atomic_t	in_caller;
+	atomic_t	off_cpu;	/* releases off @cpu, if @cpu >= 0 */
+	atomic_t	frees;		/* xk_nfe memory frees */
+	atomic_t	frees_in_worker;
+	struct task_struct *caller;
+	int		cpu;
+	bool		remote;		/* xk_nfe: its memory is another node's */
+};
+
+static void xk_nf_release(void *calldata)
+{
+	struct xk_nf *nf = calldata;
+
+	if (current_work())
+		atomic_inc(&nf->in_worker);
+	if (current == nf->caller)
+		atomic_inc(&nf->in_caller);
+	if (nf->cpu >= 0 && raw_smp_processor_id() != nf->cpu)
+		atomic_inc(&nf->off_cpu);
+	atomic_inc(&nf->releases);
+}
+
+static const struct rpc_call_ops xk_nf_ops = {
+	.rpc_release	= xk_nf_release,
+};
+
+static struct rpc_task *xk_nf_task(struct kunit *test, struct xk_nf *nf)
+{
+	struct rpc_task_setup setup = {
+		.callback_ops	= &xk_nf_ops,
+		.callback_data	= nf,
+		.flags		= RPC_TASK_ASYNC,
+	};
+	struct rpc_task *task = rpc_new_task(&setup);
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_TRUE(test, task->tk_flags & RPC_TASK_DYNAMIC);
+	return task;
+}
+
+/* A task embedded in its calldata, as the NFS pgio header's hdr->task */
+struct xk_nfe {
+	struct rpc_task	task;
+	struct xk_nf	*nf;
+};
+
+static void xk_nfe_free_mem(void *p)
+{
+	struct xk_nfe *e = p;
+	struct xk_nf *nf = e->nf;
+
+	kfree(e);
+	if (current_work())
+		atomic_inc(&nf->frees_in_worker);
+	atomic_inc(&nf->frees);
+}
+
+/*
+ * The owner's release, as nfs_pgio_header_free(): rpc_task_free_owner(),
+ * whose remote leg __rpc_task_free_owner(.., true) runs for a fake remote
+ * node, with this node as the fake "other" node, which any machine has.
+ */
+static void xk_nfe_release(void *calldata)
+{
+	struct xk_nfe *e = calldata;
+
+	xk_nf_release(e->nf);
+	__rpc_task_free_owner(&e->task, e, xk_nfe_free_mem, e->nf->remote);
+}
+
+static const struct rpc_call_ops xk_nfe_ops = {
+	.rpc_release	= xk_nfe_release,
+};
+
+static struct rpc_task *xk_nfe_task(struct kunit *test, struct xk_nf *nf)
+{
+	struct xk_nfe *e = kzalloc(sizeof(*e), GFP_KERNEL);
+	struct rpc_task_setup setup = {
+		.task		= &e->task,
+		.callback_ops	= &xk_nfe_ops,
+		.flags		= RPC_TASK_ASYNC,
+	};
+	struct rpc_task *task;
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->nf = nf;
+	setup.callback_data = e;
+	task = rpc_new_task(&setup);
+	KUNIT_ASSERT_FALSE(test, task->tk_flags & RPC_TASK_DYNAMIC);
+	return task;
+}
+
+/*
+ * A held task is released in the caller; only its memory, the mempool's
+ * or its owner's, goes to a worker of its node when that node is another,
+ * on one per-(CPU, node) list.  A task from this node is freed in the
+ * caller.  rpc_free_task_held(.., true) fakes the other node.
+ */
+static void xk_free_task_node(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current, .cpu = -1, .remote = true };
+	struct rpc_task *t[4];
+	int i;
+
+	/* two mempool tasks, two embedded in their calldata */
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		t[i] = i & 1 ? xk_nfe_task(test, &nf) : xk_nf_task(test, &nf);
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		rpc_free_task_held(t[i], NULL, true);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), (int)ARRAY_SIZE(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_caller), (int)ARRAY_SIZE(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_worker), 0);
+	flush_workqueue(xprtiod_workqueue);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 2);
+
+	/* same node: released and freed synchronously by the caller */
+	nf.remote = false;
+	t[0] = xk_nfe_task(test, &nf);
+	if (page_to_nid(virt_to_page(t[0])) != numa_mem_id()) {
+		rpc_free_task(t[0]);
+		rpc_free_nodes_sync();	/* its drain uses @nf */
+		kunit_skip(test, "test thread changed node");
+	}
+	rpc_free_task(t[0]);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), (int)ARRAY_SIZE(t) + 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_caller), (int)ARRAY_SIZE(t) + 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 3);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 2);
+}
+
+/*
+ * A remote free goes to the list of (this CPU, the memory's node), and only
+ * KUnit fakes a remote free of this node's memory.  So once
+ * rpc_free_nodes_sync() has drained what earlier cases left, a case that
+ * frees with migration disabled is its list's only producer: its first free
+ * makes the list non-empty and owes its queue to the case's batch (b.n 1).
+ */
+static void xk_free_batch_drain(struct rpc_free_batch *b)
+{
+	rpc_free_batch_flush(b);
+	flush_workqueue(xprtiod_workqueue);
+}
+
+/*
+ * A receive pass's remote frees owe one queue per list to its batch: every
+ * release runs at once, on the caller's CPU, and no memory free runs
+ * before rpc_free_batch_flush(), which queues the list once for all.
+ */
+static void xk_free_task_batch(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current, .remote = true };
+	struct rpc_free_batch b = { };
+	struct rpc_task *t[4];
+	unsigned int n;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		t[i] = i & 1 ? xk_nfe_task(test, &nf) : xk_nf_task(test, &nf);
+	rpc_free_nodes_sync();
+	migrate_disable();	/* one CPU: one list */
+	nf.cpu = smp_processor_id();
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		rpc_free_task_held(t[i], &b, true);
+	migrate_enable();
+	n = b.n;
+	KUNIT_EXPECT_EQ(test, n, 1U);	/* owed to @b, not queued at once */
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), (int)ARRAY_SIZE(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_caller), (int)ARRAY_SIZE(t));
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.off_cpu), 0);
+	flush_workqueue(xprtiod_workqueue);	/* no free before the flush */
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 0);
+
+	xk_free_batch_drain(&b);
+	KUNIT_EXPECT_EQ(test, b.n, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_worker), 0);
+}
+
+/*
+ * (a) An embedded owner freed through rpc_free_task_batch() is released on
+ * the calling CPU with RPC_TASK_HELD_FREE and the batch on the task; its
+ * rpc_task_free_owner() remote leg (__rpc_task_free_owner(.., true): node
+ * test, WARN guards, batch load, free store) puts it on the list, owed to
+ * the batch, and the drain frees its memory.
+ */
+static void xk_free_owner_held(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current, .remote = true };
+	struct rpc_free_batch b = { };
+	struct rpc_task *t = xk_nfe_task(test, &nf);
+
+	rpc_free_nodes_sync();
+	migrate_disable();
+	nf.cpu = smp_processor_id();
+	rpc_free_task_held(t, &b, false);	/* = rpc_free_task_batch(), exported for KUnit */
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_caller), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.off_cpu), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_worker), 0);
+	KUNIT_EXPECT_EQ(test, b.n, 1U);
+	flush_workqueue(xprtiod_workqueue);	/* no free before the flush */
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 0);
+
+	xk_free_batch_drain(&b);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 1);
+}
+
+/* (b) Outside a held release, rpc_task_free_owner() frees inline */
+static void xk_free_owner_inline(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current, .cpu = -1, .remote = true };
+	struct rpc_task *t = xk_nfe_task(test, &nf);
+
+	KUNIT_EXPECT_FALSE(test, test_bit(RPC_TASK_HELD_FREE, &t->tk_runstate));
+	rpc_task_free_owner(t, container_of(t, struct xk_nfe, task),
+			    xk_nfe_free_mem);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 0);
+}
+
+/*
+ * (c) A remote mempool task is released on the calling CPU; only its
+ * mempool_free() waits for the drain, owed to the batch: it is on the
+ * list, not freed inline, when rpc_free_task_held() returns.
+ */
+static void xk_free_task_remote_dynamic(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current };
+	struct rpc_free_batch b = { };
+	struct rpc_task *t = xk_nf_task(test, &nf);
+	bool held = false;
+	void (*ofree)(void *) = NULL;
+	struct rpc_free_batch *ob = NULL;
+	unsigned int n;
+
+	rpc_free_nodes_sync();
+	migrate_disable();
+	nf.cpu = smp_processor_id();
+	rpc_free_task_held(t, &b, true);
+	/*
+	 * On the list, unfreed, until the batch's queue runs (b.n 1).  b.n 0
+	 * (a failure) means it went back to the mempool: do not read it.
+	 */
+	n = b.n;
+	if (n) {
+		held = test_bit(RPC_TASK_HELD_FREE, &t->tk_runstate);
+		ofree = t->u.tk_ofree.free;
+		ob = t->u.tk_ofree.batch;
+	}
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.off_cpu), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.in_worker), 0);
+	KUNIT_EXPECT_EQ(test, n, 1U);
+	if (n) {
+		KUNIT_EXPECT_TRUE(test, held);
+		KUNIT_EXPECT_NULL(test, ofree);
+		KUNIT_EXPECT_PTR_EQ(test, ob, &b);
+	}
+
+	xk_free_batch_drain(&b);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.releases), 1);
+}
+
+/*
+ * (d) A list whose queue a running receive pass still owes (its batch not
+ * yet flushed) has no work queued: rpc_free_nodes_sync() queues it itself
+ * and waits for its drain.  The pass's later flush drains an empty list.
+ */
+static void xk_free_sync_owed(struct kunit *test)
+{
+	struct xk_nf nf = { .caller = current, .remote = true };
+	struct rpc_free_batch b = { };
+	struct rpc_task *t = xk_nfe_task(test, &nf);
+
+	rpc_free_nodes_sync();
+	migrate_disable();
+	rpc_free_task_held(t, &b, false);
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, b.n, 1U);
+	flush_workqueue(xprtiod_workqueue);	/* nothing queued yet */
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 0);
+
+	rpc_free_nodes_sync();
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees_in_worker), 1);
+
+	xk_free_batch_drain(&b);	/* the pass's end */
+	KUNIT_EXPECT_EQ(test, atomic_read(&nf.frees), 1);
+}
+
 static struct kunit_case xk_cases[] = {
+	KUNIT_CASE(xk_free_task_node),
+	KUNIT_CASE(xk_free_task_batch),
+	KUNIT_CASE(xk_free_owner_held),
+	KUNIT_CASE(xk_free_owner_inline),
+	KUNIT_CASE(xk_free_task_remote_dynamic),
+	KUNIT_CASE(xk_free_sync_owed),
 	KUNIT_CASE(xk_leg_defer),
 	KUNIT_CASE(xk_leg_defer_race),
 	KUNIT_CASE_PARAM(xk_tcp_queue, xk_queue_gen_params),

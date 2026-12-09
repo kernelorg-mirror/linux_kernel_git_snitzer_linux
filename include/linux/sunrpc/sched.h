@@ -78,6 +78,11 @@ struct rpc_task {
 			struct work_struct work;	/* aliases tk_work */
 			struct rpc_task	*next;		/* over tk_wait.timer_list.next */
 		} tk_chain;
+		struct {				/* a held free: memory to its node */
+			struct llist_node node;		/* on a per-(CPU, node) list */
+			void		(*free)(void *);	/* frees tk_calldata, or NULL */
+			struct rpc_free_batch *batch;	/* owes the list's queue */
+		} tk_ofree;
 	} u;
 
 	/*
@@ -201,6 +206,7 @@ enum {
 	RPC_TASK_XMIT_KICKED,	/* woken unsent from the park: owes a lock try */
 	RPC_TASK_LEG_SOCKBUSY,	/* LEG_HANDOFF because the socket was owned */
 	RPC_TASK_SLEEP_LOCKLESS,	/* queued on a lockless queue: __rpc_execute commits lock-free */
+	RPC_TASK_HELD_FREE,	/* in rpc_free_task_batch()'s release: rpc_task_free_owner() */
 };
 
 #define rpc_test_and_set_running(t) \
@@ -318,6 +324,18 @@ void		rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *,
 						 struct rpc_task **);
 bool		rpc_execute_deferred(struct rpc_task *, bool hold_free);
 void		rpc_free_task(struct rpc_task *);
+
+/* A receive pass's owed remote-free queues: rpc_free_task_batch() */
+#define RPC_FREE_BATCH_MAX	4
+struct rpc_free_node;
+struct rpc_free_batch {
+	unsigned int		n;
+	struct rpc_free_node	*fn[RPC_FREE_BATCH_MAX];
+};
+void		rpc_free_task_batch(struct rpc_task *, struct rpc_free_batch *);
+void		rpc_free_batch_flush(struct rpc_free_batch *);
+void		rpc_task_free_owner(struct rpc_task *, void *, void (*)(void *));
+void		rpc_free_nodes_sync(void);
 bool		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);
@@ -355,6 +373,12 @@ void		rpc_wake_up_finish_deferred(struct rpc_task *);
 unsigned int	rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_runs);
 #if IS_ENABLED(CONFIG_KUNIT)
 unsigned int	rpc_wake_chain_count(unsigned int n, bool own_runs);
+void		rpc_free_task_on_node(struct rpc_task *task, int nid,
+				      struct rpc_free_batch *b);
+void		rpc_free_task_held(struct rpc_task *task, struct rpc_free_batch *b,
+				   bool remote);
+void		__rpc_task_free_owner(struct rpc_task *task, void *obj,
+				      void (*free)(void *), bool remote);
 #endif
 void		rpc_wake_up_status(struct rpc_wait_queue *, int);
 void		rpc_delay(struct rpc_task *, unsigned long);

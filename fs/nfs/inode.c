@@ -3211,6 +3211,7 @@ static void __exit exit_nfs_fs(void)
 	if (IS_ENABLED(CONFIG_NFS_LOCALIO))
 		synchronize_rcu_tasks();
 	nfs_destroy_directcache();
+	rpc_free_nodes_sync();	/* no held header free pending on a node */
 	nfs_destroy_writepagecache();
 	nfs_destroy_readpagecache();
 	nfs_destroy_inodecache();

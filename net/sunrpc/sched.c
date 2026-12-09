@@ -16,6 +16,9 @@
 #include <linux/interrupt.h>
 #include <linux/slab.h>
 #include <linux/mempool.h>
+#include <linux/llist.h>
+#include <linux/percpu.h>
+#include <linux/topology.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
@@ -1846,6 +1849,7 @@ struct rpc_task *rpc_new_task(const struct rpc_task_setup *setup_data)
 	task->tk_flags |= flags;
 	return task;
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_new_task);
 
 /*
  * rpc_free_task - release rpc task and perform cleanups
@@ -1867,7 +1871,7 @@ struct rpc_task *rpc_new_task(const struct rpc_task_setup *setup_data)
  *
  * Outside this file, only for a task rpc_execute_deferred() held.
  */
-void rpc_free_task(struct rpc_task *task)
+static void __rpc_free_task(struct rpc_task *task)
 {
 	unsigned short tk_flags = task->tk_flags;
 
@@ -1877,13 +1881,226 @@ void rpc_free_task(struct rpc_task *task)
 	if (tk_flags & RPC_TASK_DYNAMIC)
 		mempool_free(task, rpc_task_mempool);
 }
+
+/*
+ * A slab object freed on a CPU of another NUMA node skips the per-CPU sheaf
+ * and takes __slab_free() (list_lock).  A held task is freed by the receive
+ * worker, which runs where the reply's IRQ landed, while the task and its
+ * calldata (nfs_pgio_header) came from the submitting CPU's node.  The
+ * release (completion) of a held task always runs here, on the receive CPU;
+ * only the memory of a task, or of the calldata that embeds one
+ * (rpc_task_free_owner()), from another node goes, in a batch, to a worker
+ * on that node: one list per (CPU, node), filled only by its CPU, and one
+ * queue_work_node() per batch, when the list was empty.  A receive pass
+ * owes that queue to its rpc_free_batch instead, and queues each owed list
+ * once, at its end (rpc_free_batch_flush()).  The drain only frees memory:
+ * it runs no release.
+ */
+struct rpc_free_node {
+	struct llist_head	list;
+	struct work_struct	work;
+	int			nid;
+};
+static struct rpc_free_node __percpu *rpc_free_nodes __read_mostly;
+
+static void rpc_free_node_work(struct work_struct *work)
+{
+	struct rpc_free_node *fn = container_of(work, struct rpc_free_node, work);
+	struct llist_node *first = llist_del_all(&fn->list);
+	struct rpc_task *task, *next;
+	unsigned int pflags = memalloc_nofs_save();
+
+	llist_for_each_entry_safe(task, next, first, u.tk_ofree.node) {
+		if (task->u.tk_ofree.free)
+			task->u.tk_ofree.free(task->tk_calldata);
+		else
+			mempool_free(task, rpc_task_mempool);
+	}
+	memalloc_nofs_restore(pflags);
+}
+
+static void rpc_free_node_queue(struct rpc_free_node *fn)
+{
+	queue_work_node(fn->nid, xprtiod_workqueue, &fn->work);
+}
+
+/*
+ * Free @task's memory on a worker of node @nid: the remote leg of
+ * rpc_free_task() and rpc_task_free_owner().
+ * A list a task makes non-empty is owed one queue: now, or by @b at its
+ * flush.  A task added to a list an owed queue (pending or in @b) already
+ * covers needs none; the worker's llist_del_all() takes it too.
+ */
+VISIBLE_IF_KUNIT void rpc_free_task_on_node(struct rpc_task *task, int nid,
+					    struct rpc_free_batch *b)
+{
+	/* llist_add is multi-producer safe if we migrate */
+	struct rpc_free_node *fn = raw_cpu_ptr(rpc_free_nodes) + nid;
+	unsigned int i;
+
+	if (!llist_add(&task->u.tk_ofree.node, &fn->list))
+		return;
+	if (b) {
+		for (i = 0; i < b->n; i++)
+			if (b->fn[i] == fn)
+				return;
+		if (b->n < RPC_FREE_BATCH_MAX) {
+			b->fn[b->n++] = fn;
+			return;
+		}
+	}
+	rpc_free_node_queue(fn);
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_free_task_on_node);
+
+/* Queue every list @b owes: the end of a receive pass */
+void rpc_free_batch_flush(struct rpc_free_batch *b)
+{
+	unsigned int i;
+
+	for (i = 0; i < b->n; i++)
+		rpc_free_node_queue(b->fn[i]);
+	b->n = 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_free_batch_flush);
+
+/*
+ * Free a held task: release it here, on the receive CPU, then free only its
+ * memory on its node.  A held task is async, so never on a stack: it is
+ * either the mempool's (RPC_TASK_DYNAMIC), freed here or on its page's
+ * node, or embedded in its calldata (the NFS pgio header's hdr->task),
+ * which owns it, so sunrpc never touches it after the release; the owner
+ * frees it with rpc_task_free_owner().  That needs this free's batch, and
+ * xprtiod is WQ_UNBOUND and a release may sleep, so neither per-CPU nor
+ * per-thread state can carry it: RPC_TASK_HELD_FREE and @b ride on the dead
+ * task.  @b, if not NULL, owes the queues of a remote free until
+ * rpc_free_batch_flush().  @remote (KUnit) treats the task as remote.
+ */
+VISIBLE_IF_KUNIT void rpc_free_task_held(struct rpc_task *task,
+					 struct rpc_free_batch *b, bool remote)
+{
+	unsigned short tk_flags = task->tk_flags;
+	int nid;
+
+	put_rpccred(task->tk_op_cred);
+	BUILD_BUG_ON(sizeof(task->u.tk_ofree) > sizeof(task->u.tk_work));
+	set_bit(RPC_TASK_HELD_FREE, &task->tk_runstate);
+	task->u.tk_ofree.free = NULL;
+	task->u.tk_ofree.batch = b;
+	rpc_release_calldata(task->tk_ops, task->tk_calldata);
+
+	if (!(tk_flags & RPC_TASK_DYNAMIC))
+		return;		/* the release freed it, or queued its free */
+	nid = page_to_nid(virt_to_page(task));
+	if (remote || nid != numa_mem_id())
+		rpc_free_task_on_node(task, nid, b);
+	else
+		mempool_free(task, rpc_task_mempool);
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_free_task_held);
+
+void rpc_free_task_batch(struct rpc_task *task, struct rpc_free_batch *b)
+{
+	rpc_free_task_held(task, b, false);
+}
+
+/*
+ * rpc_task_free_owner()'s body.  @remote (KUnit) treats @obj as another
+ * node's: it is queued on the list of its own node, which any machine has,
+ * as rpc_free_task_held()'s @remote.
+ */
+VISIBLE_IF_KUNIT void __rpc_task_free_owner(struct rpc_task *task, void *obj,
+					    void (*free)(void *), bool remote)
+{
+	struct rpc_free_batch *b;
+	int nid;
+
+	if (!test_bit(RPC_TASK_HELD_FREE, &task->tk_runstate))
+		goto inline_free;
+	nid = page_to_nid(virt_to_page(obj));
+	if (!remote && nid == numa_mem_id())
+		goto inline_free;
+	if (WARN_ON_ONCE(obj != task->tk_calldata ||
+			 (task->tk_flags & RPC_TASK_DYNAMIC)))
+		goto inline_free;
+	b = task->u.tk_ofree.batch;	/* the drain may free @task once added */
+	task->u.tk_ofree.free = free;
+	rpc_free_task_on_node(task, nid, b);
+	return;
+inline_free:
+	free(obj);
+}
+EXPORT_SYMBOL_IF_KUNIT(__rpc_task_free_owner);
+
+/**
+ * rpc_task_free_owner - free the calldata that embeds a held task
+ * @task: the task, embedded in @obj
+ * @obj: the task's calldata, to free
+ * @free: frees @obj
+ *
+ * For the release of a task with an embedded rpc_task.  In
+ * rpc_free_task_batch()'s release (RPC_TASK_HELD_FREE), a @obj from another
+ * node is freed by a worker of that node; otherwise @obj is freed here.
+ * Neither @task nor @obj may be touched after this.
+ */
+void rpc_task_free_owner(struct rpc_task *task, void *obj, void (*free)(void *))
+{
+	__rpc_task_free_owner(task, obj, free, false);
+}
+EXPORT_SYMBOL_GPL(rpc_task_free_owner);
+
+/*
+ * Wait for every pending node free: before its owner's caches go away.
+ * A non-empty list may have no work queued yet, its queue still owed by a
+ * running receive pass's on-stack rpc_free_batch, so queue it here first.
+ * That pass's later queue then runs the drain on an empty list, in sunrpc
+ * text: harmless.
+ */
+void rpc_free_nodes_sync(void)
+{
+	struct rpc_free_node *fn;
+	int cpu, nid;
+
+	for_each_possible_cpu(cpu)
+		for (nid = 0; nid < nr_node_ids; nid++) {
+			fn = per_cpu_ptr(rpc_free_nodes, cpu) + nid;
+			if (!llist_empty(&fn->list))
+				rpc_free_node_queue(fn);
+			flush_work(&fn->work);
+		}
+}
+EXPORT_SYMBOL_GPL(rpc_free_nodes_sync);
+
+void rpc_free_task(struct rpc_task *task)
+{
+	rpc_free_task_batch(task, NULL);
+}
 EXPORT_SYMBOL_GPL(rpc_free_task);
+
+static int rpc_init_free_nodes(void)
+{
+	int cpu, nid;
+
+	rpc_free_nodes = __alloc_percpu(nr_node_ids * sizeof(struct rpc_free_node),
+					__alignof__(struct rpc_free_node));
+	if (!rpc_free_nodes)
+		return -ENOMEM;
+	for_each_possible_cpu(cpu)
+		for (nid = 0; nid < nr_node_ids; nid++) {
+			struct rpc_free_node *fn = per_cpu_ptr(rpc_free_nodes, cpu) + nid;
+
+			init_llist_head(&fn->list);
+			INIT_WORK(&fn->work, rpc_free_node_work);
+			fn->nid = nid;
+		}
+	return 0;
+}
 
 static void rpc_async_release(struct work_struct *work)
 {
 	unsigned int pflags = memalloc_nofs_save();
 
-	rpc_free_task(container_of(work, struct rpc_task, u.tk_work));
+	__rpc_free_task(container_of(work, struct rpc_task, u.tk_work));
 	memalloc_nofs_restore(pflags);
 }
 
@@ -1905,7 +2122,7 @@ static void rpc_final_put_task(struct rpc_task *task,
 		INIT_WORK(&task->u.tk_work, rpc_async_release);
 		queue_work(q, &task->u.tk_work);
 	} else
-		rpc_free_task(task);
+		__rpc_free_task(task);
 }
 
 static void rpc_do_put_task(struct rpc_task *task, struct workqueue_struct *q)
@@ -2058,7 +2275,9 @@ static void rpciod_stop(void)
 void
 rpc_destroy_mempool(void)
 {
-	rpciod_stop();
+	rpciod_stop();	/* drains xprtiod: no rpc_free_node_work runs after */
+	free_percpu(rpc_free_nodes);
+	rpc_free_nodes = NULL;
 	mempool_destroy(rpc_buffer_mempool);
 	mempool_destroy(rpc_task_mempool);
 	kmem_cache_destroy(rpc_task_slabp);
@@ -2096,6 +2315,8 @@ rpc_init_mempool(void)
 	rpc_buffer_mempool = mempool_create_slab_pool(RPC_BUFFER_POOLSIZE,
 						      rpc_buffer_slabp);
 	if (!rpc_buffer_mempool)
+		goto err_nomem;
+	if (rpc_init_free_nodes())
 		goto err_nomem;
 	return 0;
 err_nomem:

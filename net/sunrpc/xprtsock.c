@@ -1008,6 +1008,7 @@ static void xs_poll_check_readable(struct sock_xprt *transport)
 static void xs_stream_data_receive(struct sock_xprt *transport)
 {
 	struct xs_recv_run run;
+	struct rpc_free_batch fb = { };
 	struct rpc_task *owed, *own[RPC_LEG_BATCH_MAX];
 	unsigned int i, nown, rounds = 0;
 	size_t read = 0;
@@ -1088,13 +1089,15 @@ out:
 				own[i] = NULL;
 		for (i = 0; i < run.n; i++)
 			if (run.task[i])
-				rpc_free_task(run.task[i]);
+				rpc_free_task_batch(run.task[i], &fb);
 		for (i = 0; i < nown; i++)
 			if (own[i])
-				rpc_free_task(own[i]);
+				rpc_free_task_batch(own[i], &fb);
 		if (owed)
-			rpc_free_task(owed);
+			rpc_free_task_batch(owed, &fb);
 	} while (more);
+	/* one queue per remote node's list for the pass's frees */
+	rpc_free_batch_flush(&fb);
 }
 
 static void xs_stream_data_receive_workfn(struct work_struct *work)
