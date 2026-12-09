@@ -1953,7 +1953,7 @@ static void dontcache_pass_workfn(struct work_struct *work)
 
 	interval = dontcache_wait_interval();
 	if (!xa_empty(&dontcache_files))
-		queue_delayed_work(system_unbound_wq, &dontcache_pass_work,
+		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
 				   interval ? interval : HZ);
 }
 
@@ -2056,9 +2056,9 @@ bool folio_delay_dropbehind(struct folio *folio)
 
 	if (percpu_counter_read_positive(&dontcache_pages) >
 	    READ_ONCE(dontcache_wait_max) && !work_pending(&dontcache_trim_work))
-		queue_work(system_unbound_wq, &dontcache_trim_work);
+		queue_work(system_dfl_wq, &dontcache_trim_work);
 	if (!delayed_work_pending(&dontcache_pass_work))
-		queue_delayed_work(system_unbound_wq, &dontcache_pass_work,
+		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
 				   interval);
 	return true;
 fail:

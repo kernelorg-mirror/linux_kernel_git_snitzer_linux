@@ -96,6 +96,10 @@ For more context on DONTCACHE, please see these Linux commit headers:
 NFSD_IO_DONTCACHE will fall back to NFSD_IO_BUFFERED if the underlying
 filesystem doesn't indicate support by setting FOP_DONTCACHE.
 
+If the filesystem does its buffered writes through iomap, as XFS does,
+a page that an NFSD_IO_DONTCACHE WRITE shares with a subsequent WRITE is
+kept briefly, so that WRITE need not read it back.
+
 NFSD DIRECT
 ===========
 

@@ -1,3 +1,19 @@
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-22]
+- nfsd-testing-canary-dontcache: the DONTCACHE pass and trim work is
+  queued on system_dfl_wq rather than the deprecated system_unbound_wq,
+  which had warned once per boot; NFSD sets IOCB_DONTCACHE_DELAYED, and
+  IOCB_DONTCACHE_NOKICK where it syncs the WRITE itself, on every
+  DONTCACHE WRITE through nfsd_dontcache_flags(), so an io_cache_write=1
+  (NFSD_IO_DONTCACHE) WRITE also keeps the pages it shares with a
+  subsequent WRITE briefly, and a WRITE that fully writes a waiting
+  folio ends its wait; nfsd-io-modes.rst says so; and three of the
+  series' commits carry Jeff Layton's Reviewed-by
+- nfsd-testing-canary-dontcache-LOCALIO is rebased on it: the nfs_common
+  split lifts the flag helper to <linux/nfs_dio.h> as
+  nfs_dio_dontcache_flags(), which NFSD and LOCALIO's direct writes both
+  use; its base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+
 * Sun Dec 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-21]
 - nfsd-testing-canary-dontcache is v14 of the series: a plain
   RWF_DONTCACHE write again drops every folio at writeback; the new

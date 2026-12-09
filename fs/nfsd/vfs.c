@@ -1524,16 +1524,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	for (i = 0; i < nsegs; i++) {
 		struct nfs_dio_seg *seg = &split.segs[i];
 
-		kiocb->ki_flags = seg->flags & ~sync_flags;
-		if (kiocb->ki_flags & IOCB_DONTCACHE) {
-			/*
-			 * Briefly keep a page this segment may share with a
-			 * subsequent WRITE, so that WRITE need not read it back.
-			 */
-			kiocb->ki_flags |= IOCB_DONTCACHE_DELAYED;
-			if (sync_flags)
-				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
-		}
+		kiocb->ki_flags = nfs_dio_dontcache_flags(seg->flags & ~sync_flags,
+							  sync_flags);
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					seg->iter.count, kiocb->ki_flags);
 		trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
@@ -1645,7 +1637,9 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
-			kiocb.ki_flags |= IOCB_DONTCACHE;
+			kiocb.ki_flags = nfs_dio_dontcache_flags(kiocb.ki_flags |
+								 IOCB_DONTCACHE,
+								 false);
 		fallthrough;
 	case NFSD_IO_BUFFERED:
 		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
