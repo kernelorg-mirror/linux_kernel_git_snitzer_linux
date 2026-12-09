@@ -414,6 +414,11 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	clp->cl_flags = cl_init->init_flags;
 	clp->cl_proto = cl_init->proto;
 	clp->cl_nconnect = cl_init->nconnect;
+	if (cl_init->ntrunk) {
+		memcpy(clp->cl_trunk, cl_init->trunk,
+		       cl_init->ntrunk * sizeof(clp->cl_trunk[0]));
+		clp->cl_ntrunk = cl_init->ntrunk;
+	}
 	INIT_DEFERRABLE_WORK(&clp->cl_grow_work, nfs_client_grow_work);
 	clp->cl_max_connect = cl_init->max_connect;
 	clp->cl_net = get_net_track(cl_init->net, &clp->cl_ns_tracker, GFP_KERNEL);
@@ -575,6 +580,30 @@ void nfs_put_client(struct nfs_client *clp)
 EXPORT_SYMBOL_GPL(nfs_put_client);
 
 /*
+ * Is the addr= + trunkaddr= set of @data the set of @clp, in any order?  Both
+ * sets hold no address twice and have the same size, so inclusion is equality.
+ */
+static bool nfs_trunk_same_set(const struct nfs_client *clp,
+			       const struct nfs_client_initdata *data)
+{
+	const struct sockaddr *a = (const struct sockaddr *)data->addr;
+	unsigned int i, j;
+
+	for (i = 0; i <= data->ntrunk; i++) {
+		if (i)
+			a = (const struct sockaddr *)&data->trunk[i - 1];
+		if (rpc_cmp_addr_port(a, (const struct sockaddr *)&clp->cl_addr))
+			continue;
+		for (j = 0; j < clp->cl_ntrunk; j++)
+			if (rpc_cmp_addr_port(a, (const struct sockaddr *)&clp->cl_trunk[j]))
+				break;
+		if (j == clp->cl_ntrunk)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Find an nfs_client on the list that matches the initialisation data
  * that is supplied.
  */
@@ -619,8 +648,13 @@ again:
 		    test_bit(NFS_CS_DS, &clp->cl_flags))
 			continue;
 
-		/* Match the full socket address */
-		if (!rpc_cmp_addr_port(sap, clap))
+		/* A trunkaddr= set shares only with the same set, in any order */
+		if (clp->cl_ntrunk != data->ntrunk)
+			continue;
+		if (data->ntrunk) {
+			if (!nfs_trunk_same_set(clp, data))
+				continue;
+		} else if (!rpc_cmp_addr_port(sap, clap))
 			/* Match all xprt_switch full socket addresses */
 			if (IS_ERR(clp->cl_rpcclient) ||
                             !rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient,
@@ -806,6 +840,39 @@ void nfs_init_timeout_values(struct rpc_timeout *to, int proto,
 }
 EXPORT_SYMBOL_GPL(nfs_init_timeout_values);
 
+static_assert(ARRAY_SIZE(((struct nfs_client *)0)->cl_trunk) ==
+	      NFS_MAX_TRUNK_ADDRS - 1);
+
+/*
+ * Spread the nconnect transports of an NFSv3 trunkaddr= client over its
+ * address set, round-robin: transport i goes to address i mod (set size), so
+ * address a holds floor(N/k) + (a < N mod k) of N over k.  Transport 0 is
+ * rpc_create()'s, to cl_addr; the rest enter the switch through
+ * rpc_clnt_add_xprt() as rpc_create()'s nconnect loop adds them.  A transport
+ * that cannot be added costs the client that one transport.
+ */
+static void nfs_add_trunk_xprts(struct nfs_client *clp)
+{
+	struct xprt_create args = {
+		.net		= clp->cl_net,
+		.ident		= clp->cl_proto,
+		.servername	= clp->cl_hostname,
+	};
+	unsigned int i, k = clp->cl_ntrunk + 1;
+
+	for (i = 1; i < clp->cl_nconnect; i++) {
+		unsigned int a = i % k;
+
+		/* One family, so one address length */
+		args.addrlen = clp->cl_addrlen;
+		args.dstaddr = a ? (struct sockaddr *)&clp->cl_trunk[a - 1] :
+				   (struct sockaddr *)&clp->cl_addr;
+		if (rpc_clnt_add_xprt(clp->cl_rpcclient, &args, NULL, NULL) ==
+		    -EAGAIN)
+			break;
+	}
+}
+
 /*
  * Create an RPC client handle
  */
@@ -818,7 +885,7 @@ int nfs_create_rpc_client(struct nfs_client *clp,
 	struct rpc_create_args args = {
 		.net		= clp->cl_net,
 		.protocol	= clp->cl_proto,
-		.nconnect	= clp->cl_nconnect,
+		.nconnect	= clp->cl_ntrunk ? 1 : clp->cl_nconnect,
 		.address	= (struct sockaddr *)&clp->cl_addr,
 		.addrsize	= clp->cl_addrlen,
 		.timeout	= cl_init->timeparms,
@@ -862,6 +929,8 @@ int nfs_create_rpc_client(struct nfs_client *clp,
 	clnt->cl_principal = clp->cl_principal;
 	clp->cl_rpcclient = clnt;
 	clnt->cl_max_connect = nfs_client_max_connect(clp);
+	if (clp->cl_ntrunk)
+		nfs_add_trunk_xprts(clp);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nfs_create_rpc_client);
@@ -1039,6 +1108,8 @@ static int nfs_init_server(struct nfs_server *server,
 		.timeparms = &timeparms,
 		.cred = server->cred,
 		.nconnect = ctx->nfs_server.nconnect,
+		.trunk = ctx->nfs_server.trunk,
+		.ntrunk = ctx->nfs_server.ntrunk,
 		.init_flags = (1UL << NFS_CS_REUSEPORT),
 		.xprtsec = ctx->xprtsec,
 	};

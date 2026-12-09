@@ -88,6 +88,7 @@ enum nfs_param {
 	Opt_tcp,
 	Opt_timeo,
 	Opt_trunkdiscovery,
+	Opt_trunkaddr,
 	Opt_udp,
 	Opt_v,
 	Opt_vers,
@@ -210,6 +211,7 @@ static const struct fs_parameter_spec nfs_fs_parameters[] = {
 	fsparam_flag  ("tcp",		Opt_tcp),
 	fsparam_u32   ("timeo",		Opt_timeo),
 	fsparam_flag_no("trunkdiscovery", Opt_trunkdiscovery),
+	fsparam_string("trunkaddr",	Opt_trunkaddr),
 	fsparam_flag  ("udp",		Opt_udp),
 	fsparam_flag  ("v2",		Opt_v),
 	fsparam_flag  ("v3",		Opt_v),
@@ -944,6 +946,18 @@ static int nfs_fs_context_parse_param(struct fs_context *fc,
 			goto out_invalid_address;
 		ctx->mount_server.addrlen = len;
 		break;
+	case Opt_trunkaddr:
+		trace_nfs_mount_assign(param->key, param->string);
+		if (ctx->nfs_server.ntrunk >= NFS_MAX_TRUNK_ADDRS - 1)
+			return nfs_invalf(fc, "NFS: more than %d trunkaddr= options",
+					  NFS_MAX_TRUNK_ADDRS - 1);
+		len = rpc_pton(fc->net_ns, param->string, param->size,
+			       (struct sockaddr *)&ctx->nfs_server.trunk[ctx->nfs_server.ntrunk],
+			       sizeof(ctx->nfs_server.trunk[0]));
+		if (len == 0)
+			goto out_invalid_address;
+		ctx->nfs_server.ntrunk++;
+		break;
 	case Opt_nconnect:
 		trace_nfs_mount_assign(param->key, param->string);
 		if (result.uint_32 < 1 || result.uint_32 > NFS_MAX_CONNECTIONS)
@@ -1494,6 +1508,45 @@ static int nfs_fs_context_parse_monolithic(struct fs_context *fc,
 }
 
 /*
+ * trunkaddr=: the mount's address set is addr= followed by the trunkaddr=
+ * options in written order.  NFSv3 over TCP only, one address family, no
+ * address twice, and at least one transport per address.  An unset nconnect=
+ * becomes one transport per address.  Every member uses the mount's port.
+ */
+static int nfs_validate_trunk_addrs(struct fs_context *fc,
+				    struct nfs_fs_context *ctx)
+{
+	struct sockaddr *base = &ctx->nfs_server.address;
+	unsigned int n = ctx->nfs_server.ntrunk, i, j;
+
+	if (!n)
+		return 0;
+	if (ctx->version != 3)
+		return nfs_invalf(fc, "NFS: trunkaddr= needs NFS version 3");
+	if (ctx->nfs_server.protocol != XPRT_TRANSPORT_TCP)
+		return nfs_invalf(fc, "NFS: trunkaddr= needs TCP");
+	if (ctx->nfs_server.nconnect && ctx->nfs_server.nconnect < n + 1)
+		return nfs_invalf(fc, "NFS: nconnect= is below the %u addresses", n + 1);
+	for (i = 0; i < n; i++) {
+		struct sockaddr *sap = (struct sockaddr *)&ctx->nfs_server.trunk[i];
+
+		if (sap->sa_family != base->sa_family)
+			return nfs_invalf(fc, "NFS: trunkaddr= family differs from addr=");
+		if (!nfs_verify_server_address(&ctx->nfs_server.trunk[i]))
+			return nfs_invalf(fc, "NFS: Bad trunkaddr= address");
+		if (rpc_cmp_addr(sap, base))
+			return nfs_invalf(fc, "NFS: trunkaddr= repeats addr=");
+		for (j = 0; j < i; j++)
+			if (rpc_cmp_addr(sap, (struct sockaddr *)&ctx->nfs_server.trunk[j]))
+				return nfs_invalf(fc, "NFS: trunkaddr= given twice");
+		rpc_set_port(sap, ctx->nfs_server.port);
+	}
+	if (!ctx->nfs_server.nconnect)
+		ctx->nfs_server.nconnect = n + 1;
+	return 0;
+}
+
+/*
  * Validate the preparsed information in the config.
  */
 static int nfs_fs_context_validate(struct fs_context *fc)
@@ -1562,6 +1615,10 @@ static int nfs_fs_context_validate(struct fs_context *fc)
 	}
 
 	nfs_set_port(sap, &ctx->nfs_server.port, port);
+
+	ret = nfs_validate_trunk_addrs(fc, ctx);
+	if (ret)
+		return ret;
 
 	ret = nfs_parse_source(fc, max_namelen, max_pathlen);
 	if (ret < 0)

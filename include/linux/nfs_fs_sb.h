@@ -68,6 +68,9 @@ struct nfs_client {
 	struct delayed_work	cl_grow_work;	/* adds transports: no nconnect= */
 	bool			cl_grow_ready;	/* last period's sample said grow */
 	unsigned int		cl_max_connect; /* max number of xprts allowed */
+	/* NFSv3 trunkaddr= set after cl_addr, written order; never changes */
+	struct sockaddr_storage	cl_trunk[7];
+	unsigned int		cl_ntrunk;
 	const char *		cl_principal;	/* used for machine cred */
 	struct xprtsec_parms	cl_xprtsec;	/* xprt security policy */
 

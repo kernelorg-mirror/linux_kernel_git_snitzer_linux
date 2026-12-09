@@ -465,6 +465,7 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 	struct nfs_client *clp = nfss->nfs_client;
 	u32 version = clp->rpc_ops->version;
 	int local_flock, local_fcntl;
+	unsigned int i;
 
 	nfs_show_nfs_version(m, version, clp->cl_minorversion);
 	seq_printf(m, ",rsize=%u", nfss->rsize);
@@ -497,6 +498,8 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 	rcu_read_unlock();
 	if (clp->cl_nconnect > 0)
 		seq_printf(m, ",nconnect=%u", clp->cl_nconnect);
+	for (i = 0; i < clp->cl_ntrunk; i++)
+		seq_printf(m, ",trunkaddr=%pISc", &clp->cl_trunk[i]);
 	if (version == 4) {
 		if (clp->cl_max_connect > 1)
 			seq_printf(m, ",max_connect=%u", clp->cl_max_connect);
@@ -1012,6 +1015,21 @@ EXPORT_SYMBOL_GPL(nfs_try_get_tree);
 #define NFS_MOUNT_CMP_FLAGMASK (NFS_REMOUNT_CMP_FLAGMASK & \
 		~(NFS_MOUNT_UNSHARED | NFS_MOUNT_NORESVPORT))
 
+/* A remount may not change the trunkaddr= set */
+static bool nfs_trunk_differs(const struct nfs_client *clp,
+			      const struct nfs_fs_context *ctx)
+{
+	unsigned int i;
+
+	if (ctx->nfs_server.ntrunk != clp->cl_ntrunk)
+		return true;
+	for (i = 0; i < clp->cl_ntrunk; i++)
+		if (!rpc_cmp_addr((struct sockaddr *)&ctx->nfs_server.trunk[i],
+				  (struct sockaddr *)&clp->cl_trunk[i]))
+			return true;
+	return false;
+}
+
 static int
 nfs_compare_remount_data(struct nfs_server *nfss,
 			 struct nfs_fs_context *ctx)
@@ -1030,6 +1048,7 @@ nfs_compare_remount_data(struct nfs_server *nfss,
 	    ctx->timeo != (10U * nfss->client->cl_timeout->to_initval / HZ) ||
 	    (ctx->options & NFS_OPTION_FSCACHE) != (nfss->options & NFS_OPTION_FSCACHE) ||
 	    ctx->nfs_server.port != nfss->port ||
+	    nfs_trunk_differs(nfss->nfs_client, ctx) ||
 	    ctx->nfs_server.addrlen != nfss->nfs_client->cl_addrlen ||
 	    !rpc_cmp_addr((struct sockaddr *)&ctx->nfs_server.address,
 			  (struct sockaddr *)&nfss->nfs_client->cl_addr))

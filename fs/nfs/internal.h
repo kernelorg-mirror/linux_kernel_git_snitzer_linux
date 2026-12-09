@@ -246,6 +246,14 @@ static inline fmode_t flags_to_mode(int flags)
 #define NFS_MAX_CONNECTIONS 128
 
 /*
+ * Server addresses of one NFSv3 mount: addr= and up to NFS_MAX_TRUNK_ADDRS - 1
+ * trunkaddr= options.  The unique-address accounting and the grow sampler are
+ * sized by NFS_MAX_TRANSPORTS.
+ */
+#define NFS_MAX_TRUNK_ADDRS 8
+static_assert(NFS_MAX_TRUNK_ADDRS <= NFS_MAX_TRANSPORTS);
+
+/*
  * Number of transports to open to a pNFS data server.
  *
  * The dataserver_nconnect module parameter overrides the value inherited
@@ -276,6 +284,8 @@ struct nfs_client_initdata {
 	u32 minorversion;
 	unsigned int nconnect;
 	unsigned int max_connect;
+	const struct sockaddr_storage *trunk;	/* trunkaddr= set, NFSv3 only */
+	unsigned int ntrunk;
 	struct net *net;
 	const struct rpc_timeout *timeparms;
 	const struct cred *cred;
@@ -338,6 +348,9 @@ struct nfs_fs_context {
 		unsigned short		nconnect;
 		unsigned short		max_connect;
 		unsigned short		export_path_len;
+		/* trunkaddr= in written order, after addr= (address 0) */
+		struct sockaddr_storage	trunk[NFS_MAX_TRUNK_ADDRS - 1];
+		unsigned char		ntrunk;
 	} nfs_server;
 
 	struct nfs_fh		*mntfh;
