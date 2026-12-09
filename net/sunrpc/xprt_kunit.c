@@ -1260,10 +1260,15 @@ struct xk_chain_task {
 	int seq;		/* order of the leg that exited */
 };
 
+enum { XK_WAKE_ANY, XK_WAKE_LOCAL, XK_WAKE_LOCAL_ONE };
+
 struct xk_chain {
 	struct rpc_wait_queue q;
 	atomic_t seq;
 	atomic_t freed;
+	int mode;		/* XK_WAKE_LOCAL*: woken legs must run on @cpu's per-CPU worker */
+	int cpu;		/* the waking CPU */
+	atomic_t off_cpu;	/* woken legs that ran elsewhere */
 	struct xk_chain_task t[XK_CHAIN_MAX];
 };
 
@@ -1271,8 +1276,13 @@ static void xk_chain_prepare(struct rpc_task *task, void *calldata)
 {
 	struct xk_chain_task *t = calldata;
 
-	if (t->sleeps < 0)	/* not the first call */
+	if (t->sleeps < 0) {	/* not the first call: a woken leg */
 		t->legs++;
+		if (t->c->mode != XK_WAKE_ANY &&
+		    (current->nr_cpus_allowed != 1 ||
+		     raw_smp_processor_id() != READ_ONCE(t->c->cpu)))
+			atomic_inc(&t->c->off_cpu);
+	}
 	if (t->sleeps != 0 && t->sleeps != -1) {
 		t->sleeps = t->sleeps > 0 ? -t->sleeps : t->sleeps + 1;
 		rpc_sleep_on(&t->c->q, task, NULL);
@@ -1346,21 +1356,34 @@ static unsigned int xk_chain_wake(struct kunit *test, struct xk_chain *c, unsign
 	}
 	spin_unlock(&c->q.lock);
 	KUNIT_ASSERT_EQ(test, i, n);
-	ret = rpc_wake_up_finish_deferred_many(&woken, own_runs);
+	migrate_disable();	/* the legs must run on this CPU */
+	WRITE_ONCE(c->cpu, raw_smp_processor_id());
+	if (c->mode == XK_WAKE_LOCAL_ONE && n == 1) {
+		list_del(&def->u.tk_wait.list);
+		rpc_wake_up_finish_deferred(def);
+		ret = 1;
+	} else {
+		ret = rpc_wake_up_finish_deferred_many(&woken, own_runs);
+	}
+	migrate_enable();
 	KUNIT_EXPECT_TRUE(test, list_empty(&woken));
 	return ret;
 }
 
 /* @kinds: 'n' no-sleep leg, 's' leg that may sleep, 'w' no-sleep swapper, 'r' no-sleep that parks twice */
 static void xk_chain_case(struct kunit *test, const char *kinds, bool own_runs,
-			  unsigned int items, bool ordered)
+			  unsigned int items, bool ordered, int mode)
 {
 	struct xk_chain *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
 	unsigned int n = strlen(kinds), i, nreq = 0, legs;
 	int order[XK_CHAIN_MAX], last = 0;
 
+	/* On one CPU every worker, unbound rpciod's too, passes the L1a check. */
+	if (mode != XK_WAKE_ANY && num_online_cpus() < 2)
+		kunit_skip(test, "L1a needs 2 online CPUs");
 	KUNIT_ASSERT_NOT_NULL(test, c);
 	KUNIT_ASSERT_LE(test, n, XK_CHAIN_MAX);
+	c->mode = mode;
 	rpc_init_wait_queue(&c->q, "xk_chain");
 	for (i = 0; i < n; i++) {
 		nreq += kinds[i] == 'r';
@@ -1385,43 +1408,73 @@ static void xk_chain_case(struct kunit *test, const char *kinds, bool own_runs,
 			last = c->t[order[i]].seq;
 		}
 	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->off_cpu), 0);
 	rpc_destroy_wait_queue(&c->q);
 }
 
 /* Four chainable, the pass runs one leg: one item carries all four, in wake order */
 static void xk_chain_one(struct kunit *test)
 {
-	xk_chain_case(test, "nnnn", true, 1, true);
+	xk_chain_case(test, "nnnn", true, 1, true, XK_WAKE_ANY);
 }
 
 /* Five chainable, nobody runs a leg: two items (3 + 2); all legs run once, all free */
 static void xk_chain_split(struct kunit *test)
 {
-	xk_chain_case(test, "nnnnn", false, 2, false);
+	xk_chain_case(test, "nnnnn", false, 2, false, XK_WAKE_ANY);
 }
 
 /* A swapper goes alone: 2 chainable + swapper -> 2 items, not 1 */
 static void xk_chain_swapper(struct kunit *test)
 {
-	xk_chain_case(test, "nwn", true, 2, false);
+	xk_chain_case(test, "nwn", true, 2, false, XK_WAKE_ANY);
 }
 
 /* A leg that may sleep goes alone: 2 chainable + sleeper -> 2 items, not 1 */
 static void xk_chain_sleeper(struct kunit *test)
 {
-	xk_chain_case(test, "nsn", true, 2, false);
+	xk_chain_case(test, "nsn", true, 2, false, XK_WAKE_ANY);
 }
 
 /* Mixed: chain of 2 + swapper + sleeper -> 3 items */
 static void xk_chain_mixed(struct kunit *test)
 {
-	xk_chain_case(test, "nwsn", true, 3, false);
+	xk_chain_case(test, "nwsn", true, 3, false, XK_WAKE_ANY);
 }
 
 /* A chained member parks again from its leg; woken again, it runs and frees once */
 static void xk_chain_requeue(struct kunit *test)
 {
-	xk_chain_case(test, "nrn", true, 1, false);
+	xk_chain_case(test, "nrn", true, 1, false, XK_WAKE_ANY);
+}
+
+/*
+ * L1a: every woken leg of a slot hand-off runs once, on a per-CPU worker of
+ * the CPU that woke it (rpc_wake_up_finish_deferred and every item of
+ * rpc_wake_up_finish_deferred_many), not on unbound rpciod.
+ */
+static void xk_wake_local_one(struct kunit *test)
+{
+	xk_chain_case(test, "n", false, 1, false, XK_WAKE_LOCAL_ONE);
+}
+
+/* rpc_wake_up_finish_deferred_many: a chain of one */
+static void xk_wake_local_many_one(struct kunit *test)
+{
+	xk_chain_case(test, "n", false, 1, false, XK_WAKE_LOCAL);
+}
+
+/* two chains (3 + 2), each carrier's legs on the waking CPU */
+static void xk_wake_local_chains(struct kunit *test)
+{
+	xk_chain_case(test, "nnnnn", false, 2, false, XK_WAKE_LOCAL);
+}
+
+/* a chain of 2, a swapper and a may-sleep single; a requeued leg woken again */
+static void xk_wake_local_mixed(struct kunit *test)
+{
+	xk_chain_case(test, "nwsn", true, 3, false, XK_WAKE_LOCAL);
+	xk_chain_case(test, "nrn", true, 1, false, XK_WAKE_LOCAL);
 }
 
 /*
@@ -3082,6 +3135,10 @@ static struct kunit_case xk_cases[] = {
 	KUNIT_CASE(xk_chain_sleeper),
 	KUNIT_CASE(xk_chain_mixed),
 	KUNIT_CASE(xk_chain_requeue),
+	KUNIT_CASE(xk_wake_local_one),
+	KUNIT_CASE(xk_wake_local_many_one),
+	KUNIT_CASE(xk_wake_local_chains),
+	KUNIT_CASE(xk_wake_local_mixed),
 	KUNIT_CASE(xk_tcp_inline_release),
 	KUNIT_CASE(xk_tcp_release_shutdown),
 	KUNIT_CASE(xk_tcp_held_release),

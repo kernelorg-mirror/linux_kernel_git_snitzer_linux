@@ -59,6 +59,8 @@ struct workqueue_struct *rpciod_workqueue __read_mostly;
 EXPORT_SYMBOL_IF_KUNIT(rpciod_workqueue);
 struct workqueue_struct *xprtiod_workqueue __read_mostly;
 EXPORT_SYMBOL_GPL(xprtiod_workqueue);
+/* per-CPU: a slot hand-off's woken task runs on the CPU that freed the slot */
+static struct workqueue_struct *rpciod_wake_workqueue __read_mostly;
 
 gfp_t rpc_task_gfp_mask(void)
 {
@@ -1037,17 +1039,30 @@ struct rpc_task *rpc_wake_up_first_deferred_locked(struct rpc_wait_queue *queue,
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_first_deferred_locked);
 
+/*
+ * Queue a deferred wake's work item on the current CPU.  Preemption is off
+ * from the CPU read to the queue, so that CPU is online.
+ */
+static void rpc_queue_wake(struct workqueue_struct *wq, struct rpc_task *task,
+			   work_func_t fn)
+{
+	INIT_WORK(&task->u.tk_work, fn);
+	queue_work_on(get_cpu(), wq, &task->u.tk_work);
+	put_cpu();
+}
+
 /**
  * rpc_wake_up_finish_deferred - queue a task from rpc_wake_up_first_deferred
  * @task: the task it returned through @deferred
  *
  * Touches only @task's work item.  The caller's rpc_make_runnable() set
- * RPC_TASK_RUNNING, and only this queue_work() can run the task, so nothing
- * else can run or release it first.
+ * RPC_TASK_RUNNING, and only this queue_work_on() can run the task, so
+ * nothing else can run or release it first.  The task runs on the current
+ * CPU: the one that freed what it waited for.
  */
 void rpc_wake_up_finish_deferred(struct rpc_task *task)
 {
-	rpc_queue_runnable(rpciod_workqueue, task);
+	rpc_queue_wake(rpciod_wake_workqueue, task, rpc_async_schedule);
 }
 EXPORT_SYMBOL_GPL(rpc_wake_up_finish_deferred);
 
@@ -1095,18 +1110,19 @@ EXPORT_SYMBOL_IF_KUNIT(rpc_wake_chain_count);
  * sleep, is queued alone.  The rest (n) go out as rpc_wake_chain_count() work
  * items of near-equal length in list order, each of which runs its tasks' legs
  * one after the other (rpc_async_schedule_chain); a chain of one is queued as
- * rpc_wake_up_finish_deferred() does.  @woken is empty on return.  Returns the
- * number of work items queued.
+ * rpc_wake_up_finish_deferred() does.  Every item runs on the current CPU.
+ * @woken is empty on return.  Returns the number of work items queued.
  */
 unsigned int rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_runs)
 {
+	struct workqueue_struct *wq = rpciod_wake_workqueue;
 	struct rpc_task *t, *tmp, *first, *prev;
 	unsigned int n = 0, k, j, len, queued = 0;
 
 	list_for_each_entry_safe(t, tmp, woken, u.tk_wait.list) {
 		if (RPC_IS_SWAPPER(t) || !rpc_leg_nosleep(t)) {
 			list_del(&t->u.tk_wait.list);
-			rpc_queue_runnable(rpciod_workqueue, t);
+			rpc_queue_wake(wq, t, rpc_async_schedule);
 			queued++;
 		} else {
 			n++;
@@ -1117,7 +1133,7 @@ unsigned int rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_
 		len = n / k + (j < n % k);
 		t = rpc_wake_pop(woken);
 		if (len == 1) {
-			rpc_queue_runnable(rpciod_workqueue, t);
+			rpc_queue_wake(wq, t, rpc_async_schedule);
 			continue;
 		}
 		/* followers linked forward, the carrier last and pointing at the first */
@@ -1129,9 +1145,8 @@ unsigned int rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_
 		}
 		prev->u.tk_chain.next = NULL;
 		t = rpc_wake_pop(woken);
-		INIT_WORK(&t->u.tk_work, rpc_async_schedule_chain);
-		t->u.tk_chain.next = first;
-		queue_work(rpciod_workqueue, &t->u.tk_work);
+		t->u.tk_chain.next = first;	/* INIT_WORK leaves it */
+		rpc_queue_wake(wq, t, rpc_async_schedule_chain);
 	}
 	return queued;
 }
@@ -1934,6 +1949,13 @@ static int rpciod_start(void)
 	if (!wq)
 		goto out_failed;
 	rpciod_workqueue = wq;
+	/* a per-CPU rpciod is already the woken tasks' per-CPU queue */
+	if (!rpciod_per_cpu)
+		wq = alloc_workqueue("rpciod_wake",
+				     (wq_flags & ~WQ_UNBOUND) | WQ_PERCPU, 0);
+	if (!wq)
+		goto free_rpciod;
+	rpciod_wake_workqueue = wq;
 	/*
 	 * The cache affinity scope gives each last level cache one worker pool,
 	 * so a work item runs on any CPU sharing the queuing CPU's LLC, not only
@@ -1941,7 +1963,7 @@ static int rpciod_start(void)
 	 */
 	wq = alloc_workqueue("xprtiod", wq_flags, 0);
 	if (!wq)
-		goto free_rpciod;
+		goto free_wake;
 	attrs = alloc_workqueue_attrs();
 	if (!attrs)
 		goto free_xprtiod;
@@ -1954,6 +1976,10 @@ static int rpciod_start(void)
 	return 1;
 free_xprtiod:
 	destroy_workqueue(wq);
+free_wake:
+	if (rpciod_wake_workqueue != rpciod_workqueue)
+		destroy_workqueue(rpciod_wake_workqueue);
+	rpciod_wake_workqueue = NULL;
 free_rpciod:
 	wq = rpciod_workqueue;
 	rpciod_workqueue = NULL;
@@ -1969,6 +1995,9 @@ static void rpciod_stop(void)
 	if (rpciod_workqueue == NULL)
 		return;
 
+	if (rpciod_wake_workqueue != rpciod_workqueue)
+		destroy_workqueue(rpciod_wake_workqueue);
+	rpciod_wake_workqueue = NULL;
 	wq = rpciod_workqueue;
 	rpciod_workqueue = NULL;
 	destroy_workqueue(wq);
