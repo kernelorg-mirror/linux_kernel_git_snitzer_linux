@@ -19,6 +19,7 @@ obj-$(CONFIG_SUNRPC_REPLY_RECYCLE_KUNIT_TEST) += svc_reply_recycle_kunit.o
 obj-$(CONFIG_SUNRPC_SVCAUTH_UNIX_KUNIT_TEST) += svcauth_unix_kunit.o
 obj-$(CONFIG_SUNRPC_SCHED_KUNIT_TEST) += sched_kunit.o
 obj-$(CONFIG_SUNRPC_XPRT_KUNIT_TEST) += xprt_kunit.o
+obj-$(CONFIG_SUNRPC_AUTH_UNIX_KUNIT_TEST) += auth_unix_kunit.o
 
 sunrpc-y := clnt.o xprt.o socklib.o xprtsock.o sched.o \
 	    auth.o auth_null.o auth_tls.o auth_unix.o \

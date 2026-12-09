@@ -17,6 +17,7 @@
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/gss_api.h>
 #include <linux/spinlock.h>
+#include <kunit/visibility.h>
 
 #include <trace/events/sunrpc.h>
 
@@ -862,6 +863,7 @@ rpcauth_invalcred(struct rpc_task *task)
 	if (cred && cred->cr_auth->au_flavor != RPC_AUTH_UNIX)
 		clear_bit(RPCAUTH_CRED_UPTODATE, &cred->cr_flags);
 }
+EXPORT_SYMBOL_IF_KUNIT(rpcauth_invalcred);
 
 int
 rpcauth_uptodatecred(struct rpc_task *task)

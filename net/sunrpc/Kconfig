@@ -194,6 +194,20 @@ config SUNRPC_XPRT_KUNIT_TEST
 
 	  For more information, see Documentation/dev-tools/kunit/.
 
+config SUNRPC_AUTH_UNIX_KUNIT_TEST
+	tristate "KUnit tests for the SUNRPC AUTH_UNIX per-CPU cred" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SUNRPC
+	default KUNIT_ALL_TESTS
+	help
+	  Build focused tests for the client's AUTH_UNIX credential lookup:
+	  a CPU's cached rpc_cred is reused only for an identity that
+	  matches it, the marshalled credential and verifier are the bytes
+	  RFC 5531 describes, and a replaced cred is released. These tests
+	  are intended for kernel developers and are not useful in a
+	  production kernel.
+
+	  For more information, see Documentation/dev-tools/kunit/.
+
 config SUNRPC_XPRT_RDMA
 	tristate "RPC-over-RDMA transport"
 	depends on SUNRPC && INFINIBAND && INFINIBAND_ADDR_TRANS
