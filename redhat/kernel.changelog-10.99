@@ -1,3 +1,28 @@
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-23]
+- trond-nfs-next takes the 11 commits trond-nfs/testing has added, each
+  cherry-picked with -xs: pNFS layout header use-after-free and DS
+  connect signal fixes, an nr_active_delegations underflow fix, four GSS
+  reply checks in SUNRPC, the 'nosoftreval' mount option, an open
+  context fix in nfs_redirty_request(), a blocklayout include, and Jeff
+  Layton's "NFS/localio: complete a write outside of
+  file_start_write()", which nfs-testing-canary no longer carries; the
+  topics built on it are rebased, code unchanged, and the
+  nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+- Add nfsd-7.4-3: Chuck Lever's third v7.4-rc fixes pull, cherry-picked
+  with -xs, on nfsd-7.4-2: "nfsd: don't block on a file lease while
+  holding the parent lock"
+- nfsd-next is all of cel/nfsd-next after its v7.4-rc6 base, on
+  nfsd-7.4-3: 43 commits new to this tree, among them PUTFH, SECINFO
+  and secure-port export security checks, READ payload placement in the
+  reply pages and the Write chunk, random client, session and
+  COPY_NOTIFY identifiers, and TCP and UDP replies sent from rq_bvec.
+  It now carries "NFSD: Refuse a direct READ whose aligned range exceeds
+  the reply pages", so nfsd-testing has no commits of its own, and the
+  topics built on nfsd-next are rebased, code unchanged
+- configs leaves NFSD_STATE_KUNIT_TEST and SUNRPC_KUNIT_TEST, the KUnit
+  suites nfsd-next adds, unset
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-22]
 - nfsd-testing-canary-dontcache: the DONTCACHE pass and trim work is
   queued on system_dfl_wq rather than the deprecated system_unbound_wq,
