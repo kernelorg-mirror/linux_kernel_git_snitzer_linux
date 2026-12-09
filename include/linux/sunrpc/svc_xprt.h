@@ -312,7 +312,17 @@ struct svc_rtc_conn {
 	unsigned int		sent_head;
 	unsigned int		sent_count;
 	struct svc_reply_sent	*sent;
+	/*
+	 * S-0, work item only: a drain missed xpt_mutex and has not won it
+	 * since, and the calls taken since that miss (svc_rtc_pass() takes
+	 * none at SVC_RTC_MISS_CALLS).
+	 */
+	bool			drain_missed;
+	unsigned int		calls_since_miss;
 };
+
+/* Calls a connection takes after a drain miss before it holds receive */
+#define SVC_RTC_MISS_CALLS	(4 * SVC_RTC_SEND_BUDGET)
 
 /*
  * Pool rqsts per service.  Once armed the pool holds half again as many
@@ -408,7 +418,25 @@ enum {
 	SVC_RTC_THREAD_CALLS,		/* its last call peeked was not served */
 	SVC_RTC_SEND_MORE,		/* the reply being sent has more after it */
 	SVC_RTC_AGAIN,			/* re-diverted from its own pass */
+	SVC_RTC_SEND_WANT,		/* drain missed xpt_mutex: kick on release */
 };
+
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+/* S-0 drain counters (sunrpc.svc_s0_stats=1), summed over CPUs */
+struct svc_s0_stats {
+	u64	drain_miss;		/* SVC_RTC_SEND_WANT newly set */
+	u64	drain_self_clear;	/* a winning drain cleared it */
+	u64	drain_recheck_hit;	/* a mutex release cleared it, kicked */
+	u64	drain_second_win;	/* the trylock after setting it won */
+	u64	drain_rx_hold;		/* passes held receive at the cap */
+	u64	drain_batch_max;	/* most replies sent in one hold */
+};
+#if IS_ENABLED(CONFIG_KUNIT)
+void svc_s0_stats_sum(struct svc_s0_stats *sum);
+struct kernel_param;
+int svc_s0_stats_set(const char *val, const struct kernel_param *kp);
+#endif
+#endif
 
 struct svc_rtc_stats {
 	u64	diverted;
@@ -444,6 +472,7 @@ u64 svc_rtc_kunit_send_full(void);	/* KUnit: receives held back */
 void	svc_rtc_pool_resize(struct svc_serv *serv);
 struct seq_file;
 void	svc_rtc_stats_show(struct seq_file *m);
+void	svc_rtc_send_released(struct svc_xprt *xprt);
 #if IS_ENABLED(CONFIG_KUNIT)
 int	svc_rtc_serv_prepare(struct svc_serv *serv);
 int	svc_rtc_xprt_attach(struct svc_xprt *xprt, gfp_t gfp);

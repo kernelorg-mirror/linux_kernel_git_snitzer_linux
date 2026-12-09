@@ -1374,6 +1374,102 @@ static atomic_long_t svc_rtc_pool_grown;
 static atomic_long_t svc_rtc_pool_shrunk;
 
 #define svc_rtc_stat_inc(field)	this_cpu_inc(svc_rtc_stats.field)
+
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+/*
+ * S-0 drain counters.  Counted only while sunrpc.svc_s0_stats=1 turns
+ * svc_s0_stats_key on; with it off each site is one patched-out jump.
+ * At quiesce (sendq and pending empty, SVC_RTC_SEND_WANT clear, no pass
+ * queued) every miss's WANT was cleared once, by a win or by a release:
+ * drain_miss == drain_self_clear + drain_recheck_hit.
+ */
+static DEFINE_PER_CPU(struct svc_s0_stats, svc_s0_stats_pc);
+static DEFINE_STATIC_KEY_FALSE(svc_s0_stats_key);
+
+#define svc_s0_stat_inc(field)						\
+	do {								\
+		if (static_branch_unlikely(&svc_s0_stats_key))		\
+			this_cpu_inc(svc_s0_stats_pc.field);		\
+	} while (0)
+
+static void svc_s0_stat_batch(unsigned int n)
+{
+	struct svc_s0_stats *st;
+
+	if (!static_branch_unlikely(&svc_s0_stats_key))
+		return;
+	st = get_cpu_ptr(&svc_s0_stats_pc);
+	if (n > st->drain_batch_max)
+		WRITE_ONCE(st->drain_batch_max, n);
+	put_cpu_ptr(&svc_s0_stats_pc);
+}
+
+VISIBLE_IF_KUNIT int svc_s0_stats_set(const char *val,
+				      const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (on)
+		static_branch_enable(&svc_s0_stats_key);
+	else
+		static_branch_disable(&svc_s0_stats_key);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_s0_stats_set);
+
+static int svc_s0_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", static_key_enabled(&svc_s0_stats_key));
+}
+
+static const struct kernel_param_ops svc_s0_stats_ops = {
+	.set	= svc_s0_stats_set,
+	.get	= svc_s0_stats_get,
+};
+module_param_cb(svc_s0_stats, &svc_s0_stats_ops, NULL, 0644);
+MODULE_PARM_DESC(svc_s0_stats,
+		 "1 = count S-0 reply drain counters (nfsd debugfs rtc_stats)");
+
+/* Sums, but drain_batch_max is the largest of the CPUs' */
+VISIBLE_IF_KUNIT void svc_s0_stats_sum(struct svc_s0_stats *sum)
+{
+	int cpu;
+
+	memset(sum, 0, sizeof(*sum));
+	for_each_possible_cpu(cpu) {
+		const struct svc_s0_stats *st = per_cpu_ptr(&svc_s0_stats_pc,
+							    cpu);
+
+		sum->drain_miss += READ_ONCE(st->drain_miss);
+		sum->drain_self_clear += READ_ONCE(st->drain_self_clear);
+		sum->drain_recheck_hit += READ_ONCE(st->drain_recheck_hit);
+		sum->drain_second_win += READ_ONCE(st->drain_second_win);
+		sum->drain_rx_hold += READ_ONCE(st->drain_rx_hold);
+		sum->drain_batch_max = max(sum->drain_batch_max,
+					   READ_ONCE(st->drain_batch_max));
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_s0_stats_sum);
+
+static void svc_s0_stats_show(struct seq_file *m)
+{
+	struct svc_s0_stats s;
+
+	svc_s0_stats_sum(&s);
+	seq_printf(m, "drain_miss %llu\ndrain_self_clear %llu\n"
+		   "drain_recheck_hit %llu\ndrain_second_win %llu\n"
+		   "drain_rx_hold %llu\ndrain_batch_max %llu\n",
+		   s.drain_miss, s.drain_self_clear, s.drain_recheck_hit,
+		   s.drain_second_win, s.drain_rx_hold, s.drain_batch_max);
+}
+#else
+#define svc_s0_stat_inc(field)	do { } while (0)
+static inline void svc_s0_stat_batch(unsigned int n) { }
+static inline void svc_s0_stats_show(struct seq_file *m) { }
+#endif
 #define svc_rtc_stat_add(field, n) this_cpu_add(svc_rtc_stats.field, (n))
 
 /**
@@ -1483,6 +1579,7 @@ void svc_rtc_stats_show(struct seq_file *m)
 					   undiverted);
 			}
 		}
+		svc_s0_stats_show(m);
 		seq_printf(m, "rebalanced %ld\n",
 			   atomic_long_read(&svc_rtc_rebalanced));
 		seq_printf(m, "pool_rqsts %d\npool_peak %u\n"
@@ -2130,6 +2227,77 @@ static void svc_rtc_send_unlock(struct svc_xprt *xprt)
 		mutex_unlock(&xprt->xpt_mutex);
 }
 
+/*
+ * S-0: the drain does not wait on xpt_mutex.  TCP holders (thread
+ * senders, backchannel Calls, the rtc FIFO itself) release it through
+ * svc_rtc_send_released(); a missing drain sets SVC_RTC_SEND_WANT, and
+ * the next release clears it and kicks the work item.  Invariant: rtc
+ * replies queued implies the work item is running or queued, or WANT is
+ * set and a holder tests it after its unlock.  Store-then-check on both
+ * sides: the drain sets WANT, then trylocks; a holder unlocks, then
+ * tests WANT (both with a full barrier between), so at least one of the
+ * two sees the other.  Only the work item sets WANT.
+ *
+ * A win, the blocking lock or a dead drain clears the miss: the calls
+ * counted since it are zeroed and WANT is cleared if set.
+ */
+static void svc_rtc_drain_won(struct svc_rtc_conn *conn)
+{
+	/* A plain test of our own earlier set; a stale 1 is harmless. */
+	if (test_bit(SVC_RTC_SEND_WANT, &conn->flags) &&
+	    test_and_clear_bit(SVC_RTC_SEND_WANT, &conn->flags))
+		svc_s0_stat_inc(drain_self_clear);
+	conn->drain_missed = false;
+	conn->calls_since_miss = 0;
+}
+
+/* Take xpt_mutex for a live drain; false: missed, replies stay queued. */
+static bool svc_rtc_drain_lock(struct svc_rtc_conn *conn)
+{
+	struct svc_xprt *xprt = conn->xprt;
+	struct mutex *mutex = &xprt->xpt_mutex;
+
+	/* Only TCP holders release through svc_rtc_send_released(). */
+	if (!xprt->xpt_ops->xpo_send_unlock) {
+		mutex_lock(mutex);
+		goto won;
+	}
+	if (mutex_trylock(mutex))
+		goto won;
+	if (!test_and_set_bit(SVC_RTC_SEND_WANT, &conn->flags))
+		svc_s0_stat_inc(drain_miss);
+	/* Order the set before the trylock; pairs with the holder's unlock+mb. */
+	smp_mb__after_atomic();
+	if (!mutex_trylock(mutex)) {
+		conn->drain_missed = true;
+		return false;
+	}
+	svc_s0_stat_inc(drain_second_win);
+won:
+	svc_rtc_drain_won(conn);
+	return true;
+}
+
+/**
+ * svc_rtc_send_released - A TCP xpt_mutex holder has released it
+ * @xprt: the transport
+ *
+ * The caller has a full barrier between its mutex_unlock() and this
+ * call.  If a drain missed the mutex meanwhile, kick the work item to
+ * drain again.
+ */
+void svc_rtc_send_released(struct svc_xprt *xprt)
+{
+	struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+
+	if (conn && test_bit(SVC_RTC_SEND_WANT, &conn->flags) &&
+	    test_and_clear_bit(SVC_RTC_SEND_WANT, &conn->flags)) {
+		svc_s0_stat_inc(drain_recheck_hit);
+		svc_rtc_kick(conn);
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_send_released);
+
 /* The connection is being torn down: its replies are released unsent. */
 static bool svc_rtc_conn_dead(struct svc_rtc_conn *conn)
 {
@@ -2201,6 +2369,9 @@ static unsigned int svc_rtc_send_batch(struct svc_rtc_conn *conn,
  * A live drain that finds the connection stopping between two replies
  * releases the rest as a dead one would: each send may wait out the
  * socket's send timeout, and svc_rtc_xprt_stop() waits for the drain.
+ * On TCP a live drain never waits on xpt_mutex: if it misses it (twice,
+ * svc_rtc_drain_lock()) it sends nothing and sets @conn->drain_missed;
+ * the holder's release kicks the work item.
  *
  * Return: the number of replies handled.
  */
@@ -2216,8 +2387,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		svc_rtc_drain_count(conn, 0);
 		return 0;
 	}
-	if (!dead)
-		mutex_lock(&xprt->xpt_mutex);
+	if (dead)
+		svc_rtc_drain_won(conn);
+	else if (!svc_rtc_drain_lock(conn))
+		return 0;
 	if (!dead && xprt->xpt_ops->xpo_sendto_batch &&
 	    !svc_rtc_conn_dead(conn))
 		n = svc_rtc_send_batch(conn, budget, more);
@@ -2227,6 +2400,7 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		struct svc_rtc_send *send;
 
 		if (!dead && svc_rtc_conn_dead(conn)) {
+			svc_s0_stat_batch(n);
 			svc_rtc_send_unlock(xprt);
 			dead = true;
 			budget = UINT_MAX;
@@ -2244,8 +2418,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		n++;
 	}
 	clear_bit(SVC_RTC_SEND_MORE, &conn->flags);
-	if (!dead)
+	if (!dead) {
+		svc_s0_stat_batch(n);
 		svc_rtc_send_unlock(xprt);
+	}
 
 	svc_rtc_stat_add(sends, n);
 	svc_rtc_stat_inc(send_batches);
@@ -2317,6 +2493,7 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 	struct svc_xprt *xprt = conn->xprt;
 	unsigned int recvs = SVC_RTC_RECV_BUDGET;
 	enum svc_rtc_reason reason;
+	bool capped = false;
 	bool hold = false;
 	bool dead;
 
@@ -2326,6 +2503,20 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 again:
 	svc_rtc_run_completions(conn);
 
+	/*
+	 * S-0 cap: after a drain miss take at most SVC_RTC_MISS_CALLS calls,
+	 * so rqsts held stay within those in flight at the miss plus the
+	 * cap.  Tested before RECV is cleared: XPT_BUSY stays ours and RECV
+	 * set, so nothing requeues; the holder's release kicks the pass that
+	 * drains, zeroes the count and receives.
+	 */
+	if (conn->drain_missed &&
+	    conn->calls_since_miss >= SVC_RTC_MISS_CALLS) {
+		if (test_bit(SVC_RTC_RECV, &conn->flags))
+			svc_s0_stat_inc(drain_rx_hold);
+		capped = true;
+		goto sends;
+	}
 	if (test_and_clear_bit(SVC_RTC_RECV, &conn->flags)) {
 		if (svc_rtc_send_full(conn)) {
 			hold = true;
@@ -2333,10 +2524,12 @@ again:
 		}
 		switch (svc_rtc_recv_step(xprt, &reason, NULL)) {
 		case SVC_RTC_THREAD:
+			conn->calls_since_miss += conn->drain_missed;
 			svc_rtc_stat_inc(fallback[reason]);
 			svc_xprt_enqueue_thread(xprt);
 			break;
 		case SVC_RTC_FAST:
+			conn->calls_since_miss += conn->drain_missed;
 			svc_rtc_fast(conn);
 			break;
 		case SVC_RTC_WAIT:
@@ -2356,6 +2549,11 @@ again:
 sends:
 	dead = svc_rtc_conn_dead(conn);
 	svc_rtc_drain_sends(conn, dead);
+	/* Capped and now won (a dead drain counts): receive on the kept RECV. */
+	if (capped && !conn->drain_missed) {
+		capped = false;
+		goto again;
+	}
 
 	/*
 	 * Replies left over the send budget go out on the next pass.  That
@@ -2364,8 +2562,11 @@ sends:
 	 * svc_rtc_queue_send() kick that queued them may have been absorbed
 	 * by this pass, so nothing else runs the work for them.  A dead
 	 * drain left nothing; a reply queued since was queued with a kick.
+	 * A drain that missed xpt_mutex is kicked by the holder's release:
+	 * kicking here would requeue the pass for the whole hold.
 	 */
-	if (!dead && (conn->pending || !llist_empty(&conn->sendq))) {
+	if (!dead && !conn->drain_missed &&
+	    (conn->pending || !llist_empty(&conn->sendq))) {
 		svc_rtc_stat_inc(budget_exhausted);
 		svc_rtc_kick(conn);
 	}

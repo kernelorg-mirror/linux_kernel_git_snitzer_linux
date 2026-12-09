@@ -7339,6 +7339,18 @@ static void svc_tcp_send_handoff(struct svc_sock *svsk)
 }
 
 /*
+ * Unlock xpt_mutex and kick an rtc drain that missed it (S-0): the full
+ * barrier orders the unlock before svc_rtc_send_released()'s WANT test,
+ * against the drain's set of WANT before its second trylock.
+ */
+static void svc_tcp_mutex_release(struct svc_sock *svsk)
+{
+	mutex_unlock(&svsk->sk_xprt.xpt_mutex);
+	smp_mb();
+	svc_rtc_send_released(&svsk->sk_xprt);
+}
+
+/*
  * Release xpt_mutex without stranding a queued send, after sending up
  * to @budget more queued records, SVC_TCP_SEND_BATCH per hold.
  *
@@ -7364,7 +7376,7 @@ static void svc_tcp_send_unlock(struct svc_sock *svsk, unsigned int budget)
 		       !llist_empty(&svsk->sk_send_queue)) {
 			if (!budget) {
 				svc_tcp_send_handoff(svsk);
-				mutex_unlock(mutex);
+				svc_tcp_mutex_release(svsk);
 				return;
 			}
 			budget -= svc_tcp_combine_sends(svsk,
@@ -7374,16 +7386,17 @@ static void svc_tcp_send_unlock(struct svc_sock *svsk, unsigned int budget)
 					llist_empty(&svsk->sk_send_queue)))
 				continue;
 			/* Between batches: let mutex_lock() waiters in. */
-			mutex_unlock(mutex);
+			svc_tcp_mutex_release(svsk);
 			cond_resched();
 			mutex_lock(mutex);
 		}
 		mutex_unlock(mutex);
 		/* Order the unlock before the queue check; pairs with the
 		 * full barrier of llist_add()'s cmpxchg before a sender's
-		 * mutex_trylock().
+		 * mutex_trylock().  And before the WANT test (S-0).
 		 */
 		smp_mb();
+		svc_rtc_send_released(&svsk->sk_xprt);
 		if (llist_empty(&svsk->sk_send_queue))
 			return;
 		cond_resched();
@@ -7454,7 +7467,7 @@ VISIBLE_IF_KUNIT int __svc_tcp_send(struct svc_sock *svsk,
 		 * oldest queued sender (it may be us) and wait our turn.
 		 */
 		svc_tcp_send_handoff(svsk);
-		mutex_unlock(mutex);
+		svc_tcp_mutex_release(svsk);
 		locked = false;
 	}
 	/*

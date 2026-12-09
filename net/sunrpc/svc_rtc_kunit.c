@@ -895,6 +895,243 @@ static void rtc_tcp_rtc_release_hands_off(struct kunit *test)
 	rtc_xprt_teardown(test, &set->serv, xprt);
 }
 
+/*
+ * S-0: the rtc drain does not wait on xpt_mutex.  These drive one
+ * reply through a TCP fixture (xpo_send_unlock set, so the drain takes
+ * the trylock + SVC_RTC_SEND_WANT path).
+ */
+struct rtc_s0_send {
+	struct svc_rtc_send	send;
+	atomic_t		calls;
+	bool			locked;
+};
+
+static void rtc_s0_send_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			   bool dead)
+{
+	struct rtc_s0_send *s = container_of(send, struct rtc_s0_send, send);
+
+	s->locked = !dead && mutex_is_locked(&xprt->xpt_mutex);
+	atomic_inc(&s->calls);
+}
+
+static void rtc_s0_flush(struct svc_rtc_conn *conn)
+{
+	flush_work(&conn->work);
+	flush_work(&conn->work_alt);
+	flush_work(&conn->work);
+}
+
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+static void rtc_s0_stats_begin(struct kunit *test, struct svc_s0_stats *st)
+{
+	KUNIT_ASSERT_EQ(test, svc_s0_stats_set("1", NULL), 0);
+	svc_s0_stats_sum(st);
+}
+
+/* Counter deltas since @st: drain_miss, self_clear, recheck_hit */
+static void rtc_s0_stats_expect(struct kunit *test,
+				const struct svc_s0_stats *st, u64 miss,
+				u64 self, u64 recheck)
+{
+	struct svc_s0_stats now;
+
+	svc_s0_stats_sum(&now);
+	KUNIT_EXPECT_EQ(test, now.drain_miss - st->drain_miss, miss);
+	KUNIT_EXPECT_EQ(test, now.drain_self_clear - st->drain_self_clear,
+			self);
+	KUNIT_EXPECT_EQ(test, now.drain_recheck_hit - st->drain_recheck_hit,
+			recheck);
+	KUNIT_EXPECT_EQ(test, svc_s0_stats_set("0", NULL), 0);
+}
+#else
+struct svc_s0_stats { int unused; };
+static void rtc_s0_stats_begin(struct kunit *test, struct svc_s0_stats *st) { }
+static void rtc_s0_stats_expect(struct kunit *test,
+				const struct svc_s0_stats *st, u64 miss,
+				u64 self, u64 recheck) { }
+#endif
+
+/*
+ * A drain that misses xpt_mutex sends nothing, sets WANT and returns;
+ * the holder's release clears WANT and kicks the work item, whose pass
+ * sends the reply exactly once, under the mutex.  Deterministic order:
+ * this task is the holder.
+ */
+static void rtc_s0_miss_release_kicks(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	set = rtc_tcp_set_new(test, 0, true);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	s->send.fn = rtc_s0_send_fn;
+	rtc_s0_stats_begin(test, &st);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_EXPECT_TRUE(test, conn->drain_missed);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 0);
+	svc_tcp_xpo_send_unlock(xprt);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	rtc_s0_flush(conn);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_TRUE(test, s->locked);
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, 0U);
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+	rtc_s0_stats_expect(test, &st, 1, 0, 1);
+	rtc_tcp_cleanup(set);
+	rtc_xprt_teardown(test, &set->serv, xprt);
+}
+
+/*
+ * The holder unlocks, the drain's next trylock wins before the holder
+ * tests WANT: the win clears WANT (self_clear) and the holder's late
+ * test finds it clear and kicks nothing.  Deterministic order: this task
+ * plays both sides, the holder's unlock and its WANT test split.
+ */
+static void rtc_s0_win_clears_want(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	set = rtc_tcp_set_new(test, 0, true);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	s->send.fn = rtc_s0_send_fn;
+	rtc_s0_stats_begin(test, &st);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	mutex_unlock(&xprt->xpt_mutex);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 1U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	smp_mb();
+	svc_rtc_send_released(xprt);
+	rtc_s0_flush(conn);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_TRUE(test, s->locked);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&xprt->xpt_mutex));
+	rtc_s0_stats_expect(test, &st, 1, 1, 0);
+	rtc_tcp_cleanup(set);
+	rtc_xprt_teardown(test, &set->serv, xprt);
+}
+
+struct rtc_s0_holder {
+	struct work_struct	work;
+	struct svc_xprt		*xprt;
+	struct completion	locked;
+	unsigned int		hold_us;
+};
+
+/* Take xpt_mutex, hold it a while, release through the S-0 helper. */
+static void rtc_s0_holder_fn(struct work_struct *work)
+{
+	struct rtc_s0_holder *h = container_of(work, struct rtc_s0_holder,
+					       work);
+
+	mutex_lock(&h->xprt->xpt_mutex);
+	complete(&h->locked);
+	if (h->hold_us)
+		udelay(h->hold_us);
+	svc_tcp_xpo_send_unlock(h->xprt);
+}
+
+#define RTC_S0_RACE_ITERS	2000
+
+/*
+ * No lost reply when a release races the miss: two kworkers, racing
+ * (not a fixed order).  Odd rounds wait until the holder has the mutex
+ * (the drain then misses, and the release lands somewhere in or after
+ * the miss sequence); even rounds do not wait.  Each round a holder kworker takes and releases
+ * xpt_mutex while a reply is queued with svc_rtc_queue_send(), whose
+ * pass drains it.  After the holder and every pass are flushed the
+ * reply must have been sent exactly once: a miss whose release kick
+ * was lost would leave it queued (the pass does not kick itself after a
+ * miss).  At the end WANT is clear and, with counters, every miss's
+ * WANT was cleared once.
+ */
+static void rtc_s0_release_races_miss(struct kunit *test)
+{
+	struct rtc_s0_send *sends;
+	struct rtc_s0_holder h;
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+	unsigned int i, lost = 0, twice = 0;
+
+	sends = kunit_kcalloc(test, RTC_S0_RACE_ITERS, sizeof(*sends),
+			      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sends);
+	set = rtc_tcp_set_new(test, 0, true);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	h.xprt = xprt;
+	init_completion(&h.locked);
+	INIT_WORK_ONSTACK(&h.work, rtc_s0_holder_fn);
+	rtc_s0_stats_begin(test, &st);
+
+	for (i = 0; i < RTC_S0_RACE_ITERS; i++) {
+		struct rtc_s0_send *s = &sends[i];
+
+		s->send.fn = rtc_s0_send_fn;
+		h.hold_us = get_random_u32_below(i & 1 ? 200 : 20);
+		reinit_completion(&h.locked);
+		queue_work(system_unbound_wq, &h.work);
+		if (i & 1)
+			wait_for_completion(&h.locked);
+		svc_rtc_queue_send(xprt, &s->send);
+		flush_work(&h.work);
+		rtc_s0_flush(conn);
+		lost += atomic_read(&s->calls) == 0;
+		twice += atomic_read(&s->calls) > 1;
+		if (atomic_read(&s->calls) == 0)
+			break;
+	}
+	destroy_work_on_stack(&h.work);
+	KUNIT_EXPECT_EQ(test, lost, 0U);
+	KUNIT_EXPECT_EQ(test, twice, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+	{
+		struct svc_s0_stats now;
+
+		svc_s0_stats_sum(&now);
+		KUNIT_EXPECT_EQ(test, now.drain_miss - st.drain_miss,
+				(now.drain_self_clear - st.drain_self_clear) +
+				(now.drain_recheck_hit - st.drain_recheck_hit));
+		kunit_info(test, "misses %llu second_win %llu\n",
+			   now.drain_miss - st.drain_miss,
+			   now.drain_second_win - st.drain_second_win);
+		KUNIT_EXPECT_EQ(test, svc_s0_stats_set("0", NULL), 0);
+	}
+#endif
+	/* A stranded reply is released unsent by teardown's final pass. */
+	rtc_tcp_cleanup(set);
+	rtc_xprt_teardown(test, &set->serv, xprt);
+}
+
 /* One hook per service; unregister returns with no run outstanding. */
 static void rtc_register_once(struct kunit *test)
 {
@@ -1401,6 +1638,193 @@ static void rtc_e2e_pool_empty(struct kunit *test)
 	rtc_e2e_kick(e, &a, &b);
 	KUNIT_EXPECT_EQ(test, RTC_FB(a, b, SVC_RTC_FB_POOL_EMPTY), 1);
 	rtc_e2e_expect_thread_unreceived(test, e);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * S-0 cap (M2): the e2e transport as a TCP one, whose holders release
+ * xpt_mutex through svc_rtc_send_released(), unlock then a full barrier
+ * then the WANT test, as svc_tcp_mutex_release() does.
+ */
+static void rtc_s0_x_send_unlock(struct svc_xprt *xprt)
+{
+	mutex_unlock(&xprt->xpt_mutex);
+	smp_mb();
+	svc_rtc_send_released(xprt);
+}
+
+static const struct svc_xprt_ops rtc_s0_x_ops = {
+	.xpo_rx_region_unconfine = rtc_x_rx_region_unconfine,
+	.xpo_recvfrom		= rtc_x_recvfrom,
+	.xpo_sendto		= rtc_x_sendto,
+	.xpo_sendto_locked	= rtc_x_sendto,
+	.xpo_peek_call		= rtc_x_peek,
+	.xpo_release_ctxt	= rtc_x_release_ctxt,
+	.xpo_has_wspace		= rtc_x_has_wspace,
+	.xpo_free		= rtc_x_free,
+	.xpo_send_unlock	= rtc_s0_x_send_unlock,
+};
+
+/* Neither of @conn's work items is queued: no pass is left to run. */
+static bool rtc_s0_idle(struct svc_rtc_conn *conn)
+{
+	return !work_pending(&conn->work) && !work_pending(&conn->work_alt);
+}
+
+/* One receive kick; true if the pass handed the transport to a thread. */
+static bool rtc_s0_recv_kick(struct rtc_e2e *e)
+{
+	struct svc_xprt *x;
+
+	set_bit(XPT_DATA, &e->xprt.xpt_flags);
+	svc_xprt_enqueue(&e->xprt);
+	rtc_s0_flush(e->xprt.xpt_rtc);
+	x = lwq_dequeue(&e->serv->sv_pools[0].sp_xprts, struct svc_xprt,
+			xpt_ready);
+	if (!x)
+		return false;
+	/* As the thread's receive would: the transport is free again. */
+	clear_bit(XPT_BUSY, &x->xpt_flags);
+	return x == &e->xprt;
+}
+
+/*
+ * S-0 cap, deterministic (this task holds xpt_mutex): after a miss each
+ * call a pass takes counts, on the thread fallback too (an unreadable
+ * peek here), and a missed pass does not queue itself again.  At
+ * SVC_RTC_MISS_CALLS the next pass takes nothing: RECV stays set and
+ * XPT_BUSY held (nothing requeues), WANT set.  The release kicks the
+ * pass that wins the drain, zeroes the count and takes the kept call.
+ */
+static void rtc_s0_cap_holds_recv(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_xprt *xprt = &e->xprt;
+	struct svc_rtc_conn *conn = xprt->xpt_rtc;
+	struct svc_s0_stats st;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	xprt->xpt_ops = &rtc_s0_x_ops;
+	e->peek_ret = -EIO;
+	s->send.fn = rtc_s0_send_fn;
+	rtc_s0_stats_begin(test, &st);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_ASSERT_TRUE(test, conn->drain_missed);
+	for (i = 0; i < SVC_RTC_MISS_CALLS; i++) {
+		KUNIT_ASSERT_TRUE(test, rtc_s0_recv_kick(e));
+		KUNIT_EXPECT_EQ(test, conn->calls_since_miss, i + 1);
+		KUNIT_EXPECT_TRUE(test, rtc_s0_idle(conn));
+	}
+	KUNIT_EXPECT_TRUE(test, conn->drain_missed);
+
+	/* At the cap: nothing taken, the receive kept for the release. */
+	KUNIT_EXPECT_FALSE(test, rtc_s0_recv_kick(e));
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_RECV, &conn->flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &xprt->xpt_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, SVC_RTC_MISS_CALLS);
+	KUNIT_EXPECT_TRUE(test, rtc_s0_idle(conn));
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 0);
+	KUNIT_EXPECT_EQ(test, e->recvs, 0U);
+
+	/* The release's pass: drain won, count zeroed, the kept call taken. */
+	rtc_s0_x_send_unlock(xprt);
+	rtc_s0_flush(conn);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_TRUE(test, s->locked);
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_RECV, &conn->flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_PTR_EQ(test,
+			    lwq_dequeue(&e->serv->sv_pools[0].sp_xprts,
+					struct svc_xprt, xpt_ready),
+			    xprt);
+	clear_bit(XPT_BUSY, &xprt->xpt_flags);
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+	{
+		struct svc_s0_stats now;
+
+		svc_s0_stats_sum(&now);
+		/* The capped pass and the release's pass before its win */
+		KUNIT_EXPECT_EQ(test, now.drain_rx_hold - st.drain_rx_hold, 2ULL);
+	}
+#endif
+	rtc_s0_stats_expect(test, &st, 1, 0, 1);
+	rtc_e2e_done(test, e);
+}
+
+/*
+ * S-0 cap on the FAST path: after a miss the calls a pass serves itself
+ * (readable peek, a pool rqst each) count as the thread fallback's do.
+ * The first RTC_S0_FAST calls are served on the work item, their replies
+ * queued behind the missed drain; the rest go to a thread.  At the cap
+ * the receive is kept; the release's pass sends every reply, zeroes the
+ * count and takes the kept call.
+ */
+#define RTC_S0_FAST	2U
+
+static void rtc_s0_cap_counts_fast(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_e2e *e = rtc_e2e_new(test, RTC_PROC_FAST);
+	struct svc_xprt *xprt = &e->xprt;
+	struct svc_rtc_conn *conn = xprt->xpt_rtc;
+	struct svc_rtc_stats a, b;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	/* A served call holds its pool rqst until its reply is sent. */
+	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(e->serv, RTC_S0_FAST), 0);
+	xprt->xpt_ops = &rtc_s0_x_ops;
+	s->send.fn = rtc_s0_send_fn;
+	svc_rtc_stats_sum(&a);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_ASSERT_TRUE(test, conn->drain_missed);
+	for (i = 0; i < SVC_RTC_MISS_CALLS; i++) {
+		bool fast = i < RTC_S0_FAST;
+
+		e->peek_ret = fast ? 0 : -EIO;
+		KUNIT_ASSERT_EQ(test, rtc_s0_recv_kick(e), !fast);
+		KUNIT_EXPECT_EQ(test, conn->calls_since_miss, i + 1);
+		KUNIT_EXPECT_EQ(test, e->recvs,
+				min_t(unsigned int, i + 1, RTC_S0_FAST));
+		KUNIT_EXPECT_TRUE(test, rtc_s0_idle(conn));
+	}
+	KUNIT_EXPECT_TRUE(test, conn->drain_missed);
+
+	/* At the cap: nothing taken, the receive kept for the release. */
+	KUNIT_EXPECT_FALSE(test, rtc_s0_recv_kick(e));
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_RECV, &conn->flags));
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, SVC_RTC_MISS_CALLS);
+	KUNIT_EXPECT_EQ(test, e->recvs, RTC_S0_FAST);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 0);
+	svc_rtc_stats_sum(&b);
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed, 0ULL);
+
+	/* The release's pass: every reply sent, count zeroed, call taken. */
+	rtc_s0_x_send_unlock(xprt);
+	rtc_s0_flush(conn);
+	svc_rtc_stats_sum(&b);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_EQ(test, b.fast_completed - a.fast_completed,
+			(u64)RTC_S0_FAST);
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_RECV, &conn->flags));
+	KUNIT_EXPECT_PTR_EQ(test,
+			    lwq_dequeue(&e->serv->sv_pools[0].sp_xprts,
+					struct svc_xprt, xpt_ready),
+			    xprt);
+	clear_bit(XPT_BUSY, &xprt->xpt_flags);
 	rtc_e2e_done(test, e);
 }
 
@@ -3621,6 +4045,9 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_send_stop_mid_batch),
 	KUNIT_CASE(rtc_tcp_combine_fifo),
 	KUNIT_CASE(rtc_tcp_rtc_release_hands_off),
+	KUNIT_CASE(rtc_s0_miss_release_kicks),
+	KUNIT_CASE(rtc_s0_win_clears_want),
+	KUNIT_CASE(rtc_s0_release_races_miss),
 	KUNIT_CASE(rtc_register_once),
 	KUNIT_CASE(rtc_place_conn_stable),
 	KUNIT_CASE(rtc_place_count_spreads),
@@ -3630,6 +4057,8 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_e2e_other_call_to_thread),
 	KUNIT_CASE(rtc_e2e_auth_to_thread),
 	KUNIT_CASE(rtc_e2e_pool_empty),
+	KUNIT_CASE(rtc_s0_cap_holds_recv),
+	KUNIT_CASE(rtc_s0_cap_counts_fast),
 	KUNIT_CASE(rtc_e2e_pool_lazy),
 	KUNIT_CASE(rtc_e2e_pool_grow_inflight),
 	KUNIT_CASE(rtc_e2e_pool_grow_free_elsewhere),
