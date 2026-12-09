@@ -74,6 +74,7 @@ bool rpc_task_set_rpc_status(struct rpc_task *task, int rpc_status)
 		return true;
 	return false;
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_task_set_rpc_status);
 
 unsigned long
 rpc_task_timeout(const struct rpc_task *task)
@@ -208,6 +209,8 @@ static void __rpc_add_wait_queue_priority(struct rpc_wait_queue *queue,
 	__rpc_list_enqueue_task(&queue->tasks[queue_priority], task);
 }
 
+static void __rpc_absorb_lockless(struct rpc_wait_queue *q);
+
 /*
  * Add new request to wait queue.
  */
@@ -216,15 +219,32 @@ static void __rpc_add_wait_queue(struct rpc_wait_queue *queue,
 		unsigned char queue_priority)
 {
 	INIT_LIST_HEAD(&task->u.tk_wait.timer_list);
+	__rpc_absorb_lockless(queue);	/* a locked add queues behind every lockless parker: FIFO */
 	if (RPC_IS_PRIORITY(queue))
 		__rpc_add_wait_queue_priority(queue, task, queue_priority);
-	else
+	else {
+		INIT_LIST_HEAD(&task->u.tk_wait.links);	/* listed: not a lockless parker (links.next != NULL) */
 		list_add_tail(&task->u.tk_wait.list, &queue->tasks[0]);
+	}
 	task->tk_waitqueue = queue;
 	WRITE_ONCE(queue->qlen, queue->qlen + 1);	/* nfs4session.c reads it lock-free */
 	/* barrier matches the read in rpc_wake_up_task_queue_locked() */
 	smp_wmb();
-	rpc_set_queued(task);
+	if (!queue->lockless) {
+		rpc_set_queued(task);
+		return;
+	}
+	/*
+	 * A locked sleep onto a lockless queue commits lock-free in __rpc_execute
+	 * (SLEEP_LOCKLESS, set with QUEUED in one RMW), which re-reads
+	 * tk_rpc_status. SB-L: {set QUEUED; smp_mb; read tk_rpc_status} there
+	 * against a canceller's {cmpxchg tk_rpc_status (full); read QUEUED} in
+	 * rpc_signal_task / rpc_task_try_cancel: one of the two wakes the task.
+	 * set_mask_bits() is a cmpxchg loop; the barrier keeps SB-L explicit.
+	 */
+	set_mask_bits(&task->tk_runstate, 0,
+		      BIT(RPC_TASK_QUEUED) | BIT(RPC_TASK_SLEEP_LOCKLESS));
+	smp_mb__after_atomic();
 }
 
 /*
@@ -260,6 +280,7 @@ static void __rpc_init_priority_wait_queue(struct rpc_wait_queue *queue, const c
 	queue->fifo = 0;
 	rpc_reset_waitqueue_priority(queue);
 	queue->qlen = 0;
+	queue->lockless = NULL;
 	queue->timer_list.expires = 0;
 	INIT_DELAYED_WORK(&queue->timer_list.dwork, __rpc_queue_timer_fn);
 	INIT_LIST_HEAD(&queue->timer_list.list);
@@ -277,6 +298,44 @@ void rpc_init_wait_queue(struct rpc_wait_queue *queue, const char *qname)
 	__rpc_init_priority_wait_queue(queue, qname, 1);
 }
 EXPORT_SYMBOL_GPL(rpc_init_wait_queue);
+
+/*
+ * A plain FIFO queue whose parkers enqueue on @head with no lock
+ * (rpc_sleep_on_lockless) and commit their sleep with one cmpxchg on
+ * tk_runstate (rpc_task_sleep_commit). Every locked wake entry absorbs @head
+ * first. @head should sit on a line the queue's consumers do not write.
+ */
+void rpc_init_lockless_wait_queue(struct rpc_wait_queue *queue,
+		const char *qname, struct llist_head *head)
+{
+	__rpc_init_priority_wait_queue(queue, qname, 1);
+	init_llist_head(head);
+	queue->lockless = head;
+}
+EXPORT_SYMBOL_GPL(rpc_init_lockless_wait_queue);
+
+/*
+ * Under @q->lock: move the lockless parkers onto tasks[0] in arrival order
+ * (llist order reversed), behind every task already there: exact FIFO.
+ * INIT_LIST_HEAD(links) marks each as listed (see rpc_sleep_on_lockless).
+ */
+static void __rpc_absorb_lockless(struct rpc_wait_queue *q)
+{
+	struct rpc_task *t, *tmp;
+	struct llist_node *n;
+	unsigned int k = 0;
+
+	if (likely(!q->lockless) || llist_empty(q->lockless))
+		return;
+	WRITE_ONCE(q->qlen, q->qlen + 1);	/* M1: busy across the del_all (k >= 1 under q.lock) */
+	n = llist_reverse_order(llist_del_all(q->lockless));
+	llist_for_each_entry_safe(t, tmp, n, u.tk_wait.llnode) {
+		INIT_LIST_HEAD(&t->u.tk_wait.links);
+		list_add_tail(&t->u.tk_wait.list, &q->tasks[0]);
+		k++;
+	}
+	WRITE_ONCE(q->qlen, q->qlen + k - 1);	/* nfs4session.c reads it lock-free */
+}
 
 void rpc_destroy_wait_queue(struct rpc_wait_queue *queue)
 {
@@ -365,16 +424,29 @@ int rpc_wait_for_completion_task(struct rpc_task *task)
 }
 EXPORT_SYMBOL_GPL(rpc_wait_for_completion_task);
 
+#if IS_ENABLED(CONFIG_SUNRPC_SCHED_KUNIT_TEST)
+void (*rpc_sched_kunit_hook)(unsigned int point, struct rpc_task *task);
+EXPORT_SYMBOL_IF_KUNIT(rpc_sched_kunit_hook);
+#define RPC_SCHED_KUNIT_HOOK(point, task) do {				\
+	void (*__h)(unsigned int, struct rpc_task *) =			\
+		READ_ONCE(rpc_sched_kunit_hook);			\
+	if (__h)							\
+		__h(point, task);					\
+} while (0)
+#else
+#define RPC_SCHED_KUNIT_HOOK(point, task) do { } while (0)
+#endif
+
 /*
  * Make an RPC task runnable.
  *
  * Note: If the task is ASYNC, and is being made runnable after sitting on an
  * rpc_wait_queue, this must be called with the queue spinlock held to protect
  * the wait queue operation.
- * Note the ordering of rpc_test_and_set_running() and rpc_clear_queued(),
- * which is needed to ensure that __rpc_execute() doesn't loop (due to the
- * lockless RPC_IS_QUEUED() test) before we've had a chance to test
- * the RPC_TASK_RUNNING flag.
+ * RUNNING is set and QUEUED cleared in one cmpxchg (SB-R, in
+ * rpc_make_runnable()), so a lockless sleep commit in __rpc_execute() is
+ * ordered wholly before this wake (the wake starts the task) or after it
+ * (the commit sees QUEUED clear and the task runs on).
  */
 static void rpc_queue_runnable(struct workqueue_struct *wq,
 		struct rpc_task *task)
@@ -391,9 +463,20 @@ static void rpc_queue_runnable(struct workqueue_struct *wq,
 static void rpc_make_runnable(struct workqueue_struct *wq,
 		struct rpc_task *task, struct rpc_task **deferred)
 {
-	bool need_wakeup = !rpc_test_and_set_running(task);
+	unsigned long old = READ_ONCE(task->tk_runstate);
+	bool need_wakeup;
 
-	rpc_clear_queued(task);
+	/*
+	 * SB-R: clear QUEUED and set RUNNING in one step, so a lockless
+	 * sleeper's rpc_task_sleep_commit() is ordered wholly before (it saw
+	 * RUNNING clear: we start it) or after (it sees QUEUED clear: it runs on).
+	 */
+	do {
+	} while (!try_cmpxchg(&task->tk_runstate, &old,
+			      (old & ~(BIT(RPC_TASK_QUEUED) | BIT(RPC_TASK_SLEEP_LOCKLESS))) |
+			      BIT(RPC_TASK_RUNNING)));
+	need_wakeup = !(old & BIT(RPC_TASK_RUNNING));
+	RPC_SCHED_KUNIT_HOOK(RPC_SCHED_HOOK_RUNNABLE, task);
 	if (!need_wakeup)
 		return;
 	if (RPC_IS_ASYNC(task)) {
@@ -519,6 +602,112 @@ void rpc_sleep_on_locked(struct rpc_wait_queue *q, struct rpc_task *task,
 }
 EXPORT_SYMBOL_GPL(rpc_sleep_on_locked);
 
+/**
+ * rpc_sleep_on_lockless - park @task on @q's lockless list, taking no lock
+ * @q: queue set up by rpc_init_lockless_wait_queue()
+ * @head: @q->lockless, passed so the parker never loads @q's line
+ * @task: task to park; it holds RUNNING until __rpc_execute's sleep commit
+ * @action: callback, as for rpc_sleep_on()
+ *
+ * No timeout: one is warned about and ignored, as for rpc_sleep_on_locked().
+ * links.next = NULL marks @task queued but not yet listed; absorb lists it.
+ * SB-C: {llist_add; smp_mb; read tk_rpc_status} here against a canceller's
+ * {set tk_rpc_status; lock; absorb}: one of the two wakes @task.
+ *
+ * Cancel a parker only through tk_rpc_status (rpc_signal_task(),
+ * rpc_task_try_cancel()). A foreign rpc_exit() on a parker is not supported:
+ * it sets no tk_rpc_status, so between rpc_set_queued and llist_add its wake
+ * is skipped (links.next == NULL) and no re-read here sees it.
+ */
+void rpc_sleep_on_lockless(struct rpc_wait_queue *q, struct llist_head *head,
+			   struct rpc_task *task, rpc_action action)
+{
+	if (!rpc_sleep_check_activated(task))
+		return;
+	rpc_set_tk_callback(task, action);
+	WARN_ON_ONCE(task->tk_timeout != 0);
+	if (WARN_ON_ONCE(RPC_IS_QUEUED(task)))
+		return;
+	trace_rpc_task_sleep(task, q);
+	INIT_LIST_HEAD(&task->u.tk_wait.timer_list);
+	task->u.tk_wait.links.next = NULL;
+	task->tk_waitqueue = q;
+	/* barrier matches the read in rpc_wake_up_task_on_wq_queue_action_locked() */
+	smp_wmb();
+	/* QUEUED and SLEEP_LOCKLESS in one RMW: __rpc_execute commits lock-free */
+	set_mask_bits(&task->tk_runstate, 0,
+		      BIT(RPC_TASK_QUEUED) | BIT(RPC_TASK_SLEEP_LOCKLESS));
+	RPC_SCHED_KUNIT_HOOK(RPC_SCHED_HOOK_PRE_ADD, task);
+	llist_add(&task->u.tk_wait.llnode, head);
+	smp_mb__after_atomic();				/* SB-C, SB2 */
+	if (READ_ONCE(task->tk_rpc_status))
+		rpc_wake_up_queued_task(q, task);
+}
+EXPORT_SYMBOL_GPL(rpc_sleep_on_lockless);
+
+/**
+ * rpc_unpark_self - take back a park (cold)
+ * @q: the queue rpc_sleep_on_lockless() parked @task on
+ * @task: the parker, still holding RUNNING
+ *
+ * True if @task was still queued and is now dequeued (QUEUED and
+ * SLEEP_LOCKLESS cleared): it owns nothing and retries. False if a waker
+ * dequeued it first.
+ */
+bool rpc_unpark_self(struct rpc_wait_queue *q, struct rpc_task *task)
+{
+	bool ret = false;
+
+	spin_lock(&q->lock);
+	__rpc_absorb_lockless(q);
+	if (RPC_IS_QUEUED(task) && task->tk_waitqueue == q) {
+		__rpc_remove_wait_queue(q, task);
+		set_mask_bits(&task->tk_runstate,
+			      BIT(RPC_TASK_QUEUED) | BIT(RPC_TASK_SLEEP_LOCKLESS), 0);
+		ret = true;
+	}
+	spin_unlock(&q->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rpc_unpark_self);
+
+/*
+ * SB-R: commit a lockless park. Clears RUNNING iff QUEUED is still set, in
+ * one cmpxchg against rpc_make_runnable's one cmpxchg. False: already woken,
+ * run on. True: an async task must not be touched again.
+ */
+VISIBLE_IF_KUNIT bool rpc_task_sleep_commit(struct rpc_task *task)
+{
+	unsigned long old = READ_ONCE(task->tk_runstate);
+
+	do {
+		if (!(old & BIT(RPC_TASK_QUEUED)))
+			return false;
+	} while (!try_cmpxchg(&task->tk_runstate, &old,
+			      old & ~BIT(RPC_TASK_RUNNING)));
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_task_sleep_commit);
+
+/*
+ * __rpc_execute's sleep on a lockless queue, with no lock. The task may have
+ * queued through rpc_sleep_on_lockless (SB-C re-read tk_rpc_status) or
+ * through a locked sleep (rpc_sleep_on_locked), which did not: re-read it
+ * here (SB-L, after __rpc_add_wait_queue's barrier) and wake a cancelled
+ * task, as the locked tail does. True: committed, an async task must not be
+ * touched again. False: run on.
+ */
+VISIBLE_IF_KUNIT bool rpc_task_lockless_sleep(struct rpc_wait_queue *queue,
+					      struct rpc_task *task)
+{
+	if (READ_ONCE(task->tk_rpc_status)) {
+		rpc_wake_up_queued_task(queue, task);
+		return false;
+	}
+	return rpc_task_sleep_commit(task);	/* SB-R */
+}
+EXPORT_SYMBOL_IF_KUNIT(rpc_task_lockless_sleep);
+
 void rpc_sleep_on_priority_timeout(struct rpc_wait_queue *q,
 		struct rpc_task *task, unsigned long timeout, int priority)
 {
@@ -589,7 +778,17 @@ rpc_wake_up_task_on_wq_queue_action_locked(struct workqueue_struct *wq,
 {
 	if (RPC_IS_QUEUED(task)) {
 		smp_rmb();
-		if (task->tk_waitqueue == queue) {
+		/*
+		 * links.next == NULL: a lockless parker not yet listed. Absorb
+		 * (cold: a cancel; the hand-off wakes listed tasks only). Still
+		 * NULL after it: the parker is between rpc_set_queued and
+		 * llist_add, and its SB-C re-read of tk_rpc_status wakes it.
+		 */
+		if (queue->lockless && task->tk_waitqueue == queue &&
+		    !task->u.tk_wait.links.next)
+			__rpc_absorb_lockless(queue);
+		if (task->tk_waitqueue == queue &&
+		    (!queue->lockless || task->u.tk_wait.links.next)) {
 			if (action == NULL || action(task, data)) {
 				__rpc_do_wake_up_task_on_wq(wq, queue, task,
 							    deferred);
@@ -751,6 +950,15 @@ static struct rpc_task *__rpc_wake_up_first_locked(struct workqueue_struct *wq,
 {
 	struct rpc_task	*task = __rpc_find_next_queued(queue);
 
+	/*
+	 * Absorb only when the FIFO ran dry: lockless parkers are newer than
+	 * every listed task, so FIFO order holds, and the waker loads the
+	 * parkers' line once per absorbed run, not once per wake.
+	 */
+	if (!task && queue->lockless && !llist_empty(queue->lockless)) {
+		__rpc_absorb_lockless(queue);
+		task = __rpc_find_next_queued(queue);
+	}
 	if (task != NULL)
 		task = rpc_wake_up_task_on_wq_queue_action_locked(wq, queue,
 				task, func, data, deferred);
@@ -866,6 +1074,7 @@ void rpc_wake_up_locked(struct rpc_wait_queue *queue)
 {
 	struct rpc_task *task;
 
+	__rpc_absorb_lockless(queue);
 	for (;;) {
 		task = __rpc_find_next_queued(queue);
 		if (task == NULL)
@@ -898,6 +1107,7 @@ static void rpc_wake_up_status_locked(struct rpc_wait_queue *queue, int status)
 {
 	struct rpc_task *task;
 
+	__rpc_absorb_lockless(queue);
 	for (;;) {
 		task = __rpc_find_next_queued(queue);
 		if (task == NULL)
@@ -1161,6 +1371,20 @@ static bool __rpc_execute(struct rpc_task *task, bool hold)
 		 * rpc_task pointer may still be dereferenced.
 		 */
 		queue = task->tk_waitqueue;
+		/*
+		 * SLEEP_LOCKLESS, not queue->lockless: the task's own line, so a
+		 * lockless parker never loads the queue's (consumer-written)
+		 * lines. Set with QUEUED by every sleep onto a lockless queue,
+		 * locked or not (M2); cleared with QUEUED by the wake's cmpxchg
+		 * and by rpc_unpark_self. A committed sleep keeps it until its wake.
+		 */
+		if (test_bit(RPC_TASK_SLEEP_LOCKLESS, &task->tk_runstate)) {
+			if (!rpc_task_lockless_sleep(queue, task))
+				continue;
+			if (task_is_async)
+				goto out;
+			goto sync_sleep;
+		}
 		spin_lock(&queue->lock);
 		if (!RPC_IS_QUEUED(task)) {
 			spin_unlock(&queue->lock);
@@ -1177,6 +1401,7 @@ static bool __rpc_execute(struct rpc_task *task, bool hold)
 		if (task_is_async)
 			goto out;
 
+sync_sleep:
 		/* sync task: sleep here */
 		trace_rpc_task_sync_sleep(task, task->tk_action);
 		status = out_of_line_wait_on_bit(&task->tk_runstate,

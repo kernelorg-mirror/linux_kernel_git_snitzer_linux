@@ -14,6 +14,7 @@
 #include <linux/ktime.h>
 #include <linux/sunrpc/types.h>
 #include <linux/spinlock.h>
+#include <linux/llist.h>
 #include <linux/wait_bit.h>
 #include <linux/workqueue.h>
 #include <linux/sunrpc/xdr.h>
@@ -32,7 +33,10 @@ struct rpc_message {
 struct rpc_call_ops;
 struct rpc_wait_queue;
 struct rpc_wait {
-	struct list_head	list;		/* wait queue links */
+	union {
+		struct list_head	list;	/* wait queue links */
+		struct llist_node	llnode;	/* on rpc_wait_queue.lockless, not yet absorbed */
+	};
 	struct list_head	links;		/* Links to related tasks */
 	struct list_head	timer_list;	/* Timer list */
 };
@@ -191,6 +195,7 @@ enum {
 	RPC_TASK_LEG_HANDOFF,	/* NOWAIT leg hit a would-block point */
 	RPC_TASK_XMIT_PARKED,	/* call_transmit waits on xprt->pending */
 	RPC_TASK_XMIT_KICKED,	/* woken unsent from the park: owes a lock try */
+	RPC_TASK_SLEEP_LOCKLESS,	/* queued on a lockless queue: __rpc_execute commits lock-free */
 };
 
 #define rpc_test_and_set_running(t) \
@@ -233,6 +238,7 @@ struct rpc_wait_queue {
 	unsigned char		nr;			/* # tasks remaining for cookie */
 	unsigned char		fifo;			/* no per-owner grouping within a priority level */
 	unsigned int		qlen;			/* total # tasks waiting in queue */
+	struct llist_head	*lockless;		/* parkers' llist: rpc_sleep_on_lockless() */
 	struct rpc_timer	timer_list;
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG) || IS_ENABLED(CONFIG_TRACEPOINTS)
 	const char *		name;
@@ -312,6 +318,20 @@ bool		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   int);
 void		rpc_wake_up(struct rpc_wait_queue *);
 void		rpc_wake_up_locked(struct rpc_wait_queue *);
+void		rpc_init_lockless_wait_queue(struct rpc_wait_queue *, const char *,
+					struct llist_head *);
+void		rpc_sleep_on_lockless(struct rpc_wait_queue *, struct llist_head *,
+					struct rpc_task *, rpc_action);
+bool		rpc_unpark_self(struct rpc_wait_queue *, struct rpc_task *);
+#if IS_ENABLED(CONFIG_SUNRPC_SCHED_KUNIT_TEST)
+enum { RPC_SCHED_HOOK_RUNNABLE, RPC_SCHED_HOOK_PRE_ADD };
+extern void (*rpc_sched_kunit_hook)(unsigned int point, struct rpc_task *task);
+#endif
+#if IS_ENABLED(CONFIG_KUNIT)
+/* VISIBLE_IF_KUNIT in sched.c */
+bool		rpc_task_sleep_commit(struct rpc_task *);
+bool		rpc_task_lockless_sleep(struct rpc_wait_queue *, struct rpc_task *);
+#endif
 struct rpc_task *rpc_wake_up_next(struct rpc_wait_queue *);
 struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 					struct rpc_wait_queue *,

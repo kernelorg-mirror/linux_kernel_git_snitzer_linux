@@ -157,6 +157,7 @@ TRACE_EVENT(nfs4_sequence_done,
 
 struct cb_sequenceargs;
 struct cb_sequenceres;
+struct nfs4_slot_pk_snap;
 
 TRACE_EVENT(nfs4_cb_sequence,
 		TP_PROTO(
@@ -398,6 +399,160 @@ TRACE_EVENT(nfs4_slot_lower,
 			__entry->max_slotid,
 			__entry->target_highest_slotid,
 			__entry->server_highest_slotid
+		)
+);
+
+/*
+ * One shrink-hold evaluation (nfs4_slot_top_shrink), at most one per hold.
+ * last_used (nfs4_slot_last_used) and tb_t are read here, so only while the
+ * event is enabled. Enabling it turns nfs4_slot_pk_key on (reg/unreg): @pk is
+ * the hold's proof snapshot (struct nfs4_slot_pk), NULL (zeros) in the
+ * evaluation that raced the enable.
+ */
+TRACE_EVENT_FN(nfs4_slot_hold,
+		TP_PROTO(
+			const struct nfs4_slot_table *tbl,
+			u32 top_old,
+			u32 top_new,
+			u32 d,
+			u32 d_prev,
+			const struct nfs4_slot_pk_snap *pk
+		),
+		TP_ARGS(tbl, top_old, top_new, d, d_prev, pk),
+
+		TP_STRUCT__entry(
+			__field(unsigned int, session)
+			__field(unsigned int, top_old)
+			__field(unsigned int, top_new)
+			__field(unsigned int, d)
+			__field(unsigned int, d_prev)
+			__field(unsigned int, hwm)
+			__field(unsigned int, last_used)
+			__field(int, pk)
+			__field(int, peak)
+			__field(int, max_excess)
+			__field(int, max_id)
+			__field(unsigned int, low)
+			__field(unsigned int, high)
+			__field(unsigned int, first)
+			__field(unsigned int, moves)
+			__field(unsigned int, pool_n)
+			__field(unsigned int, stock_fill_max)
+			__field(unsigned int, stock_fill_sum)
+			__field(unsigned int, stock_max)
+			__field(unsigned int, c_bound)
+			__field(unsigned int, tb_t)
+			__field(unsigned int, t_stores)
+			__field(unsigned int, ffz)
+			__array(unsigned int, w, NFS4_SLOT_PK_NW)
+		),
+
+		TP_fast_assign(
+			__entry->session = tbl->session ?
+				nfs_session_id_hash(&tbl->session->sess_id) : 0;
+			__entry->top_old = top_old;
+			__entry->top_new = top_new;
+			__entry->d = d;
+			__entry->d_prev = d_prev;
+			__entry->hwm = 0;
+			__entry->last_used = nfs4_slot_last_used(tbl);
+			__entry->pk = pk ? pk->inuse : 0;
+			__entry->peak = pk ? pk->peak : 0;
+			__entry->max_excess = pk ? pk->max_excess : 0;
+			__entry->max_id = pk ? pk->max_id : 0;
+			__entry->low = pk ? pk->ntake[NFS4_SLOT_PK_HINT] : 0;
+			__entry->high = pk ? pk->ntake[NFS4_SLOT_PK_PROBE] : 0;
+			__entry->first = pk ? pk->ntake[NFS4_SLOT_PK_WIN] : 0;
+			__entry->moves = pk ? pk->flushes : 0;
+			__entry->pool_n = pk ? pk->tb_count : 0;
+			__entry->stock_fill_max = 0;
+			__entry->stock_fill_sum = 0;
+			__entry->stock_max = NFS4_SLOT_TB_K;
+			__entry->c_bound = nfs4_slot_excess_bound(tbl);
+			__entry->tb_t = READ_ONCE(tbl->tb_t);
+			__entry->t_stores = pk ? pk->t_stores : 0;
+			__entry->ffz = pk ? pk->ffz : 0;
+			if (pk)
+				memcpy(__entry->w, pk->w, sizeof(__entry->w));
+			else
+				memset(__entry->w, 0, sizeof(__entry->w));
+		),
+		/*
+		 * TB-count (MO-015969), field names kept: hwm = 0, takes_low =
+		 * hint hits, takes_high = probe hits (word, line, second line),
+		 * takes_first = window hits and FULL ffz takes, moves = T
+		 * recomputes (TB-S), pool_n = inuse sum, stock_fill_max/sum = 0,
+		 * stock_max = K, c_bound = K + Q + WIN. max_excess = id - (pk inuse
+		 * at the take's T load - 1), floor 0. Appended: tb_t, the T
+		 * stores, the ffz runs, the words read per take (w1, w2, 3-8,
+		 * 9-16, more).
+		 */
+		TP_printk(
+			"session=0x%08x top_old=%u top_new=%u d=%u d_prev=%u "
+			"hwm=%u last_used=%u pk=%d peak_d=%d max_excess=%d "
+			"max_id_issued=%d takes_low=%u takes_high=%u takes_first=%u "
+			"moves=%u pool_n=%u stock_fill_max=%u stock_fill_sum=%u "
+			"stock_max=%u c_bound=%u tb_t=%u t_stores=%u ffz=%u "
+			"w1=%u w2=%u w8=%u w16=%u wmore=%u",
+			__entry->session,
+			__entry->top_old,
+			__entry->top_new,
+			__entry->d,
+			__entry->d_prev,
+			__entry->hwm,
+			__entry->last_used,
+			__entry->pk,
+			__entry->peak,
+			__entry->max_excess,
+			__entry->max_id,
+			__entry->low,
+			__entry->high,
+			__entry->first,
+			__entry->moves,
+			__entry->pool_n,
+			__entry->stock_fill_max,
+			__entry->stock_fill_sum,
+			__entry->stock_max,
+			__entry->c_bound,
+			__entry->tb_t,
+			__entry->t_stores,
+			__entry->ffz,
+			__entry->w[0], __entry->w[1], __entry->w[2],
+			__entry->w[3], __entry->w[4]
+		),
+		nfs4_slot_pk_reg, nfs4_slot_pk_unreg
+);
+
+/* One step grow of top (nfs4_slot_top_grow): parked = 0 (TB-count re-lists nothing; name kept) */
+TRACE_EVENT(nfs4_slot_grow,
+		TP_PROTO(
+			const struct nfs4_slot_table *tbl,
+			u32 top_old,
+			u32 top_new,
+			u32 parked
+		),
+		TP_ARGS(tbl, top_old, top_new, parked),
+
+		TP_STRUCT__entry(
+			__field(unsigned int, session)
+			__field(unsigned int, top_old)
+			__field(unsigned int, top_new)
+			__field(unsigned int, parked)
+		),
+
+		TP_fast_assign(
+			__entry->session = tbl->session ?
+				nfs_session_id_hash(&tbl->session->sess_id) : 0;
+			__entry->top_old = top_old;
+			__entry->top_new = top_new;
+			__entry->parked = parked;
+		),
+		TP_printk(
+			"session=0x%08x top_old=%u top_new=%u parked=%u",
+			__entry->session,
+			__entry->top_old,
+			__entry->top_new,
+			__entry->parked
 		)
 );
 

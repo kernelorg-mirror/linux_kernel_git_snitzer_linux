@@ -9594,7 +9594,9 @@ static void nfs4_init_channel_attrs(struct nfs41_create_session_args *args,
 	args->fc_attrs.max_rqst_sz = max_rqst_sz;
 	args->fc_attrs.max_resp_sz = max_resp_sz;
 	args->fc_attrs.max_ops = NFS4_MAX_OPS;
-	args->fc_attrs.max_reqs = max_session_slots;
+	/* never ask for more than the fixed table can use */
+	args->fc_attrs.max_reqs = min_t(u32, max_session_slots,
+					 NFS4_SLOT_TOP_FIXED + 1);
 
 	dprintk("%s: Fore Channel : max_rqst_sz=%u max_resp_sz=%u "
 		"max_ops=%u max_reqs=%u\n",
