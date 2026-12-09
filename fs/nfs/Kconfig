@@ -302,9 +302,12 @@ config NFS_FSYNC_COMMIT_KUNIT_TEST
 	help
 	  KUnit tests that an fsync which already sent a whole-file COMMIT
 	  sends no second, page-less one, that a COMMIT older than the fsync
-	  or a direct-I/O COMMIT is not counted, and that fdatasync and an
-	  fsync with nothing committed keep their COMMIT.  These tests need
-	  no server.
+	  or a direct-I/O COMMIT is not counted, that fdatasync owes none, that
+	  an fsync with nothing committed keeps its COMMIT after a DATA_SYNC
+	  or UNSTABLE WRITE reply and sends none after FILE_SYNC replies only,
+	  that a failed, mismatched or earlier COMMIT does not cover such a
+	  reply, and that a fresh inode owes one COMMIT.  These tests need no
+	  server.
 
 	  If unsure, say N.
 
