@@ -14,6 +14,8 @@
 #include <linux/in.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/sched.h>
+#include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 #include <linux/nfs_fs.h>
 #include "internal.h"
 
@@ -165,6 +167,8 @@ int nfs_mount(struct nfs_mount_request *info, int timeo, int retrans)
 	struct rpc_clnt		*mnt_clnt;
 	int			status;
 
+	KUNIT_STATIC_STUB_REDIRECT(nfs_mount, info, timeo, retrans);
+
 	dprintk("NFS: sending MNT request for %s:%s\n",
 		(info->hostname ? info->hostname : "server"),
 			info->dirpath);
@@ -222,6 +226,7 @@ out_mnt_err:
 	status = result.errno;
 	goto out;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_mount);
 
 /*
  * XDR encode/decode functions for MOUNT

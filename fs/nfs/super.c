@@ -37,6 +37,7 @@
 #include <linux/sunrpc/metrics.h>
 #include <linux/sunrpc/xprtsock.h>
 #include <linux/sunrpc/xprtrdma.h>
+#include <kunit/visibility.h>
 #include <linux/nfs_fs.h>
 #include <linux/nfs_mount.h>
 #include <linux/nfs4_mount.h>
@@ -840,10 +841,10 @@ out:
  * Use the remote server's MOUNT service to request the NFS file handle
  * corresponding to the provided path.
  */
-static int nfs_request_mount(struct fs_context *fc,
-			     struct nfs_fh *root_fh,
-			     rpc_authflavor_t *server_authlist,
-			     unsigned int *server_authlist_len)
+VISIBLE_IF_KUNIT int nfs_request_mount(struct fs_context *fc,
+				       struct nfs_fh *root_fh,
+				       rpc_authflavor_t *server_authlist,
+				       unsigned int *server_authlist_len)
 {
 	struct nfs_fs_context *ctx = nfs_fc2context(fc);
 	struct nfs_mount_request request = {
@@ -928,6 +929,7 @@ static int nfs_request_mount(struct fs_context *fc,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_request_mount);
 
 static struct nfs_server *nfs_try_mount_request(struct fs_context *fc)
 {
@@ -1065,7 +1067,7 @@ static bool nfs_trunk_differs(const struct nfs_client *clp,
 	return false;
 }
 
-static int
+VISIBLE_IF_KUNIT int
 nfs_compare_remount_data(struct nfs_server *nfss,
 			 struct nfs_fs_context *ctx)
 {
@@ -1092,6 +1094,7 @@ nfs_compare_remount_data(struct nfs_server *nfss,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_compare_remount_data);
 
 int nfs_reconfigure(struct fs_context *fc)
 {

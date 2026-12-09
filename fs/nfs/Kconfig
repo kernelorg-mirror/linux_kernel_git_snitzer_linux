@@ -269,6 +269,18 @@ config NFS_V4_TRUNK_KUNIT_TEST
 
 	  If unsure, say N.
 
+config NFS_V3_TRUNKADDR_KUNIT_TEST
+	tristate "KUnit tests for the NFSv3 trunkaddr= address set" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && NFS_V3 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the trunkaddr= parser and validation, the spread
+	  of an nconnect over the address set, the order and stepping of the
+	  MOUNT loop, and which nfs_client may share a trunkaddr= set.
+	  These tests need no server.
+
+	  If unsure, say N.
+
 config NFS_DIRECT_DSYNC_KUNIT_TEST
 	tristate "KUnit tests for the stable_how of an NFS O_DIRECT write" if !KUNIT_ALL_TESTS
 	depends on NFS_V4 && KUNIT

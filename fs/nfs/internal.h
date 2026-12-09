@@ -426,8 +426,29 @@ extern unsigned int nfs_client_max_connect(const struct nfs_client *clp);
 extern int nfs_client_trunk_room(struct nfs_client *clp,
 				 const struct sockaddr *sap);
 void nfs_client_start_grow(struct nfs_client *clp);
+/*
+ * The server address of transport @i of @clp: address i % k of the k-address
+ * set, address 0 being cl_addr and address a > 0 cl_trunk[a - 1].
+ */
+static inline struct sockaddr *nfs_trunk_member(struct nfs_client *clp,
+						unsigned int i)
+{
+	unsigned int a = i % (clp->cl_ntrunk + 1);
+
+	return a ? (struct sockaddr *)&clp->cl_trunk[a - 1] :
+		   (struct sockaddr *)&clp->cl_addr;
+}
 #if IS_ENABLED(CONFIG_KUNIT)
 void nfs_server_discover_trunking(struct nfs_server *server, struct nfs_fh *mntfh);
+bool nfs_trunk_same_set(const struct nfs_client *clp,
+			const struct nfs_client_initdata *data);
+bool nfs_client_addr_match(const struct nfs_client *clp,
+			   const struct nfs_client_initdata *data);
+int nfs_compare_remount_data(struct nfs_server *nfss, struct nfs_fs_context *ctx);
+int nfs_validate_trunk_addrs(struct fs_context *fc, struct nfs_fs_context *ctx);
+int nfs_request_mount(struct fs_context *fc, struct nfs_fh *root_fh,
+		      rpc_authflavor_t *server_authlist,
+		      unsigned int *server_authlist_len);
 #endif
 int nfs_create_rpc_client(struct nfs_client *, const struct nfs_client_initdata *, rpc_authflavor_t);
 struct nfs_client *nfs_get_client(const struct nfs_client_initdata *);

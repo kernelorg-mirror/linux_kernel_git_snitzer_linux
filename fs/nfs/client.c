@@ -581,14 +581,17 @@ EXPORT_SYMBOL_GPL(nfs_put_client);
 
 /*
  * Is the addr= + trunkaddr= set of @data the set of @clp, in any order?  Both
- * sets hold no address twice and have the same size, so inclusion is equality.
+ * sets hold no address twice, so of equal size inclusion is equality.  The
+ * caller, nfs_client_addr_match(), sends two plain mounts elsewhere.
  */
-static bool nfs_trunk_same_set(const struct nfs_client *clp,
-			       const struct nfs_client_initdata *data)
+VISIBLE_IF_KUNIT bool nfs_trunk_same_set(const struct nfs_client *clp,
+					 const struct nfs_client_initdata *data)
 {
 	const struct sockaddr *a = (const struct sockaddr *)data->addr;
 	unsigned int i, j;
 
+	if (clp->cl_ntrunk != data->ntrunk)
+		return false;
 	for (i = 0; i <= data->ntrunk; i++) {
 		if (i)
 			a = (const struct sockaddr *)&data->trunk[i - 1];
@@ -602,6 +605,28 @@ static bool nfs_trunk_same_set(const struct nfs_client *clp,
 	}
 	return true;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_trunk_same_set);
+
+/*
+ * May @clp carry the server address(es) of @data?  A trunkaddr= set shares
+ * only with the same set, in any order, so a plain mount never joins a set
+ * client nor a set mount a plain one.  Two plain mounts match on the full
+ * socket address, or on any address of the client's xprt_switch.
+ */
+VISIBLE_IF_KUNIT bool nfs_client_addr_match(const struct nfs_client *clp,
+					    const struct nfs_client_initdata *data)
+{
+	const struct sockaddr *sap = (const struct sockaddr *)data->addr;
+
+	if (data->ntrunk || clp->cl_ntrunk)
+		return nfs_trunk_same_set(clp, data);
+	if (rpc_cmp_addr_port(sap, (const struct sockaddr *)&clp->cl_addr))
+		return true;
+	/* Match all xprt_switch full socket addresses */
+	return !IS_ERR(clp->cl_rpcclient) &&
+	       rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient, sap);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_client_addr_match);
 
 /*
  * Find an nfs_client on the list that matches the initialisation data
@@ -610,13 +635,11 @@ static bool nfs_trunk_same_set(const struct nfs_client *clp,
 static struct nfs_client *nfs_match_client(const struct nfs_client_initdata *data)
 {
 	struct nfs_client *clp;
-	const struct sockaddr *sap = (struct sockaddr *)data->addr;
 	struct nfs_net *nn = net_generic(data->net, nfs_net_id);
 	int error;
 
 again:
 	list_for_each_entry(clp, &nn->nfs_client_list, cl_share_link) {
-	        const struct sockaddr *clap = (struct sockaddr *)&clp->cl_addr;
 		/* Don't match clients that failed to initialise properly */
 		if (clp->cl_cons_state < 0)
 			continue;
@@ -648,18 +671,8 @@ again:
 		    test_bit(NFS_CS_DS, &clp->cl_flags))
 			continue;
 
-		/* A trunkaddr= set shares only with the same set, in any order */
-		if (clp->cl_ntrunk != data->ntrunk)
+		if (!nfs_client_addr_match(clp, data))
 			continue;
-		if (data->ntrunk) {
-			if (!nfs_trunk_same_set(clp, data))
-				continue;
-		} else if (!rpc_cmp_addr_port(sap, clap))
-			/* Match all xprt_switch full socket addresses */
-			if (IS_ERR(clp->cl_rpcclient) ||
-                            !rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient,
-							   sap))
-				continue;
 
 		/* Match the xprt security policy */
 		if (clp->cl_xprtsec.policy != data->xprtsec.policy)
@@ -865,15 +878,13 @@ static void nfs_add_trunk_xprts(struct nfs_client *clp)
 		.servername	= clp->cl_hostname,
 	};
 	struct rpc_add_xprt_ctl ctl = { };	/* count_addr false: no limit here */
-	unsigned int i, k = clp->cl_ntrunk + 1;
+	unsigned int i;
 
+	/* Transport 0 is rpc_create()'s, on cl_addr */
 	for (i = 1; i < clp->cl_nconnect; i++) {
-		unsigned int a = i % k;
-
 		/* One family, so one address length */
 		args.addrlen = clp->cl_addrlen;
-		args.dstaddr = a ? (struct sockaddr *)&clp->cl_trunk[a - 1] :
-				   (struct sockaddr *)&clp->cl_addr;
+		args.dstaddr = nfs_trunk_member(clp, i);
 		if (rpc_clnt_add_xprt(clp->cl_rpcclient, &args,
 				      rpc_clnt_test_and_add_xprt, &ctl) ==
 		    -EAGAIN)

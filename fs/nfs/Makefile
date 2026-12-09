@@ -17,6 +17,7 @@ nfs-$(CONFIG_NFS_LOCALIO) += localio.o
 obj-$(CONFIG_NFS_LOCALIO_KUNIT_TEST) += localio_cpu_kunit.o
 obj-$(CONFIG_NFS_DS_INLINE_KUNIT_TEST) += nfs_ds_inline_kunit.o
 obj-$(CONFIG_NFS_V4_TRUNK_KUNIT_TEST) += nfs4_trunk_kunit.o
+obj-$(CONFIG_NFS_V3_TRUNKADDR_KUNIT_TEST) += nfs_v3_trunkaddr_kunit.o
 obj-$(CONFIG_NFS_DIRECT_DSYNC_KUNIT_TEST) += nfs_direct_dsync_kunit.o
 obj-$(CONFIG_NFS_NOWAIT_AUTO_KUNIT_TEST) += nfs_nowait_auto_kunit.o
 obj-$(CONFIG_NFS_FSYNC_COMMIT_KUNIT_TEST) += nfs_fsync_commit_kunit.o

@@ -15,6 +15,7 @@
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
+#include <kunit/visibility.h>
 #include <linux/nfs_fs.h>
 #include <linux/nfs_mount.h>
 #include <linux/nfs4_mount.h>
@@ -1513,8 +1514,8 @@ static int nfs_fs_context_parse_monolithic(struct fs_context *fc,
  * address twice, and at least one transport per address.  An unset nconnect=
  * becomes one transport per address.  Every member uses the mount's port.
  */
-static int nfs_validate_trunk_addrs(struct fs_context *fc,
-				    struct nfs_fs_context *ctx)
+VISIBLE_IF_KUNIT int nfs_validate_trunk_addrs(struct fs_context *fc,
+					      struct nfs_fs_context *ctx)
 {
 	struct sockaddr *base = &ctx->nfs_server.address;
 	unsigned int n = ctx->nfs_server.ntrunk, i, j;
@@ -1545,6 +1546,7 @@ static int nfs_validate_trunk_addrs(struct fs_context *fc,
 		ctx->nfs_server.nconnect = n + 1;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_validate_trunk_addrs);
 
 /*
  * Validate the preparsed information in the config.
