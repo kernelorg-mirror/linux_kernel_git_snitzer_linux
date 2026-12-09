@@ -48,10 +48,31 @@
 static const struct vm_operations_struct nfs_file_vm_ops;
 
 /* Sampled at open: an open file keeps the FMODE_NOWAIT it was given. */
-static bool nfs_nowait_writable = false;
-module_param_named(nowait_writable, nfs_nowait_writable, bool, 0644);
+static int nfs_nowait_writable = NFS_NOWAIT_WRITABLE_AUTO;
+
+static int nfs_nowait_writable_set(const char *val, const struct kernel_param *kp)
+{
+	int mode, ret = nfs_nowait_writable_parse(val, &mode);
+
+	if (!ret)
+		WRITE_ONCE(*(int *)kp->arg, mode);
+	return ret;
+}
+
+static int nfs_nowait_writable_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%s\n",
+			  nfs_nowait_writable_name(READ_ONCE(*(int *)kp->arg)));
+}
+
+static const struct kernel_param_ops nfs_nowait_writable_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = nfs_nowait_writable_set,
+	.get = nfs_nowait_writable_get,
+};
+module_param_cb(nowait_writable, &nfs_nowait_writable_ops, &nfs_nowait_writable, 0644);
 MODULE_PARM_DESC(nowait_writable,
-		 "Allow io_uring NOWAIT direct writes on writable NFSv3 files (default N; applies to new opens)");
+		 "io_uring NOWAIT direct writes on writable NFSv3 files: auto (default; inline over RPC, io-wq when LOCALIO may serve the write), Y (always inline), N (always io-wq); applies to new opens");
 
 int nfs_check_flags(int flags)
 {
@@ -79,12 +100,17 @@ nfs_file_open(struct inode *inode, struct file *filp)
 
 	res = nfs_open(inode, filp);
 	if (res == 0) {
+		int mode = READ_ONCE(nfs_nowait_writable);
+		bool is_v3 = NFS_PROTO(inode)->version == 3;
+
 		filp->f_mode |= FMODE_CAN_ODIRECT;
-		if (!(filp->f_mode & FMODE_WRITE) ||
-		    (NFS_PROTO(inode)->version == 3 &&
-		     READ_ONCE(nfs_nowait_writable)))
+		if (nfs_nowait_open_sets_fmode(mode, is_v3,
+					       !!(filp->f_mode & FMODE_WRITE)))
 			filp->f_mode |= FMODE_NOWAIT;
-		if (NFS_PROTO(inode)->version == 3) {
+		if (is_v3) {
+			if (mode == NFS_NOWAIT_WRITABLE_AUTO)
+				set_bit(NFS_CONTEXT_NOWAIT_AUTO,
+					&nfs_file_open_context(filp)->flags);
 			nfs_ctx_key_to_expire(nfs_file_open_context(filp), inode);
 			nfs_local_open_prepare(filp);
 		}

@@ -1636,15 +1636,6 @@ static void nfs_direct_write_nowait_invalidate(struct work_struct *work)
 		nfs_direct_write_complete(dreq);
 }
 
-/* Whether a direct write to @server may go to LOCALIO. */
-static bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
-					  struct nfs_server *server)
-{
-	return nfs_server_is_local(server->nfs_client) ||
-	       (IS_ENABLED(CONFIG_NFS_LOCALIO) &&
-		rcu_access_pointer(ctx->nfl.nfs_uuid));
-}
-
 /*
  * NB: Return the value of the first error return code.  Subsequent
  *     errors after the first one are ignored.
@@ -1994,6 +1985,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	struct inode *inode = mapping->host;
 	struct nfs_direct_req *dreq;
 	struct nfs_lock_context *l_ctx;
+	struct nfs_open_context *ctx;
 	struct iov_iter nowait_iter;
 	loff_t pos;
 	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
@@ -2001,6 +1993,10 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	if (nowait) {
 		if (is_sync_kiocb(iocb) || swap || NFS_PROTO(inode)->version != 3 ||
 		    (iocb->ki_flags & IOCB_APPEND))
+			return -EAGAIN;
+		/* auto: LOCALIO may serve this write, so io-wq runs it blocking. */
+		ctx = nfs_file_open_context(file);
+		if (nfs_nowait_write_refuse_local(ctx, NFS_SERVER(inode)))
 			return -EAGAIN;
 		nowait_iter = *iter;
 		iter = &nowait_iter;

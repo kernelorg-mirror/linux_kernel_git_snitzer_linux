@@ -996,6 +996,61 @@ static inline bool nfs_local_dsync_enabled(void)
 }
 #endif /* CONFIG_NFS_LOCALIO */
 
+/* Whether a direct write to @server may go to LOCALIO. */
+static inline bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
+						 struct nfs_server *server)
+{
+	return nfs_server_is_local(server->nfs_client) ||
+	       (IS_ENABLED(CONFIG_NFS_LOCALIO) &&
+		rcu_access_pointer(ctx->nfl.nfs_uuid));
+}
+
+/*
+ * nfs.nowait_writable: N never sets FMODE_NOWAIT on a writable NFSv3 open, Y
+ * always does, auto does and also sends a NOWAIT direct write that LOCALIO may
+ * serve to io-wq (-EAGAIN), so only RPC-path writes stay inline.
+ */
+enum { NFS_NOWAIT_WRITABLE_N, NFS_NOWAIT_WRITABLE_Y, NFS_NOWAIT_WRITABLE_AUTO };
+
+static inline bool nfs_nowait_open_sets_fmode(int mode, bool is_v3, bool writable)
+{
+	return !writable || (is_v3 && mode != NFS_NOWAIT_WRITABLE_N);
+}
+
+/* Refuse a NOWAIT direct write: opened under auto and LOCALIO may serve it. */
+static inline bool nfs_nowait_write_refuse_local(struct nfs_open_context *ctx,
+						 struct nfs_server *server)
+{
+	return test_bit(NFS_CONTEXT_NOWAIT_AUTO, &ctx->flags) &&
+	       nfs_direct_write_may_go_local(ctx, server);
+}
+
+/* The old bool spellings keep their meaning; no value is Y, as for a bool. */
+static inline int nfs_nowait_writable_parse(const char *val, int *mode)
+{
+	bool b;
+	int ret;
+
+	if (val && sysfs_streq(val, "auto")) {
+		*mode = NFS_NOWAIT_WRITABLE_AUTO;
+		return 0;
+	}
+	if (!val) {
+		*mode = NFS_NOWAIT_WRITABLE_Y;
+		return 0;
+	}
+	ret = kstrtobool(val, &b);
+	if (!ret)
+		*mode = b ? NFS_NOWAIT_WRITABLE_Y : NFS_NOWAIT_WRITABLE_N;
+	return ret;
+}
+
+static inline const char *nfs_nowait_writable_name(int mode)
+{
+	return mode == NFS_NOWAIT_WRITABLE_AUTO ? "auto" :
+	       mode == NFS_NOWAIT_WRITABLE_Y ? "Y" : "N";
+}
+
 /* super.c */
 extern const struct super_operations nfs_sops;
 bool nfs_auth_info_match(const struct nfs_auth_info *, rpc_authflavor_t);

@@ -122,6 +122,7 @@ struct nfs_open_context {
 #define NFS_CONTEXT_FILE_OPEN		(4)
 #define NFS_CONTEXT_WRITE_SYNC		(5)
 #define NFS_CONTEXT_O_DIRECT		(6)
+#define NFS_CONTEXT_NOWAIT_AUTO	(7)	/* opened under nfs.nowait_writable=auto */
 
 	struct nfs4_threshold	*mdsthreshold;
 	struct list_head list;
