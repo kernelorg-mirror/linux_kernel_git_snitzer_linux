@@ -61,3 +61,35 @@ iperf3 `-Z`.
 | t2-r2254 | Y | READ | 79.00 FAIL | 158.0 | 78.7, **1.00** | 90.2 | 0.32 / 0.13 | 15.0 |
 | t2-r2255 | Y | WRITE | 78.78 PASS, no drive stepped down | | | | | |
 | t2-r2256 | Y | IOPS | 4.64 M (2.32 / 2.31), 1.14 / 2.77 ms; server 77%, client 89% | | | | | |
+| t2-r2257 | N | IOPS | 4.64 M (2.35 / 2.29), 1.13 / 2.77 ms; server 77%, client 89% | | | | | |
+
+No new kernel warning in any run; the switch back at N after, and
+`settled.sh` at the settled setting.  At Y every page sent was reused
+but a few (768.5 M of 768.7 M, 185 k evicted), `sent_evicted` 0;
+`TCPTxVolatileLost` +1 in the IOPS run at Y, retransmits +1 in
+t2-r2254.
+
+### The result: on build 565, Y reads faster, not slower
+
+| | N (t2-r2251, r2253) | Y (t2-r2252, r2254) |
+|---|---|---|
+| READ, GB/s | 77.15, 77.69 | **78.21, 79.00** |
+| memory, a byte sent | 1.18, 1.16 | **0.98, 1.00** |
+| memory, GB/s | 91.3, 90.4 | 76.3, 78.7 |
+| DMA, GB/s | 154.3, 155.4 | 156.4, 158.0 |
+| drives' reads in flight | 15.8, 15.4 | 15.2, 15.0 |
+
+- **Y reads 1.2 GB/s more (78.6 against 77.4 on average), in both
+  pairs, with 13 GB/s less memory.**  Round 205 found the opposite on
+  builds 552 and 553: N 80.86 to 82.42, Y 78.66 to 80.07, the drives
+  deeper at Y.  Here N is slower than it was then (77.2 to 77.7, as
+  this boot's t2-r2248 and r2250), Y about where it was, and the drives
+  no deeper at Y.
+- **The frame (round 104):** the drives read 104.69 alone today, the
+  ports send 98.31 with iperf3 `-Z`; Y's 0.98 to 1.00 memory bytes a
+  byte sent is iperf3's 0.99.  Neither mode reaches the 81.0 READ mark
+  on this boot.
+- **WRITE (78.78 PASS) and IOPS (4.64 M at both) hold at Y.**
+- Two pairs, on one boot whose READs at N run 3 to 4 GB/s below round
+  205's: whether N's loss on 565 is the mesh's state or the kernel's is
+  not known.  The switch stays at N (settled) until Mike decides.
