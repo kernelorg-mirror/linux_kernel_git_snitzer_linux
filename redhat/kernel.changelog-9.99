@@ -1,3 +1,24 @@
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-8]
+- nfsd-testing-canary-dontcache carries v14 of the series, with the
+  changes 7.3.7-22 makes to it, its 6.12 notes kept: a plain
+  RWF_DONTCACHE write again drops every folio at writeback; the new
+  IOCB_DONTCACHE_DELAYED lets a caller opt in to keeping a folio that a
+  write only partially writes, until a subsequent write fully writes it,
+  and NFSD sets it, through nfsd_dontcache_flags(), on every DONTCACHE
+  WRITE: the buffered start and end of a split direct-mode WRITE and an
+  io_cache_write=1 WRITE; a kept folio that no write fully writes is
+  dropped after two passes at the periodic writeback interval in which
+  its file was written, or once writes to the file stop, the pass and
+  trim work queued on system_dfl_wq, and the kept folios are bounded by
+  the background dirty threshold; IOCB_DONTCACHE_NOKICK is set only on
+  DONTCACHE segments, and folio_mark_dropbehind() also leaves a pinned
+  folio unmarked
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it, as in
+  7.3.7-22: the nfs_common split lifts the flag helper to
+  <linux/nfs_dio.h> as nfs_dio_dontcache_flags(), which NFSD and
+  LOCALIO's direct writes both use, so LOCALIO's DONTCACHE segments are
+  IOCB_DONTCACHE_DELAYED too; its base merge is rebuilt
+
 * Sat Dec 05 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-7]
 - nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
   outside of file_start_write()" as posted
