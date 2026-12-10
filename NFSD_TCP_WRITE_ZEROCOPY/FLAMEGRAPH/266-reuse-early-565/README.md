@@ -115,3 +115,11 @@ against 4.64 M (t2-r2256, r2257).
 |---|---|---|
 | t2-r2258 | WRITE | 78.92 PASS, no drive stepped down, no new kernel warning |
 | t2-r2259 | READ | 79.89 FAIL (below 80.0), no new kernel warning |
+| t2-r2260 | IOPS | 4.56 M (2.25 / 2.31), 1.18 / 3.06 ms; server 77%, client 88% |
+
+At the settled Y: WRITE holds (78.92), IOPS 4.56 M against 4.64 M in
+both modes earlier the same night (one run, inside the 4.50 to 4.66 M
+of earlier rounds), and READ 79.89, the best READ of this boot and
+below the 81.0 mark as every READ on it in either mode (N 77.15 to
+79.01), the drives 98 to 100% busy at 9.6 to 10.5 GB/s each against
+13.0 to 13.1 alone.
