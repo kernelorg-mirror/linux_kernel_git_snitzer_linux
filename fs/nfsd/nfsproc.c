@@ -601,6 +601,9 @@ static __be32 nfsd_proc_read(struct svc_rqst *rqstp)
 		if (resp->status == nfs_ok)
 			nfsd_stat_to_fattr(rqstp, &resok->attributes, &stat,
 					   fhp);
+		else
+			/* A spliced payload is already in rq_res */
+			rqstp->rq_res.page_len = 0;
 	}
 	if (resp->status == nfserr_jukebox)
 		set_bit(RQ_DROPME, &rqstp->rq_flags);
@@ -716,7 +719,7 @@ nfsd_create_file(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	dmnt = dget(dchild);
 	if (d_is_reg(dchild) &&
 	    unlikely(nfsd_mountpoint(dchild, exp))) {
-		status = nfsd_cross_mnt(rqstp, &dmnt, &exp);
+		status = nfsd_cross_mnt(rqstp, &dmnt, &exp, 0);
 		if (status != nfs_ok) {
 			dput(dmnt);
 			exp_put(exp);

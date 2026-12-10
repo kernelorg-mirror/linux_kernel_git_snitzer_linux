@@ -46,6 +46,8 @@
 #include <linux/fsnotify.h>
 #include <linux/rhashtable.h>
 #include <linux/nfsd_ssc.h>
+#include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 
 #include "xdr4.h"
 #include "nfs4ctl.h"
@@ -77,8 +79,6 @@ static const stateid_t currentstateid = {
 static const stateid_t close_stateid = {
 	.si_generation = 0xffffffffU,
 };
-
-static u64 current_sessionid = 1;
 
 bool nfsd_delegts_enabled __read_mostly = true;
 
@@ -982,18 +982,37 @@ out_free:
 	kmem_cache_free(slab, stid);
 	return NULL;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_alloc_stid);
+
+/* Wrap the random sources so the nfsd_state KUnit suite can script them. */
+VISIBLE_IF_KUNIT u32 nfsd4_get_random_u32(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(nfsd4_get_random_u32);
+	return get_random_u32();
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_get_random_u32);
+
+VISIBLE_IF_KUNIT u64 nfsd4_get_random_u64(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(nfsd4_get_random_u64);
+	return get_random_u64();
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_get_random_u64);
 
 /*
  * Publish a COPY_NOTIFY stateid in nn->s2s_cp_stateids and link it onto the
  * parent's sc_cp_list. That IDR holds only COPY_NOTIFY stateids.
  */
-static int nfs4_init_cp_state(struct nfsd_net *nn, copy_stateid_t *stid,
-			      struct nfs4_stid *p_stid)
+VISIBLE_IF_KUNIT int nfs4_init_cp_state(struct nfsd_net *nn,
+					copy_stateid_t *stid,
+					struct nfs4_stid *p_stid)
 {
 	int new_id;
 
 	stid->cs_stid.si_opaque.so_clid.cl_boot = (u32)nn->boot_time;
-	stid->cs_stid.si_opaque.so_clid.cl_id = nn->s2s_cp_cl_id;
+	/* so_id is cyclic, so this word carries the token's secret. */
+	stid->cs_stid.si_opaque.so_clid.cl_id = nfsd4_get_random_u32() |
+						NFSD4_CPNTF_CLID_BIT;
 
 	idr_preload(GFP_KERNEL);
 	spin_lock(&nn->s2s_cp_lock);
@@ -1019,6 +1038,7 @@ static int nfs4_init_cp_state(struct nfsd_net *nn, copy_stateid_t *stid,
 		return 0;
 	return 1;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_init_cp_state);
 
 /* sc_free for a copy offload stateid; runs from nfs4_put_stid(). */
 static void nfsd4_free_async_copy_stid(struct nfs4_stid *stid)
@@ -1644,10 +1664,11 @@ out:
  * SETCLIENTID state
  */
 
-static unsigned int clientid_hashval(u32 id)
+VISIBLE_IF_KUNIT unsigned int clientid_hashval(u32 id)
 {
 	return id & CLIENT_HASH_MASK;
 }
+EXPORT_SYMBOL_IF_KUNIT(clientid_hashval);
 
 static unsigned int clientstr_hashval(struct xdr_netobj name)
 {
@@ -2284,15 +2305,14 @@ void nfsd4_bump_seqid(struct nfsd4_compound_state *cstate, __be32 nfserr)
 }
 
 static void
-gen_sessionid(struct nfsd4_session *ses)
+gen_sessionid(struct nfsd4_session *ses, u64 rand)
 {
 	struct nfs4_client *clp = ses->se_client;
 	struct nfsd4_sessionid *sid;
 
 	sid = (struct nfsd4_sessionid *)ses->se_sessionid.data;
 	sid->clientid = clp->cl_clientid;
-	sid->sequence = current_sessionid++;
-	sid->reserved = 0;
+	nfsd4_sessionid_set_rand(sid, rand);
 }
 
 /*
@@ -2617,13 +2637,15 @@ nfsd_slot_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 	return freed;
 }
 
-static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new, struct nfs4_client *clp, struct nfsd4_create_session *cses)
+static void init_session(struct svc_rqst *rqstp, struct nfsd4_session *new,
+			 struct nfs4_client *clp,
+			 struct nfsd4_create_session *cses, u64 sessionid_rand)
 {
 	int idx;
 	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 
 	new->se_client = clp;
-	gen_sessionid(new);
+	gen_sessionid(new, sessionid_rand);
 
 	INIT_LIST_HEAD(&new->se_conns);
 
@@ -2683,6 +2705,31 @@ __find_in_sessionid_hashtbl(struct nfs4_sessionid *sessionid, struct net *net)
 	dprintk("%s: session not found\n", __func__);
 	return NULL;
 }
+
+/* A candidate need only differ from the ID of every live session. */
+VISIBLE_IF_KUNIT __be32 nfsd4_assign_sessionid_locked(struct net *net,
+						      const clientid_t *clid,
+						      u64 *rand)
+{
+	struct nfs4_sessionid candidate __aligned(4);
+	struct nfsd4_sessionid *sid = (struct nfsd4_sessionid *)candidate.data;
+	int i;
+
+	sid->clientid = *clid;
+	for (i = 0; i < NFSD4_RANDOM_RETRIES; i++) {
+		u64 value = nfsd4_get_random_u64();
+
+		nfsd4_sessionid_set_rand(sid, value);
+		if (!__find_in_sessionid_hashtbl(&candidate, net)) {
+			*rand = value;
+			return nfs_ok;
+		}
+	}
+	pr_warn_ratelimited("NFSD: no unused session ID after %d tries\n",
+			    NFSD4_RANDOM_RETRIES);
+	return nfserr_jukebox;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_assign_sessionid_locked);
 
 static struct nfsd4_session *
 find_in_sessionid_hashtbl(struct nfs4_sessionid *sessionid, struct net *net,
@@ -3036,8 +3083,8 @@ static void copy_verf(struct nfs4_client *target, nfs4_verifier *source)
 
 static void copy_clid(struct nfs4_client *target, struct nfs4_client *source)
 {
-	target->cl_clientid.cl_boot = source->cl_clientid.cl_boot; 
-	target->cl_clientid.cl_id = source->cl_clientid.cl_id; 
+	target->cl_clientid.cl_boot = source->cl_clientid.cl_boot;
+	target->cl_clientid.cl_id = source->cl_clientid.cl_id;
 }
 
 static int copy_cred(struct svc_cred *target, struct svc_cred *source)
@@ -3174,9 +3221,63 @@ static void gen_confirm(struct nfs4_client *clp, struct nfsd_net *nn)
 static void gen_clid(struct nfs4_client *clp, struct nfsd_net *nn)
 {
 	clp->cl_clientid.cl_boot = (u32)nn->boot_time;
-	clp->cl_clientid.cl_id = nn->clientid_counter++;
 	gen_confirm(clp, nn);
 }
+
+/*
+ * Unlike find_client_in_id_table(), compare cl_id alone: a random id
+ * that matches a hashed client of another minor version, or one marked
+ * expired but not yet unhashed, is still a collision.
+ */
+VISIBLE_IF_KUNIT bool cl_id_in_use_locked(struct nfsd_net *nn, u32 id)
+{
+	unsigned int idhashval = clientid_hashval(id);
+	struct nfs4_client *clp;
+
+	lockdep_assert_held(&nn->client_lock);
+
+	list_for_each_entry(clp, &nn->conf_id_hashtbl[idhashval], cl_idhash)
+		if (clp->cl_clientid.cl_id == id)
+			return true;
+	list_for_each_entry(clp, &nn->unconf_id_hashtbl[idhashval], cl_idhash)
+		if (clp->cl_clientid.cl_id == id)
+			return true;
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(cl_id_in_use_locked);
+
+/*
+ * The caller inserts @clp with add_to_unconfirmed() under the same
+ * hold of client_lock, so no other client can take the chosen id
+ * first. When @conf holds a verifier matching @verf, SETCLIENTID fills
+ * cl_id from @conf with copy_clid() instead, so no random id is
+ * assigned.
+ */
+VISIBLE_IF_KUNIT __be32 nfsd4_assign_clid_locked(struct nfs4_client *clp,
+						 struct nfsd_net *nn,
+						 struct nfs4_client *conf,
+						 nfs4_verifier *verf)
+{
+	u32 id;
+	int i;
+
+	lockdep_assert_held(&nn->client_lock);
+
+	if (conf && same_verf(&conf->cl_verifier, verf))
+		return nfs_ok;
+
+	for (i = 0; i < NFSD4_RANDOM_RETRIES; i++) {
+		id = nfsd4_get_random_u32() & ~NFSD4_CPNTF_CLID_BIT;
+		if (!cl_id_in_use_locked(nn, id)) {
+			clp->cl_clientid.cl_id = id;
+			return nfs_ok;
+		}
+	}
+	pr_warn_ratelimited("NFSD: no unused clientid after %d tries\n",
+			    NFSD4_RANDOM_RETRIES);
+	return nfserr_jukebox;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_assign_clid_locked);
 
 static struct nfs4_stid *
 find_stateid_locked(struct nfs4_client *cl, stateid_t *t)
@@ -3252,12 +3353,20 @@ static int client_info_show(struct seq_file *m, void *v)
 	struct inode *inode = file_inode(m->file);
 	struct nfsd4_session *ses;
 	struct nfs4_client *clp;
+	struct nfsd_net *nn;
 	u64 clid;
 
 	clp = get_nfsdfs_clp(inode);
 	if (!clp)
 		return -ENXIO;
+	/*
+	 * create_client() publishes this file before cl_id is assigned
+	 * under client_lock.
+	 */
+	nn = net_generic(clp->net, nfsd_net_id);
+	spin_lock(&nn->client_lock);
 	memcpy(&clid, &clp->cl_clientid, sizeof(clid));
+	spin_unlock(&nn->client_lock);
 	seq_printf(m, "clientid: 0x%llx\n", clid);
 	seq_printf(m, "address: \"%pISpc\"\n", (struct sockaddr *)&clp->cl_addr);
 
@@ -3595,7 +3704,7 @@ static const struct file_operations client_states_fops = {
  * so the caller has a guarantee that the client's locks are gone by
  * the time the write returns:
  */
-static void force_expire_client(struct nfs4_client *clp)
+static bool force_expire_client(struct nfs4_client *clp)
 {
 	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
 	bool already_expired;
@@ -3608,27 +3717,40 @@ static void force_expire_client(struct nfs4_client *clp)
 	 * this client or is seen by this wait_event().
 	 */
 	spin_lock(&nn->client_lock);
+	if (list_empty(&clp->cl_lru) && clp->cl_time) {
+		spin_unlock(&nn->client_lock);
+		return false;
+	}
 	clp->cl_time = 0;
 	spin_unlock(&nn->client_lock);
 
 	wait_event(expiry_wq, atomic_read(&clp->cl_rpc_users) == 0);
+
+	mutex_lock(&nn->nfsd_mutex);
+	if (!test_bit(NFSD_NET_UP, &nn->flags)) {
+		mutex_unlock(&nn->nfsd_mutex);
+		return false;
+	}
 	spin_lock(&nn->client_lock);
 	already_expired = list_empty(&clp->cl_lru);
 	if (!already_expired)
 		unhash_client_locked(clp);
 	spin_unlock(&nn->client_lock);
-
 	if (!already_expired)
 		expire_client(clp);
-	else
+	mutex_unlock(&nn->nfsd_mutex);
+
+	if (already_expired)
 		wait_event(expiry_wq, clp->cl_nfsd_dentry == NULL);
+	return true;
 }
 
 static ssize_t client_ctl_write(struct file *file, const char __user *buf,
 				   size_t size, loff_t *pos)
 {
-	char *data;
 	struct nfs4_client *clp;
+	ssize_t ret = -ENXIO;
+	char *data;
 
 	data = simple_transaction_get(file, buf, size);
 	if (IS_ERR(data))
@@ -3638,9 +3760,10 @@ static ssize_t client_ctl_write(struct file *file, const char __user *buf,
 	clp = get_nfsdfs_clp(file_inode(file));
 	if (!clp)
 		return -ENXIO;
-	force_expire_client(clp);
+	if (force_expire_client(clp))
+		ret = 7;
 	nfsd4_put_client(clp);
-	return 7;
+	return ret;
 }
 
 static const struct file_operations client_ctl_fops = {
@@ -3969,9 +4092,10 @@ static struct nfs4_client *create_client(struct xdr_netobj name,
 	memcpy(&clp->cl_addr, sa, sizeof(struct sockaddr_storage));
 	RCU_INIT_POINTER(clp->cl_cb_session, NULL);
 	clp->net = net;
+	clp->cl_display_id = atomic_inc_return(&nn->client_display_counter);
 	clp->cl_nfsd_dentry = nfsd_client_mkdir(
 		nn, &clp->cl_nfsdfs,
-		clp->cl_clientid.cl_id - nn->clientid_base,
+		clp->cl_display_id,
 		client_files, dentries);
 	clp->cl_nfsd_info_dentry = dentries[0];
 	if (!clp->cl_nfsd_dentry) {
@@ -4391,6 +4515,7 @@ nfsd4_exchange_id(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	struct nfs4_client *conf, *new;
 	struct nfs4_client *unconf = NULL;
 	__be32 status;
+	bool			fresh = false;
 	char			addr_str[INET6_ADDRSTRLEN];
 	nfs4_verifier		verf = exid->verifier;
 	struct sockaddr		*sa = svc_addr(rqstp);
@@ -4498,6 +4623,9 @@ nfsd4_exchange_id(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 				trace_nfsd_clid_cred_mismatch(conf, rqstp);
 				goto out;
 			}
+			status = nfsd4_assign_clid_locked(new, nn, NULL, NULL);
+			if (status)
+				goto out;
 			goto out_new;
 		}
 		if (verfs_match) { /* case 2 */
@@ -4507,6 +4635,9 @@ nfsd4_exchange_id(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		}
 		/* case 5, client reboot */
 		trace_nfsd_clid_verf_mismatch(conf, rqstp, &verf);
+		status = nfsd4_assign_clid_locked(new, nn, NULL, NULL);
+		if (status)
+			goto out;
 		conf = NULL;
 		goto out_new;
 	}
@@ -4516,12 +4647,16 @@ nfsd4_exchange_id(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		goto out;
 	}
 
+	status = nfsd4_assign_clid_locked(new, nn, NULL, NULL);
+	if (status)
+		goto out;
+
 	unconf = find_unconfirmed_client_by_name(&exid->clname, nn);
 	if (unconf) /* case 4, possible retry or client restart */
 		unhash_client_locked(unconf);
 
 	/* case 1, new owner ID */
-	trace_nfsd_clid_fresh(new);
+	fresh = true;
 
 out_new:
 	if (conf) {
@@ -4538,6 +4673,8 @@ out_new:
 	new->cl_cs_slot.sl_status = nfserr_seq_misordered;
 
 	add_to_unconfirmed(new);
+	if (fresh)
+		trace_nfsd_clid_fresh(new);
 	swap(new, conf);
 out_copy:
 	exid->clientid.cl_boot = conf->cl_clientid.cl_boot;
@@ -4723,6 +4860,7 @@ nfsd4_create_session(struct svc_rqst *rqstp,
 	struct nfs4_client *old = NULL;
 	struct nfsd4_session *new;
 	struct nfsd4_conn *conn;
+	u64 sessionid_rand;
 	__be32 status = 0;
 	struct nfsd_net *nn = net_generic(SVC_NET(rqstp), nfsd_net_id);
 
@@ -4779,6 +4917,16 @@ nfsd4_create_session(struct svc_rqst *rqstp,
 		goto out_cache_error;
 	}
 
+	/*
+	 * Assign the session ID before Phase 3 so a failure expires and
+	 * confirms nothing.
+	 */
+	status = nfsd4_assign_sessionid_locked(SVC_NET(rqstp),
+					       &cr_ses->clientid,
+					       &sessionid_rand);
+	if (status)
+		goto out_expired_error;
+
 	/* RFC 8881 Section 18.36.4 Phase 3: Client ID confirmation. */
 	if (conf) {
 		status = nfserr_wrong_cred;
@@ -4814,7 +4962,7 @@ nfsd4_create_session(struct svc_rqst *rqstp,
 	/* Report the correct number of backchannel slots */
 	cr_ses->back_channel.maxreqs = new->se_cb_highest_slot + 1;
 
-	init_session(rqstp, new, conf, cr_ses);
+	init_session(rqstp, new, conf, cr_ses, sessionid_rand);
 	nfsd4_get_session_locked(new);
 
 	memcpy(cr_ses->sessionid.data, new->se_sessionid.data,
@@ -5239,7 +5387,7 @@ nfsd4_sequence(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 				    nfserr_rep_too_big;
 	if (buflen < rqstp->rq_auth_slack)
 		goto out_put_session;
-	maxlen = buflen - rqstp->rq_auth_slack;
+	maxlen = round_down(buflen - rqstp->rq_auth_slack, XDR_UNIT);
 
 	/*
 	 * A SEQUENCE result too large for maxlen never reaches
@@ -5385,9 +5533,6 @@ nfsd4_destroy_clientid(struct svc_rqst *rqstp,
 			status = nfserr_clientid_busy;
 			goto out;
 		}
-		status = mark_client_expired_locked(conf);
-		if (status)
-			goto out;
 		clp = conf;
 	} else if (unconf)
 		clp = unconf;
@@ -5399,6 +5544,14 @@ nfsd4_destroy_clientid(struct svc_rqst *rqstp,
 		clp = NULL;
 		status = nfserr_wrong_cred;
 		goto out;
+	}
+	if (conf) {
+		/* Unhashes conf; expire_client() must follow */
+		status = mark_client_expired_locked(conf);
+		if (status) {
+			clp = NULL;
+			goto out;
+		}
 	}
 	trace_nfsd_clid_destroyed(&clp->cl_clientid);
 	unhash_client_locked(clp);
@@ -5476,6 +5629,9 @@ nfsd4_setclientid(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 			goto out;
 		}
 	}
+	status = nfsd4_assign_clid_locked(new, nn, conf, &clverifier);
+	if (status)
+		goto out;
 	unconf = find_unconfirmed_client_by_name(&clname, nn);
 	if (unconf)
 		unhash_client_locked(unconf);
@@ -5486,11 +5642,12 @@ nfsd4_setclientid(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		} else
 			trace_nfsd_clid_verf_mismatch(conf, rqstp,
 						      &clverifier);
-	} else
-		trace_nfsd_clid_fresh(new);
+	}
 	new->cl_minorversion = 0;
-	gen_callback(new, setclid, rqstp);
 	add_to_unconfirmed(new);
+	gen_callback(new, setclid, rqstp);
+	if (!conf)
+		trace_nfsd_clid_fresh(new);
 	setclid->se_clientid.cl_boot = new->cl_clientid.cl_boot;
 	setclid->se_clientid.cl_id = new->cl_clientid.cl_id;
 	memcpy(setclid->se_confirm.data, new->cl_confirm.data, sizeof(setclid->se_confirm.data));
@@ -5801,9 +5958,8 @@ nfsd4_init_leases_net(struct nfsd_net *nn)
 	nn->nfsd4_lease = 90;	/* default lease time */
 	nn->nfsd4_grace = 90;
 	nn->clverifier_counter = get_random_u32();
-	nn->clientid_base = get_random_u32();
-	nn->clientid_counter = nn->clientid_base + 1;
-	nn->s2s_cp_cl_id = nn->clientid_counter++;
+	/* So the first client directory in a fresh netns is named 2. */
+	atomic_set(&nn->client_display_counter, 1);
 
 	atomic_set(&nn->nfs4_client_count, 0);
 	si_meminfo(&si);
@@ -6333,15 +6489,15 @@ bool nfsd_wait_for_delegreturn(struct svc_rqst *rqstp, struct inode *inode)
 }
 
 /*
- * gen_sessionid() composes a sessionid from the client's clientid and a
- * sequence counter, so the sequence alone identifies the granting session.
+ * gen_sessionid() composes a sessionid from the client's clientid and
+ * a 64-bit random value, so the random half alone identifies the
+ * granting session.
  */
 static void nfsd4_recall_grant_sessionid(const struct nfs4_delegation *dp,
 					 struct nfsd4_sessionid *sid)
 {
 	sid->clientid = dp->dl_stid.sc_client->cl_clientid;
-	sid->sequence = dp->dl_recall_grant.sessionid_seq;
-	sid->reserved = 0;
+	nfsd4_sessionid_set_rand(sid, dp->dl_recall_grant.sessionid_rand);
 }
 
 static bool nfsd4_recall_grant_slot_retired(struct nfs4_delegation *dp)
@@ -7055,7 +7211,7 @@ nfsd4_verify_deleg_dentry(struct nfsd4_open *open, struct nfs4_file *fp,
 
 	err = nfsd_lookup_dentry(open->op_rqstp, parent,
 				 open->op_fname, open->op_fnamelen,
-				 &exp, &child);
+				 &exp, &child, 0);
 
 	if (err)
 		return -ESTALE;
@@ -7111,7 +7267,7 @@ nfs4_delegation_record_grant_slot(struct nfs4_delegation *dp,
 	if (!cstate->session)
 		return;
 	sid = (struct nfsd4_sessionid *)cstate->session->se_sessionid.data;
-	dp->dl_recall_grant.sessionid_seq = sid->sequence;
+	dp->dl_recall_grant.sessionid_rand = nfsd4_sessionid_rand(sid);
 	dp->dl_recall_grant.slotid = cstate->slot->sl_index;
 	dp->dl_recall_grant.seqid = cstate->slot->sl_seqid;
 	dp->dl_recall_grant.valid = true;
@@ -8611,11 +8767,15 @@ __be32 manage_cpntf_state(struct nfsd_net *nn, stateid_t *st,
 	copy_stateid_t *cps_t;
 	struct nfs4_cpntf_state *state = NULL;
 
-	if (st->si_opaque.so_clid.cl_id != nn->s2s_cp_cl_id)
+	/* A token from a previous NFSD instance can name a live key. */
+	if (st->si_opaque.so_clid.cl_boot != (u32)nn->boot_time)
 		return nfserr_bad_stateid;
 	spin_lock(&nn->s2s_cp_lock);
 	/* s2s_cp_stateids holds only COPY_NOTIFY stateids */
 	cps_t = idr_find(&nn->s2s_cp_stateids, st->si_opaque.so_id);
+	if (cps_t && cps_t->cs_stid.si_opaque.so_clid.cl_id !=
+		     st->si_opaque.so_clid.cl_id)
+		cps_t = NULL;
 	if (cps_t) {
 		state = container_of(cps_t, struct nfs4_cpntf_state,
 				     cp_stateid);
@@ -8625,8 +8785,7 @@ __be32 manage_cpntf_state(struct nfsd_net *nn, stateid_t *st,
 				  sizeof(clientid_t))) {
 			/*
 			 * OFFLOAD_CANCEL: only the creating client may cancel.
-			 * so_id is guessable, so without this check any client
-			 * could free another's cpntf state.
+			 * The destination server holds the token too.
 			 */
 			state = NULL;
 			goto unlock;
@@ -8642,6 +8801,7 @@ unlock:
 		*cps = state;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(manage_cpntf_state);
 
 static __be32 nfs4_check_io_stateid(struct svc_fh *fhp, stateid_t *stateid,
 				    struct nfs4_stid *s, int flags, bool has_session)
@@ -9311,12 +9471,22 @@ static const struct lock_manager_operations nfsd_posix_mng_ops  = {
 };
 
 static inline void
-nfs4_set_lock_denied(struct file_lock *fl, struct nfsd4_lock_denied *deny)
+nfs4_set_lock_denied(struct file_lock *fl, struct nfs4_client *clp,
+		     struct nfsd4_lock_denied *deny)
 {
 	struct nfs4_lockowner *lo;
 
 	if (fl->fl_lmops == &nfsd_posix_mng_ops) {
 		lo = (struct nfs4_lockowner *) fl->c.flc_owner;
+		/*
+		 * RFC 8881 Sections 18.10.3 and 18.11.3 require the lock
+		 * holder's clientid in a denial. Return the clientid and
+		 * owner only to the client that holds the lock. Any other
+		 * client could use the clientid to forge the holder's NFSv4.0
+		 * stateids.
+		 */
+		if (lo->lo_owner.so_client != clp)
+			goto nevermind;
 		xdr_netobj_dup(&deny->ld_owner, &lo->lo_owner.so_owner,
 						GFP_KERNEL);
 		if (!deny->ld_owner.data)
@@ -9762,7 +9932,7 @@ nfsd4_lock(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	case -EAGAIN:		/* conflock holds conflicting lock */
 		status = nfserr_denied;
 		dprintk("NFSD: nfsd4_lock: conflicting lock found!\n");
-		nfs4_set_lock_denied(conflock, &lock->lk_denied);
+		nfs4_set_lock_denied(conflock, cstate->clp, &lock->lk_denied);
 		break;
 	case -EDEADLK:
 		status = nfserr_deadlock;
@@ -9919,7 +10089,7 @@ nfsd4_lockt(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 
 	if (file_lock->c.flc_type != F_UNLCK) {
 		status = nfserr_denied;
-		nfs4_set_lock_denied(file_lock, &lockt->lt_denied);
+		nfs4_set_lock_denied(file_lock, cstate->clp, &lockt->lt_denied);
 	}
 out:
 	if (lo)
@@ -10278,6 +10448,20 @@ set_max_delegations(void)
 	max_delegations = nr_free_buffer_pages() >> (20 - 2 - PAGE_SHIFT);
 }
 
+/*
+ * Keep boot_time strictly increasing across a restart so clientids and
+ * stateids issued before the restart stay recognizably stale.
+ */
+VISIBLE_IF_KUNIT time64_t nfsd4_next_boot_time(struct nfsd_net *nn)
+{
+	time64_t now = ktime_get_real_seconds();
+
+	if (now <= nn->boot_time)
+		return nn->boot_time + 1;
+	return now;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_next_boot_time);
+
 static int nfs4_state_create_net(struct net *net)
 {
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
@@ -10302,7 +10486,7 @@ static int nfs4_state_create_net(struct net *net)
 		INIT_LIST_HEAD(&nn->sessionid_hashtbl[i]);
 	nn->conf_name_tree = RB_ROOT;
 	nn->unconf_name_tree = RB_ROOT;
-	nn->boot_time = ktime_get_real_seconds();
+	nn->boot_time = nfsd4_next_boot_time(nn);
 	nn->boot_time_bt = ktime_get_boottime_seconds();
 	clear_bit(NFSD_NET_GRACE_ENDED, &nn->flags);
 	clear_bit(NFSD_NET_GRACE_END_FORCED, &nn->flags);
@@ -10363,6 +10547,7 @@ static void
 nfs4_state_destroy_net(struct net *net)
 {
 	int i;
+	copy_stateid_t *cps_t;
 	struct nfs4_client *clp = NULL;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 
@@ -10381,6 +10566,20 @@ nfs4_state_destroy_net(struct net *net)
 			destroy_client(clp);
 		}
 	}
+
+	/*
+	 * A parent stid can outlive the client walk above. Revoking its
+	 * COPY_NOTIFY entries under s2s_cp_lock empties its sc_cp_list before
+	 * the stid's final put, so the put never reaches an IDR destroyed here
+	 * or reinitialized by the next start.
+	 */
+	spin_lock(&nn->s2s_cp_lock);
+	idr_for_each_entry(&nn->s2s_cp_stateids, cps_t, i)
+		revoke_cpntf_state_locked(nn, container_of(cps_t,
+							   struct nfs4_cpntf_state,
+							   cp_stateid));
+	idr_destroy(&nn->s2s_cp_stateids);
+	spin_unlock(&nn->s2s_cp_lock);
 
 	kfree(nn->sessionid_hashtbl);
 	kfree(nn->unconf_id_hashtbl);

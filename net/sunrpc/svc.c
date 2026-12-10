@@ -656,7 +656,7 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
 	if (!svc_init_buffer(rqstp, serv, node))
 		goto out_enomem;
 
-	rqstp->rq_bvec = kcalloc_node(rqstp->rq_maxpages,
+	rqstp->rq_bvec = kcalloc_node(rqstp->rq_maxpages + RPCSVC_BVEC_HEADROOM,
 				      sizeof(struct bio_vec),
 				      GFP_KERNEL, node);
 	if (!rqstp->rq_bvec)
@@ -784,6 +784,12 @@ svc_stop_kthreads(struct svc_serv *serv, struct svc_pool *pool, int nrservs)
 	do {
 		set_bit(SP_VICTIM_REMAINS, &pool->sp_flags);
 		set_bit(SP_NEED_VICTIM, &pool->sp_flags);
+		/*
+		 * Order the flag updates before the idle list and task
+		 * state checks. Pairs with set_current_state() and
+		 * llist_add() in svc_thread_wait_for_work().
+		 */
+		smp_mb__after_atomic();
 		svc_pool_wake_idle_thread(pool);
 		wait_on_bit(&pool->sp_flags, SP_VICTIM_REMAINS, TASK_IDLE);
 		nrservs++;
@@ -986,6 +992,25 @@ void svc_rqst_release_pages(struct svc_rqst *rqstp)
 	if (rqstp->rq_fbatch.nr)
 		__folio_batch_release(&rqstp->rq_fbatch);
 }
+
+/**
+ * svc_rqst_res_to_bvec - Convert the Reply buffer into rq_bvec
+ * @rqstp: RPC transaction context
+ * @skip: count of leading rq_bvec entries left for the transport
+ *
+ * The filled entries point into rq_res without holding page references. The
+ * caller leaves rq_res intact while rq_bvec is in use.
+ *
+ * Return: the count of entries filled after @skip, or -ESERVERFAULT
+ * when rq_res does not fit in the remaining entries.
+ */
+int svc_rqst_res_to_bvec(struct svc_rqst *rqstp, unsigned int skip)
+{
+	return xdr_buf_to_bvec(rqstp->rq_bvec + skip,
+			       rqstp->rq_maxpages + RPCSVC_BVEC_HEADROOM - skip,
+			       &rqstp->rq_res);
+}
+EXPORT_SYMBOL_GPL(svc_rqst_res_to_bvec);
 
 /**
  * svc_exit_thread - finalise the termination of a sunrpc server thread
@@ -1784,18 +1809,7 @@ void svc_process_bc(struct rpc_rqst *req, struct svc_rqst *rqstp)
 	memcpy(&rqstp->rq_arg, &req->rq_rcv_buf, sizeof(rqstp->rq_arg));
 	memcpy(&rqstp->rq_res, &req->rq_snd_buf, sizeof(rqstp->rq_res));
 
-	/* Adjust the argument buffer length */
-	rqstp->rq_arg.len = req->rq_private_buf.len;
-	if (rqstp->rq_arg.len <= rqstp->rq_arg.head[0].iov_len) {
-		rqstp->rq_arg.head[0].iov_len = rqstp->rq_arg.len;
-		rqstp->rq_arg.page_len = 0;
-	} else if (rqstp->rq_arg.len <= rqstp->rq_arg.head[0].iov_len +
-			rqstp->rq_arg.page_len)
-		rqstp->rq_arg.page_len = rqstp->rq_arg.len -
-			rqstp->rq_arg.head[0].iov_len;
-	else
-		rqstp->rq_arg.len = rqstp->rq_arg.head[0].iov_len +
-			rqstp->rq_arg.page_len;
+	svc_rqst_set_arg_len(rqstp, req->rq_private_buf.len);
 
 	/* Reset the response buffer */
 	rqstp->rq_res.head[0].iov_len = 0;
