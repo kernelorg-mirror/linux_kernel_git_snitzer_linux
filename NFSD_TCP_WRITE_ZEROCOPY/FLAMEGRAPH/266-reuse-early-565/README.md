@@ -113,3 +113,4 @@ against 4.64 M (t2-r2256, r2257).
 
 | run | pass | result |
 |---|---|---|
+| t2-r2258 | WRITE | 78.92 PASS, no drive stepped down, no new kernel warning |
