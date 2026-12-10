@@ -270,11 +270,6 @@ static const struct vm_operations_struct shmem_vm_ops;
 static const struct vm_operations_struct shmem_anon_vm_ops;
 static struct file_system_type shmem_fs_type;
 
-bool shmem_file(struct file *file)
-{
-	return file && file_inode(file)->i_fop == &shmem_file_operations;
-}
-
 bool shmem_mapping(struct address_space *mapping)
 {
 	return mapping->a_ops == &shmem_aops;
@@ -3373,8 +3368,7 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 	struct inode *inode = file_inode(in);
 	struct address_space *mapping = inode->i_mapping;
 	struct folio *folio = NULL;
-	size_t total_spliced = 0, used, npages, part;
-	ssize_t n;
+	size_t total_spliced = 0, used, npages, n, part;
 	loff_t isize;
 	int error = 0;
 
@@ -3438,10 +3432,8 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 			n = splice_zeropage_into_pipe(pipe, *ppos, part);
 		}
 
-		if (n <= 0) {
-			error = n;
+		if (!n)
 			break;
-		}
 		len -= n;
 		total_spliced += n;
 		*ppos += n;
