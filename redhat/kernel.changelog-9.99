@@ -1,3 +1,34 @@
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-9]
+- Rebase all branches on kernel-6.12.121-0, every topic commit unchanged
+- redhat/configs: enable CONFIG_ARM64_ERRATUM_2738461, new in 6.12.121, as
+  every other arm64 erratum workaround is
+- baseline-reverts also reverts 24 of the stable backports in v6.12.117
+  through v6.12.121: 3 whose upstream commits the topics carry
+  themselves, and 21 that collide with the later upstream code the
+  topics carry, or are built on one that does; improvements, nvme and mm
+  are built on baseline-reverts now, and merged after it
+- The reverted fixes are reapplied on top of the topics, as their
+  upstream commits where those apply and as the stable backports where
+  upstream's need later code: nfs-fixes-from-stable-baseline takes 3,
+  among them "pNFS: avoid repeatedly cancelling I/O for the same lseg";
+  nfsd-fixes-from-stable-baseline takes 8: the CB_RECALL_ANY and
+  delegation recall fixes, the rpc_status dump and flex file layout ID
+  fixes, and upstream's "nfsd: convert nfsd_net boolean flags to
+  unsigned long flags word", which baseline-reverts reverts from
+  v6.12.114, with the somebody_reclaimed lost-update fix built on it
+- Add fixes-from-stable-baseline, on a merge of
+  nfsd-fixes-from-stable-baseline with improvements, mm and
+  block-DIO-alignment-fixes, after nfsd-fixes-from-stable-baseline: the
+  other 11 reverted fixes, among them the mm pagecache folio refcount
+  limits, the inode LRU rotation and free_folio fixes, two RCU fixes and
+  a blk-mq keyslot fix
+- In the code the topics carry, the release differs from 6.12.116-8 only
+  by the v6.12.117 through v6.12.121 fixes that apply onto it as they
+  are, and the fixes reapplied on top
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-0]
+- Linux v6.12.121
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-8]
 - nfsd-testing-canary-dontcache carries v14 of the series, with the
   changes 7.3.7-22 makes to it, its 6.12 notes kept: a plain
