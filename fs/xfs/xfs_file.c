@@ -732,8 +732,13 @@ restart:
 	 * can only extend EOF.  Truncate is locked out at this point, so the
 	 * EOF can not move backwards, only forwards. Hence we only need to take
 	 * the slow path when we are at or beyond the current EOF.
+	 *
+	 * An IOCB_NOSERIAL buffered write under the shared IOLOCK decides
+	 * under i_noserial_eof, see xfs_file_buffered_write().
 	 */
-	if (iocb->ki_pos > i_size_read(inode)) {
+	if (iocb->ki_pos > i_size_read(inode) &&
+	    !(*iolock == XFS_IOLOCK_SHARED &&
+	      (iocb->ki_flags & (IOCB_NOSERIAL | IOCB_DIRECT)) == IOCB_NOSERIAL)) {
 		error = xfs_file_write_zero_eof(iocb, from, iolock, count,
 				&drained_dio, ac);
 		if (error == 1)
@@ -1636,6 +1641,28 @@ out:
  * past EOF, and under the exclusive IOLOCK it waits for every synchronous
  * direct write in flight on the file, each of which holds the IOLOCK
  * shared across its I/O.
+ *
+ * One that starts past EOF would zero the gap from EOF up to its start,
+ * which under the exclusive IOLOCK also drains direct I/O first.  NFSD
+ * issues one for each misaligned WRITE whose head lies past EOF, which on a
+ * file written from its front by many writers at once is most of them.
+ * Under i_noserial_eof, which every move of i_size up takes, there is
+ * nothing in the gap to zero but the tail of a folio that straddles EOF
+ * written through a shared mapping:
+ *  - a folio wholly past EOF is only ever there while a write that will
+ *    move i_size past it runs, and that write holds i_noserial_eof or the
+ *    exclusive IOLOCK;
+ *  - the tail of a folio that straddles EOF is zeroed when the folio is
+ *    read or written, and only a shared writable mapping writes it after;
+ *  - on the device, delalloc is converted unwritten, a direct write's
+ *    unwritten extent is converted over what it wrote, and extsz_zero_alloc
+ *    and zero_ahead_mb write zeroes, so a written block past EOF holds
+ *    zeroes or the data of a write in flight, which must not be zeroed;
+ *    the exception is a direct write past EOF that failed after writing,
+ *    whose data stays (only with extsz_zero_alloc or zero_ahead_mb).
+ * So such a write takes the IOLOCK shared, and skips the zeroing when the
+ * file has no shared writable mapping; otherwise it retries exclusive, see
+ * xfs_file_buffered_write().
  */
 static bool xfs_buffered_write_noserial(struct kiocb *iocb,
 					struct iov_iter *from)
@@ -1656,7 +1683,7 @@ static bool xfs_buffered_write_noserial(struct kiocb *iocb,
 	if ((pos & ~(loff_t)(unit - 1)) !=
 	    ((pos + count - 1) & ~(loff_t)(unit - 1)))
 		return false;
-	return pos <= i_size_read(inode);
+	return true;
 }
 
 /*
@@ -1761,11 +1788,12 @@ write_retry:
 
 	/*
 	 * Under the shared IOLOCK, IOCB_NOSERIAL buffered writes run beside
-	 * each other and beside direct writes.  Each lies within one folio and
-	 * starts within EOF, on a file with an extent size hint: the folio lock
-	 * keeps two of them in one folio apart, the mapping is the direct
-	 * write's (ILOCK), there is no delalloc to punch after a short write,
-	 * and i_size moves only under i_noserial_eof.  List this write's
+	 * each other and beside direct writes.  Each lies within one folio, on
+	 * a file with an extent size hint: the folio lock keeps two of them in
+	 * one folio apart, the mapping is the direct write's (ILOCK), there is
+	 * no delalloc to punch after a short write, i_size moves only under
+	 * i_noserial_eof, and one that starts past EOF zeroes nothing up to
+	 * it, see xfs_buffered_write_noserial().  List this write's
 	 * range in i_noserial_bws unless a synchronous direct write in
 	 * flight overlaps it, see xfs_file_dio_write().  The range is that of
 	 * the folio the write dirties, the one the direct write's
@@ -1822,6 +1850,26 @@ write_retry:
 			} else {
 				mutex_lock(&ip->i_noserial_eof);
 			}
+		}
+
+		/*
+		 * Starts past EOF: zero nothing, unless a shared writable
+		 * mapping may have written the tail of the folio that holds
+		 * EOF.  Then retry exclusive, which zeroes the gap.  See
+		 * xfs_buffered_write_noserial().
+		 */
+		if (eof && iocb->ki_pos > i_size_read(inode) &&
+		    mapping_writably_mapped(inode->i_mapping)) {
+			mutex_unlock(&ip->i_noserial_eof);
+			eof = false;
+			xfs_noserial_del(ip, &br);
+			wake_up_var(&ip->i_noserial_bws);
+			if (serial)
+				mutex_unlock(&ip->i_noserial_serial);
+			serial = false;
+			xfs_iunlock(ip, iolock);
+			excl = true;
+			goto write_retry;
 		}
 	}
 
