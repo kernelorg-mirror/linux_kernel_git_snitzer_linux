@@ -93,3 +93,13 @@ t2-r2254.
 - Two pairs, on one boot whose READs at N run 3 to 4 GB/s below round
   205's: whether N's loss on 565 is the mesh's state or the kernel's is
   not known.  The switch stays at N (settled) until Mike decides.
+
+## Settled at Y (Mike, 10 December)
+
+"make sunrpc.svc_reply_tx_volatile settled at Y, its memory savings
+are worthwhile": `settled.sh` holds it at Y on tardis2 since
+`3befe0b758b5` (N elsewhere; min age 0 and discard N everywhere), and
+`settled.sh apply` set it on build 565 with no client connected.  Its
+passes are this round's Y runs: WRITE t2-r2255 78.78 PASS, READ
+t2-r2252 and r2254 78.21 and 79.00 (below the 81.0 mark, as every N
+pass on this boot).
