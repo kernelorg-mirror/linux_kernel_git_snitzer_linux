@@ -4,6 +4,116 @@
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-0]
 - Linux v6.12.121
 
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-8]
+- nfsd-testing-canary-dontcache carries v14 of the series, with the
+  changes 7.3.7-22 makes to it, its 6.12 notes kept: a plain
+  RWF_DONTCACHE write again drops every folio at writeback; the new
+  IOCB_DONTCACHE_DELAYED lets a caller opt in to keeping a folio that a
+  write only partially writes, until a subsequent write fully writes it,
+  and NFSD sets it, through nfsd_dontcache_flags(), on every DONTCACHE
+  WRITE: the buffered start and end of a split direct-mode WRITE and an
+  io_cache_write=1 WRITE; a kept folio that no write fully writes is
+  dropped after two passes at the periodic writeback interval in which
+  its file was written, or once writes to the file stop, the pass and
+  trim work queued on system_dfl_wq, and the kept folios are bounded by
+  the background dirty threshold; IOCB_DONTCACHE_NOKICK is set only on
+  DONTCACHE segments, and folio_mark_dropbehind() also leaves a pinned
+  folio unmarked
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it, as in
+  7.3.7-22: the nfs_common split lifts the flag helper to
+  <linux/nfs_dio.h> as nfs_dio_dontcache_flags(), which NFSD and
+  LOCALIO's direct writes both use, so LOCALIO's DONTCACHE segments are
+  IOCB_DONTCACHE_DELAYED too; its base merge is rebuilt
+
+* Sat Dec 05 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-7]
+- nfs-testing-canary adds Jeff Layton's "NFS/localio: complete a write
+  outside of file_start_write()" as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-freeze-v1-1-447caf7af2ca@kernel.org/),
+  as 7.3.7-20 does: the completion of a short LOCALIO write restarts it
+  in the same task, which took sb_writers again and could block behind
+  freeze_super() forever; the base merge of
+  nfsd-testing-canary-dontcache-LOCALIO is rebuilt on it
+- nfsd-testing-canary adds Jeff Layton's "LOCALIO: don't recall a
+  localio client's own delegations" series as posted
+  (https://lore.kernel.org/linux-nfs/20261204-localio-deleg-v1-0-9dcb7d24e425@kernel.org/),
+  as 7.3.7-20 does, on the 6.12-only svcrdma commits: a LOCALIO open runs
+  in the NFS client's task, not an nfsd thread, so NFSD recalled the
+  client's own delegation on its first LOCALIO read or write; the client
+  now passes the NFSv4 client ID whose open state covers the I/O, NFSD
+  records it against the opening task, and a lease break by that
+  client's own LOCALIO open no longer recalls its delegation; pNFS
+  flexfiles passes it for a data server open
+- nfsd-testing-canary-dontcache is rebased on it and carries v13 of the
+  series as posted
+  (https://lore.kernel.org/linux-fsdevel/cover.1796367526.git.snitzer@kernel.org/),
+  as 7.3.7-19 does, its 6.12 notes kept: iomap keeps a folio that a
+  DONTCACHE write covers only partially until a write completes it: the
+  write that finds the rest of the folio uptodate and below EOF marks it
+  dropbehind; IOCB_DONTCACHE_NOKICK replaces IOCB_DONTCACHE_DEFER and
+  filemap_dontcache_edge_complete(): a writer that syncs the range itself
+  skips the DONTCACHE writeback kick, and NFSD sets it on the segments of
+  a split FILE_SYNC or DATA_SYNC WRITE rather than holding their shared
+  pages until its fsync is done; on 6.12, which advances an iomap
+  iterator only once a mapping is written, iomap counts the bytes a
+  write has left from each folio, so the last folio of a write that
+  spans several is kept too
+- nfsd-testing-canary-dontcache-LOCALIO is ported onto it, as in
+  7.3.7-19: nfs_common shares NFSD's direct I/O write split without the
+  page hold helpers, and LOCALIO sets IOCB_DONTCACHE_NOKICK on the
+  segments of a synchronous write it persists once, after all of them
+
+* Thu Nov 12 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-6]
+- nfsd-testing takes "NFSD: Refuse a direct READ whose aligned range
+  exceeds the reply pages" from cel/nfsd-testing, as 7.3.3-16 does: with
+  a direct I/O alignment larger than the page size, a READ expanded to
+  that alignment can need one more reply page than the svc_rqst has, and
+  the truncated range fails in iomap with -EINVAL; nfsd_direct_read_ok()
+  now falls back to a buffered read when the aligned range does not fit,
+  traced as nfsd_read_dio_range_too_large; nfsd-testing-canary and
+  nfsd-testing-canary-dontcache are rebased on it, and the latter carries
+  v12 of the series as posted
+  (https://lore.kernel.org/linux-nfs/20261112190911.84702-1-snitzer@kernel.org/),
+  its 6.12 notes kept: folio_mark_dropbehind() leaves a mapped folio
+  unmarked, since through its page table a mapped folio can be dirtied
+  without the folio lock and, with a stale dirty tag, be counted twice in
+  WB_DONTCACHE_DIRTY, and filemap_dontcache_edge_complete() leaves a
+  mapped folio alone, dirty or clean, to match;
+  nfsd-testing-canary-dontcache-LOCALIO is rebased on it, code unchanged:
+  localio.rst no longer documents the retired localio_O_DIRECT_semantics
+  parameter and says what LOCALIO does with an application's O_DIRECT,
+  and nfsd-io-modes.rst gains a LOCALIO section, neither naming the
+  read_io= and write_io= export options 6.12 lacks
+- nfs-testing-canary adds the same two SUNRPC changes as 7.3.3-16:
+  rpciod and xprtiod are created with WQ_SYSFS, so their affinity_scope,
+  affinity_strict and cpumask can be set under
+  /sys/devices/virtual/workqueue/, nothing changing until an
+  administrator writes them; and xprt_sock_sendmsg() sends a request's
+  page array to a TCP socket with MSG_SPLICE_PAGES on its first
+  transmission, so the socket holds the pages instead of copying them,
+  as the server's svc_tcp_sendmsg() does; a retransmission, the head and
+  the tail, and UDP and AF_LOCAL are copied as before; the base merge of
+  nfsd-testing-canary-dontcache-LOCALIO is rebuilt on it
+
+* Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-5]
+- Rebase all branches on kernel-6.12.116-0, every topic commit unchanged:
+  no stable commit in v6.12.115 or v6.12.116 collides with a topic, so
+  baseline-reverts carries nothing new and nothing is reapplied at the
+  tip; in the files the topics change, the tree differs from v6.12.114-4
+  by exactly the four stable fixes that applied onto the topics' code,
+  "xfs: don't hold buffer locks across sync transaction commit in
+  xfs_sync_sb_buf", "xfs: fix capability check in xfs", "mm, madvise:
+  fix potential workingset node list_lru leaks" and "namei: test for a
+  negative dentry the way traverse_mounts() does"
+- Add nfs-next, on nfs-for-7.2-fixes: what anna-nfs/linux-next has staged
+  for the NFS client that 6.12 carries, each commit cherry-picked with
+  -xs: the LOCALIO reprobe series Anna Schumaker took, "NFS/localio: hold
+  the client across an asynchronous LOCALIO probe", "NFS/localio: probe
+  again for LOCALIO when localio_enabled is set to Y" and "NFS/localio:
+  give the LOCALIO probe a short timeout of its own"; nfs-testing-canary
+  is rebased on it, and nfsd-testing-canary-dontcache-LOCALIO on that
+- Drop nfs-testing-canary-localio-reprobe: its three commits are in
+  nfs-next as Anna applied them
+
 * Tue Nov 10 2026 Mike Snitzer <snitzer@kernel.org> [6.12.116-0]
 - Linux v6.12.116
 
