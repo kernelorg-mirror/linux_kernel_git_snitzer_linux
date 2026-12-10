@@ -796,6 +796,7 @@ xfs_fs_inode_init_once(
 	INIT_LIST_HEAD(&ip->i_noserial_bws);
 	INIT_LIST_HEAD(&ip->i_noserial_dios);
 	mutex_init(&ip->i_noserial_serial);
+	mutex_init(&ip->i_noserial_eof);
 }
 
 /*

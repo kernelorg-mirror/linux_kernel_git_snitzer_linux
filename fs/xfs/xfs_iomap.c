@@ -647,8 +647,8 @@ xfs_iomap_prealloc_size(
 	return alloc_blocks;
 }
 
-int
-xfs_iomap_write_unwritten(
+static int
+__xfs_iomap_write_unwritten(
 	xfs_inode_t	*ip,
 	xfs_off_t	offset,
 	xfs_off_t	count,
@@ -776,6 +776,32 @@ xfs_iomap_write_unwritten(
 error_on_bmapi_transaction:
 	xfs_trans_cancel(tp);
 	xfs_iunlock(ip, XFS_ILOCK_EXCL);
+	return error;
+}
+
+/*
+ * A direct write's completion that moves i_size holds i_noserial_eof across
+ * the conversion, taken before the transaction and the ILOCK, as an
+ * IOCB_NOSERIAL buffered write past EOF takes it before its mapping: see
+ * xfs_buffered_write_noserial().
+ */
+int
+xfs_iomap_write_unwritten(
+	xfs_inode_t	*ip,
+	xfs_off_t	offset,
+	xfs_off_t	count,
+	bool		update_isize,
+	uint32_t	bmapi_flags)
+{
+	int		error;
+
+	if (!update_isize || offset + count <= i_size_read(VFS_I(ip)))
+		return __xfs_iomap_write_unwritten(ip, offset, count,
+				update_isize, bmapi_flags);
+	mutex_lock(&ip->i_noserial_eof);
+	error = __xfs_iomap_write_unwritten(ip, offset, count, update_isize,
+			bmapi_flags);
+	mutex_unlock(&ip->i_noserial_eof);
 	return error;
 }
 
