@@ -11,7 +11,6 @@
 #include <linux/nfs_mount.h>
 #include <linux/nfs_page.h>
 #include <linux/module.h>
-#include <linux/bitmap.h>
 #include <linux/file.h>
 #include <linux/sched/mm.h>
 
@@ -301,7 +300,6 @@ static void _ff_layout_free_lseg(struct nfs4_ff_layout_segment *fls)
 {
 	if (fls) {
 		ff_layout_free_mirror_array(fls);
-		bitmap_free(fls->cancelled_stripes);
 		kfree(fls);
 	}
 }
@@ -590,12 +588,6 @@ ff_layout_alloc_lseg(struct pnfs_layout_hdr *lh,
 		fls->mirror_array[i]->report_interval = be32_to_cpup(p);
 
 out_sort_mirrors:
-	fls->cancelled_stripes = bitmap_zalloc(fls->mirror_array_cnt,
-					       gfp_flags);
-	if (!fls->cancelled_stripes) {
-		rc = -ENOMEM;
-		goto out_err_free;
-	}
 	ff_layout_sort_mirrors(fls);
 	ret = &fls->generic_hdr;
 	dprintk("<-- %s (success)\n", __func__);
@@ -2262,9 +2254,6 @@ static void ff_layout_cancel_io(struct pnfs_layout_segment *lseg)
 
 	for (idx = 0; idx < flseg->mirror_array_cnt; idx++) {
 		mirror = flseg->mirror_array[idx];
-		/* Do not cancel a stripe again while this lseg drains. */
-		if (test_and_set_bit(idx, flseg->cancelled_stripes))
-			continue;
 		mirror_ds = mirror->dss[0].mirror_ds;
 		if (IS_ERR_OR_NULL(mirror_ds))
 			continue;
