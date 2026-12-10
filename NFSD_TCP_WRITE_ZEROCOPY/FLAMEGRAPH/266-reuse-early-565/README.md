@@ -123,3 +123,9 @@ of earlier rounds), and READ 79.89, the best READ of this boot and
 below the 81.0 mark as every READ on it in either mode (N 77.15 to
 79.01), the drives 98 to 100% busy at 9.6 to 10.5 GB/s each against
 13.0 to 13.1 alone.
+
+READ again (Mike, 10 December: "run the READ pass again"): t2-r2261,
+`read-check.sh` alone at the settled Y, **79.09 FAIL** (port a 38.90,
+port b 40.19), no new kernel warning, the drives 99% busy at 9.6 to
+10.2 GB/s each.  Two READ passes at the settled Y, 79.89 and 79.09,
+both below 80.0.
