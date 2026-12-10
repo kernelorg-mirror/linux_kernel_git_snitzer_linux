@@ -103,3 +103,13 @@ are worthwhile": `settled.sh` holds it at Y on tardis2 since
 passes are this round's Y runs: WRITE t2-r2255 78.78 PASS, READ
 t2-r2252 and r2254 78.21 and 79.00 (below the 81.0 mark, as every N
 pass on this boot).
+
+## The passes at the settled Y (Mike, 10 December: "yes, run the WRITE, READ and IOPS passes at Y")
+
+[passes266.sh](passes266.sh) from t2-r2258: the WRITE pass, the READ
+pass (each once more on RERUN), then one IOPS run, at the settled
+setting with the switch at Y.  Marks: WRITE 77.6, READ 81.0; IOPS
+against 4.64 M (t2-r2256, r2257).
+
+| run | pass | result |
+|---|---|---|
