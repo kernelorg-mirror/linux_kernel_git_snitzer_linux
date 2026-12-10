@@ -513,9 +513,9 @@ RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
 REPLY_RECYCLE=128
 REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
 [ -n "${EXP_REPLY_RECYCLE:-}" ] && REPLY_RECYCLE=$EXP_REPLY_RECYCLE
-# sunrpc's sent-page reuse of FLAMEGRAPH round 205, off at rest
-# everywhere (Mike, 27 November: kept and folded, at N; audited since 9
-# December, Mike: "yes, add them to settled.sh's audit"):
+# sunrpc's sent-page reuse of FLAMEGRAPH round 205 (Mike, 27 November:
+# kept and folded, at N; audited since 9 December, Mike: "yes, add them
+# to settled.sh's audit"):
 # svc_reply_tx_volatile ("SUNRPC: Reuse a sent reply's pages once the
 # device has sent them", 620438ef6e15), its age switch
 # svc_reply_tx_min_age_us (c896c8c214e0) and RI's svc_reply_tx_discard
@@ -524,7 +524,15 @@ REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
 # (6 and 7 runs), RI 75.2 at 0.26.  EXP_REPLY_TX_VOLATILE,
 # EXP_REPLY_TX_MIN_AGE_US and EXP_REPLY_TX_DISCARD hold a run (and apply)
 # to another.  A sunrpc without them is not BAD while they are off.
+# svc_reply_tx_volatile is Y on tardis2 since 10 December (Mike: "make
+# sunrpc.svc_reply_tx_volatile settled at Y, its memory savings are
+# worthwhile"), after FLAMEGRAPH round 266 on build 565: READ 78.21 and
+# 79.00 GB/s at 0.98 and 1.00 memory bytes a byte sent, against N's
+# 77.15 and 77.69 at 1.18 and 1.16 (t2-r2251 to r2254), WRITE 78.78 PASS
+# (t2-r2255), IOPS 4.64 M at both (t2-r2256, r2257).  It is read as a
+# connection is accepted.  N elsewhere; the other two off everywhere.
 REPLY_TX_VOLATILE=N
+[ $HOST = tardis2 ] && REPLY_TX_VOLATILE=Y
 REPLY_TX_VOLATILE_SETTLED=$REPLY_TX_VOLATILE
 [ -n "${EXP_REPLY_TX_VOLATILE:-}" ] && REPLY_TX_VOLATILE=$EXP_REPLY_TX_VOLATILE
 REPLY_TX_MIN_AGE_US=0
