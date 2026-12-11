@@ -25,7 +25,12 @@ all eight drives mounted, both ports answering ping.
 apply` before and after itself (Mike agreed to that on this boot).  The
 run numbers start at t2-r2268, leaving t2-r2264 to r2267 to the
 lost runs of round 267.  Logs are in `/dev/shm/zc-run-logs` and are
-copied to the client's `/var/tmp/tardis2-runlogs` after each pass.
+copied to the client's `/var/tmp/tardis2-runlogs` after each pass.  The
+results and each pass's summary go into this directory once the run
+ends.  Nothing of the run is written to `/` (the root drive is
+failing).  The journal was put back on `/run` (volatile) at 22:20,
+after bringup's `crashlog.sh` had made it persistent; the passes
+started a few minutes before that.
 
 ## What would decide it
 
