@@ -472,3 +472,40 @@ request, a few to a commit, running the suite after each.  45 uses: 28
 at 4 pages (the smallest real service has 5), 10 at 8 (`bufsize` 16384),
 2 at 16 (49152), 1 at 2 (no real request is so small), 2 sized by hand;
 and 9 second requests built by hand.
+
+### Step 3, batch 1: the host went down (11 December 00:30)
+
+Batch 1 swapped the 12 fixtures of 8 and 16 pages for
+`svcsock_rx_real_fixture_pages()` (bufsize = (pages - 4) * PAGE_SIZE),
+by text, unreviewed, and loaded the suite: `svc_tcp_rx_exchange()` warned
+once from `svc_tcp_restore_pages()` after case 88
+(`svcsock_rx_park_loaned_test`), then case 112
+(`svcsock_rx_region_read_unsplit_test`) oopsed in its teardown:
+`svc_destroy()` -> `percpu_counter_destroy_many()`, "list_del
+corruption", `panic_on_oops`.  Dump `/var/crash/127.0.0.1-2026-12-11-00:30:28/`.
+
+Cause: the swap, not the code under test.  `svcsock_region_alloc()` takes
+the fixture's request and rewires it: `rq_rx_region_pages`, `_saved` and
+`_map` replaced by `kunit_kcalloc()` memory, `rq_maxpages`,
+`rq_respages`, `rq_server` and `sv_max_payload` set.  On the hand-built
+request that was harmless; on a real one `svc_rqst_free()` `kfree()`s
+KUnit's memory and releases its pages, the real arrays leak, and KUnit
+frees them again.  The heap corruption shows at `svc_destroy()`.
+
+Batch 1 was never committed; the file is back at `d95a0a2cb8bf8`.  A
+case moves only when nothing in it rewires the request or the service.
+Of the 43 functions that build the hand-built fixture:
+
+- 34 never set a request or service field after building it, nor build
+  a second request: they can move as they are, a few at a time.
+- 9 cannot: `svcsock_region_alloc()` (and through it every region
+  case), `svcsock_rx_region_share_rule_test` and
+  `svcsock_rx_region_share_conns_test` (`sv_max_payload`),
+  `svcsock_rx_park_loaned_test` and
+  `svcsock_rx_multifragment_fresh_request_test` (`rq_pages`; the second
+  also builds a second request by hand), and four more that build a
+  second request by hand (`svcsock_rx_two_records_one_skb_test`,
+  `svcsock_rx_park_copied_test`, `svcsock_rx_region_park_other_thread_test`,
+  `svcsock_rx_complete_arrival_test`):
+  their second request needs `svc_rqst_alloc()` on the fixture's
+  service, and the rest needs rework, not a swap.
