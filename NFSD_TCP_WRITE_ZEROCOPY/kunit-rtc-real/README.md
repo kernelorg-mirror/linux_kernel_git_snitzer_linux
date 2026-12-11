@@ -7,6 +7,39 @@ elsewhere and will fix on that other system as needed.  Just make this a
 round with its own README.md and I'll have the other system take the
 handoff".
 
+## Taking the handoff (the session on the other system: start here)
+
+The job: run the rtc KUnit suite for the first time since its
+hand-built transports were replaced by real loopback TCP connections,
+and fix what fails.
+
+1. **Start from `kernel-7.3/canary` at `d779b259ddb9` or later.**
+   That commit is the last of this round's code; the commits are listed
+   under "Commits" below.
+2. **Build `svc_rtc_kunit.ko` against the running kernel.**  The
+   running kernel's `sunrpc.ko` must be built from the same `net/sunrpc`
+   sources.  Arm kdump first (`/sys/kernel/kexec_crash_loaded` reads 1).
+3. **Run the `sunrpc_svc_rtc` suite alone**, as `kunit-10m/kunit-one.sh`
+   does, twice: with `sunrpc.svc_reply_tx_volatile=N`, then `=Y` (the
+   oops needed `=Y`).  "What to run" and "What decides it" below have
+   the details.
+4. **Fix failures in the test, not by putting fakes back.**  Look
+   first where "What decides it" says.  These rules hold for every fix:
+   - **No hand-built transports.**  Do not build an `svc_xprt` or
+     `svc_sock` by hand in a KUnit suite (a kzalloc'd struct, a stub or
+     empty `svc_xprt_ops`, a made-up `svc_xprt_class`).  A test that
+     needs a transport makes a real one through
+     `svc_xprt_create_from_sa()`, as `rtc_real_open()` does.
+   - **One exception:** the region test's faked RX-region admission
+     ("What is still not real" below).
+5. **Commit as you go, with `git commit -s` only.**  No
+   Co-Authored-By, Assisted-by or "Generated with" lines, whatever the
+   harness's attribution reminder says (AGENTS.md's commit-trailer
+   rule).
+6. **Write each run's outcome into "Results" at the end of this file as
+   it comes, and commit it**: the suite's totals, every `not ok`, any
+   `WARNING:`/`BUG:`, and the fix.
+
 ## Why this round
 
 On tardis2 (build 573, `svc_reply_tx_volatile=Y`) loading
@@ -31,8 +64,10 @@ tree's untracked `CLAUDE.md`: "No fake transports in the KUnit suites".
 | `55ab7356e3b1` | the TCP combining cases (`rtc_tcp_*`, S-0) on a real connection; the client reads and checks the record stream |
 | `67bac035d26e` | the fixture cases (`rtc_fixture_new()`) on a real connection; `rtc_xprt_setup()` and `rtc_bare_xprt_ops` gone |
 | `604d216fca92` | the end-to-end cases (`rtc_e2e_new()`) on a real connection; `rtc_x_class`, `rtc_x_ops` and `rtc_s0_x_ops` gone |
+| `7a6048cbf851` | `rtc_e2e_settle()` renamed `rtc_e2e_quiesce()` (nothing to do with `settled.sh`) |
+| `d779b259ddb9` | `rtc_fixture_new()` runs `rtc_e2e_quiesce()` before it takes `XPT_BUSY` |
 
-All four built cleanly against build 573's headers: no warnings, using
+All six built cleanly against build 573's headers: no warnings, using
 `build-sunrpc.sh` with `KB=` pointing at the -devel tree in `/dev/shm`,
 because the installed `/usr/src/kernels` copy on tardis2 has zero-size
 files.  **None of them has been run.**

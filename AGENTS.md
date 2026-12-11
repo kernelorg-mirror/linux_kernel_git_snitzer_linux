@@ -671,6 +671,14 @@ tardis2 reads 10 June until NTP corrects it, so its date says nothing
 and a later dump can collide with it: read `vmcore-dmesg.txt` to see
 what it is, and rename it once read.
 
+**The latest round (11 December): to take the handoff of the rtc KUnit
+suite on real connections, start at "Taking the handoff" in
+[`NFSD_TCP_WRITE_ZEROCOPY/kunit-rtc-real/README.md`](NFSD_TCP_WRITE_ZEROCOPY/kunit-rtc-real/README.md).**
+The suite's hand-built transports, one of which oopsed tardis2, are
+replaced by real loopback TCP connections (`kernel-7.3/canary` through
+`d779b259ddb9`).  It is built but not yet run: the run, its fixes and
+its results are that round's.
+
 **After tardis2's boot into build 558 (1 December, evening; Mike: "ok,
 going to reboot tardis2 in new kernel now"), the gitlab build rebased
 onto upstream 7.3-stable v7.3.7, the same source as the client's 559:**
