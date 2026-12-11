@@ -1453,7 +1453,7 @@ static void svcsock_rx_socket_owned_clear_test(struct kunit *test)
 {
 	const struct svcsock_rx_clear_param *param = test->param_value;
 	enum { BODY_LEN = 7 * XDR_UNIT + 12 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *active = fixture->rqstp->rq_tcp_rx;
 	u8 fragment[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1485,10 +1485,8 @@ static void svcsock_rx_socket_owned_clear_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, fixture->svsk->sk_rx, active);
 	KUNIT_EXPECT_EQ(test, page_ref_count(source_page), source_refs + 1);
 
+	/* The request's pages went to the connection, which releases them. */
 	npages = DIV_ROUND_UP(fixture->svsk->sk_datalen, PAGE_SIZE);
-	for (i = 0; i < npages; i++)
-		kunit_remove_action(test, svcsock_rx_free_page,
-				    fixture->svsk->sk_pages[i]);
 	svc_tcp_clear_pages(fixture->svsk);
 	KUNIT_EXPECT_EQ(test, fixture->svsk->sk_datalen, 0U);
 	KUNIT_EXPECT_EQ(test, fixture->svsk->sk_tcplen, 0U);
