@@ -1,0 +1,123 @@
+/*
+ * before-tcp.bt: FLAMEGRAPH round 193, where a READ waits between the
+ * drive's completion and its reply's sendmsg.  Each rtc READ, by rqstp:
+ *   t0 svc_rtc_complete(rqstp)           the drive's completion
+ *   tp svc_rtc_pass() on the thread that processes it: the pass's start
+ *   t1 svc_rtc_process_resume(rqstp, rc) its completion processed
+ *   t2 svc_rtc_after_process()            its reply encoded and queued
+ *   t3 svc_tcp_sendto_batch(xprt, rqstps, n, ...), or svc_tcp_sendto(rqstp)
+ * Stages:
+ *   wake   t0 -> tp, when the pass starts after the completion; a
+ *          completion that came while a pass ran is "in_pass" and counts
+ *          from t0 to t1 in its own histogram
+ *   pick   tp -> t1   (the pass's earlier completions)
+ *   encode t1 -> t2
+ *   fifo   t2 -> t3   (the pass's receives, earlier batches, later passes)
+ * Per pass: its start to svc_rtc_drain_sends() (completions and up to
+ * four receives), receives taken (svc_rtc_recv_step), and each batch's
+ * replies.
+ */
+config = { max_map_keys = 131072 }
+
+kprobe:svc_rtc_complete
+{
+	@t0[arg0] = nsecs;
+	@completes = count();
+}
+
+kprobe:svc_rtc_pass
+{
+	@tp[tid] = nsecs;
+	@passes = count();
+}
+
+kprobe:svc_rtc_recv_step
+/@tp[tid]/
+{
+	@recv_steps = count();
+}
+
+kprobe:svc_rtc_drain_sends
+/@tp[tid]/
+{
+	@pass_to_drain_us = hist((uint64)(nsecs - @tp[tid]) / 1000);
+	@ptd_sum += nsecs - @tp[tid]; @ptd_n++;
+}
+
+kprobe:svc_rtc_process_resume
+/@t0[arg0]/
+{
+	$t0 = @t0[arg0];
+	$tp = @tp[tid];
+	if ($tp > $t0) {
+		@wake_us = hist((uint64)($tp - $t0) / 1000);
+		@wake_sum += $tp - $t0; @wake_n++;
+		@pick_us = hist((uint64)(nsecs - $tp) / 1000);
+		@pick_sum += nsecs - $tp; @pick_n++;
+	} else {
+		@in_pass_us = hist((uint64)(nsecs - $t0) / 1000);
+		@inp_sum += nsecs - $t0; @inp_n++;
+	}
+	@t1[arg0] = nsecs;
+	@cur[tid] = arg0;
+}
+
+kprobe:svc_rtc_after_process
+/@cur[tid]/
+{
+	$r = @cur[tid];
+	delete(@cur[tid]);
+	if (@t1[$r]) {
+		@encode_us = hist((uint64)(nsecs - @t1[$r]) / 1000);
+		@enc_sum += nsecs - @t1[$r]; @enc_n++;
+		@t2[$r] = nsecs;
+		delete(@t1[$r]);
+	}
+}
+
+kprobe:svc_tcp_sendto_batch
+{
+	$n = (uint64)arg2;
+	$a = (uint64)arg1;
+	@batch_n = lhist($n, 0, 9, 1);
+	for $i : 0..8 {
+		if ((uint64)$i < $n) {
+			$r = *(uint64 *)($a + (uint64)$i * 8);
+			if (@t2[$r]) {
+				@fifo_us = hist((uint64)(nsecs - @t2[$r]) / 1000);
+				@fifo_sum += nsecs - @t2[$r]; @fifo_n++;
+				@total_us = hist((uint64)(nsecs - @t0[$r]) / 1000);
+				@tot_sum += nsecs - @t0[$r]; @tot_n++;
+				delete(@t2[$r]); delete(@t0[$r]);
+			}
+		}
+	}
+}
+
+kprobe:svc_tcp_sendto
+/@t2[arg0]/
+{
+	@single_sends = count();
+	@fifo_us = hist((uint64)(nsecs - @t2[arg0]) / 1000);
+	@fifo_sum += nsecs - @t2[arg0]; @fifo_n++;
+	@total_us = hist((uint64)(nsecs - @t0[arg0]) / 1000);
+	@tot_sum += nsecs - @t0[arg0]; @tot_n++;
+	delete(@t2[arg0]); delete(@t0[arg0]);
+}
+
+END
+{
+	printf("mean us: complete to send %d (n %d) = wake %d (n %d) + pick %d (n %d), or in a pass %d (n %d); encode %d (n %d); fifo %d (n %d); pass start to drain %d (n %d)\n",
+	       @tot_n ? (uint64)@tot_sum / (uint64)@tot_n / 1000 : 0, @tot_n,
+	       @wake_n ? (uint64)@wake_sum / (uint64)@wake_n / 1000 : 0, @wake_n,
+	       @pick_n ? (uint64)@pick_sum / (uint64)@pick_n / 1000 : 0, @pick_n,
+	       @inp_n ? (uint64)@inp_sum / (uint64)@inp_n / 1000 : 0, @inp_n,
+	       @enc_n ? (uint64)@enc_sum / (uint64)@enc_n / 1000 : 0, @enc_n,
+	       @fifo_n ? (uint64)@fifo_sum / (uint64)@fifo_n / 1000 : 0, @fifo_n,
+	       @ptd_n ? (uint64)@ptd_sum / (uint64)@ptd_n / 1000 : 0, @ptd_n);
+	clear(@t0); clear(@t1); clear(@t2); clear(@tp); clear(@cur);
+	clear(@tot_sum); clear(@tot_n); clear(@wake_sum); clear(@wake_n);
+	clear(@pick_sum); clear(@pick_n); clear(@inp_sum); clear(@inp_n);
+	clear(@enc_sum); clear(@enc_n); clear(@fifo_sum); clear(@fifo_n);
+	clear(@ptd_sum); clear(@ptd_n);
+}

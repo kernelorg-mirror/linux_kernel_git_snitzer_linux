@@ -1,0 +1,51 @@
+// rtc-hist.bt <svc_rtc_work> <svc_rtc_work_alt>: FLAMEGRAPH round 177, an
+// rtc connection's work item from queued to run and its run's length
+// (the kernel's workqueue tracepoints, only for the two rtc work
+// functions, their addresses given in hex; every work item's run is
+// counted too, to check the filter), and the replies each
+// svc_rtc_drain_sends() pass sent (its return value, fexit).  On only
+// in three windows of 1 s, at ticks 3, 7 and 11 from the start, each
+// printed and cleared at its end; exits at tick 12.
+BEGIN { @tick = 0; @on = 0; printf("rtc-hist attached\n"); }
+
+tracepoint:workqueue:workqueue_queue_work
+/@on && ((uint64)args.function == $1 || (uint64)args.function == $2)/
+{ @q[(uint64)args.work] = nsecs; @queued = count(); }
+
+tracepoint:workqueue:workqueue_execute_start
+/@on/
+{ @wq_runs_all = count(); }
+
+tracepoint:workqueue:workqueue_execute_start
+/@on && ((uint64)args.function == $1 || (uint64)args.function == $2)/
+{
+	$t = @q[(uint64)args.work];
+	if ($t) { @queue_to_run_ns = hist((int64)(nsecs - $t)); delete(@q[(uint64)args.work]); }
+	@s[tid] = nsecs; @runs = count(); @runs_cpu[cpu] = count();
+}
+
+tracepoint:workqueue:workqueue_execute_end
+/@on && @s[tid]/
+{ @run_ns = hist((int64)(nsecs - @s[tid])); delete(@s[tid]); }
+
+fexit:sunrpc:svc_rtc_drain_sends
+/@on/
+{ @replies_a_pass = lhist(retval, 0, 16, 1); @passes = count(); @replies = sum(retval); }
+
+interval:s:1
+{
+	@tick++;
+	if (@tick == 3 || @tick == 7 || @tick == 11) { @on = 1; printf("=== window from tick %d, %s\n", @tick, strftime("%H:%M:%S", nsecs)); }
+	if (@tick == 4 || @tick == 8 || @tick == 12) {
+		@on = 0;
+		print(@wq_runs_all); print(@queued); print(@runs); print(@passes); print(@replies);
+		print(@queue_to_run_ns); print(@run_ns); print(@replies_a_pass);
+		print(@runs_cpu);
+		clear(@wq_runs_all); clear(@queued); clear(@runs); clear(@passes); clear(@replies);
+		clear(@queue_to_run_ns); clear(@run_ns); clear(@replies_a_pass);
+		clear(@runs_cpu); clear(@q); clear(@s);
+	}
+	if (@tick == 12) { exit(); }
+}
+
+END { clear(@tick); clear(@on); clear(@q); clear(@s); }

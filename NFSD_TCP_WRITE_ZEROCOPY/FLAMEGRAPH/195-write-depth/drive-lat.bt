@@ -1,0 +1,39 @@
+/*
+ * drive-lat.bt: FLAMEGRAPH round 195, each data drive command's time
+ * from issue to completion (block:block_rq_issue to block_rq_complete),
+ * with its size.  The first version also summed each drive's time at
+ * each depth, as round 98's driveidle.bt does, but its per-drive last
+ * event time raced between CPUs and the sums wrapped (t2-r1640): the
+ * depth is depth.py's now.  The data drives are 259:0 to 259:6 and 259:10 on tardis2
+ * (dev_t (259 << 20) | minor); the root drive is left out.
+ */
+BEGIN { @t0 = nsecs; }
+
+tracepoint:block:block_rq_issue
+/(args->dev >> 20) == 259 && ((args->dev & 0xfffff) <= 6 || (args->dev & 0xfffff) == 10)/
+{
+	$d = args->dev;
+	@issued = count();
+	@cmd_kb = hist(args->bytes / 1024);
+	@iss[$d, args->sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/(args->dev >> 20) == 259 && ((args->dev & 0xfffff) <= 6 || (args->dev & 0xfffff) == 10)/
+{
+	$d = args->dev;
+	if (@iss[$d, args->sector]) {
+		$l = nsecs - @iss[$d, args->sector];
+		@lat_us = hist($l / 1000);
+		@lat_sum += $l; @lat_n++;
+		delete(@iss[$d, args->sector]);
+	}
+}
+
+END
+{
+	printf("traced_us %d; commands %d, mean latency %d us\n", (nsecs - @t0) / 1000,
+	       @lat_n, @lat_n ? @lat_sum / @lat_n / 1000 : 0);
+	clear(@t0); clear(@iss);
+	clear(@lat_sum); clear(@lat_n);
+}

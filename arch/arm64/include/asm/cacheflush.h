@@ -128,9 +128,43 @@ extern void copy_to_user_page(struct vm_area_struct *, struct page *,
  * See update_mmu_cache for the user space part.
  */
 #define ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE 1
-extern void flush_dcache_page(struct page *);
-void flush_dcache_folio(struct folio *);
+
+/*
+ * With CTR_EL0.IDC and DIC, the hardware keeps the I and D caches coherent:
+ * caches_clean_inval_pou() is patched down to its barriers, so there is no
+ * maintenance for PG_dcache_clean to save.  The bit is then left alone,
+ * flush_dcache_page() and flush_dcache_folio() do nothing and cost no call,
+ * and __sync_icache_dcache() issues the barriers for every executable
+ * mapping.  Before the alternatives are applied this reads false, and the
+ * bit is tracked as on any other CPU, which is only more conservative.
+ */
+static __always_inline bool cache_is_idc_dic(void)
+{
+	return alternative_has_cap_unlikely(ARM64_HAS_CACHE_IDC) &&
+	       alternative_has_cap_unlikely(ARM64_HAS_CACHE_DIC);
+}
+
+struct page;
+struct folio;
+void __flush_dcache_folio(struct folio *folio);
+
+static __always_inline void flush_dcache_folio(struct folio *folio)
+{
+	if (!cache_is_idc_dic())
+		__flush_dcache_folio(folio);
+}
 #define flush_dcache_folio flush_dcache_folio
+
+static __always_inline void flush_dcache_page(struct page *page)
+{
+	flush_dcache_folio(page_folio(page));
+}
+
+static __always_inline bool flush_dcache_needed(void)
+{
+	return !cache_is_idc_dic();
+}
+#define flush_dcache_needed flush_dcache_needed
 
 static __always_inline void icache_inval_all_pou(void)
 {

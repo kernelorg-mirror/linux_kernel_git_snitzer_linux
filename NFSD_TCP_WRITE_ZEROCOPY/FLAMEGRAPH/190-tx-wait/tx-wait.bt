@@ -1,0 +1,91 @@
+/*
+ * tx-wait.bt: FLAMEGRAPH round 190, where a READ reply waits between its
+ * send and the NIC's transmit completion, on nfsd's sockets (port 2049).
+ * One reply (TCP stage) and one skb (the others) sampled a socket at a
+ * time, so the maps stay small and each sample is a whole wait.
+ *   tcp   : tcp_push() of a send (its write_seq) -> __tcp_transmit_skb()
+ *           of the skb whose end reaches it: the wait unsent in TCP.
+ *   build : __tcp_transmit_skb() -> __ip_queue_xmit() of that skb's clone.
+ *   qdisc : __ip_queue_xmit() -> xeu_start_xmit(): IP, the qdisc, the
+ *           driver's queue lock.
+ *   nic   : xeu_start_xmit() -> tcp_wfree(): the NIC's read of it and the
+ *           transmit completion's NAPI.
+ * Also: TSQ's releases (tcp_tsq_handler: a socket held by its 256 KiB
+ * below TCP, freed by a completion), the transmitted skbs' sizes and the
+ * bytes below TCP at each transmit.
+ */
+kprobe:tcp_push
+/((struct sock *)arg0)->__sk_common.skc_num == 2049/
+{
+	$sk = arg0;
+	if (@pseq[$sk] == 0) {
+		@pseq[$sk] = ((struct tcp_sock *)$sk)->write_seq | 0x100000000;
+		@pt[$sk] = nsecs;
+	}
+	@pushes = count();
+}
+
+kprobe:__tcp_transmit_skb
+/((struct sock *)arg0)->__sk_common.skc_num == 2049/
+{
+	$sk = arg0;
+	$end = *(uint32 *)(arg1 + 40 + 4);	/* TCP_SKB_CB(skb)->end_seq */
+	if (@pseq[$sk]) {
+		$want = (uint32)@pseq[$sk];
+		if ((int32)($end - $want) >= 0) {
+			@tcp_us = hist((uint64)(nsecs - @pt[$sk]) / 1000);
+			@tcp_sum += nsecs - @pt[$sk]; @tcp_n++;
+			delete(@pseq[$sk]); delete(@pt[$sk]);
+		}
+	}
+	@xmit_kb = hist((uint32)($end - *(uint32 *)(arg1 + 40)) / 1024);
+	@below_kb = hist((uint32)((struct sock *)$sk)->sk_wmem_alloc.refs.counter / 1024);
+	if (@ssk[$sk] == 0) { @ssk[$sk] = 1; @tstart[tid] = nsecs; @tsk[tid] = $sk; }
+}
+
+kprobe:__ip_queue_xmit
+/@tsk[tid] && @tsk[tid] == arg0/
+{
+	@t_ip[arg1] = nsecs;
+	@ip_sk[arg1] = arg0;
+	@build_us = hist((uint64)(nsecs - @tstart[tid]) / 1000);
+	delete(@tsk[tid]); delete(@tstart[tid]);
+}
+
+kprobe:xeu_start_xmit
+/@t_ip[arg0]/
+{
+	$d = (uint64)nsecs - @t_ip[arg0];
+	@qdisc_us = hist((uint64)$d / 1000); @qdisc_sum += $d; @qdisc_n++;
+	@t_drv[arg0] = nsecs;
+	delete(@t_ip[arg0]);
+}
+
+kprobe:tcp_wfree
+/@t_drv[arg0]/
+{
+	$d = (uint64)nsecs - @t_drv[arg0];
+	@nic_us = hist((uint64)$d / 1000); @nic_sum += $d; @nic_n++;
+	delete(@t_drv[arg0]);
+	delete(@ssk[@ip_sk[arg0]]); delete(@ip_sk[arg0]);
+}
+
+kprobe:tcp_tsq_handler
+/((struct sock *)arg0)->__sk_common.skc_num == 2049/
+{
+	@tsq_releases = count();
+}
+
+kprobe:tcp_wfree { @wfree = count(); }
+
+END
+{
+	printf("mean us: tcp %d (n %d), qdisc %d (n %d), nic %d (n %d)\n",
+	       @tcp_n ? (uint64)@tcp_sum / (uint64)@tcp_n / 1000 : 0, @tcp_n,
+	       @qdisc_n ? (uint64)@qdisc_sum / (uint64)@qdisc_n / 1000 : 0, @qdisc_n,
+	       @nic_n ? (uint64)@nic_sum / (uint64)@nic_n / 1000 : 0, @nic_n);
+	clear(@pseq); clear(@pt); clear(@ssk); clear(@tstart); clear(@tsk);
+	clear(@t_ip); clear(@t_drv); clear(@ip_sk);
+	clear(@tcp_sum); clear(@tcp_n); clear(@qdisc_sum); clear(@qdisc_n);
+	clear(@nic_sum); clear(@nic_n);
+}
