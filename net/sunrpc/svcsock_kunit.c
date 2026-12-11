@@ -284,7 +284,20 @@ static void svcsock_rx_real_destroy(void *data)
 
 static void svcsock_rx_real_rqst_free(void *data)
 {
-	svc_rqst_free(data);
+	struct svc_rqst *rqstp = data;
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+
+	/*
+	 * A case that stops partway leaves a record in the state: release it
+	 * as svcsock_rx_free_state() does, so that svc_rqst_free() frees an
+	 * empty state.  A state whose references cannot be released is left.
+	 */
+	if (state->mode != SVC_TCP_RX_EMPTY && !state->terminal &&
+	    svc_tcp_rx_release_refs(state))
+		rqstp->rq_tcp_rx = NULL;
+	else if (state->mode != SVC_TCP_RX_EMPTY || state->terminal)
+		svc_tcp_rx_reset(state);
+	svc_rqst_free(rqstp);
 }
 
 /*
