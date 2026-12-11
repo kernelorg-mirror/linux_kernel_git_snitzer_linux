@@ -11121,7 +11121,7 @@ static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
 					    struct socket *sock)
 {
 	return svcsock_rx_tcp_attach(test,
-				     svcsock_rx_alloc_fixture(test, 8)->svsk,
+				     svcsock_rx_real_fixture_pages(test, 8)->svsk,
 				     sock);
 }
 
@@ -11206,11 +11206,12 @@ static void svcsock_rx_region_share_max_read_test(struct kunit *test)
  */
 static void svcsock_rx_region_share_rule_test(struct kunit *test)
 {
-	struct svc_sock *svsk = svcsock_rx_alloc_fixture(test, 8)->svsk;
+	struct svc_sock *svsk = svcsock_rx_real_fixture(test, SZ_1M)->svsk;
 	const unsigned int r = DIV_ROUND_UP(SZ_1M, PAGE_SIZE) + 1;
 	const unsigned long big = 1UL << 20, mid = r + r / 2;
 
-	svsk->sk_xprt.xpt_server->sv_max_payload = SZ_1M;
+	KUNIT_ASSERT_EQ(test, svsk->sk_xprt.xpt_server->sv_max_payload,
+			(u32)SZ_1M);
 	/* A large partition: B is 2048, for a largest READ too. */
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 2048U);
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1000), max(r, 1000U));
@@ -11234,13 +11235,14 @@ static void svcsock_rx_region_share_rule_test(struct kunit *test)
  */
 static void svcsock_rx_region_share_conns_test(struct kunit *test)
 {
-	struct svc_sock *svsk = svcsock_rx_alloc_fixture(test, 8)->svsk;
+	struct svc_sock *svsk = svcsock_rx_real_fixture_pages(test, 8)->svsk;
 	struct socket *lsock, *ssock[3];
 	struct svc_sock *l, *c[3];
 	unsigned int i;
 
 	/* R = 5: the partition (1200 pages) over the connections is B. */
-	svsk->sk_xprt.xpt_server->sv_max_payload = 4 * PAGE_SIZE;
+	KUNIT_ASSERT_EQ(test, svsk->sk_xprt.xpt_server->sv_max_payload,
+			(u32)(4 * PAGE_SIZE));
 	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 	lsock = svcsock_rx_loopback_conns(test, ssock, NULL,
 					 ARRAY_SIZE(ssock));
