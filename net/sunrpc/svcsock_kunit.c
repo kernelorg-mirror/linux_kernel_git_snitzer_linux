@@ -747,7 +747,7 @@ static void svcsock_rx_actor_split_test(struct kunit *test)
 {
 	const struct svcsock_rx_split_param *param = test->param_value;
 	enum { BODY_LEN = 7 * XDR_UNIT + 19 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1367,7 +1367,7 @@ static void svcsock_rx_prefix_only_then_loan_test(struct kunit *test)
 		FIRST_RECORD_LEN = sizeof(rpc_fraghdr) + FIRST_BODY_LEN,
 		SECOND_RECORD_LEN = sizeof(rpc_fraghdr) + SECOND_BODY_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_rqst *rqstp = fixture->rqstp;
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	struct svcsock_rx_actor_state actor = {};
@@ -1440,7 +1440,7 @@ static void svcsock_rx_socket_owned_clear_test(struct kunit *test)
 {
 	const struct svcsock_rx_clear_param *param = test->param_value;
 	enum { BODY_LEN = 7 * XDR_UNIT + 12 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *active = fixture->rqstp->rq_tcp_rx;
 	u8 fragment[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1513,7 +1513,7 @@ static void svcsock_rx_append_fault_outer_close_test(struct kunit *test)
 {
 	const struct svcsock_rx_fault_param *param = test->param_value;
 	enum { FRAG_LEN = 8, BODY_LEN = 7 * XDR_UNIT + 3 * FRAG_LEN };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct page *pages[3];
 	unsigned int refs[3];
@@ -12458,7 +12458,7 @@ static void svcsock_rx_gate_midpage_joint_copied_test(struct kunit *test)
 	const unsigned int first_len = PAGE_SIZE / 2 - 7 * XDR_UNIT;
 	const unsigned int len = sizeof(rpc_fraghdr) +
 				 svcsock_rx_gate_body(shape);
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct page *pages[2];
 	unsigned int refs[2];
 	struct sk_buff *skb;
