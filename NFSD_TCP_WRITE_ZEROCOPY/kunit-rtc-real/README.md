@@ -42,6 +42,10 @@ and fix what fails.
 
 ## Why this round
 
+The suite was loaded on tardis2 right after the IOPS run of FLAMEGRAPH
+round 267 ([`267-rtc-active-percpu`](../FLAMEGRAPH/267-rtc-active-percpu/README.md):
+build 573's IOPS drop and its fix, `682c0b2ade13`).
+
 On tardis2 (build 573, `svc_reply_tx_volatile=Y`) loading
 `svc_rtc_kunit.ko` oopsed in `svc_rtc_xprt_attach+0xd0` <-
 `rtc_xprt_setup` <- `rtc_tcp_set_new` <-

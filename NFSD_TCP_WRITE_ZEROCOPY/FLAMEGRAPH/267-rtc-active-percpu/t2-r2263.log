@@ -1,0 +1,3 @@
+20:19:55 t2-r2263 4k randread iodepth 96 nconnect 12: exit 0, 1.56 M IOPS (ports 0.77 / 0.79 M), completion ms mean / p99 3.49 / 5.41; 3.56 / 4.01 | server busy 78% (busiest 100%) | client busy 33% (busiest 99%) | files written before t | new kernel warnings 0
+20:20:00 after: settled.sh audit rest: as the run asks, which is off the settled setting in: svc_rtc_send_more=Y svcauth_borrow=Y export_borrow_slots=16 fh_borrow_slots=48 tcp_limit_output_bytes=1048576 nfsd_threads=768 nvme_coal=0x0102 net.core.rmem_max=268435456 net.core.wmem_max=268435456 net.ipv4.tcp_autocorking=0 net.ipv4.tcp_rmem=4096,1048576,268435456 net.ipv4.tcp_wmem=4096,1048576,268435456
+settled again: settled.sh audit rest: the settled setting
