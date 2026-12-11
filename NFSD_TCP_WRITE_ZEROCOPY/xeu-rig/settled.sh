@@ -1003,8 +1003,22 @@ audit_nfsd() {
 	elif [ "$RTC_REBALANCE_MS" != 0 ]; then
 		bad "sunrpc svc_rtc_rebalance_ms" "not in this sunrpc" "a sunrpc with 4c084f9754fe1"
 	fi
+	# A sunrpc with the home placement ("sunrpc: give each run-to-completion
+	# connection one home CPU by count", 8df2104de6ac; build 573) has no
+	# svc_rtc_balance or svc_rtc_rebalance_count: their Y behaviour is built
+	# in (svc_rtc_pick_least() for every placement, the count rule as the
+	# whole rebalance pass), and the hash pick and the busy rule are gone.
+	# Known by svc_rtc_rebalance_ms without svc_rtc_rebalance_gap, which
+	# came in together (4c084f9754fe1) and 8df2104 took out alone.  There
+	# Y is ok and N cannot be had (Mike, 11 December: "fix settled.sh").
+	RTC_HOME=
+	[ -e $SUNRPC/svc_rtc_rebalance_ms ] && [ ! -e $SUNRPC/svc_rtc_rebalance_gap ] && RTC_HOME=1
 	if [ -e $SUNRPC/svc_rtc_rebalance_count ]; then
 		want "sunrpc svc_rtc_rebalance_count" "$(cat $SUNRPC/svc_rtc_rebalance_count)" "$RTC_REBALANCE_COUNT"
+	elif [ -n "$RTC_HOME" ] && [ "$RTC_REBALANCE_COUNT" = Y ]; then
+		ok "sunrpc svc_rtc_rebalance_count" "Y, built in (8df2104de6ac)"
+	elif [ -n "$RTC_HOME" ]; then
+		bad "sunrpc svc_rtc_rebalance_count" "built in at Y" "a sunrpc before 8df2104de6ac"
 	elif [ "$RTC_REBALANCE_COUNT" != N ]; then
 		bad "sunrpc svc_rtc_rebalance_count" "not in this sunrpc" "a sunrpc with 8d133a8f23603"
 	fi
@@ -1027,6 +1041,10 @@ audit_nfsd() {
 	done
 	if [ -e $SUNRPC/svc_rtc_balance ]; then
 		want "sunrpc svc_rtc_balance" "$(cat $SUNRPC/svc_rtc_balance)" "$RTC_BALANCE"
+	elif [ -n "$RTC_HOME" ] && [ "$RTC_BALANCE" = Y ]; then
+		ok "sunrpc svc_rtc_balance" "Y, built in (8df2104de6ac)"
+	elif [ -n "$RTC_HOME" ]; then
+		bad "sunrpc svc_rtc_balance" "built in at Y" "a sunrpc before 8df2104de6ac"
 	elif [ "$RTC_BALANCE" = Y ]; then
 		bad "sunrpc svc_rtc_balance" "not in this sunrpc" "a sunrpc with fe25e474fa3de"
 	fi
