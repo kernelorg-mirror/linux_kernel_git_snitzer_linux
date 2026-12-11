@@ -763,8 +763,9 @@ static struct rtc_tcp_set *rtc_tcp_set_new(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, rqstp);
 	set->svsk = kunit_kzalloc(test, sizeof(*set->svsk), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, set->svsk);
-	rtc_xprt_setup(test, &set->serv, &set->svsk->sk_xprt, attach);
+	/* Before the attach: svc_reply_tx_attach() reads xpo_tx_volatile. */
 	set->svsk->sk_xprt.xpt_ops = &rtc_tcp_xprt_ops;
+	rtc_xprt_setup(test, &set->serv, &set->svsk->sk_xprt, attach);
 	init_llist_head(&set->svsk->sk_send_queue);
 	set->nsenders = nsenders;
 	for (i = 0; i < nsenders; i++) {
