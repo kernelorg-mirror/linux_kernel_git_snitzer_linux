@@ -615,13 +615,14 @@ static void localio_frags_expect(struct kunit *test,
 /*
  * Sub-page fragments whose ends and joints meet the policy go direct as one
  * segment and copy nothing.  An unknown segment boundary is taken to be a
- * page, so every mid-page joint must fall on a 512-byte file offset.
+ * page, so every mid-page joint must fall on a 512-byte file offset.  The
+ * write ends on a block of the shmem file (a page).
  */
 static void localio_frag_direct_test(struct kunit *test)
 {
 	static const struct localio_frag frags[] = {
 		{ 0, 0, HALF_PAGE }, { 1, 0, HALF_PAGE },
-		{ 2, 512, PAGE_SIZE - 512 }, { 3, 0, PAGE_SIZE / 4 },
+		{ 2, 512, PAGE_SIZE - 512 }, { 3, 0, 512 },
 	};
 	struct localio_copy_case c = {
 		LOCALIO_FRAG_CASE, .pos = 2 * PAGE_SIZE,
@@ -631,12 +632,34 @@ static void localio_frag_direct_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, localio_frags_bvec(test, frags, 4, 0, &len, bvec),
 			4);
-	KUNIT_EXPECT_EQ(test, len, 2 * PAGE_SIZE + PAGE_SIZE / 4 - 512);
+	KUNIT_EXPECT_EQ(test, len, 2 * PAGE_SIZE);
 	localio_frags_expect(test, &c, frags, 4, NFS_LOCAL_COPY_NONE, 0, 1);
 
 	/* A device that takes gaps anywhere admits them too. */
 	c.seg_boundary = NFS_DIO_SEG_BOUNDARY_NONE;
 	localio_frags_expect(test, &c, frags, 4, NFS_LOCAL_COPY_NONE, 0, 1);
+}
+
+/*
+ * The same fragments with an end that is a 512-byte multiple but inside a
+ * block: a direct write that covers part of a block is not a plain direct
+ * write, so the end is buffered from the last folio boundary.
+ */
+static void localio_frag_end_in_block_test(struct kunit *test)
+{
+	static const struct localio_frag frags[] = {
+		{ 0, 0, HALF_PAGE }, { 1, 0, HALF_PAGE },
+		{ 2, 512, PAGE_SIZE - 512 }, { 3, 0, 1024 },
+	};
+	struct localio_copy_case c = {
+		LOCALIO_FRAG_CASE, .pos = 2 * PAGE_SIZE,
+	};
+
+	localio_frags_expect(test, &c, frags, 4, NFS_LOCAL_COPY_MERGE_TAIL,
+			     512, 2);
+	c.seg_boundary = NFS_DIO_SEG_BOUNDARY_NONE;
+	localio_frags_expect(test, &c, frags, 4, NFS_LOCAL_COPY_MERGE_TAIL,
+			     512, 2);
 }
 
 /* Adjacent requests in one page are one fragment, not a false joint. */
@@ -961,6 +984,7 @@ static struct kunit_case localio_copy_test_cases[] = {
 	KUNIT_CASE(localio_copy_read_test),
 	KUNIT_CASE(localio_copy_read_suffix_test),
 	KUNIT_CASE(localio_frag_direct_test),
+	KUNIT_CASE(localio_frag_end_in_block_test),
 	KUNIT_CASE(localio_frag_merge_test),
 	KUNIT_CASE(localio_frag_mem_misaligned_test),
 	KUNIT_CASE(localio_frag_gap_test),
