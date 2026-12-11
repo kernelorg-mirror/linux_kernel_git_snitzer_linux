@@ -3464,6 +3464,8 @@ int tcp_disconnect(struct sock *sk, int flags)
 	__sk_dst_reset(sk);
 	dst_release(unrcu_pointer(xchg(&sk->sk_rx_dst, NULL)));
 	tcp_saved_syn_free(tp);
+	WRITE_ONCE(tp->tx_volatile, false);
+	WRITE_ONCE(tp->tx_read_once, false);
 	tp->compressed_ack = 0;
 	tp->segs_in = 0;
 	tp->segs_out = 0;
@@ -3673,6 +3675,48 @@ void tcp_sock_set_cork(struct sock *sk, bool on)
 	release_sock(sk);
 }
 EXPORT_SYMBOL(tcp_sock_set_cork);
+
+/**
+ * tcp_sock_set_tx_volatile - Let the owner reuse the pages of sent data
+ * @sk: a connected TCP socket that sends spliced pages
+ *
+ * Its owner may reuse the pages of data the device has let go of, once
+ * tcp_tx_done_seq() is past them, without waiting for the peer's ACK.
+ * TCP then cannot retransmit that data: on any loss of it, it resets the
+ * connection (TCPTxVolatileLost), and the peer resends its requests on a
+ * new one.  For a server whose replies are idempotent and whose network
+ * rarely drops.  It cannot be turned off.
+ */
+void tcp_sock_set_tx_volatile(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	lock_sock(sk);
+	WRITE_ONCE(tp->tx_done_max, tp->snd_una);
+	WRITE_ONCE(tp->tx_done_seq, tp->snd_una);
+	WRITE_ONCE(tp->tx_volatile, true);
+	release_sock(sk);
+}
+EXPORT_SYMBOL_GPL(tcp_sock_set_tx_volatile);
+
+/**
+ * tcp_sock_set_tx_read_once - Sent data can be read from its pages once
+ * @sk: a socket set with tcp_sock_set_tx_volatile()
+ *
+ * The device may tell the cache to drop a page's lines as it reads them
+ * for transmit, without writing them to memory, so what it has read once
+ * cannot be read again.  A volatile socket alone still retransmits data
+ * the device has not yet let go of, since its owner keeps those pages;
+ * with this, TCP resets the connection in place of any retransmit of
+ * data.  It cannot be turned off.
+ */
+void tcp_sock_set_tx_read_once(struct sock *sk)
+{
+	lock_sock(sk);
+	WRITE_ONCE(tcp_sk(sk)->tx_read_once, true);
+	release_sock(sk);
+}
+EXPORT_SYMBOL_GPL(tcp_sock_set_tx_read_once);
 
 /* TCP_NODELAY is weaker than TCP_CORK, so that this option on corked socket is
  * remembered, but it is not activated until cork is cleared.

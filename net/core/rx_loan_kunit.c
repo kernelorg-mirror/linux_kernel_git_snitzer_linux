@@ -957,10 +957,24 @@ static void rx_loan_consumer_copies_test(struct kunit *test)
 	rx_loan_consumer_copies_read(a, &ar, &ab);
 	KUNIT_EXPECT_EQ(test, ar, 1ULL);
 	rx_loan_consumer_unregister(a);
+	rx_loan_copies_read(&records, &bytes);
 	rx_loan_consumer_destroy(a);
 	KUNIT_EXPECT_TRUE(test, a->copies == NULL);
 	rx_loan_consumer_copies_read(a, &ar, &ab);
 	KUNIT_EXPECT_EQ(test, ar, 0ULL);
+	/* A destroyed consumer's copies stay in the host-wide total. */
+	rx_loan_copies_read(&records2, &bytes2);
+	KUNIT_EXPECT_EQ(test, records2, records);
+	KUNIT_EXPECT_EQ(test, bytes2, bytes);
+
+	/* With no counter of its own, a unit counts host-wide only. */
+	t->copied_bytes = 900;
+	rx_loan_table_reset_consumer(t, NULL);
+	rx_loan_copies_read(&records2, &bytes2);
+	KUNIT_EXPECT_EQ(test, records2 - records, 1ULL);
+	KUNIT_EXPECT_EQ(test, bytes2 - bytes, 900ULL);
+	rx_loan_consumer_copies_read(b, &br, &bb);
+	KUNIT_EXPECT_EQ(test, br, 2ULL);
 }
 
 /*

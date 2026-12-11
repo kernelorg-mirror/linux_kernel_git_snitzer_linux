@@ -154,14 +154,27 @@ static __be32 nfsd_setuser_and_check_port(struct svc_rqst *rqstp,
  * copied from: nfsd_setuser() installs the same cred again for the same
  * user, so the next decode installs the same copy instead of building
  * another.
+ *
+ * A copy raised from a task's real cred also serves any other task's
+ * real cred.  The tasks that run an svc_rqst with thread-local info are
+ * nfsd threads and the kworkers of the run-to-completion path, kernel
+ * threads whose real creds are all copies of kthreadd's; nfsd_setuser()
+ * already installs one cred across them.  A run-to-completion rqst goes
+ * back to the real cred after each request and runs on whichever
+ * kworker takes it next, so matching that base by pointer would build
+ * and free a cred each time the rqst changes kworkers, every one taking
+ * and dropping references every CPU shares (the user, its groups and
+ * namespace).
  */
 static int nfsd_raise_fh_creds(struct svc_rqst *rqstp)
 {
 	struct nfsd_thread_local_info *ntli = rqstp ? rqstp->rq_private : NULL;
 	const struct cred *base = current_cred();
+	bool real = base == current_real_cred();
 	struct cred *new;
 
-	if (ntli && ntli->ntli_fh_cred && ntli->ntli_fh_base == base) {
+	if (ntli && ntli->ntli_fh_cred &&
+	    (ntli->ntli_fh_base == base || (real && ntli->ntli_fh_real))) {
 		put_cred(override_creds(get_cred(ntli->ntli_fh_cred)));
 		return 0;
 	}
@@ -176,6 +189,7 @@ static int nfsd_raise_fh_creds(struct svc_rqst *rqstp)
 		put_cred(ntli->ntli_fh_cred);
 		ntli->ntli_fh_base = base;
 		ntli->ntli_fh_cred = get_cred(new);
+		ntli->ntli_fh_real = real;
 	}
 	put_cred(override_creds(new));
 	return 0;
@@ -267,7 +281,9 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 	struct knfsd_fh	*fh = &fhp->fh_handle;
 	struct fid *fid = NULL;
 	struct svc_export *exp;
+	struct nfsd_exp_slot *slot = NULL;
 	struct dentry *dentry;
+	bool lend_fh, lent = false;
 	int fileid_type;
 	int data_left = fh->fh_size/4;
 	int len;
@@ -306,9 +322,17 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 	data_left -= len;
 	if (data_left < 0)
 		return error;
-	exp = rqst_exp_find(rqstp ? &rqstp->rq_chandle : NULL,
-			    net, client, gssclient,
-			    fh->fh_fsid_type, fh_fsid(fh));
+	/*
+	 * A borrowed export (slot set) is this thread's: it is returned by
+	 * fh_put() or at out:, never put.  NULL: not eligible, look it up.
+	 * An error from the borrow's refill is that lookup's error.
+	 */
+	exp = nfsd_exp_borrow(rqstp, net, client, gssclient,
+			      fh->fh_fsid_type, fh_fsid(fh), &slot);
+	if (!exp)
+		exp = rqst_exp_find(rqstp ? &rqstp->rq_chandle : NULL,
+				    net, client, gssclient,
+				    fh->fh_fsid_type, fh_fsid(fh));
 	fid = (struct fid *)(fh_fsid(fh) + len);
 
 	error = nfserr_stale;
@@ -359,9 +383,27 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 			data_left -= FH_MAC_WORDS;
 		}
 
-		dentry = exportfs_decode_fh_raw(exp->ex_path.mnt, fid,
-						data_left, fileid_type, 0,
-						nfsd_acceptable, exp);
+		/*
+		 * A lent export's slot keeps the dentries of the regular files
+		 * it decoded last; where the decode checks only the handle and
+		 * the inode (no_subtree_check, unsigned), a hit stands for it.
+		 */
+		lend_fh = slot && (exp->ex_flags & NFSEXP_NOSUBTREECHECK) &&
+			  !(exp->ex_flags & NFSEXP_SIGN_FH);
+		dentry = lend_fh ? nfsd_fh_borrow(slot, exp, fileid_type,
+						  fid->raw, data_left) : NULL;
+		/* lent, as the export is: no reference until fh_put() */
+		lent = dentry != NULL;
+		if (!dentry) {
+			dentry = exportfs_decode_fh_raw(exp->ex_path.mnt, fid,
+							data_left, fileid_type,
+							0, nfsd_acceptable,
+							exp);
+			if (lend_fh && !IS_ERR_OR_NULL(dentry))
+				nfsd_fh_borrow_fill(slot, exp, fileid_type,
+						    fid->raw, data_left,
+						    dentry);
+		}
 		if (IS_ERR_OR_NULL(dentry)) {
 			trace_nfsd_set_fh_dentry_badhandle(rqstp, fhp,
 					dentry ?  PTR_ERR(dentry) : -ESTALE);
@@ -403,7 +445,8 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 			fhp->fh_no_wcc = true;
 		fhp->fh_64bit_cookies = true;
 		if (exp->ex_flags & NFSEXP_V4ROOT) {
-			dput(dentry);
+			if (!lent)
+				dput(dentry);
 			goto out;
 		}
 		break;
@@ -412,17 +455,20 @@ static __be32 nfsd_set_fh_dentry(struct svc_rqst *rqstp, struct net *net,
 		if (EX_WGATHER(exp))
 			fhp->fh_use_wgather = true;
 		if (exp->ex_flags & NFSEXP_V4ROOT) {
-			dput(dentry);
+			if (!lent)
+				dput(dentry);
 			goto out;
 		}
 	}
 
 	fhp->fh_dentry = dentry;
+	fhp->fh_dentry_lent = lent;
 	fhp->fh_export = exp;
+	fhp->fh_exp_slot = slot;
 
 	return 0;
 out:
-	exp_put(exp);
+	nfsd_exp_release(exp, slot);
 	return error;
 }
 
@@ -766,7 +812,10 @@ fh_compose(struct svc_fh *fhp, struct svc_export *exp, struct dentry *dentry,
 		       dentry);
 
 	fhp->fh_dentry = dget(dentry); /* our internal copy */
+	fhp->fh_dentry_lent = false;
+	fhp->fh_file_lent = false;
 	fhp->fh_export = exp_get(exp);
+	fhp->fh_exp_slot = NULL;
 
 	fhp->fh_handle.fh_size =
 		key_len(fhp->fh_handle.fh_fsid_type) + 4;
@@ -827,24 +876,47 @@ out_negative:
  * Returns nfs_ok on success, otherwise an NFS status code is
  * returned.
  */
-__be32 fh_getattr(const struct svc_fh *fhp, struct kstat *stat)
+static __be32 fh_getattr_mask(const struct svc_fh *fhp, struct kstat *stat,
+			      u32 request_mask)
 {
 	struct path p = {
 		.mnt		= fhp->fh_export->ex_path.mnt,
 		.dentry		= fhp->fh_dentry,
 	};
-	struct inode *inode = d_inode(p.dentry);
-	u32 request_mask = STATX_BASIC_STATS;
-
-	if (S_ISREG(inode->i_mode))
-		request_mask |= (STATX_DIOALIGN | STATX_DIO_READ_ALIGN |
-				 STATX_DIO_SEG_BOUNDARY);
 
 	if (fhp->fh_maxsize == NFS4_FHSIZE)
 		request_mask |= (STATX_BTIME | STATX_CHANGE_COOKIE);
 
 	return nfserrno(vfs_getattr(&p, stat, request_mask,
 				    AT_STATX_SYNC_AS_STAT));
+}
+
+__be32 fh_getattr(const struct svc_fh *fhp, struct kstat *stat)
+{
+	u32 request_mask = STATX_BASIC_STATS;
+
+	if (S_ISREG(d_inode(fhp->fh_dentry)->i_mode))
+		request_mask |= (STATX_DIOALIGN | STATX_DIO_READ_ALIGN |
+				 STATX_DIO_SEG_BOUNDARY);
+	return fh_getattr_mask(fhp, stat, request_mask);
+}
+
+/**
+ * __fh_getattr - Retrieve the attributes a reply encodes
+ * @fhp: File handle of target file
+ * @stat: Caller-supplied kstat buffer to be filled in
+ *
+ * Unlike fh_getattr(), does not ask for a regular file's direct I/O
+ * alignment, which no reply encodes: a filesystem may do more work to
+ * report it, and this is called for the post-op attributes of every
+ * NFSv3 reply.
+ *
+ * Returns nfs_ok on success, otherwise an NFS status code is
+ * returned.
+ */
+__be32 __fh_getattr(const struct svc_fh *fhp, struct kstat *stat)
+{
+	return fh_getattr_mask(fhp, stat, STATX_BASIC_STATS);
 }
 
 static __be32 __must_check __fh_fill_pre_attrs(struct svc_fh *fhp)
@@ -934,12 +1006,17 @@ fh_put(struct svc_fh *fhp)
 	struct svc_export * exp = fhp->fh_export;
 	if (dentry) {
 		fhp->fh_dentry = NULL;
-		dput(dentry);
+		/* a lent dentry is the slot's, returned below */
+		if (!fhp->fh_dentry_lent)
+			dput(dentry);
+		fhp->fh_dentry_lent = false;
+		fhp->fh_file_lent = false;
 		fh_clear_pre_post_attrs(fhp);
 	}
 	fh_drop_write(fhp);
 	if (exp) {
-		exp_put(exp);
+		nfsd_exp_release(exp, fhp->fh_exp_slot);
+		fhp->fh_exp_slot = NULL;
 		fhp->fh_export = NULL;
 	}
 	fhp->fh_no_wcc = false;

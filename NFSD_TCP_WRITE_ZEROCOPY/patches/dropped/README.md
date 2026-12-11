@@ -273,3 +273,42 @@ backed up (t2-r809), so the recycled pages, not the send, were the
 cause; why the NIC drains recycled pages more slowly was not found.
 `0024`'s message names the small tail skbs as the cause: the chain
 removed those (t2-r793) and the backup stayed, so that message is wrong.
+
+**`0025` and `0026`, dropped 19 November (Mike: "revert both commits
+from the tip, but do so just by lessons learned, No code changes at
+all"): completing a reply in the receive worker that matched it**
+(FLAMEGRAPH rounds 140 and 141; `83b22f44df786` and `f58af467a2ad5`,
+kept on `kernel-7.3/canary.pre-drop-recv-complete`).  They took the
+wait after a reply's match (183 us in rpciod's queue on the same
+CPU) down to 17 us, and saved nothing: 3.46 M IOPS on both arms
+over three pairs, the client's CPU a READ the same.  The lessons are
+in `FLAMEGRAPH/141-recv-run-ok/README.md`, "Lessons learned".
+
+**`0027`, dropped 19 November (Mike: "revert, seems like dead end"):
+a transport's requests awaiting a reply hashed by xid instead of kept
+in an rb-tree** (FLAMEGRAPH round 143; `58b51d007a76e`, kept on
+`kernel-7.3/canary.pre-drop-xid-hash`).  The client's CPU a READ was
+the same (11.73 against 11.76 us over three pairs), not the 0.42 us
+less that round 142's profile gave the tree; the lesson is in
+`FLAMEGRAPH/143-xid-hash/README.md`, "Dropped".
+
+**`0028`, dropped 19 November (Mike: "rewrite history to just not
+include the code change"): each new nconnect task given the less loaded,
+by `queuelen`, of two transports picked at random** (FLAMEGRAPH round
+146; `031dead35013f`, kept on `kernel-7.3/canary.pre-drop-leastloaded`).
+4 KiB READs the same as round-robin (3.52 M against 3.47, the client's
+CPU a READ 11.27 against 11.42 us, inside the spread); the WRITE pass
+below the mark twice (t2-r1180 75.76 GB/s, port a 37.09 at p99 228 ms;
+t2-r1183 77.45).  The account is `FLAMEGRAPH/146-rr-walk/README.md`.
+
+**`0029`, dropped 19 November (Mike: "yes, drop Patch16 by rewriting
+kernel-rpmtree history"): xeu's Patch16, a TX ring's completions reaped
+in its RX ring's poll (`tx_in_rx_napi`), kmod-xsight Release 18**
+(FLAMEGRAPH round 153; kernel-rpmtree `081f549`, never pushed, kept on
+kernel-rpmtree's `main.pre-drop-xeu-pair`; `main` is back at
+`c638b62`, Release 17).  It worked (no TX poll ran in a 1 s trace) and
+halved the ring CPUs' softirqs at 8 rings, but saved no CPU: 15.75 us
+of server CPU a READ against 15.80 on Release 17 at the settled setting
+and 15.66 at 8 rings without it, inside the spread of one arm's runs.
+The polls it removes are cheap; the cost is the RFS hop to nfsd's CPUs.
+The account is `FLAMEGRAPH/153-xeu-pair/README.md`.

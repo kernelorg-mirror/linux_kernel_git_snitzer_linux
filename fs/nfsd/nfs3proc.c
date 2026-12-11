@@ -382,6 +382,24 @@ nfsd3_nfstime3_to_timespec64(struct timespec64 *dst,
 	dst->tv_nsec = src->nseconds;
 }
 
+/*
+ * In the initial user namespace every valid ID maps to itself: skip the
+ * mapping's extent lookup, done twice for every attribute encoded.
+ */
+static u32 nfsd3_uid(struct user_namespace *userns, kuid_t uid)
+{
+	if (userns == &init_user_ns && uid_valid(uid))
+		return __kuid_val(uid);
+	return from_kuid_munged(userns, uid);
+}
+
+static u32 nfsd3_gid(struct user_namespace *userns, kgid_t gid)
+{
+	if (userns == &init_user_ns && gid_valid(gid))
+		return __kgid_val(gid);
+	return from_kgid_munged(userns, gid);
+}
+
 static void
 nfsd3_stat_to_fattr3(struct svc_rqst *rqstp, struct fattr3 *fattr,
 		     const struct kstat *stat, const struct svc_fh *fhp)
@@ -391,8 +409,8 @@ nfsd3_stat_to_fattr3(struct svc_rqst *rqstp, struct fattr3 *fattr,
 	fattr->type = nfsd3_mode_to_ftype3(stat->mode);
 	fattr->mode = stat->mode & S_IALLUGO;
 	fattr->nlink = stat->nlink;
-	fattr->uid = from_kuid_munged(userns, stat->uid);
-	fattr->gid = from_kgid_munged(userns, stat->gid);
+	fattr->uid = nfsd3_uid(userns, stat->uid);
+	fattr->gid = nfsd3_gid(userns, stat->gid);
 	if (S_ISLNK(stat->mode) && stat->size > NFS3_MAXPATHLEN)
 		fattr->size = NFS3_MAXPATHLEN;
 	else
@@ -518,7 +536,7 @@ nfsd3_fill_post_op_attr(struct svc_rqst *rqstp, struct post_op_attr *attr,
 	 */
 	if (fhp->fh_no_wcc || !dentry || !d_really_is_positive(dentry))
 		goto no_post_op_attrs;
-	if (fh_getattr(fhp, statp) != nfs_ok)
+	if (__fh_getattr(fhp, statp) != nfs_ok)
 		goto no_post_op_attrs;
 
 	attr->attributes_follow = true;
@@ -2239,6 +2257,7 @@ static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
 static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
 {
 	struct nfsd_rtc_ctx *c = kzalloc(sizeof(*c), GFP_KERNEL);
+	struct nfsd_thread_local_info *ntli;
 
 	rqstp->rq_private = kzalloc(sizeof(struct nfsd_thread_local_info),
 				    GFP_KERNEL);
@@ -2250,6 +2269,9 @@ static int nfsd3_rtc_rqst_init(struct svc_rqst *rqstp)
 	}
 	c->rqstp = rqstp;
 	rqstp->rq_rtc_priv = c;
+	ntli = rqstp->rq_private;
+	nfsd_exp_slot_init(&ntli->ntli_exp_slot);
+	nfsd_exp_slot_register(&ntli->ntli_exp_slot);
 	return 0;
 }
 
@@ -2261,6 +2283,7 @@ static void nfsd3_rtc_rqst_free(struct svc_rqst *rqstp)
 	rqstp->rq_rtc_priv = NULL;
 	if (!ntli)
 		return;
+	nfsd_exp_slot_exit(&ntli->ntli_exp_slot);
 	put_cred(ntli->ntli_user_cred);
 	put_cred(ntli->ntli_fh_base);
 	put_cred(ntli->ntli_fh_cred);
