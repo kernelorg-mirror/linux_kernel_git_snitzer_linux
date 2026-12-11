@@ -5743,9 +5743,9 @@ static void svcsock_rx_spare_set_max(struct kunit *test, unsigned long bytes)
 }
 
 /*
- * Park a one-page partial record on the socket, then give the thread a
- * page of its own in place of the one it parked, as svc_alloc_arg()
- * would.  The caller restores the record into that thread.
+ * Park a one-page partial record on the socket, then refill the thread's
+ * emptied slot with svc_alloc_arg(), as before its next call.  The caller
+ * restores the record into that thread.
  */
 static struct sk_buff *
 svcsock_rx_spare_park(struct kunit *test, struct svcsock_rx_fixture *fixture,
@@ -5770,12 +5770,14 @@ svcsock_rx_spare_park(struct kunit *test, struct svcsock_rx_fixture *fixture,
 	KUNIT_ASSERT_EQ(test, svc_tcp_save_pages(fixture->svsk, fixture->rqstp), 0);
 	KUNIT_ASSERT_NULL(test, fixture->rqstp->rq_pages[0]);
 
-	/* The test's reference keeps the page across a free by the code. */
-	*own = svcsock_rx_alloc_page(test);
+	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(fixture->rqstp));
+	*own = fixture->rqstp->rq_pages[0];
 	KUNIT_ASSERT_NOT_NULL(test, *own);
+	/* The test's reference keeps the page across a free by the code. */
 	get_page(*own);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_free_page, *own), 0);
 	*own_refs = page_ref_count(*own);
-	fixture->rqstp->rq_pages[0] = *own;
 	return skb;
 }
 
@@ -5800,7 +5802,7 @@ static void svcsock_rx_spare_finish(struct kunit *test,
  */
 static void svcsock_rx_spare_none_test(struct kunit *test)
 {
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	unsigned int own_refs;
 	struct sk_buff *skb;
 	struct page *own;
@@ -5832,7 +5834,7 @@ static void svcsock_rx_spare_none_test(struct kunit *test)
  */
 static void svcsock_rx_spare_kept_test(struct kunit *test)
 {
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	unsigned int own_refs;
 	struct sk_buff *skb;
 	struct page *own;
