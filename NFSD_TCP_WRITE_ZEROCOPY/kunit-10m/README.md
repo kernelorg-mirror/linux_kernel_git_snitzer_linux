@@ -629,3 +629,35 @@ for the request's pages, or a replaced pool; each run alone with
 Each needs rework rather than a swap: pages and second requests from
 `svc_alloc_arg()` and `svc_rqst_alloc()` on the fixture's service, the
 service's own pool, and no hand-replaced request arrays.
+
+### The rework of the remaining 18 (11 December): 16 done, all clean
+
+Mike: "start on the rework with the second-request cases, do your best to
+fix all of the remaining 18 without crashing, commit as you go and be
+sure there is space to allow for a kdump".  No crash: every run below on
+c10m with `svcsock-one.sh`, 13 GB free before each, sunrpc-svcsock-rx
+282/283, no warning, no `W` taint.
+
+| run | change | commit |
+|---|---|---|
+| G0 | the real fixture frees the connection's state as it is at teardown (a save and restore across two requests would have freed one state twice) | "SUNRPC: free the real fixture's connection state as it is at teardown" |
+| G | `svcsock_rx_real_request()`; `two_records_one_skb`, `park_copied`, `multifragment_fresh_request` take their second request from it; `park_loaned` refills with `svc_alloc_arg()` | "SUNRPC: take the svcsock suite's second requests from svc_rqst_alloc()", "SUNRPC: refill the park-loaned case's request with svc_alloc_arg()" |
+| H | `svcsock_rx_spare_park()` refills with `svc_alloc_arg()`: `spare_none`, `spare_kept` | "SUNRPC: refill the spare cases' request with svc_alloc_arg()" |
+| I | `loan_1m_mtu9000` on a real 1 MiB service; `capacity_plus_one` on the smallest real request | "SUNRPC: size the 1 MiB MTU 9000 loan case with a real service", "SUNRPC: test one fragment past capacity on the smallest real request" |
+| J | `svcsock_rx_empty_alloc()` (5 cases) on a real service and its own pool; `complete_arrival`'s second request | "SUNRPC: run the empty-socket receive cases on a real service" |
+| K | `share_rule`, `share_conns` and `svcsock_rx_tcp_init()` on real services of the payload each needs | "SUNRPC: size the region share cases with real services" |
+| L | `svcsock_rx_test_pool()` returns the service's own pool; `append_fault_outer_close`, `materialize_fault_outer_close` | "SUNRPC: run the outer-close fault cases on a real service's pool" |
+| M | `socket_owned_clear`, without removing KUnit actions for the request's pages | "SUNRPC: run the socket-owned clear case on a real svc_rqst" |
+
+`after-2` of the outer-close case, which failed before, passes: the
+failure came from mixing the hand-built pool with a real service.
+
+Left: `svcsock_region_alloc()` and `svcsock_rx_region_park_other_thread_test`,
+which builds on it (about 50 region cases).  Not a swap: the cases model
+READs of up to 10 response pages (most 3 to 5) on a service whose
+`sv_max_payload` they set to 4 pages, with the share rule's R = 5 taken
+from it.  A real service of that payload gives its requests 8 pages, and
+no READ reply on it is 10 pages.  The fixture also builds its own
+response array, region arrays and `rq_arg` head, and a stub `auth_ops`.
+Making it real changes what the cases model and their expected numbers:
+Mike's to decide.
