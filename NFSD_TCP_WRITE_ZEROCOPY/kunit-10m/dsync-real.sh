@@ -95,14 +95,16 @@ try:
     os.posix_fallocate(ffd, 0, st.f_bavail * st.f_frsize)
 except OSError:
     pass
-chunk = b"\1" * (1 << 20)
-while True:
-    try:
-        os.write(ffd, chunk)
-    except OSError as e:
-        if e.errno != errno.ENOSPC:
-            raise
-        break
+# Down to 4 KiB, so that less than one chunk of the extension is left.
+for size in (1 << 20, 64 << 10, 4 << 10):
+    chunk = b"\1" * size
+    while True:
+        try:
+            os.write(ffd, chunk)
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+            break
 os.fsync(ffd)
 os.close(ffd)
 print("server free bytes after the fill: %d" % (os.statvfs(exp).f_bavail * os.statvfs(exp).f_frsize), flush=True)
@@ -116,7 +118,7 @@ report("good sync returns the count", n == K64, "pwrite returned %d" % n)
 # B: a buffered write that extends the file; its writeback needs new
 # blocks and gets ENOSPC, which the client's mapping records.
 b = os.open(path, os.O_WRONLY)
-os.pwrite(b, b"\2" * (1 << 20), 4 << 20)
+os.pwrite(b, b"\2" * (8 << 20), 4 << 20)
 try:
     os.fsync(b)
     print("buffered extension: fsync succeeded, the server had space", flush=True)
