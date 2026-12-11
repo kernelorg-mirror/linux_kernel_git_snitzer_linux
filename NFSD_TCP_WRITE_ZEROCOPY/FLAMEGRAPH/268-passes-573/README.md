@@ -307,3 +307,51 @@ What would decide it, against round 104's c3 (drives 77.34 GB/s, wire
   byte, not less CPU.
 - **The drives well above 77 with the wire near full:** NFS adds
   contention of its own.  The profile's TCP send growth is where to look.
+
+### Results (fifth part)
+
+`both268.sh`, 23:10 to 23:11.  Summaries are in this directory
+([both268.log](both268.log), `contrast-268b/summary.txt`, `cmds.txt`
+and `iperf.out`), and the full logs are on the client.
+
+**contrast-268b: drives 77.54 GB/s with the wire at 38.39 GB/s** (in
+the 5 s perf window; iperf3 averaged 29.80 and 29.84 GB/s a port over
+its run).  Memory was 122.3 GB/s (1.58 a byte), cache fills 79.7.  This
+is round 104's c3 again (17 November: drives 77.34, wire 38.80, memory
+1.59 a byte).
+
+| drive | GB/s | commands a second | KiB a command | busy |
+|---|---|---|---|---|
+| nvme0n1 | 7.46 | 28,441 | 256 | 100% |
+| nvme1n1 | 8.88 | 33,856 | 256 | 100% |
+| nvme2n1 | 9.12 | 34,778 | 256 | 100% |
+| nvme3n1 | **13.07** | 49,851 | 256 | 100% |
+| nvme4n1 | 7.68 | 29,291 | 256 | 100% |
+| nvme5n1 | 9.06 | 34,550 | 256 | 100% |
+| nvme6n1 | 9.30 | 35,479 | 256 | 100% |
+| nvme7n1 | **12.96** | 49,435 | 256 | 100% |
+
+- **The hardware measures as it did.**  The drives alone read 104.48,
+  against 104.71 on 1 December (contrast-232a, two days before READ
+  read 84.32, t2-r2189).  The drives with the wire read 77.54, against
+  77.34 on 17 November (c3).  No `both` run was made in December, so
+  that comparison is to November only.  Nothing here shows the drives
+  or the host's contention getting worse, which points READ's fall from
+  84.32 to 75 to 78 at what the code does.
+- **This run is not a ceiling for NFS READ.**  iperf3 copies, costing
+  1.58 memory bytes a byte against NFS READ's 1.01 (t2-r2272), and the
+  wire was well below full.  NFS READ loads the mesh less per byte and
+  read 81 to 84 on the same hardware.
+- **Under this load the drives slow unevenly,** unlike under NFS READ
+  (9.33 to 9.64 each).  nvme3 and nvme7 read at their full 13 GB/s,
+  nvme0 and nvme4 at 7.5 to 7.7.  Each drive and each port sits behind
+  its own PCI root port (drives at `0000:01` to `0000:71`, ports at
+  `0000:a1` and `0000:a4`), so it is not a shared PCIe link; where each
+  root port sits on the mesh is not known here.
+
+What would locate it, for Mike to choose: READ held at 84.32 on build
+558 with sunrpc FEAD (t2-r2189) on the same hardware.  An A/B of a READ
+pass, this kernel's sunrpc and nfsd against the last build that held
+81, framed as t2-r2272 was (memory a byte, DMA, drives' commands a
+second), would say whether the cost is in those modules, and narrow it
+from there.

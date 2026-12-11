@@ -1,0 +1,21 @@
+23:11:13 drives and wire together: 268b (both): drives 77.54 GB/s, wire 38.39 GB/s; memory 122.3 GB/s (1.58 a byte of the larger), cache fills 79.7 GB/s; cycles 18 G/s, 232 a KiB of the larger
+    window 11.7 s
+    drive    GB/s  cmds/s  KiB/cmd  busy%  sizes issued (KiB: share)
+    nvme0n1   7.46   28441    256.0    100  256:100%
+    nvme1n1   8.88   33856    256.0    100  256:100%
+    nvme2n1   9.12   34778    256.0    100  256:100%
+    nvme3n1  13.07   49851    256.0    100  256:100%
+    nvme4n1   7.68   29291    256.0    100  256:100%
+    nvme5n1   9.06   34550    256.0    100  256:100%
+    nvme6n1   9.30   35479    256.0    100  256:100%
+    nvme7n1  12.96   49435    256.0    100  256:100%
+    all       77.51  295681    256.0
+    iperf: port a enp161s0f0: 29.80 GB/s sent, FIFO drops 0, ring drops 0
+    iperf:       tx ring 0: 6.38 GB/s, 818k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+    iperf:       tx ring 1: 7.45 GB/s, 955k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+    iperf:       tx ring 2: 8.52 GB/s, 1092k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+    iperf:       tx ring 3: 7.45 GB/s, 955k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+    iperf: port b enp164s0f0: 29.84 GB/s sent, FIFO drops 0, ring drops 0
+    iperf:       tx ring 0: 7.56 GB/s, 969k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+    iperf:       tx ring 1: 10.85 GB/s, 1390k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+23:11:16 both268 done; settled.sh audit rest: the settled setting

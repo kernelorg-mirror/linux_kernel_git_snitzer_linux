@@ -1,0 +1,14 @@
+settled.sh audit rest: the settled setting
+port a enp161s0f0: 29.80 GB/s sent, FIFO drops 0, ring drops 0
+      tx ring 0: 6.38 GB/s, 818k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 1: 7.45 GB/s, 955k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 2: 8.52 GB/s, 1092k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 3: 7.45 GB/s, 955k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+port b enp164s0f0: 29.84 GB/s sent, FIFO drops 0, ring drops 0
+      tx ring 0: 7.56 GB/s, 969k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 1: 10.85 GB/s, 1390k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 2: 7.38 GB/s, 946k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+      tx ring 3: 4.05 GB/s, 518k sends/s, 8 KiB a send, TSO 3%, stops 0, wakes 0, hw drops 0
+ab iperf3 -Z, tardis2 sending -l 256K, 16 streams a port: total 59.64 GB/s sent
+CPUs busy: rings of a 16%, rings of b 15%, senders (8-55) 4%
+client CPUs: mean 24% busy (softirq 9%), 0 over 90%, busiest 39%; receive drops 0
