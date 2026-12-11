@@ -314,6 +314,25 @@ static void svcsock_rx_real_rqst_free(void *data)
 }
 
 /*
+ * A request on @serv, as a server thread holds one: from svc_rqst_alloc(),
+ * its pages and rq_arg set by svc_alloc_arg(), on the connection of @svsk.
+ */
+static struct svc_rqst *svcsock_rx_real_request(struct kunit *test,
+						struct svc_serv *serv,
+						struct svc_sock *svsk)
+{
+	struct svc_rqst *rqstp;
+
+	rqstp = svc_rqst_alloc(serv, &serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, rqstp);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_real_rqst_free, rqstp), 0);
+	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(rqstp));
+	rqstp->rq_xprt = &svsk->sk_xprt;
+	return rqstp;
+}
+
+/*
  * A real service of @bufsize, a request from svc_rqst_alloc() whose rq_arg
  * svc_alloc_arg() sets, as for a server thread, and a connection's receive
  * state sized as svc_setup_socket() sizes it.  The svc_sock holds no socket.
@@ -354,12 +373,7 @@ svcsock_rx_real_fixture(struct kunit *test, unsigned int bufsize)
 	/* Classification looks up the budget of the transport's namespace. */
 	fixture->svsk->sk_xprt.xpt_net = &init_net;
 
-	fixture->rqstp = svc_rqst_alloc(serv, &serv->sv_pools[0], NUMA_NO_NODE);
-	KUNIT_ASSERT_NOT_NULL(test, fixture->rqstp);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-				svcsock_rx_real_rqst_free, fixture->rqstp), 0);
-	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(fixture->rqstp));
-	fixture->rqstp->rq_xprt = &fixture->svsk->sk_xprt;
+	fixture->rqstp = svcsock_rx_real_request(test, serv, fixture->svsk);
 	return fixture;
 }
 
@@ -1215,10 +1229,11 @@ static void svcsock_rx_multifragment_fresh_request_test(struct kunit *test)
 		FIRST_FRAGMENT_LEN = 7 * XDR_UNIT + 7,
 		SECOND_FRAGMENT_LEN = BODY_LEN - FIRST_FRAGMENT_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_rqst *first_rqstp = fixture->rqstp;
 	struct svc_rqst *fresh_rqstp =
-		svcsock_rx_alloc_request(test, fixture, 4);
+		svcsock_rx_real_request(test, first_rqstp->rq_server,
+					fixture->svsk);
 	struct svc_tcp_rx_state *active = first_rqstp->rq_tcp_rx;
 	u8 first_fragment[sizeof(rpc_fraghdr) + FIRST_FRAGMENT_LEN];
 	u8 second_fragment[sizeof(rpc_fraghdr) + SECOND_FRAGMENT_LEN];
@@ -1261,9 +1276,6 @@ static void svcsock_rx_multifragment_fresh_request_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, page_ref_count(first_page), first_refs + 1);
 	svcsock_rx_expect_unpublished(test, first_rqstp);
 
-	kunit_release_action(test, svcsock_rx_free_page,
-			     fresh_rqstp->rq_pages[0]);
-	fresh_rqstp->rq_pages[0] = NULL;
 	ret = svc_tcp_restore_pages(fixture->svsk, fresh_rqstp);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_EXPECT_PTR_EQ(test, fresh_rqstp->rq_tcp_rx, active);
@@ -1308,10 +1320,11 @@ static void svcsock_rx_two_records_one_skb_test(struct kunit *test)
 		SECOND_RECORD_LEN = sizeof(rpc_fraghdr) + SECOND_BODY_LEN,
 		STREAM_LEN = FIRST_RECORD_LEN + SECOND_RECORD_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_rqst *first_rqstp = fixture->rqstp;
 	struct svc_rqst *second_rqstp =
-		svcsock_rx_alloc_request(test, fixture, 4);
+		svcsock_rx_real_request(test, first_rqstp->rq_server,
+					fixture->svsk);
 	u8 stream[STREAM_LEN];
 	struct svcsock_rx_actor_state first_actor = {};
 	struct svcsock_rx_actor_state second_actor = {};
@@ -5941,9 +5954,11 @@ static void svcsock_rx_park_loaned_test(struct kunit *test)
  */
 static void svcsock_rx_park_copied_test(struct kunit *test)
 {
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 8);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 8);
 	struct svc_rqst *rqstp = fixture->rqstp;
-	struct svc_rqst *fresh = svcsock_rx_alloc_request(test, fixture, 8);
+	struct svc_rqst *fresh = svcsock_rx_real_request(test,
+							 rqstp->rq_server,
+							 fixture->svsk);
 	struct page *piece;
 	unsigned int pages;
 
