@@ -509,3 +509,14 @@ Of the 43 functions that build the hand-built fixture:
   `svcsock_rx_complete_arrival_test`):
   their second request needs `svc_rqst_alloc()` on the fixture's
   service, and the rest needs rework, not a swap.
+
+### Step 3, batch A (committed, not run yet)
+
+Mike: "do the 34 first in batches of 5".  A scan now finds 32 clean
+functions; two of them (`svcsock_rx_tcp_init`, `svcsock_rx_empty_alloc`)
+are helpers whose callers are reviewed with them later.  Batch A, "SUNRPC:
+move five svcsock receive cases to a real svc_rqst": the five whose
+hand-built request held 8 or 16 pages, each reviewed with the helpers it
+calls (none writes the request, the connection or the service).  W=1
+clean.  To run on c10m with `svcsock-try.sh`-style steps: build
+`svcsock_kunit.ko`, load it alone with kunit's filter open.
