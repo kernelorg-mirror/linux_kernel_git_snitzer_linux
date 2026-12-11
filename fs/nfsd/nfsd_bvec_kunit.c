@@ -832,12 +832,12 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 		},
 		{
 			/*
-			 * Both ends are offset_align multiples and neither is
-			 * on a page boundary.  An aligned end needs no buffered
-			 * segment, so a write aligned to the device is direct
-			 * throughout, whatever the page size.
+			 * Both ends are offset_align multiples inside one file
+			 * system block (a page, on shmem).  An end is aligned
+			 * only on a block too, so the write has no whole block
+			 * to go direct and is one buffered segment.
 			 */
-			.name = "dontcache-aligned-ends-mid-page-all-direct",
+			.name = "dontcache-sector-ends-in-one-block-buffered",
 			.position = 512,
 			.total = 1024,
 			.mem_align = 512,
@@ -847,17 +847,16 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 			.offsets = { 512 },
 			.lengths = { 1024 },
 			.expected_nsegs = 1,
-			.expected_direct_mask = BIT(0),
 			.expected_dontcache_mask = BIT(0),
 			.expected_counts = { 1024 },
 		},
 		{
 			/*
-			 * Each end is cut on its own: the aligned mid-page start
-			 * has no prefix and the middle starts there, while the
-			 * misaligned end is cut back to the page boundary.
+			 * Each end is cut on its own: the start, an offset_align
+			 * multiple inside a block, has a prefix to the block
+			 * boundary, and the misaligned end is cut back to one.
 			 */
-			.name = "dontcache-aligned-start-misaligned-end",
+			.name = "dontcache-sector-start-misaligned-end",
 			.position = 512,
 			.total = 3 * PAGE_SIZE + 128,
 			.mem_align = 512,
@@ -866,30 +865,28 @@ static void nfsd_bvec_dio_segments_test(struct kunit *test)
 			.nvecs = 4,
 			.offsets = { 512, 0, 0, 0 },
 			.lengths = { PAGE_SIZE - 512, PAGE_SIZE, PAGE_SIZE, 640 },
-			.expected_nsegs = 2,
-			.expected_direct_mask = BIT(0),
-			.expected_dontcache_mask = BIT(0) | BIT(1),
-			.expected_counts = { 3 * PAGE_SIZE - 512, 640 },
+			.expected_nsegs = 3,
+			.expected_direct_mask = BIT(1),
+			.expected_dontcache_mask = BIT(0) | BIT(1) | BIT(2),
+			.expected_counts = { PAGE_SIZE - 512, 2 * PAGE_SIZE, 640 },
 		},
 		{
 			/*
-			 * An aligned mid-page end has no suffix: the middle runs
-			 * to it.  This write shares the page it ends in with a
-			 * neighbour that may be buffered there, which is why the
-			 * caller must not issue it for asynchronous completion,
-			 * see nfs_dio_write_shares_page().
+			 * An end that is an offset_align multiple inside a block
+			 * is not aligned: the middle stops at the block boundary
+			 * and the rest is a buffered suffix.
 			 */
-			.name = "dontcache-aligned-mid-page-end-direct",
+			.name = "dontcache-sector-end-in-block-suffix",
 			.total = 2 * PAGE_SIZE + 512,
 			.mem_align = 512,
 			.offset_align = 512,
 			.fop_flags = FOP_DONTCACHE,
 			.nvecs = 3,
 			.lengths = { PAGE_SIZE, PAGE_SIZE, 512 },
-			.expected_nsegs = 1,
+			.expected_nsegs = 2,
 			.expected_direct_mask = BIT(0),
-			.expected_dontcache_mask = BIT(0),
-			.expected_counts = { 2 * PAGE_SIZE + 512 },
+			.expected_dontcache_mask = BIT(0) | BIT(1),
+			.expected_counts = { 2 * PAGE_SIZE, 512 },
 		},
 		{
 			/*
@@ -2581,10 +2578,12 @@ static unsigned int nfsd_rx_place_decode(struct kunit *test, u32 offset,
 
 /*
  * nfs3svc_rx_target() places only a WRITE whose offset3 and count3 are
- * whole sectors; each layout decodes with the real decoder, and a placed
- * one-page payload is one direct segment at mem_align 512 where the baseline
- * layout (the payload right after the header) is not.  Counts and offsets
- * are in PAGE_SIZE terms, so the cases hold at 4, 16 and 64 KiB pages.
+ * whole sectors; each layout decodes with the real decoder.  A placed
+ * one-page payload at an offset on a file system block (a page, on shmem)
+ * is one direct segment at mem_align 512 where the baseline layout (the
+ * payload right after the header) is not; at a sector inside a block the
+ * split buffers the ends in that block.  Counts and offsets are in
+ * PAGE_SIZE terms, so the cases hold at 4, 16 and 64 KiB pages.
  */
 static void nfsd_rx_target_place_test(struct kunit *test)
 {
@@ -2615,7 +2614,8 @@ static void nfsd_rx_target_place_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, pad,
 				(unsigned int)((cases[i].offset - NFSD_PLACE_P) &
 					       ~PAGE_MASK));
-		KUNIT_EXPECT_TRUE(test, direct);
+		KUNIT_EXPECT_EQ(test, direct,
+				IS_ALIGNED(cases[i].offset, PAGE_SIZE));
 		/* the baseline layout of the same WRITE */
 		nfsd_rx_place_decode(test, cases[i].offset, cases[i].count,
 				     false, &direct);
