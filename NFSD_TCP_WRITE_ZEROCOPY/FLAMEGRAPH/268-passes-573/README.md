@@ -355,3 +355,35 @@ pass, this kernel's sunrpc and nfsd against the last build that held
 81, framed as t2-r2272 was (memory a byte, DMA, drives' commands a
 second), would say whether the cost is in those modules, and narrow it
 from there.
+
+## Sixth part: pages reused early, N against Y, on 573
+
+Booting another kernel is not an option now (Mike, 11 December:
+"installing a new kernel really isn't viable right now"), and
+rebuilding build 558's sunrpc FEAD for 573 would mean rebuilding the
+whole server stack from about 500 commits back.  So the A/B is of what
+can be switched on this boot.  Between the 84.32 GB/s READ (t2-r2189,
+3 December) and today's passes, the settled audit differs only in
+`svc_reply_tx_volatile`: not audited then, so at its default N, and Y
+since 10 December.  `svc_rtc_balance` and `svc_rtc_rebalance_count`
+are Y in both, built in now.
+
+Mike, 11 December: "yes, run the N/Y/N/Y framed READ A/B".
+[ab268.sh](ab268.sh): round 266's `ab266.sh` on 573, READ only.  Round
+186's framed READ pass (`frame.sh`) is taken in turns: N (t2-r2275,
+r2277) and Y (t2-r2276, r2278), with min age 0 and discard N throughout.
+Each pass records memory a byte, DMA, the drives' reads in flight, the
+client's memory and the switch's stats.  The switch is set before each
+run's mount, held through the run's `settled.sh apply` by
+`EXP_REPLY_TX_VOLATILE`, and put back to Y, the settled setting, after
+each run and on any exit.
+
+The record so far: round 205 (builds 552 and 553) N 80.86 to 82.42, Y
+78.66 to 80.07.  Round 266 (565) N 77.15 and 77.69, Y 78.21 and 79.00.
+
+What would decide it:
+- **N reads 81 or more, Y about 77:** pages reused early costs READ on
+  this code, about 13 GB/s of memory against the READ rate, and the
+  choice is Mike's.
+- **N reads as Y:** the switch is not the cause, and the fall is in code
+  with no switch.
