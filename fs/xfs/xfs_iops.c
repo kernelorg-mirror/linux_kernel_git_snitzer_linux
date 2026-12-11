@@ -1167,6 +1167,34 @@ xfs_vn_setattr(
 	return error;
 }
 
+/*
+ * Lock @ip for a transaction that logs only its timestamps.  A regular file
+ * whose log item exists, and whose timestamps need no format upgrade, takes
+ * that under the shared ILOCK, serialized per log item by ili_trans_lock, so
+ * that it does not hold off the block mapping of concurrent I/O; anything
+ * else takes the ILOCK exclusive.  Returns the lock to pass to
+ * xfs_trans_ijoin().
+ */
+static unsigned int
+xfs_ilock_timestamps(
+	struct xfs_inode	*ip)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+
+	if (S_ISREG(VFS_I(ip)->i_mode)) {
+		xfs_ilock(ip, XFS_ILOCK_SHARED);
+		if (ip->i_itemp &&
+		    (!xfs_has_bigtime(mp) || xfs_inode_has_bigtime(ip)) &&
+		    !(ip->i_diflags & XFS_DIFLAG_RTINHERIT)) {
+			mutex_lock(&ip->i_itemp->ili_trans_lock);
+			return XFS_ILOCK_SHARED;
+		}
+		xfs_iunlock(ip, XFS_ILOCK_SHARED);
+	}
+	xfs_ilock(ip, XFS_ILOCK_EXCL);
+	return XFS_ILOCK_EXCL;
+}
+
 STATIC int
 xfs_vn_update_time(
 	struct inode		*inode,
@@ -1193,8 +1221,13 @@ xfs_vn_update_time(
 			return 0;
 		}
 
-		/* Capture the iversion update that just occurred */
-		log_flags |= XFS_ILOG_CORE;
+		/*
+		 * Log the iversion bump that just occurred as
+		 * xfs_trans_log_inode() logs its own: XFS_ILOG_IVERSION logs
+		 * the inode core, but neither makes the change one fdatasync
+		 * must force nor keeps the update off the shared ILOCK.
+		 */
+		log_flags |= XFS_ILOG_IVERSION;
 	} else {
 		if (flags & IOCB_NOWAIT)
 			return -EAGAIN;
@@ -1204,20 +1237,10 @@ xfs_vn_update_time(
 	if (error)
 		return error;
 
-	if (S_ISREG(inode->i_mode) && log_flags == XFS_ILOG_TIMESTAMP) {
-		xfs_ilock(ip, XFS_ILOCK_SHARED);
-		if (ip->i_itemp &&
-		    (!xfs_has_bigtime(mp) || xfs_inode_has_bigtime(ip)) &&
-		    !(ip->i_diflags & XFS_DIFLAG_RTINHERIT)) {
-			mutex_lock(&ip->i_itemp->ili_trans_lock);
-			lock_flags = XFS_ILOCK_SHARED;
-		} else {
-			xfs_iunlock(ip, XFS_ILOCK_SHARED);
-			xfs_ilock(ip, XFS_ILOCK_EXCL);
-		}
-	} else {
+	if (!(log_flags & ~(XFS_ILOG_TIMESTAMP | XFS_ILOG_IVERSION)))
+		lock_flags = xfs_ilock_timestamps(ip);
+	else
 		xfs_ilock(ip, XFS_ILOCK_EXCL);
-	}
 	if (type == FS_UPD_ATIME)
 		inode_set_atime_to_ts(inode, current_time(inode));
 	else
@@ -1237,8 +1260,7 @@ xfs_vn_sync_lazytime(
 
 	if (xfs_trans_alloc(mp, &M_RES(mp)->tr_fsyncts, 0, 0, 0, &tp))
 		return;
-	xfs_ilock(ip, XFS_ILOCK_EXCL);
-	xfs_trans_ijoin(tp, ip, XFS_ILOCK_EXCL);
+	xfs_trans_ijoin(tp, ip, xfs_ilock_timestamps(ip));
 	xfs_trans_log_inode(tp, ip, XFS_ILOG_TIMESTAMP);
 	xfs_trans_commit(tp);
 }

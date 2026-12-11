@@ -29,6 +29,7 @@
 #include "xfs_zone_alloc.h"
 #include "xfs_error.h"
 #include "xfs_errortag.h"
+#include "xfs_zero_ahead.h"
 
 #include <linux/dax.h>
 #include <linux/falloc.h>
@@ -731,8 +732,13 @@ restart:
 	 * can only extend EOF.  Truncate is locked out at this point, so the
 	 * EOF can not move backwards, only forwards. Hence we only need to take
 	 * the slow path when we are at or beyond the current EOF.
+	 *
+	 * An IOCB_NOSERIAL buffered write under the shared IOLOCK decides
+	 * under i_noserial_eof, see xfs_file_buffered_write().
 	 */
-	if (iocb->ki_pos > i_size_read(inode)) {
+	if (iocb->ki_pos > i_size_read(inode) &&
+	    !(*iolock == XFS_IOLOCK_SHARED &&
+	      (iocb->ki_flags & (IOCB_NOSERIAL | IOCB_DIRECT)) == IOCB_NOSERIAL)) {
 		error = xfs_file_write_zero_eof(iocb, from, iolock, count,
 				&drained_dio, ac);
 		if (error == 1)
@@ -815,14 +821,18 @@ xfs_dio_endio_set_isize(
 	if (offset + size <= i_size_read(inode))
 		return 0;
 
+	/* Against an IOCB_NOSERIAL buffered write past EOF, see there. */
+	mutex_lock(&ip->i_noserial_eof);
 	spin_lock(&ip->i_flags_lock);
 	if (offset + size <= i_size_read(inode)) {
 		spin_unlock(&ip->i_flags_lock);
+		mutex_unlock(&ip->i_noserial_eof);
 		return 0;
 	}
 
 	i_size_write(inode, offset + size);
 	spin_unlock(&ip->i_flags_lock);
+	mutex_unlock(&ip->i_noserial_eof);
 
 	return xfs_setfilesize(ip, offset, size);
 }
@@ -1612,12 +1622,47 @@ out:
  * A buffered write the caller marked IOCB_NOSERIAL can take the IOLOCK shared
  * when no exclusion beyond the folio lock is needed: it changes nothing but
  * the data of one folio.  So it lies within one folio, which the folio lock
- * keeps atomic against other writes, and within EOF, so it neither moves
- * i_size nor zeroes up to it.  The file has an extent size hint, so the
- * write is mapped the way a direct write is, with no delalloc reservation to
- * punch out again after a short write.  Reflink, DAX, atomic and appending
- * writes keep the exclusive lock.  Reads of the folio are not serialised
- * against the copy.
+ * keeps atomic against other writes, and starts within EOF, so it zeroes
+ * nothing up to it.  The file has an extent size hint, so the write is
+ * mapped the way a direct write is, with no delalloc reservation to punch
+ * out again after a short write.  Reflink, DAX, atomic and appending writes
+ * keep the exclusive lock.  Reads of the folio are not serialised against
+ * the copy.
+ *
+ * One that ends past EOF moves i_size, which iomap does unlocked, reading it
+ * and writing it back.  The exclusive IOLOCK kept that from racing anything
+ * but the completion of an asynchronous direct write.  Under the shared one
+ * it could race another such buffered write or a direct write's completion
+ * and move i_size back.  So it holds i_noserial_eof across the write, and a
+ * direct write's completion takes it to move i_size (xfs_dio_endio_set_isize()
+ * and xfs_iomap_write_unwritten()): i_size only grows.  This is what a file
+ * written from its front by many writers at once needs, as IO500's ior-hard
+ * through NFSD is: each WRITE's buffered end past its direct middle ends
+ * past EOF, and under the exclusive IOLOCK it waits for every synchronous
+ * direct write in flight on the file, each of which holds the IOLOCK
+ * shared across its I/O.
+ *
+ * One that starts past EOF would zero the gap from EOF up to its start,
+ * which under the exclusive IOLOCK also drains direct I/O first.  NFSD
+ * issues one for each misaligned WRITE whose head lies past EOF, which on a
+ * file written from its front by many writers at once is most of them.
+ * Under i_noserial_eof, which every move of i_size up takes, there is
+ * nothing in the gap to zero but the tail of a folio that straddles EOF
+ * written through a shared mapping:
+ *  - a folio wholly past EOF is only ever there while a write that will
+ *    move i_size past it runs, and that write holds i_noserial_eof or the
+ *    exclusive IOLOCK;
+ *  - the tail of a folio that straddles EOF is zeroed when the folio is
+ *    read or written, and only a shared writable mapping writes it after;
+ *  - on the device, delalloc is converted unwritten, a direct write's
+ *    unwritten extent is converted over what it wrote, and extsz_zero_alloc
+ *    and zero_ahead_mb write zeroes, so a written block past EOF holds
+ *    zeroes or the data of a write in flight, which must not be zeroed;
+ *    the exception is a direct write past EOF that failed after writing,
+ *    whose data stays (only with extsz_zero_alloc or zero_ahead_mb).
+ * So such a write takes the IOLOCK shared, and skips the zeroing when the
+ * file has no shared writable mapping; otherwise it retries exclusive, see
+ * xfs_file_buffered_write().
  */
 static bool xfs_buffered_write_noserial(struct kiocb *iocb,
 					struct iov_iter *from)
@@ -1638,7 +1683,32 @@ static bool xfs_buffered_write_noserial(struct kiocb *iocb,
 	if ((pos & ~(loff_t)(unit - 1)) !=
 	    ((pos + count - 1) & ~(loff_t)(unit - 1)))
 		return false;
-	return pos + count <= i_size_read(inode);
+	return true;
+}
+
+/*
+ * The range of the folio an IOCB_NOSERIAL buffered write at @pos dirties.
+ * The write lies within one unit of the smallest folio size (see
+ * xfs_buffered_write_noserial()).  A folio already cached there may be
+ * larger: take its range.  A folio the write adds itself starts at the
+ * write's page and is no larger than the write, as iomap sizes it by the
+ * write's length, so it lies within the unit.  A larger folio added there
+ * by readahead after the lookup is not covered.
+ */
+static void xfs_noserial_range(struct address_space *mapping, loff_t pos,
+			       struct xfs_noserial_range *br)
+{
+	size_t			unit = mapping_min_folio_nrbytes(mapping);
+	struct folio		*folio;
+
+	br->start = round_down(pos, unit);
+	br->end = br->start + unit;
+	folio = filemap_get_folio(mapping, pos >> PAGE_SHIFT);
+	if (!IS_ERR(folio)) {
+		br->start = min(br->start, folio_pos(folio));
+		br->end = max(br->end, folio_next_pos(folio));
+		folio_put(folio);
+	}
 }
 
 /*
@@ -1688,6 +1758,7 @@ xfs_file_buffered_write(
 	bool			cleared_space = false;
 	struct xfs_noserial_range br;
 	bool			noserial, serial = false, excl = false;
+	bool			eof = false;
 	unsigned int		iolock;
 
 write_retry:
@@ -1717,23 +1788,20 @@ write_retry:
 
 	/*
 	 * Under the shared IOLOCK, IOCB_NOSERIAL buffered writes run beside
-	 * each other and beside direct writes.  Each lies within one folio and
-	 * within EOF, on a file with an extent size hint: the folio lock keeps
-	 * two of them in one folio apart, the mapping is the direct write's
-	 * (ILOCK), there is no delalloc to punch after a short write, and
-	 * i_size does not move.  List this write's range in i_noserial_bws
-	 * unless a synchronous direct write in flight overlaps it, see
-	 * xfs_file_dio_write().  The range is that of the largest folio the
-	 * mapping allows around the write: a folio already in the page cache
-	 * may be larger than the smallest one, and it is the folio that the
-	 * direct write's invalidation drops.
+	 * each other and beside direct writes.  Each lies within one folio, on
+	 * a file with an extent size hint: the folio lock keeps two of them in
+	 * one folio apart, the mapping is the direct write's (ILOCK), there is
+	 * no delalloc to punch after a short write, i_size moves only under
+	 * i_noserial_eof, and one that starts past EOF zeroes nothing up to
+	 * it, see xfs_buffered_write_noserial().  List this write's
+	 * range in i_noserial_bws unless a synchronous direct write in
+	 * flight overlaps it, see xfs_file_dio_write().  The range is that of
+	 * the folio the write dirties, the one the direct write's
+	 * invalidation drops, see xfs_noserial_range().
 	 */
 	noserial = iolock == XFS_IOLOCK_SHARED;
 	if (noserial) {
-		size_t fmax = mapping_max_folio_size(inode->i_mapping);
-
-		br.start = round_down(iocb->ki_pos, fmax);
-		br.end = round_up(iocb->ki_pos + iov_iter_count(from), fmax);
+		xfs_noserial_range(inode->i_mapping, iocb->ki_pos, &br);
 		serial = READ_ONCE(xfs_noserial_mode) == 0;
 		if (serial) {
 			if (iocb->ki_flags & IOCB_NOWAIT) {
@@ -1762,6 +1830,47 @@ write_retry:
 		}
 		list_add(&br.list, &ip->i_noserial_bws);
 		spin_unlock(&ip->i_noserial_lock);
+
+		/*
+		 * Past EOF, i_noserial_eof keeps i_size growing, see
+		 * xfs_buffered_write_noserial().  i_size only grows under the
+		 * shared IOLOCK, so a write found within EOF stays there.
+		 */
+		eof = iocb->ki_pos + iov_iter_count(from) > i_size_read(inode);
+		if (eof) {
+			if (iocb->ki_flags & IOCB_NOWAIT) {
+				if (!mutex_trylock(&ip->i_noserial_eof)) {
+					xfs_noserial_del(ip, &br);
+					wake_up_var(&ip->i_noserial_bws);
+					if (serial)
+						mutex_unlock(&ip->i_noserial_serial);
+					ret = -EAGAIN;
+					goto out;
+				}
+			} else {
+				mutex_lock(&ip->i_noserial_eof);
+			}
+		}
+
+		/*
+		 * Starts past EOF: zero nothing, unless a shared writable
+		 * mapping may have written the tail of the folio that holds
+		 * EOF.  Then retry exclusive, which zeroes the gap.  See
+		 * xfs_buffered_write_noserial().
+		 */
+		if (eof && iocb->ki_pos > i_size_read(inode) &&
+		    mapping_writably_mapped(inode->i_mapping)) {
+			mutex_unlock(&ip->i_noserial_eof);
+			eof = false;
+			xfs_noserial_del(ip, &br);
+			wake_up_var(&ip->i_noserial_bws);
+			if (serial)
+				mutex_unlock(&ip->i_noserial_serial);
+			serial = false;
+			xfs_iunlock(ip, iolock);
+			excl = true;
+			goto write_retry;
+		}
 	}
 
 	trace_xfs_file_buffered_write(iocb, from);
@@ -1771,6 +1880,10 @@ write_retry:
 		ret = iomap_file_buffered_write(iocb, from,
 				&xfs_buffered_write_iomap_ops,
 				&xfs_iomap_write_ops, NULL);
+	if (eof) {
+		mutex_unlock(&ip->i_noserial_eof);
+		eof = false;	/* a retry below takes it again if needed */
+	}
 	if (noserial) {
 		/*
 		 * A direct write goes on the wait queue before it takes
@@ -1955,6 +2068,12 @@ xfs_file_write_iter(
 
 	if (IS_DAX(inode))
 		return xfs_file_dax_write(iocb, from);
+
+	ret = xfs_zero_ahead_enter(ip, (iocb->ki_flags & IOCB_APPEND) ?
+			LLONG_MAX : iocb->ki_pos + ocount,
+			iocb->ki_flags & IOCB_NOWAIT);
+	if (ret)
+		return ret;
 
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		loff_t pos = iocb->ki_pos;

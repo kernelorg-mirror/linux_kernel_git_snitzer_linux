@@ -513,6 +513,34 @@ RTC_REBALANCE_COUNT_SETTLED=$RTC_REBALANCE_COUNT
 REPLY_RECYCLE=128
 REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
 [ -n "${EXP_REPLY_RECYCLE:-}" ] && REPLY_RECYCLE=$EXP_REPLY_RECYCLE
+# sunrpc's sent-page reuse of FLAMEGRAPH round 205 (Mike, 27 November:
+# kept and folded, at N; audited since 9 December, Mike: "yes, add them
+# to settled.sh's audit"):
+# svc_reply_tx_volatile ("SUNRPC: Reuse a sent reply's pages once the
+# device has sent them", 620438ef6e15), its age switch
+# svc_reply_tx_min_age_us (c896c8c214e0) and RI's svc_reply_tx_discard
+# (2df8f7d9b8a4, 0d0493258f6b).  Pages reused early read 79.4 GB/s at
+# 1.01 memory bytes a byte sent against the baseline's 81.6 at 1.15
+# (6 and 7 runs), RI 75.2 at 0.26.  EXP_REPLY_TX_VOLATILE,
+# EXP_REPLY_TX_MIN_AGE_US and EXP_REPLY_TX_DISCARD hold a run (and apply)
+# to another.  A sunrpc without them is not BAD while they are off.
+# svc_reply_tx_volatile is Y on tardis2 since 10 December (Mike: "make
+# sunrpc.svc_reply_tx_volatile settled at Y, its memory savings are
+# worthwhile"), after FLAMEGRAPH round 266 on build 565: READ 78.21 and
+# 79.00 GB/s at 0.98 and 1.00 memory bytes a byte sent, against N's
+# 77.15 and 77.69 at 1.18 and 1.16 (t2-r2251 to r2254), WRITE 78.78 PASS
+# (t2-r2255), IOPS 4.64 M at both (t2-r2256, r2257).  It is read as a
+# connection is accepted.  N elsewhere; the other two off everywhere.
+REPLY_TX_VOLATILE=N
+[ $HOST = tardis2 ] && REPLY_TX_VOLATILE=Y
+REPLY_TX_VOLATILE_SETTLED=$REPLY_TX_VOLATILE
+[ -n "${EXP_REPLY_TX_VOLATILE:-}" ] && REPLY_TX_VOLATILE=$EXP_REPLY_TX_VOLATILE
+REPLY_TX_MIN_AGE_US=0
+REPLY_TX_MIN_AGE_US_SETTLED=$REPLY_TX_MIN_AGE_US
+[ -n "${EXP_REPLY_TX_MIN_AGE_US:-}" ] && REPLY_TX_MIN_AGE_US=$EXP_REPLY_TX_MIN_AGE_US
+REPLY_TX_DISCARD=N
+REPLY_TX_DISCARD_SETTLED=$REPLY_TX_DISCARD
+[ -n "${EXP_REPLY_TX_DISCARD:-}" ] && REPLY_TX_DISCARD=$EXP_REPLY_TX_DISCARD
 # sunrpc's svc_rtc_balance, placing each rtc work item on the eligible CPU
 # holding the fewest rather than by a hash ("SUNRPC: Optionally place each
 # rtc work item on the least-loaded CPU", fe25e474fa3de; FLAMEGRAPH round
@@ -900,6 +928,9 @@ mode_expect() {	# fill EXPECT[] and ENTRIES[] for a mode, EXP_* applied over it
 	[ "$RTC_REBALANCE_MS" != "$RTC_REBALANCE_MS_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_ms=$RTC_REBALANCE_MS"
 	[ "$RTC_REBALANCE_COUNT" != "$RTC_REBALANCE_COUNT_SETTLED" ] && OFF="$OFF svc_rtc_rebalance_count=$RTC_REBALANCE_COUNT"
 	[ "$REPLY_RECYCLE" != "$REPLY_RECYCLE_SETTLED" ] && OFF="$OFF svc_reply_recycle=$REPLY_RECYCLE"
+	[ "$REPLY_TX_VOLATILE" != "$REPLY_TX_VOLATILE_SETTLED" ] && OFF="$OFF svc_reply_tx_volatile=$REPLY_TX_VOLATILE"
+	[ "$REPLY_TX_MIN_AGE_US" != "$REPLY_TX_MIN_AGE_US_SETTLED" ] && OFF="$OFF svc_reply_tx_min_age_us=$REPLY_TX_MIN_AGE_US"
+	[ "$REPLY_TX_DISCARD" != "$REPLY_TX_DISCARD_SETTLED" ] && OFF="$OFF svc_reply_tx_discard=$REPLY_TX_DISCARD"
 	[ "$RTC_BALANCE" != "$RTC_BALANCE_SETTLED" ] && OFF="$OFF svc_rtc_balance=$RTC_BALANCE"
 	[ -n "$SVCAUTH_BORROW" ] && OFF="$OFF svcauth_borrow=$SVCAUTH_BORROW"
 	[ -n "$EXPORT_BORROW_SLOTS" ] && OFF="$OFF export_borrow_slots=$EXPORT_BORROW_SLOTS"
@@ -982,6 +1013,18 @@ audit_nfsd() {
 	elif [ "$REPLY_RECYCLE" != 0 ]; then
 		bad "sunrpc svc_reply_recycle" "not in this sunrpc" "a sunrpc with 702d0bc4e9134"
 	fi
+	for _rt in "svc_reply_tx_volatile $REPLY_TX_VOLATILE N 620438ef6e15" \
+		"svc_reply_tx_min_age_us $REPLY_TX_MIN_AGE_US 0 c896c8c214e0" \
+		"svc_reply_tx_discard $REPLY_TX_DISCARD N 2df8f7d9b8a4"; do
+		read -r _rn _rv _roff _rc <<< "$_rt"
+		if [ -e $SUNRPC/$_rn ]; then
+			want "sunrpc $_rn" "$(cat $SUNRPC/$_rn)" "$_rv"
+		elif [ "$_rv" != "$_roff" ]; then
+			bad "sunrpc $_rn" "not in this sunrpc" "a sunrpc with $_rc"
+		else
+			printf '  --   %-34s %s\n' "sunrpc $_rn" "not in this sunrpc"
+		fi
+	done
 	if [ -e $SUNRPC/svc_rtc_balance ]; then
 		want "sunrpc svc_rtc_balance" "$(cat $SUNRPC/svc_rtc_balance)" "$RTC_BALANCE"
 	elif [ "$RTC_BALANCE" = Y ]; then
@@ -1476,6 +1519,9 @@ apply() {	# the sizes, the CPU layout, the resting module settings, and the audi
 		[ -w $SUNRPC/svc_rtc_rebalance_ms ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_ms)" != "$RTC_REBALANCE_MS" ] && echo $RTC_REBALANCE_MS > $SUNRPC/svc_rtc_rebalance_ms
 		[ -w $SUNRPC/svc_rtc_rebalance_count ] && [ "$(cat $SUNRPC/svc_rtc_rebalance_count)" != "$RTC_REBALANCE_COUNT" ] && echo $RTC_REBALANCE_COUNT > $SUNRPC/svc_rtc_rebalance_count
 		[ -w $SUNRPC/svc_reply_recycle ] && [ "$(cat $SUNRPC/svc_reply_recycle)" != "$REPLY_RECYCLE" ] && echo $REPLY_RECYCLE > $SUNRPC/svc_reply_recycle
+		[ -w $SUNRPC/svc_reply_tx_volatile ] && [ "$(cat $SUNRPC/svc_reply_tx_volatile)" != "$REPLY_TX_VOLATILE" ] && echo $REPLY_TX_VOLATILE > $SUNRPC/svc_reply_tx_volatile
+		[ -w $SUNRPC/svc_reply_tx_min_age_us ] && [ "$(cat $SUNRPC/svc_reply_tx_min_age_us)" != "$REPLY_TX_MIN_AGE_US" ] && echo $REPLY_TX_MIN_AGE_US > $SUNRPC/svc_reply_tx_min_age_us
+		[ -w $SUNRPC/svc_reply_tx_discard ] && [ "$(cat $SUNRPC/svc_reply_tx_discard)" != "$REPLY_TX_DISCARD" ] && echo $REPLY_TX_DISCARD > $SUNRPC/svc_reply_tx_discard
 		[ -n "$SVCAUTH_BORROW" ] && [ -w $SUNRPC/svcauth_borrow ] && [ "$(cat $SUNRPC/svcauth_borrow)" != "$SVCAUTH_BORROW" ] && echo $SVCAUTH_BORROW > $SUNRPC/svcauth_borrow
 		_ebs=/sys/module/nfsd/parameters/export_borrow_slots
 		[ -n "$EXPORT_BORROW_SLOTS" ] && [ -w $_ebs ] && [ "$(cat $_ebs)" != "$EXPORT_BORROW_SLOTS" ] && echo $EXPORT_BORROW_SLOTS > $_ebs
