@@ -1,0 +1,1 @@
+t2-r2275: 79.50 GB/s | DMA 159.0 | memory 92.2 GB/s, 1.16 a byte | cache fills 89.5 | below TCP 0.13 MB, Send-Q 0.35 MB, not sent 0.17 MB a socket | drives' reads in flight 14.9 on average (seconds with any)

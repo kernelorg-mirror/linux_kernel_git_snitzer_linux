@@ -400,3 +400,57 @@ apart, each CPU's busy over 5 s, and the connection count.  The
 summary gives connections a CPU, connections moved, and each CPU's busy
 against the connections it holds.  It only reads.  t2-r2276 had ended
 before it started.
+
+### Results (sixth part): N against Y
+
+`ab268.sh`, 23:19 to 23:38.  Summaries are in this directory
+([ab268.log](ab268.log), [rtcsnap.log](rtcsnap.log), each run's
+`frame.txt`, and `rtcsnap-summary.txt` for t2-r2277 and r2278).  The
+full logs are on the client.  No new kernel warnings.  On exit the
+switch was back at Y and the host at the settled setting.
+
+| run | switch | READ | memory, a byte | memory GB/s | DMA | cache fills | drives' reads in flight | retransmits |
+|---|---|---|---|---|---|---|---|---|
+| t2-r2275 | N | **79.50 FAIL** | 1.16 | 92.2 | 159.0 | 89.5 | 14.9 | 6 |
+| t2-r2276 | Y | **75.26 FAIL** | 1.01 | 75.9 | 150.5 | 84.6 | 16.3 | 0 |
+| t2-r2277 | N | **76.34 FAIL** | 1.12 | 85.7 | 152.7 | 84.8 | 15.3 | 6 |
+| t2-r2278 | Y | **75.44 FAIL** | 1.02 | 76.7 | 150.9 | 85.8 | 16.0 | 9 |
+
+Server CPUs busy in every pass: rings 18 to 21%, nfsd 15%.
+
+- **N reads a little more than Y, and neither reaches 81.**  N 79.50
+  and 76.34 (mean 77.92), Y 75.26 and 75.44 (mean 75.35).  N is ahead
+  in both pairs, by 4.24 and 0.90.  N's two passes spread by 3.2,
+  wider than the second pair's gap, so how much N gains is not settled
+  by two pairs; Y is steady.
+- **Pages reused early save what they did:** 1.01 and 1.02 memory
+  bytes a byte at Y against 1.12 and 1.16 at N, 9 to 16 GB/s less
+  memory.
+- **The switch does not explain READ's fall.**  Even N, the setting of
+  the 84.32 pass (t2-r2189), reads 76.3 to 79.5 on this code.  At most
+  it is part of the gap: about 1 to 4 GB/s of the 6 to 9 lost.  The
+  rest is in code with no switch.
+
+**Placement** ([rtcsnap.sh](rtcsnap.sh), t2-r2277 at N and t2-r2278 at
+Y, 8 s at full rate):
+
+- 32 NFS connections in every sample, one on each of 32 of the 48 CPUs
+  in 8-55, none outside them.  The rebalance moved none in the 8 s (1
+  since boot).
+- The CPUs holding one were 18 to 27% busy, the others idle.  The
+  busiest ring CPU was 32 to 33%.  No CPU was near full.
+- "Connections accepted +128" in `ab268.log` counts every connection
+  the pass opened (`TcpPassiveOpens`), its setup included, not the 32
+  that carry the load.  With one connection a CPU, 558's busy-time
+  rebalance rule could not have acted, so its removal in
+  `8df2104de6ac` is not a cause.
+
+What is left, for Mike to choose: the server's CPUs are about 80% idle
+and the drives are the limit, at about a third longer a command than
+alone.  The cost that slows them is in what this code makes the host do
+while the drives DMA, not in CPU time or placement.  With no other
+kernel to boot, the remaining way to find it on 573 is to rebuild
+sunrpc and nfsd from this tree with suspect commits taken out, one
+suspect set at a time, and frame a READ pass with each.  Candidates are
+the changes to the reply's send path (the profile's TCP send growth:
+`skb_splice_from_iter`, `xeu_tx_tso`).

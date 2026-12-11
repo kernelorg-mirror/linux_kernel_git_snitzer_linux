@@ -1,0 +1,1 @@
+t2-r2276: 75.26 GB/s | DMA 150.5 | memory 75.9 GB/s, 1.01 a byte | cache fills 84.6 | below TCP 0.10 MB, Send-Q 0.27 MB, not sent 0.08 MB a socket | drives' reads in flight 16.3 on average (seconds with any)

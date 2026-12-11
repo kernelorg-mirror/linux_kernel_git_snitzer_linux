@@ -1,0 +1,1 @@
+t2-r2277: 76.34 GB/s | DMA 152.7 | memory 85.7 GB/s, 1.12 a byte | cache fills 84.8 | below TCP 0.11 MB, Send-Q 0.29 MB, not sent 0.08 MB a socket | drives' reads in flight 15.3 on average (seconds with any)

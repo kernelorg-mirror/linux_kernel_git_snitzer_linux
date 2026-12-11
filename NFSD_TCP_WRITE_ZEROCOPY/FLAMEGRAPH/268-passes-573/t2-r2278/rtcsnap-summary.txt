@@ -1,0 +1,8 @@
+t2-r2278: 32 connections placed on 32 CPUs (16 CPUs hold 0, 32 CPUs hold 1); outside 8-55: none
+connections moved by the rebalance in the 8 s: 0 (total 1)
+NFS connections: 32 32 32
+CPUs holding 0: busy mean 0%, min 0%, max 1%, 0 at 95% or more
+CPUs holding 1: busy mean 22%, min 20%, max 27%, 0 at 95% or more
+busiest in 8-55: cpu 15 27% (1 conns), cpu 53 25% (1 conns), cpu 13 25% (1 conns), cpu 48 24% (1 conns), cpu 10 24% (1 conns), cpu 33 23% (1 conns), cpu 19 23% (1 conns), cpu 47 23% (1 conns)
+rings of a: mean 20%, max 32%
+rings of b: mean 20%, max 27%

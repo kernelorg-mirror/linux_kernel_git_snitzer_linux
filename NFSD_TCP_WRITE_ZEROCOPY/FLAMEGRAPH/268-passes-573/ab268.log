@@ -1,0 +1,23 @@
+23:19:46 t2-r2275 (svc_reply_tx_volatile N): framed READ pass
+23:24:25 t2-r2275 N: FAIL | total 79.50 GB/s | new kernel warnings 0
+23:24:25 t2-r2275 N: 79.50 GB/s | DMA 159.0 | memory 92.2 GB/s, 1.16 a byte | cache fills 89.5 | below TCP 0.13 MB, Send-Q 0.35 MB, not sent 0.17 MB a socket | drives' reads in flight 14.9 on average (seconds with any)
+23:24:25 t2-r2275 N: client memory reads 108.3, writes 103.9 GB/s | server CPUs busy: rings of a (0-7) 18%, rings of b (56-63) 19%, nfsd (8-55) 16%
+23:24:25 t2-r2275 N: TCPTxVolatileLost +0, retransmits +6, connections accepted +128 | stats before: sent 1590693923 reused 1590288866 evicted 400282 held 4775 sent_evicted 0 | after: sent 1590693923 reused 1590293641 evicted 400282 held 0 sent_evicted 0
+23:24:25 t2-r2276 (svc_reply_tx_volatile Y): framed READ pass
+23:29:04 t2-r2276 Y: FAIL | total 75.26 GB/s | new kernel warnings 0
+23:29:04 t2-r2276 Y: 75.26 GB/s | DMA 150.5 | memory 75.9 GB/s, 1.01 a byte | cache fills 84.6 | below TCP 0.10 MB, Send-Q 0.27 MB, not sent 0.08 MB a socket | drives' reads in flight 16.3 on average (seconds with any)
+23:29:04 t2-r2276 Y: client memory reads 103.1, writes 102.2 GB/s | server CPUs busy: rings of a (0-7) 18%, rings of b (56-63) 21%, nfsd (8-55) 15%
+23:29:04 t2-r2276 Y: TCPTxVolatileLost +0, retransmits +0, connections accepted +128 | stats before: sent 1590693923 reused 1590293641 evicted 400282 held 0 sent_evicted 0 | after: sent 1840239893 reused 1839781991 evicted 452865 held 5037 sent_evicted 0
+23:29:04 t2-r2277 (svc_reply_tx_volatile N): framed READ pass
+23:33:43 t2-r2277 N: FAIL | total 76.34 GB/s | new kernel warnings 0
+23:33:43 t2-r2277 N: 76.34 GB/s | DMA 152.7 | memory 85.7 GB/s, 1.12 a byte | cache fills 84.8 | below TCP 0.11 MB, Send-Q 0.29 MB, not sent 0.08 MB a socket | drives' reads in flight 15.3 on average (seconds with any)
+23:33:43 t2-r2277 N: client memory reads 101.9, writes 99.5 GB/s | server CPUs busy: rings of a (0-7) 18%, rings of b (56-63) 20%, nfsd (8-55) 15%
+23:33:43 t2-r2277 N: TCPTxVolatileLost +0, retransmits +6, connections accepted +128 | stats before: sent 1840239893 reused 1839781991 evicted 452865 held 5037 sent_evicted 0 | after: sent 1840239893 reused 1839787028 evicted 452865 held 0 sent_evicted 0
+23:33:43 t2-r2278 (svc_reply_tx_volatile Y): framed READ pass
+23:38:22 t2-r2278 Y: FAIL | total 75.44 GB/s | new kernel warnings 0
+23:38:22 t2-r2278 Y: 75.44 GB/s | DMA 150.9 | memory 76.7 GB/s, 1.02 a byte | cache fills 85.8 | below TCP 0.11 MB, Send-Q 0.29 MB, not sent 0.10 MB a socket | drives' reads in flight 16.0 on average (seconds with any)
+23:38:22 t2-r2278 Y: client memory reads 103.4, writes 101.6 GB/s | server CPUs busy: rings of a (0-7) 18%, rings of b (56-63) 21%, nfsd (8-55) 15%
+23:38:22 t2-r2278 Y: TCPTxVolatileLost +0, retransmits +9, connections accepted +128 | stats before: sent 1840239893 reused 1839787028 evicted 452865 held 0 sent_evicted 0 | after: sent 2091259048 reused 2090747297 evicted 506934 held 4817 sent_evicted 0
+23:38:22 kernel warnings since the first run: 0
+23:38:22 ab268 all done
+23:38:29 on exit: svc_reply_tx_volatile Y, settled.sh audit rest: the settled setting
