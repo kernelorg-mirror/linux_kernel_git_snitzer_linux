@@ -330,3 +330,39 @@ known.
    leave the server broken, also a bug; then `run.sh` and `dsync-real.sh`
    again in turn.
 3. Then run 3: `run.sh` (with `rmmod` unloads now) and `dsync-real.sh`.
+
+### The receive failure, found on a fresh boot and fixed (11 December)
+
+`dsync-real.sh` alone on the fresh c10m boot, before any KUnit,
+reproduced it: 5271 failed exchanges in 120 s, until the watchdog
+forced the mount off (`/var/tmp/dsync-real-fresh/`).  So it is the code,
+not the suites' state.  `rx-exchange.bt` named the condition: only the
+two tables' capacities differ, the rqst's `rq_tcp_rx` 948 and the
+connection's `sk_rx` 947 (`arena_pages` 516 on both, the connection's
+state empty, the counts valid), from nfsd threads and the rtc kworker
+alike.
+
+Cause: David's "SUNRPC: fit TCP receive loan tables to 9000-byte MTU
+frames" sizes `rq_tcp_rx` from `rq_maxbvecs` and `sk_rx` from
+`svc_serv_maxbvecs()`.  The rebase onto v7.3.8 and cel/nfsd-next brought
+Chuck's "SUNRPC: Reserve a leading rq_bvec slot and add
+svc_rqst_res_to_bvec()", so `rq_maxbvecs` is `svc_serv_maxbvecs()` plus
+`RPCSVC_BVEC_HEADROOM` (1, the reply's record marker).  A record that
+takes more than one receive pass, every 1 MiB WRITE, cannot be saved:
+it is aborted, the connection closed, the WRITE resent for ever.
+
+Fix: "SUNRPC: size an rqst's TCP receive table as its connection's"
+(`df7de21c4ca78`, `Fixes: 6164030ab3cf`): `rq_tcp_rx` sized with
+`svc_serv_maxbvecs()`.  W=1 and the full build clean
+(`/root/kernel/build-474-c10m-4.log`).  **Kept as its own commit for now
+(Mike); at the next restack, fold it into 6164030ab3cfc with a
+`[snitzer: v7.3.8-24: ...]` note.**
+
+The failed save leaves a second, smaller inconsistency: the abort empties
+both states but `sk_datalen` stays set, so the connection's teardown
+(`svc_tcp_clear_pages()` -> `svc_tcp_rx_abort_active()`) warns once
+(`svcsock.c:3412`).  The fix makes this case unreachable; the error
+path's bookkeeping is a follow-up.
+
+The KUnit suites did not catch the mismatch: their fixtures size both
+states alike.
