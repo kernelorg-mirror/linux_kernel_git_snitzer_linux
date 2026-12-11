@@ -12580,8 +12580,11 @@ int nfsd4_kunit_state_up(struct net *net, struct svc_serv *serv)
 	mutex_lock(&nn->nfsd_mutex);
 	if (!nn->nfsd_serv) {
 		ret = nfs4_state_create_net(net);
-		if (!ret)
+		if (!ret) {
 			nn->nfsd_serv = serv;
+			/* The state is up, as nfsd_startup_net() leaves it. */
+			set_bit(NFSD_NET_UP, &nn->flags);
+		}
 	}
 	mutex_unlock(&nn->nfsd_mutex);
 	return ret;
@@ -12596,6 +12599,8 @@ void nfsd4_kunit_state_down(struct net *net)
 	shrinker_free(nn->nfsd_courtesy_shrinker);
 	shrinker_free(nn->nfsd_deleg_shrinker);
 	nfs4_state_destroy_net(net);
+	/* Down, as nfsd_shutdown_net() leaves it. */
+	clear_bit(NFSD_NET_UP, &nn->flags);
 	nn->nfsd_serv = NULL;
 	mutex_unlock(&nn->nfsd_mutex);
 }
