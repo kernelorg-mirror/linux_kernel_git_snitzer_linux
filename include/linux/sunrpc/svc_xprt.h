@@ -618,6 +618,7 @@ struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp,
 void	svc_revisit_rx_region(struct svc_deferred_req *dr);
 #if IS_ENABLED(CONFIG_KUNIT)
 int	svc_deferred_kunit_recv(struct svc_rqst *rqstp);
+bool	svc_alloc_arg(struct svc_rqst *rqstp);
 #endif
 
 static inline void svc_xprt_get(struct svc_xprt *xprt)
