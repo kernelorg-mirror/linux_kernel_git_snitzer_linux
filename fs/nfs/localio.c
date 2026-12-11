@@ -717,9 +717,12 @@ nfs_local_open_fh(struct nfs_client *clp, const struct nfs_client *state_clp,
 EXPORT_SYMBOL_GPL(nfs_local_open_fh);
 
 /*
- * A zero return leaves the iterator untouched for the ordinary RPC scheduler.
- * Once a header owns the pages, its normal direct completion owns accounting,
- * including an immediate LOCALIO submission failure.
+ * Send up to rsize or wsize bytes of @iter by LOCALIO as one header holding
+ * the pages, instead of an nfs_page for each page.  A zero return takes
+ * nothing from the iterator, and the caller builds the I/O the usual way, an
+ * nfs_page a page.  Once a header owns the pages, its normal direct
+ * completion owns accounting, including an immediate LOCALIO submission
+ * failure.
  */
 ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 			      struct iov_iter *iter, loff_t pos)
@@ -734,38 +737,68 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	struct page **pages;
 	size_t pgbase, iosize;
 	ssize_t bytes, ret;
-	unsigned int npages, i;
+	unsigned int npages;
 	bool write = iov_iter_rw(iter) == WRITE;
+	bool nowait = desc->pg_nowait;
+	bool pinned;
+	gfp_t gfp = nowait ? GFP_NOWAIT : nfs_io_gfp_mask();
+	size_t count = iov_iter_count(iter);
 
-	/* A local MDS does not authorize bypassing a selected pNFS layout. */
-	if (desc->pg_ops != &nfs_pgio_rw_ops)
+	/*
+	 * A local MDS does not authorize bypassing a selected pNFS layout.  An
+	 * I/O of no more than a page is one request either way, and a batch
+	 * would add the array to it.
+	 */
+	if (desc->pg_ops != &nfs_pgio_rw_ops || count <= PAGE_SIZE)
 		return 0;
 
-	localio = nfs_local_open_fh(clp, clp, ctx->cred, NFS_FH(inode),
-				    &ctx->nfl, ctx->mode);
-	if (!localio)
-		return 0;
+	if (nowait) {
+		/*
+		 * A NOWAIT READ is batched from a bvec only and only whole,
+		 * as nfs_direct_read_batch() batches one.  The local file is
+		 * not opened, which may sleep: nfs_local_doio() uses the one
+		 * published for NOWAIT I/O (ctx->nfl.nowait_file), as it does
+		 * for a NOWAIT READ built an nfs_page a page.
+		 */
+		if (write || !iov_iter_is_bvec(iter))
+			return 0;
+		localio = NULL;
+	} else {
+		localio = nfs_local_open_fh(clp, clp, ctx->cred, NFS_FH(inode),
+					    &ctx->nfl, ctx->mode);
+		if (!localio)
+			return 0;
+	}
 
-	/* Preserve the ordinary scheduler's EOF and short-I/O boundaries. */
+	/*
+	 * A batch is at most rsize or wsize, as a READ or WRITE built an
+	 * nfs_page a page is, so EOF and a short I/O fall where they would.
+	 */
 	iosize = max_t(size_t, write ? NFS_SERVER(inode)->wsize :
 				     NFS_SERVER(inode)->rsize, PAGE_SIZE);
-	bytes = iov_iter_get_pages_alloc2(iter, &pages, iosize, &pgbase);
-	if (bytes <= 0) {
-		ret = bytes ?: -EIO;
+	bytes = nfs_direct_batch_pages(iter, iosize, &pages, &pgbase, &pinned,
+				       gfp);
+	if (bytes < 0) {
+		ret = bytes;
 		goto out_file;
 	}
 	npages = DIV_ROUND_UP(bytes + pgbase, PAGE_SIZE);
+	if (nowait && bytes < count) {
+		ret = 0;
+		goto out_pages;
+	}
 	req = nfs_page_create_from_page(dreq->l_ctx, pages[0], false,
 					pgbase, pos,
 					min_t(size_t, bytes, PAGE_SIZE - pgbase),
-					nfs_io_gfp_mask());
+					gfp);
 	if (IS_ERR(req)) {
 		ret = PTR_ERR(req);
 		goto out_pages;
 	}
 	if (write)
 		nfs_lock_request(req);
-	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes);
+	hdr = nfs_pgio_header_from_pages(desc, req, pages, npages, bytes,
+					 pinned);
 	if (IS_ERR(hdr)) {
 		ret = PTR_ERR(hdr);
 		if (write)
@@ -777,16 +810,21 @@ ssize_t nfs_local_direct_pgio(struct nfs_pageio_descriptor *desc,
 	ret = nfs_initiate_pgio(NFS_CLIENT(inode), hdr, hdr->cred,
 				NFS_PROTO(inode), desc->pg_rpc_callops,
 				desc->pg_ioflags, RPC_TASK_CRED_NOREF, localio);
-	return ret < 0 ? ret : bytes;
+	/*
+	 * A NOWAIT header refused when it is issued is completed with that
+	 * error, so its bytes are reported as sent and the READ ends with
+	 * -EAGAIN.
+	 */
+	return ret < 0 && !nowait ? ret : bytes;
 
 out_pages:
 	iov_iter_revert(iter, bytes);
-	for (i = 0; i < npages; i++)
-		put_page(pages[i]);
+	nfs_direct_release_batch(pages, npages, pinned);
 	kvfree(pages);
 out_file:
-	nfs_release_local_fh(&clp->cl_uuid);
-	return ret;
+	if (!nowait)
+		nfs_release_local_fh(&clp->cl_uuid);
+	return nowait && ret == -ENOMEM ? -EAGAIN : ret;
 }
 
 /*
