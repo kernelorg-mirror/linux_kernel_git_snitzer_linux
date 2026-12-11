@@ -2774,7 +2774,7 @@ static void svcsock_rx_payload_view(struct xdr_buf *payload,
 static void svcsock_rx_bounce_arena_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct bio_vec out[4];
@@ -3341,7 +3341,7 @@ static bool svcsock_rx_in_fixture(const struct svcsock_rx_region_fixture *f,
 static void svcsock_rx_bounce_region_credit_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200, ALIGN = 512 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	struct svcsock_rx_region_fixture *f;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
@@ -3434,7 +3434,7 @@ svcsock_rx_own_consumer(struct kunit *test, unsigned int nrthreads,
 static void svcsock_rx_bounce_consumer_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200, ALIGN = 512 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct rx_loan_consumer *rc;
@@ -3584,7 +3584,7 @@ static void svcsock_rx_bounce_credit_short_test(struct kunit *test)
 		BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200,
 		ALIGN = PAGE_SIZE - 96,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct page *marker = fixture->rqstp->rq_pages[3];
@@ -3637,7 +3637,7 @@ static void svcsock_rx_bounce_region_short_test(struct kunit *test)
 		ALIGN = PAGE_SIZE - 96,
 		HELD = SVCSOCK_RX_REGION_PAGES - 1,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct page *marker = fixture->rqstp->rq_pages[3];
