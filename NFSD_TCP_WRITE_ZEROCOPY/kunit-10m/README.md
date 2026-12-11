@@ -396,3 +396,41 @@ free, and the 1 MiB extension fitted.  "kunit-10m: fill the export to
 | failed sync fails the write | FAIL (returned 65536) | PASS (ENOSPC) |
 | the error is reported once | PASS | PASS |
 | the failed write's data is on the server | PASS | PASS |
+
+### Run 3, 11 December 00:07: no crash, `dsync-real.sh` passes after it
+
+`/var/tmp/kunit-10m-1211/` on c10m with the receive table fix (sunrpc
+`2A7CC6C0C5444303C555FB3`), `run.sh` with `rmmod` unloads: kunit stayed
+loaded, the filter held, and nfsd.ko's suites ran once each.  40 suites:
+1251 pass, 33 fail, 1 skip of 1285.  `svc_rtc` 70/70.  One warning, as
+in run 2: `WARN_ON_ONCE` in `svc_tcp_rx_publish()` (`svcsock.c:6556`), in
+a KUnit thread.
+
+| suite | failing cases | vs run 2 |
+|---|---|---|
+| sunrpc-svcsock-rx (262/284) | `svcsock_rx_gate_later_skb_copied_test` (19 params), `svcsock_rx_write_placement_copy_test`, `svcsock_rx_region_over_budget_test` | same |
+| sunrpc_xprt_tcp_send (54/59) | `xk_tcp_nowait_nomem`, `_nomem_repeat`, `_restore`, `_grow`, `_partial` | same |
+| nfsd-receive-bvec (17/19) | `nfsd_rx_target_place_test`, `nfsd_bvec_dio_segments_test` | same |
+| nfsd4-receive-bvec (9/10) | `nfsd4_q35_session_replay_test` | same |
+| sunrpc-nfsd-rtc-lru (8/9) | `nfsd_rtc_lru_write_threshold` | same |
+| sunrpc-nfsd-rtc-v4-slot (90/92) | `nfsd_rtc_v4_slot_force_expire_race`, `nfsd_rtc_v4_slot_courtesy_count_force` | same |
+| nfs4-slot-table (158/159) | `slot_top_lowest_tend_test` | new |
+
+- **Fixed since run 2:** `nfs-localio-copies` 21/21 (the new
+  end-in-block case too); `nfs-fsync-deleg-time` runs, 6/6.
+- **`slot_top_lowest_tend_test`** (David, "NFSv4.1: slot table: take the
+  lowest free id inside a TB-S+RF window"): one claim got slot 704 with
+  `tb_t` read as 640 after it (`localio_cpu_kunit.c:7917`).  It passed in
+  run 2.  Since "NFSv4.1: bound the slot take's excess with a
+  count-bounded T and an asymmetric drift flush" T may move between the
+  claim and the check: timing, likely, but not shown.
+- **Slow notes:** `slot_k16_lower_parked_test` 15.8 s and
+  `slot_tb_lockdep_nws_max_test` 26.5 s, both under a second in run 2:
+  declared slow in "NFSv4.1: mark two more slot table KUnit cases slow"
+  (built in the next kernel).  The nine marked before gave no note.
+- **`dsync-real.sh` after the suites (`/var/tmp/dsync-real-run3/`): all
+  four checks pass**, nothing left behind.
+
+The 14 cases that failed in both runs are open: each is a test whose
+expectation, or a fixture, the canary's code has moved past, or a real
+regression.  Each is to be read against the code it tests.
