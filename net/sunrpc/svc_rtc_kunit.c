@@ -22,10 +22,22 @@
 #include <linux/sunrpc/xdr.h>
 #include <net/net_namespace.h>
 
+/*
+ * A real connection with no hook registered: rtc_real_open()'s service,
+ * its thread stopped once it accepted the client's connection, and that
+ * connection, given a work item at accept unless the case asks for none.
+ */
+struct rtc_real;
+
 struct rtc_fixture {
-	struct svc_serv serv;
-	struct svc_xprt xprt;
+	struct rtc_real *r;
+	struct svc_serv *serv;
+	struct svc_xprt *xprt;		/* the fixture holds a reference */
 };
+
+static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach);
+static void rtc_fixture_close(struct rtc_fixture *f);
+static void rtc_fixture_done(struct kunit *test, struct rtc_fixture *f);
 
 /* Runs and pool rqsts of @serv in use, exact (svc_rtc_active_read()). */
 static long rtc_active(struct svc_serv *serv)
@@ -46,65 +58,13 @@ static const struct svc_rtc_ops rtc_ops = {
 	.want = rtc_want,
 };
 
-static void rtc_xprt_setup(struct kunit *test, struct svc_serv *serv,
-			   struct svc_xprt *xprt, bool attach)
-{
-	kref_init(&xprt->xpt_ref);
-	mutex_init(&xprt->xpt_mutex);
-	xprt->xpt_server = serv;
-	set_bit(XPT_TEMP, &xprt->xpt_flags);
-	set_bit(XPT_DATA, &xprt->xpt_flags);
-	set_bit(XPT_BUSY, &xprt->xpt_flags);
-	KUNIT_ASSERT_EQ(test, svc_rtc_serv_prepare(serv), 0);
-	if (attach)
-		KUNIT_ASSERT_EQ(test, svc_rtc_xprt_attach(xprt, GFP_KERNEL), 0);
-	rtc_want_calls = 0;
-	rtc_want_result = false;
-}
-
-static void rtc_xprt_teardown(struct kunit *test, struct svc_serv *serv,
-			      struct svc_xprt *xprt)
-{
-	if (rcu_access_pointer(serv->sv_rtc))
-		svc_rtc_unregister(serv);
-	svc_rtc_xprt_stop(xprt);
-	KUNIT_EXPECT_EQ(test, rtc_active(serv), 0);
-	KUNIT_EXPECT_EQ(test, kref_read(&xprt->xpt_ref), 1);
-	svc_rtc_xprt_detach(xprt);
-	KUNIT_EXPECT_NULL(test, xprt->xpt_rtc);
-	svc_rtc_serv_destroy(serv);
-	KUNIT_EXPECT_NULL(test, serv->sv_rtc_wq);
-}
-
-/*
- * The bare fixture's transport sends nothing itself: no xpo_sendto_batch,
- * so a live drain calls each reply's fn, and no xpo_send_unlock, so it
- * drops xpt_mutex directly.
- */
-static const struct svc_xprt_ops rtc_bare_xprt_ops = {};
-
-static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
-{
-	struct rtc_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
-
-	KUNIT_ASSERT_NOT_NULL(test, f);
-	f->xprt.xpt_ops = &rtc_bare_xprt_ops;
-	rtc_xprt_setup(test, &f->serv, &f->xprt, attach);
-	return f;
-}
-
-static void rtc_fixture_done(struct kunit *test, struct rtc_fixture *f)
-{
-	rtc_xprt_teardown(test, &f->serv, &f->xprt);
-}
-
 /* No hook registered at accept: no work item, svc_xprt_enqueue() unchanged. */
 static void rtc_no_work_item_no_divert(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, false);
 
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
 	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
 	rtc_fixture_done(test, f);
 }
@@ -115,8 +75,8 @@ static void rtc_no_hook(struct kunit *test)
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
 
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
-	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(f->xprt, &reason, NULL),
 			SVC_RTC_THREAD);
 	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NO_HOOK);
 	rtc_fixture_done(test, f);
@@ -132,33 +92,37 @@ static void rtc_hook_declines(struct kunit *test)
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
 
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
 	KUNIT_EXPECT_EQ(test, rtc_want_calls, 1);
 	rtc_want_result = true;
-	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_TRUE(test, svc_rtc_should_divert(f->xprt));
 	rtc_want_result = false;
-	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(f->xprt, &reason, NULL),
 			SVC_RTC_THREAD);
 	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_DECLINED);
 	KUNIT_EXPECT_EQ(test, rtc_want_calls, 3);
 	/* XPT_BUSY is still held: it passes to the thread with the xprt. */
-	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt.xpt_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt->xpt_flags));
 	rtc_fixture_done(test, f);
 }
 
-/* A wanting hook on a transport that cannot peek hands back unread. */
-static void rtc_hook_wants_no_peek_hands_back(struct kunit *test)
+/*
+ * A wanting hook whose peek finds the socket empty hands back unread.
+ * (Only TCP connections get a work item, and svc_tcp_ops peeks, so no
+ * real transport reaches SVC_RTC_FB_NO_PEEK.)
+ */
+static void rtc_hook_wants_empty_hands_back(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
 
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
 	rtc_want_result = true;
-	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(f->xprt, &reason, NULL),
 			SVC_RTC_THREAD);
-	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_NO_PEEK);
-	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt.xpt_flags));
+	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_EMPTY);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_BUSY, &f->xprt->xpt_flags));
 	rtc_fixture_done(test, f);
 }
 
@@ -170,31 +134,36 @@ static void rtc_xprt_state_goes_to_thread(struct kunit *test)
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	int i;
 
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
 	for (i = 0; i < ARRAY_SIZE(bits); i++) {
 		enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
 
-		set_bit(bits[i], &f->xprt.xpt_flags);
-		KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
-		KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+		set_bit(bits[i], &f->xprt->xpt_flags);
+		KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
+		KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(f->xprt, &reason, NULL),
 				SVC_RTC_THREAD);
 		KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_XPRT_STATE);
-		clear_bit(bits[i], &f->xprt.xpt_flags);
+		clear_bit(bits[i], &f->xprt->xpt_flags);
 	}
 	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
 	rtc_fixture_done(test, f);
 }
 
-/* A dead transport is neither diverted nor handed on; XPT_BUSY stays set. */
+/*
+ * A closed (dead) transport is neither diverted nor handed on; XPT_BUSY,
+ * which svc_xprt_close() took, stays set.
+ */
 static void rtc_dead_xprt_idle(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	enum svc_rtc_reason reason = SVC_RTC_NR_REASONS;
 
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
-	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
-	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(&f->xprt, &reason, NULL),
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
+	rtc_fixture_close(f);
+	KUNIT_ASSERT_TRUE(test, test_bit(XPT_DEAD, &f->xprt->xpt_flags));
+	KUNIT_ASSERT_TRUE(test, test_bit(XPT_BUSY, &f->xprt->xpt_flags));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_recv_step(f->xprt, &reason, NULL),
 			SVC_RTC_IDLE);
 	KUNIT_EXPECT_EQ(test, reason, SVC_RTC_FB_STOPPING);
 	KUNIT_EXPECT_EQ(test, rtc_want_calls, 0);
@@ -255,7 +224,7 @@ static void rtc_send_fifo_budget(struct kunit *test)
 	int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
-	conn = f->xprt.xpt_rtc;
+	conn = f->xprt->xpt_rtc;
 	rtc_send_set_init(set);
 	for (i = 0; i < RTC_NSENDS - 1; i++)
 		llist_add(&set->sends[i].send.node, &conn->sendq);
@@ -273,7 +242,7 @@ static void rtc_send_fifo_budget(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, set->dead[i]);
 		KUNIT_EXPECT_TRUE(test, set->locked[i]);
 	}
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f->xprt.xpt_mutex));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f->xprt->xpt_mutex));
 	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0);
 	rtc_fixture_done(test, f);
 }
@@ -288,18 +257,18 @@ static void rtc_queue_send_runs_work(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, set);
 	rtc_send_set_init(set);
 	for (i = 0; i < RTC_NSENDS; i++)
-		svc_rtc_queue_send(&f->xprt, &set->sends[i].send);
+		svc_rtc_queue_send(f->xprt, &set->sends[i].send);
 	/* Passes over the budget requeue themselves; wait for the last. */
 	for (i = 0; i < 2 * RTC_NSENDS && set->nlog < RTC_NSENDS; i++)
-		flush_work(&f->xprt.xpt_rtc->work);
+		flush_work(&f->xprt->xpt_rtc->work);
 	KUNIT_EXPECT_EQ(test, set->nlog, RTC_NSENDS);
-	KUNIT_EXPECT_NULL(test, f->xprt.xpt_rtc->pending);
+	KUNIT_EXPECT_NULL(test, f->xprt->xpt_rtc->pending);
 	for (i = 0; i < RTC_NSENDS; i++) {
 		KUNIT_EXPECT_EQ(test, set->log[i], i);
 		KUNIT_EXPECT_FALSE(test, set->dead[i]);
 	}
 	/* Only a receive kick records a CPU; a send kick runs where it is. */
-	KUNIT_EXPECT_EQ(test, f->xprt.xpt_rtc->cpu, -1);
+	KUNIT_EXPECT_EQ(test, f->xprt->xpt_rtc->cpu, -1);
 	rtc_fixture_done(test, f);
 }
 
@@ -312,7 +281,7 @@ static void rtc_send_refill_past_budget_rekicks(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 	struct rtc_send_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
-	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	struct svc_rtc_conn *conn = f->xprt->xpt_rtc;
 	int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
@@ -321,7 +290,7 @@ static void rtc_send_refill_past_budget_rekicks(struct kunit *test)
 		llist_add(&set->sends[i].send.node, &conn->sendq);
 	conn->pending = llist_reverse_order(llist_del_all(&conn->sendq));
 	/* One kick: the work runs one pass with 8 pending + 1 on sendq. */
-	svc_rtc_queue_send(&f->xprt, &set->sends[SVC_RTC_SEND_BUDGET].send);
+	svc_rtc_queue_send(f->xprt, &set->sends[SVC_RTC_SEND_BUDGET].send);
 	for (i = 0; i < 4 && set->nlog < SVC_RTC_SEND_BUDGET + 1; i++)
 		flush_work(&conn->work);
 	KUNIT_EXPECT_EQ(test, set->nlog, SVC_RTC_SEND_BUDGET + 1);
@@ -358,8 +327,8 @@ static int rtc_place_cpus(struct kunit *test, int cpus[3])
 static void rtc_place_conn_stable(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
-	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
-	struct svc_serv *serv = &f->serv;
+	struct svc_rtc_conn *conn = f->xprt->xpt_rtc;
+	struct svc_serv *serv = f->serv;
 	int cpus[3], target, i;
 
 	if (rtc_place_cpus(test, cpus) < 2) {
@@ -394,23 +363,23 @@ static void rtc_place_count_spreads(struct kunit *test)
 		rtc_fixture_done(test, f);
 		kunit_skip(test, "needs three online CPUs on one node");
 	}
-	a = svc_rtc_place(&f->serv, f->xprt.xpt_rtc, cpus[0], true);
-	b = svc_rtc_place(&g->serv, g->xprt.xpt_rtc, cpus[0], true);
+	a = svc_rtc_place(f->serv, f->xprt->xpt_rtc, cpus[0], true);
+	b = svc_rtc_place(g->serv, g->xprt->xpt_rtc, cpus[0], true);
 	KUNIT_EXPECT_NE(test, a, b);
 	KUNIT_EXPECT_EQ(test, cpu_to_node(a), cpu_to_node(cpus[0]));
 	KUNIT_EXPECT_EQ(test, cpu_to_node(b), cpu_to_node(cpus[0]));
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(&f->serv, f->xprt.xpt_rtc,
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(f->serv, f->xprt->xpt_rtc,
 					    cpus[1], true), a);
-	KUNIT_EXPECT_EQ(test, svc_rtc_place(&g->serv, g->xprt.xpt_rtc,
+	KUNIT_EXPECT_EQ(test, svc_rtc_place(g->serv, g->xprt->xpt_rtc,
 					    cpus[1], true), b);
 	rtc_fixture_done(test, g);
 	rtc_fixture_done(test, f);
 
 	/* With @b's connection gone, its CPU holds none again. */
 	f = rtc_fixture_new(test, true);
-	a = svc_rtc_place(&f->serv, f->xprt.xpt_rtc, cpus[0], true);
+	a = svc_rtc_place(f->serv, f->xprt->xpt_rtc, cpus[0], true);
 	g = rtc_fixture_new(test, true);
-	KUNIT_EXPECT_NE(test, svc_rtc_place(&g->serv, g->xprt.xpt_rtc,
+	KUNIT_EXPECT_NE(test, svc_rtc_place(g->serv, g->xprt->xpt_rtc,
 					    cpus[0], true), a);
 	rtc_fixture_done(test, g);
 	rtc_fixture_done(test, f);
@@ -424,8 +393,8 @@ static void rtc_place_count_spreads(struct kunit *test)
 static void rtc_place_task_keeps(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
-	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
-	struct svc_serv *serv = &f->serv;
+	struct svc_rtc_conn *conn = f->xprt->xpt_rtc;
+	struct svc_serv *serv = f->serv;
 	int cpus[3], target, i;
 
 	if (rtc_place_cpus(test, cpus) < 2) {
@@ -442,8 +411,8 @@ static void rtc_place_task_keeps(struct kunit *test)
 
 	/* Placed by a softirq receive, then task-context receives. */
 	f = rtc_fixture_new(test, true);
-	conn = f->xprt.xpt_rtc;
-	serv = &f->serv;
+	conn = f->xprt->xpt_rtc;
+	serv = f->serv;
 	target = svc_rtc_place(serv, conn, cpus[0], true);
 	/* On the work CPU itself and on another CPU. */
 	i = cpus[1] == target ? cpus[2] : cpus[1];
@@ -479,7 +448,7 @@ static void rtc_cpu_send_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
 static void rtc_place_fifo_rx_moves(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
-	struct svc_rtc_conn *conn = f->xprt.xpt_rtc;
+	struct svc_rtc_conn *conn = f->xprt->xpt_rtc;
 	struct rtc_cpu_send *s;
 	int log[RTC_NSENDS], nlog = 0, cpus[3], rx[2], target, i;
 
@@ -497,12 +466,12 @@ static void rtc_place_fifo_rx_moves(struct kunit *test)
 		s[i].nlog = &nlog;
 	}
 	rx[0] = cpus[0];
-	target = svc_rtc_place(&f->serv, conn, rx[0], true);
+	target = svc_rtc_place(f->serv, conn, rx[0], true);
 	rx[1] = cpus[1] == target ? cpus[2] : cpus[1];
 	for (i = 0; i < RTC_NSENDS; i++) {
-		KUNIT_EXPECT_EQ(test, svc_rtc_place(&f->serv, conn, rx[i & 1],
+		KUNIT_EXPECT_EQ(test, svc_rtc_place(f->serv, conn, rx[i & 1],
 						    true), target);
-		svc_rtc_queue_send(&f->xprt, &s[i].send);
+		svc_rtc_queue_send(f->xprt, &s[i].send);
 	}
 	for (i = 0; i < 2 * RTC_NSENDS && READ_ONCE(nlog) < RTC_NSENDS; i++)
 		flush_work(&conn->work);
@@ -514,7 +483,7 @@ static void rtc_place_fifo_rx_moves(struct kunit *test)
 	rtc_fixture_done(test, f);
 }
 
-/* Teardown releases queued replies unsent and stops later diversion. */
+/* Closing releases queued replies unsent and stops later diversion. */
 static void rtc_stop_releases_sends(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
@@ -522,23 +491,24 @@ static void rtc_stop_releases_sends(struct kunit *test)
 	int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_ASSERT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
 	rtc_send_set_init(set);
 	for (i = 0; i < RTC_NSENDS; i++)
-		llist_add(&set->sends[i].send.node, &f->xprt.xpt_rtc->sendq);
-	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
-	svc_rtc_xprt_stop(&f->xprt);
+		llist_add(&set->sends[i].send.node, &f->xprt->xpt_rtc->sendq);
+	/* svc_delete_xprt(): XPT_DEAD, then svc_rtc_xprt_stop() */
+	rtc_fixture_close(f);
 	KUNIT_EXPECT_EQ(test, set->nlog, RTC_NSENDS);
 	for (i = 0; i < RTC_NSENDS; i++) {
 		KUNIT_EXPECT_TRUE(test, set->dead[i]);
 		KUNIT_EXPECT_FALSE(test, set->locked[i]);
 	}
-	clear_bit(XPT_DEAD, &f->xprt.xpt_flags);
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_STOPPING,
+					 &f->xprt->xpt_rtc->flags));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
 	rtc_fixture_done(test, f);
 }
 
-/* A send queued after stop is released by its own pass, not sent. */
+/* A send queued after the close is released by its own pass, not sent. */
 static void rtc_send_after_stop_released(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
@@ -546,10 +516,9 @@ static void rtc_send_after_stop_released(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
 	rtc_send_set_init(set);
-	set_bit(XPT_DEAD, &f->xprt.xpt_flags);
-	svc_rtc_xprt_stop(&f->xprt);
-	svc_rtc_queue_send(&f->xprt, &set->sends[0].send);
-	flush_work(&f->xprt.xpt_rtc->work);
+	rtc_fixture_close(f);
+	svc_rtc_queue_send(f->xprt, &set->sends[0].send);
+	flush_work(&f->xprt->xpt_rtc->work);
 	KUNIT_EXPECT_EQ(test, set->nlog, 1);
 	KUNIT_EXPECT_TRUE(test, set->dead[0]);
 	rtc_fixture_done(test, f);
@@ -577,7 +546,7 @@ static void rtc_send_stop_mid_batch(struct kunit *test)
 	int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
-	conn = f->xprt.xpt_rtc;
+	conn = f->xprt->xpt_rtc;
 	rtc_send_set_init(set);
 	set->sends[1].send.fn = rtc_test_send_stop_fn;
 	for (i = 0; i < RTC_NSENDS; i++)
@@ -590,7 +559,7 @@ static void rtc_send_stop_mid_batch(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, set->dead[i], i >= 2);
 		KUNIT_EXPECT_EQ(test, set->locked[i], i < 2);
 	}
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f->xprt.xpt_mutex));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&f->xprt->xpt_mutex));
 	rtc_fixture_done(test, f);
 }
 
@@ -656,12 +625,12 @@ static void rtc_register_once(struct kunit *test)
 {
 	struct rtc_fixture *f = rtc_fixture_new(test, true);
 
-	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
-	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), -EBUSY);
-	svc_rtc_unregister(&f->serv);
-	KUNIT_EXPECT_NULL(test, rcu_access_pointer(f->serv.sv_rtc));
-	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(&f->xprt));
-	KUNIT_EXPECT_EQ(test, svc_rtc_register(&f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), -EBUSY);
+	svc_rtc_unregister(f->serv);
+	KUNIT_EXPECT_NULL(test, rcu_access_pointer(f->serv->sv_rtc));
+	KUNIT_EXPECT_FALSE(test, svc_rtc_should_divert(f->xprt));
+	KUNIT_EXPECT_EQ(test, svc_rtc_register(f->serv, &rtc_ops), 0);
 	rtc_fixture_done(test, f);
 }
 
@@ -2722,10 +2691,16 @@ static void rtc_real_lo_up(struct kunit *test)
 
 /*
  * A real service with one thread, its TCP listener on 127.0.0.1, and one
- * accepted connection from r->client.  @small_window: the client's
+ * accepted connection from r->client.  @ops: the hook registered before
+ * the listener, as nfsd_create_serv() does, so that the connection gets a
+ * work item at accept; NULL for none.  @small_window: the client's
  * receive buffer at its smallest, so that replies fill the window.
+ * @keep_thread: false to stop the thread once it accepted the
+ * connection, which then sees only what the case drives.
  */
-static struct rtc_real *__rtc_real_new(struct kunit *test, bool small_window)
+static struct rtc_real *rtc_real_open(struct kunit *test,
+				      const struct svc_rtc_ops *ops,
+				      bool small_window, bool keep_thread)
 {
 	struct sockaddr_in addr = {
 		.sin_family = AF_INET,
@@ -2746,7 +2721,8 @@ static struct rtc_real *__rtc_real_new(struct kunit *test, bool small_window)
 	ret = kunit_add_action_or_reset(test, rtc_real_free, r);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	/* As nfsd_create_serv(): the hook before any listener. */
-	KUNIT_ASSERT_EQ(test, svc_rtc_register(r->serv, &rtc_e2e_ops), 0);
+	if (ops)
+		KUNIT_ASSERT_EQ(test, svc_rtc_register(r->serv, ops), 0);
 	port = svc_xprt_create_from_sa(r->serv, "tcp", &init_net,
 				       (struct sockaddr *)&addr,
 				       SVC_SOCK_ANONYMOUS, current_cred());
@@ -2767,13 +2743,91 @@ static struct rtc_real *__rtc_real_new(struct kunit *test, bool small_window)
 	while (!rtc_real_conn(r) && time_before(jiffies, deadline))
 		msleep(1);
 	KUNIT_ASSERT_NOT_NULL(test, rtc_real_conn(r));
-	KUNIT_ASSERT_NOT_NULL(test, rtc_real_conn(r)->xpt_rtc);
+	if (ops)
+		KUNIT_ASSERT_NOT_NULL(test, rtc_real_conn(r)->xpt_rtc);
+	else
+		KUNIT_ASSERT_NULL(test, rtc_real_conn(r)->xpt_rtc);
+	/* It exits after the accept's svc_xprt_received(). */
+	if (!keep_thread)
+		KUNIT_ASSERT_EQ(test, svc_set_num_threads(r->serv, 0, 0), 0);
 	return r;
 }
 
 static struct rtc_real *rtc_real_new(struct kunit *test)
 {
-	return __rtc_real_new(test, true);
+	return rtc_real_open(test, &rtc_e2e_ops, true, true);
+}
+
+static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
+{
+	struct rtc_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	/* rtc_ops declines: the accept's enqueue neither diverts nor places. */
+	rtc_want_result = false;
+	f->r = rtc_real_open(test, attach ? &rtc_ops : NULL, false, false);
+	f->serv = f->r->serv;
+	f->xprt = rtc_real_conn(f->r);
+	svc_xprt_get(f->xprt);
+	if (attach)
+		svc_rtc_unregister(f->serv);
+	/* As svc_xprt_enqueue() leaves it to a work item or a thread. */
+	KUNIT_ASSERT_FALSE(test, test_and_set_bit(XPT_BUSY,
+						  &f->xprt->xpt_flags));
+	set_bit(XPT_DATA, &f->xprt->xpt_flags);
+	rtc_want_calls = 0;
+	return f;
+}
+
+/*
+ * Close the connection as svc_xprt_close() does with no thread to hand it
+ * to: svc_delete_xprt() marks it XPT_DEAD, stops its work item (releasing
+ * queued replies unsent) and closes the socket.  XPT_BUSY, given back
+ * first, is taken by the close and stays set.  The fixture's reference
+ * keeps the transport and its work item until rtc_fixture_done().
+ */
+static void rtc_fixture_close(struct rtc_fixture *f)
+{
+	struct svc_xprt *xprt = f->xprt;
+
+	if (test_bit(XPT_DEAD, &xprt->xpt_flags))
+		return;
+	clear_bit(XPT_DATA, &xprt->xpt_flags);
+	if (test_bit(XPT_BUSY, &xprt->xpt_flags))
+		svc_xprt_received(xprt);
+	svc_xprt_close(xprt);
+}
+
+/*
+ * Nothing left queued or running; the connection closed and freed, its
+ * work item with it, while the service is up; then the service goes.
+ */
+static void rtc_fixture_done(struct kunit *test, struct rtc_fixture *f)
+{
+	struct svc_xprt *xprt = f->xprt;
+	struct svc_rtc_conn *conn = xprt->xpt_rtc;
+	struct svc_xprt *x;
+
+	if (rcu_access_pointer(f->serv->sv_rtc))
+		svc_rtc_unregister(f->serv);
+	if (conn) {
+		flush_work(&conn->work);
+		flush_work(&conn->work_alt);
+		flush_work(&conn->work);
+		KUNIT_EXPECT_NULL(test, conn->pending);
+		KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+	}
+	KUNIT_EXPECT_EQ(test, rtc_active(f->serv), 0);
+	/* Handed to a thread queue that no thread serves: take it back. */
+	while ((x = lwq_dequeue(&f->serv->sv_pools[0].sp_xprts,
+				struct svc_xprt, xpt_ready)))
+		KUNIT_EXPECT_PTR_EQ(test, x, xprt);
+	rtc_fixture_close(f);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DEAD, &xprt->xpt_flags));
+	/* Off the service's list: the fixture's is the last reference. */
+	KUNIT_EXPECT_EQ(test, kref_read(&xprt->xpt_ref), 1);
+	svc_xprt_put(xprt);
+	kunit_release_action(test, rtc_real_free, f->r);
 }
 
 static void rtc_real_send_calls(struct kunit *test, struct rtc_real *r,
@@ -3079,7 +3133,7 @@ static struct rtc_tcp_set *rtc_tcp_set_new(struct kunit *test,
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, set);
-	set->r = __rtc_real_new(test, false);
+	set->r = rtc_real_open(test, &rtc_e2e_ops, false, true);
 	set->svsk = container_of(rtc_real_conn(set->r), struct svc_sock,
 				 sk_xprt);
 	set->nsenders = nsenders;
@@ -4178,7 +4232,7 @@ static struct kunit_case svc_rtc_test_cases[] = {
 	KUNIT_CASE(rtc_no_work_item_no_divert),
 	KUNIT_CASE(rtc_no_hook),
 	KUNIT_CASE(rtc_hook_declines),
-	KUNIT_CASE(rtc_hook_wants_no_peek_hands_back),
+	KUNIT_CASE(rtc_hook_wants_empty_hands_back),
 	KUNIT_CASE(rtc_xprt_state_goes_to_thread),
 	KUNIT_CASE(rtc_dead_xprt_idle),
 	KUNIT_CASE(rtc_send_fifo_budget),
