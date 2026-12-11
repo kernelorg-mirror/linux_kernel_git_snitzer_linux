@@ -244,3 +244,54 @@ the fake file, "it encourages using fiction".  Done on the canary:
 
 Run 2 runs every module again, `nfs_direct_dsync_kunit` included, then
 `dsync-real.sh`.
+
+### Run 2, 10 December 23:27: no crash, 15 cases failing in 7 suites
+
+`/var/tmp/kunit-10m-1210b/` on c10m with the two fake-file cases gone
+(nfs `F15A0871114448D8D691FCF`).  Every module ran; `svc_rtc_kunit` 70/70.
+39 suites, each counted once: 1244 pass, 33 fail, 1 skip of 1278
+(parameterised cases count each parameter).  The nfsd.ko suites ran six
+times: each module that needs nfsd loads it with the filter open, so
+`run.sh`'s own totals count them six times (2369 of 2418).
+
+| suite | failing cases |
+|---|---|
+| sunrpc-svcsock-rx (262/284) | `svcsock_rx_gate_later_skb_copied_test` (all 19 params), `svcsock_rx_write_placement_copy_test`, `svcsock_rx_region_over_budget_test` |
+| sunrpc_xprt_tcp_send (54/59) | `xk_tcp_nowait_nomem`, `_nomem_repeat`, `_restore`, `_grow`, `_partial` |
+| nfsd-receive-bvec (17/19) | `nfsd_rx_target_place_test`, `nfsd_bvec_dio_segments_test` |
+| nfsd4-receive-bvec (9/10) | `nfsd4_q35_session_replay_test` |
+| sunrpc-nfsd-rtc-lru (8/9) | `nfsd_rtc_lru_write_threshold` |
+| sunrpc-nfsd-rtc-v4-slot (90/92) | `nfsd_rtc_v4_slot_force_expire_race`, `nfsd_rtc_v4_slot_courtesy_count_force` |
+| nfs-localio-copies (19/20) | `localio_frag_direct_test` |
+
+- **`localio_frag_direct_test`:** the test predates "nfs_common: keep a
+  direct write's middle on block boundaries".  Its write ends at a
+  512-byte multiple inside a 4096-byte block of its shmem file, so the
+  canary buffers the last 512 bytes (`MERGE_TAIL`, 2 segments), where
+  David's tree sends the whole write direct.  Fixed in the test: "nfs/localio:
+  test the fragment split against block-aligned ends".
+- **`nfs-fsync-deleg-time` did not run:** its module loaded and unloaded
+  with no KTAP and no debugfs results.  To find out.
+- **`nfs4-slot-table-stress` skipped** its one case: it runs only with
+  `localio_cpu_kunit.slot_stress_seconds` set.  `svcsock_rx_arena_bound_test`
+  skips on 4 KiB pages, by design.
+- **"Test should be marked slow"** for nine cases (`rx_loan` 1, nfs4-slot-table
+  8, up to 50.6 s): declared `KUNIT_CASE_SLOW()` in "NFSv4.1: mark the long
+  slot table KUnit cases slow" and "rx_loan: mark the carve-wait KUnit
+  case slow".
+- **One warning:** `WARN_ON_ONCE` in `svc_tcp_rx_publish()`
+  (`svcsock.c:6556`, the arg length), in a KUnit thread.
+
+**`dsync-real.sh` after it, on the same boot: the server's receive path
+looped.**  Its first 1 MiB buffered write never finished writeback.  Each
+pass of nfsd's run-to-completion receive (`svc_rtc_fast` ->
+`svc_tcp_recvfrom` -> `svc_tcp_save_pages`) failed the check in
+`svc_tcp_rx_exchange()` (`svcsock.c:3338`) with `-EINVAL`, and the hard
+mount resent: 355 warnings in about a minute, `copies` and `copy_bytes`
+rising (1.25 GB), with every budget at 0 (copy mode).  `umount -f` ended
+it; the cleanup left nothing.  The log, the stats and the stuck task's
+stack are in `/var/tmp/dsync-real-c10m/`.  sunrpc had stayed loaded
+through every suite, so whether this is the code or state the svcsock and
+rx_loan suites left behind is open: `dsync-real.sh` alone on a fresh boot
+tells.  The check now warns once: "SUNRPC: warn once when a receive record
+cannot be exchanged".
