@@ -9,11 +9,12 @@
 # with no NFS between them.  5 s of the window: every CPU's cycles and the
 # mesh's memory requests and cache fills; the drives' rate from fio, the
 # wire's from the ports' tx_bytes over the same 5 s.  No NFS client may be
-# connected.  Files are only read.  FIORATE=<bytes a second> caps each
+# connected.  Files are only read.  LOGDIR (default /var/tmp/zc-run-logs)
+# holds contrast-<label>.  FIORATE=<bytes a second> caps each
 # drive's reader (fio --rate).
 cd /home/serviceadmin/snitm/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/xeu-rig || exit 1
 L=${1:?contrast.sh <label> <fio|iperf|both>} M=${2:?}
-O=/var/tmp/zc-run-logs/contrast-$L; mkdir -p $O
+O=${LOGDIR:-/var/tmp/zc-run-logs}/contrast-$L; mkdir -p $O
 say() { echo "$(date +%T) $*"; }
 [ "$(ss -tnH state established '( sport = :2049 )' | wc -l)" = 0 ] || { say "an NFS client is connected"; exit 1; }
 D="enp161s0f0 enp164s0f0"

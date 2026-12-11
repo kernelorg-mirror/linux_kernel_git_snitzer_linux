@@ -214,3 +214,32 @@ What would decide it, for Mike to choose:
 2. **The drives alone on this boot** (round 266's `contrast-565a`, local
    fio): if they read well below 104.69, the drives' state is part of
    it.
+
+## Fourth part: the drives' commands per byte, and the drives alone
+
+Mike, 11 December: "yes, run both: commands per byte and drives alone".
+[passes268d.sh](passes268d.sh) `2274`:
+
+1. **t2-r2274:** a READ pass (`read-check.sh`) with
+   [cmds.sh](cmds.sh) over 10 s at full rate.  `cmds.sh` reads each
+   data drive's reads completed and sectors from `/proc/diskstats`, and
+   counts every read request issued to a drive by size (bpftrace on
+   `block:block_rq_issue`).  For each drive it gives GB/s, commands a
+   second, KiB a command and busy time.
+2. **contrast-268a:** the drives alone, round 104's `contrast.sh fio`
+   (each drive read locally, direct, 1 MiB, one reader 16 deep, no NFS
+   client), with `cmds.sh` over 10 s of it, against round 266's
+   contrast-565a (104.69 GB/s, 13.04 to 13.13 a drive).
+   `contrast.sh` now takes its log directory from `LOGDIR`, so this run
+   writes to `/dev/shm`.
+
+What would decide it:
+- **NFS READ at 256 KiB a command, the drives alone at about 104 GB/s:**
+  the commands are whole, the drives are well, and the drives' extra
+  time a byte under NFS comes from elsewhere: what else the mesh carries
+  while they DMA (the 153 GB/s of DMA against the drives' 77).
+- **NFS READ at less than 256 KiB a command:** READs are split before
+  the drives.  The sizes histogram says into what, and
+  `bio_split_io_at`'s callers say where.
+- **The drives alone well under 104:** the drives' own state on this
+  boot is part of the shortfall.
