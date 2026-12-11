@@ -28,7 +28,7 @@ fiojob() {
 }
 J=$(fiojob) || exit 1
 case $M in fio|iperf|both) ;; *) say "fio, iperf or both"; exit 1;; esac
-if [ $M != fio ]; then ZC=1 ./iperf-tx.sh ab 16 30 > $O/iperf.out 2>&1 & sleep 6; fi
+if [ $M != fio ]; then L=${LOGDIR:-/var/tmp/zc-run-logs} ZC=1 ./iperf-tx.sh ab 16 30 > $O/iperf.out 2>&1 & sleep 6; fi
 if [ $M != iperf ]; then
 	fio --ioengine=libaio --direct=1 --rw=read --bs=1M --numjobs=1 --iodepth=16 ${FIORATE:+--rate=$FIORATE} \
 		--time_based --ramp_time=3 --runtime=18 --output-format=json --output=$O/fio.json $J > /dev/null 2>&1 &

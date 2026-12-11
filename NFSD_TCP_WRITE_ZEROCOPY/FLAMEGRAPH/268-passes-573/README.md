@@ -288,3 +288,22 @@ Where that leaves the 81 mark, for Mike to choose:
    which memory the drives' DMA writes and the NIC's DMA reads land in,
    and whether the drives' reads and the NIC's sends share the mesh's busiest
    nodes.
+
+## Fifth part: the drives and the NIC together, no NFS
+
+Mike, 11 December: "yes, run contrast.sh both".  [both268.sh](both268.sh):
+round 104's `contrast.sh both` as contrast-268b.  The eight drives are
+read locally (fio, 1 MiB, one reader 16 deep) while both ports send with
+iperf3 `-Z` (16 streams each), no NFS.  `cmds.sh` counts the drives'
+commands over 10 s of it.  `contrast.sh` now hands `iperf-tx.sh` its
+log directory, and `iperf-tx.sh` keeps its scratch files in `$L`, not
+in `/tmp` on the root drive.
+
+What would decide it, against round 104's c3 (drives 77.34 GB/s, wire
+38.80) and c5 (drives 60.00, wire 88.03):
+- **The drives near or below 77 with the wire near full:** the host's
+  contention under any such load caps the drives, and NFS READ is at
+  that ceiling.  The 81 mark would need less DMA or memory traffic per
+  byte, not less CPU.
+- **The drives well above 77 with the wire near full:** NFS adds
+  contention of its own.  The profile's TCP send growth is where to look.

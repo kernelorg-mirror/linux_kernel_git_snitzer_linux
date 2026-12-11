@@ -55,7 +55,7 @@ else
 fi
 W=$(( SECS - 8 )); sleep 5
 declare -A F0 T0 B0
-for p in $PORTS; do d=${DEV[$p]}; F0[$p]=$(fifo $d); T0[$p]=$(ringdrop $d); B0[$p]=$(rxbytes $d); txrings $d > /tmp/.iperf-tx-$p.0; done
+for p in $PORTS; do d=${DEV[$p]}; F0[$p]=$(fifo $d); T0[$p]=$(ringdrop $d); B0[$p]=$(rxbytes $d); txrings $d > $L/.iperf-tx-$p.0; done
 echo 1 > $RG
 # PROBE=<file.bt> OUT=<dir>: the probe in the window, into $OUT/<name>.txt,
 # and 25 samples 0.2 s apart of every transmit queue's BQL limit and bytes
@@ -70,22 +70,22 @@ if [ -n "${PROBE:-}" ]; then
 		sleep 0.2
 	done > $OUT/bql.txt &
 fi
-mpstat -P ALL $W 1 > /tmp/.iperf-tx-mpstat 2>&1 &
+mpstat -P ALL $W 1 > $L/.iperf-tx-mpstat 2>&1 &
 # the client receiving: its CPUs, and its ports' receive drops (dropped
 # and missed, as ip -s link counts them)
 cdrops() { $SSHC "for d in ens3np0 ens6np0; do ip -s -s link show dev \$d; done" < /dev/null | awk '/RX:/ {getline; d += $4; m += $5} END {print d + m}'; }
 CD0=$(cdrops)
-$SSHC "mpstat -P ALL $W 1" > /tmp/.iperf-tx-cmpstat 2>&1 < /dev/null &
+$SSHC "mpstat -P ALL $W 1" > $L/.iperf-tx-cmpstat 2>&1 < /dev/null &
 sleep $W
 tot=0
 for p in $PORTS; do
-	d=${DEV[$p]}; f1=$(fifo $d); t1=$(ringdrop $d); b1=$(rxbytes $d); txrings $d > /tmp/.iperf-tx-$p.1
+	d=${DEV[$p]}; f1=$(fifo $d); t1=$(ringdrop $d); b1=$(rxbytes $d); txrings $d > $L/.iperf-tx-$p.1
 	r=$(awk -v b=$(( b1 - ${B0[$p]} )) -v w=$W 'BEGIN {printf "%.2f", b / w / 1e9}')
 	tot=$(awk -v a=$tot -v b=$r 'BEGIN {printf "%.2f", a + b}')
 	echo "port $p $d: $r GB/s sent, FIFO drops $(( f1 - ${F0[$p]} )), ring drops $(( t1 - ${T0[$p]} ))"
-	txdiff /tmp/.iperf-tx-$p.0 /tmp/.iperf-tx-$p.1 $W
+	txdiff $L/.iperf-tx-$p.0 $L/.iperf-tx-$p.1 $W
 done
 wait
 echo "$WHICH iperf3 $([ "${ZC:-0}" = 1 ] && echo "-Z, tardis2 sending" || echo -R) -l ${LEN:-256K}, $N streams a port: total $tot GB/s sent"
-awk '$1 == "Average:" && $2 ~ /^[0-9]+$/ {b = 100 - $NF - $6; c = $2 + 0; if (c < 8) a += b; else if (c >= 56) z += b; else n += b} END {printf "CPUs busy: rings of a %.0f%%, rings of b %.0f%%, senders (8-55) %.0f%%\n", a / 8, z / 8, n / 48}' /tmp/.iperf-tx-mpstat
-awk '$1 == "Average:" && $2 ~ /^[0-9]+$/ {b = 100 - $NF - $6; n++; t += b; so += $8; if (b > 90) h++; if (b > m) m = b} END {printf "client CPUs: mean %.0f%% busy (softirq %.0f%%), %d over 90%%, busiest %.0f%%; receive drops %d\n", t / n, so / n, h, m, d}' d=$(( $(cdrops) - CD0 )) /tmp/.iperf-tx-cmpstat
+awk '$1 == "Average:" && $2 ~ /^[0-9]+$/ {b = 100 - $NF - $6; c = $2 + 0; if (c < 8) a += b; else if (c >= 56) z += b; else n += b} END {printf "CPUs busy: rings of a %.0f%%, rings of b %.0f%%, senders (8-55) %.0f%%\n", a / 8, z / 8, n / 48}' $L/.iperf-tx-mpstat
+awk '$1 == "Average:" && $2 ~ /^[0-9]+$/ {b = 100 - $NF - $6; n++; t += b; so += $8; if (b > 90) h++; if (b > m) m = b} END {printf "client CPUs: mean %.0f%% busy (softirq %.0f%%), %d over 90%%, busiest %.0f%%; receive drops %d\n", t / n, so / n, h, m, d}' d=$(( $(cdrops) - CD0 )) $L/.iperf-tx-cmpstat
