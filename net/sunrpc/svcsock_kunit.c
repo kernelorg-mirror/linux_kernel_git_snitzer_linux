@@ -208,16 +208,6 @@ svcsock_rx_alloc_request_sized(struct kunit *test,
 	return rqstp;
 }
 
-static struct svc_rqst *
-svcsock_rx_alloc_request(struct kunit *test,
-			 struct svcsock_rx_fixture *fixture,
-			 unsigned int capacity)
-{
-	return svcsock_rx_alloc_request_sized(test, fixture,
-					      svc_pages_to_bvecs(capacity),
-					      capacity);
-}
-
 /* Defined with the credit tests below. */
 static void svcsock_rx_credit_forget_action(void *svsk);
 
@@ -7192,11 +7182,6 @@ static void svcsock_rx_loan_1m_mtu9000_test(struct kunit *test)
 
 /* ---- NFSD READ region confinement (svc_tcp_rx_region_read) ---- */
 
-static struct auth_ops svcsock_region_auth = {
-	.name		= "kunit",
-	.flavour	= RPC_AUTH_UNIX,
-};
-
 static void svcsock_region_release_ctxt(struct svc_xprt *xprt, void *ctxt)
 {
 }
@@ -7214,10 +7199,15 @@ struct svcsock_region {
 	struct page			**resp;
 	struct page			*orig[16];
 	unsigned int			nregion;
-	u8				args[64];
 };
 
-#define SVCSOCK_REGION_RESP	12
+/*
+ * The service's payload: the largest READ the cases make is ten pages with
+ * its direct-I/O alignment page, R in svc_rx_region_share().
+ */
+#define SVCSOCK_REGION_PAYLOAD	(9 * PAGE_SIZE)
+/* The decoded READ call each request holds in rq_arg. */
+#define SVCSOCK_REGION_ARGS	64
 /* The stand-in region's write partition. */
 #define SVCSOCK_REGION_WRITE	4096
 
@@ -7249,6 +7239,52 @@ static void svcsock_region_off(void *unused)
 	svc_tcp_rx_region_kunit_read_region(NULL, 0);
 }
 
+/* Where the request holds its call: the head, its first page. */
+static u8 *svcsock_region_args(struct kunit *test, struct svcsock_region *r)
+{
+	struct page *page = r->fx->rqstp->rq_pages[0];
+
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	return page_address(page);
+}
+
+/*
+ * rq_arg as svc_alloc_arg() lays it out in the request's pages, holding the
+ * decoded READ call, as the receive leaves it.
+ */
+static void svcsock_region_set_args(struct svc_rqst *rqstp)
+{
+	struct xdr_buf *arg = &rqstp->rq_arg;
+
+	arg->head[0].iov_base = page_address(rqstp->rq_pages[0]);
+	arg->head[0].iov_len = PAGE_SIZE;
+	arg->pages = rqstp->rq_pages + 1;
+	arg->page_base = 0;
+	arg->page_len = (rqstp->rq_maxpages - 2) * PAGE_SIZE;
+	arg->tail[0].iov_len = 0;
+	svc_rqst_set_arg_len(rqstp, SVCSOCK_REGION_ARGS);
+}
+
+static bool svcsock_region_page(const struct svcsock_region *r,
+				const struct page *page);
+
+/*
+ * Run after svcsock_region_unhold() and before the request is freed: a
+ * stand-in region page still in a reply slot belongs to the case, not the
+ * request, so svc_rqst_free() must not put it.
+ */
+static void svcsock_region_scrub(void *data)
+{
+	struct svcsock_region *r = data;
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	unsigned int i;
+
+	for (i = 0; i <= rqstp->rq_maxpages; i++)
+		if (rqstp->rq_respages[i] &&
+		    svcsock_region_page(r, rqstp->rq_respages[i]))
+			rqstp->rq_respages[i] = NULL;
+}
+
 /*
  * A request on a TCP transport in the initial namespace, with @nregion
  * stand-in READ-partition pages and an initial-namespace budget of @budget
@@ -7269,7 +7305,7 @@ static struct svcsock_region *svcsock_region_alloc(struct kunit *test,
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, r);
-	r->fx = svcsock_rx_alloc_fixture(test, 8);
+	r->fx = svcsock_rx_real_fixture(test, SVCSOCK_REGION_PAYLOAD);
 	rqstp = r->fx->rqstp;
 	svsk = r->fx->svsk;
 	xprt = &svsk->sk_xprt;
@@ -7279,41 +7315,22 @@ static struct svcsock_region *svcsock_region_alloc(struct kunit *test,
 	set_bit(XPT_BUSY, &xprt->xpt_flags);
 	xprt->xpt_ops = &svcsock_region_ops;
 	xprt->xpt_net = &init_net;
-	xprt->xpt_server->sv_max_payload = 4 * PAGE_SIZE;
 	spin_lock_init(&svsk->sk_rx_region_lock);
 	INIT_LIST_HEAD(&svsk->sk_rx_region_waiters);
 
-	r->resp = kunit_kcalloc(test, SVCSOCK_REGION_RESP + 1,
-				sizeof(*r->resp), GFP_KERNEL);
-	rqstp->rq_rx_region_pages = kunit_kcalloc(test, SVCSOCK_REGION_RESP,
-						  sizeof(struct page *),
-						  GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_rx_region_pages);
-	rqstp->rq_rx_region_saved = kunit_kcalloc(test, SVCSOCK_REGION_RESP,
-						  sizeof(struct page *),
-						  GFP_KERNEL);
-	rqstp->rq_rx_region_map = kunit_kcalloc(test,
-						BITS_TO_LONGS(SVCSOCK_REGION_RESP),
-						sizeof(long), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, r->resp);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_rx_region_saved);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_rx_region_map);
-	for (i = 0; i < SVCSOCK_REGION_RESP; i++) {
-		r->resp[i] = svcsock_rx_alloc_page(test);
+	/* The reply pages svc_alloc_arg() gave the request, as svc_process()
+	 * lays them out: the head in the first, the rest from the second.
+	 */
+	r->resp = rqstp->rq_respages;
+	KUNIT_ASSERT_LE(test, rqstp->rq_maxpages, ARRAY_SIZE(r->orig));
+	for (i = 0; i < rqstp->rq_maxpages; i++) {
 		KUNIT_ASSERT_NOT_NULL(test, r->resp[i]);
 		r->orig[i] = r->resp[i];
 	}
-	rqstp->rq_maxpages = SVCSOCK_REGION_RESP;
-	rqstp->rq_respages = r->resp;
 	rqstp->rq_next_page = r->resp + 1;
-	rqstp->rq_page_end = r->resp + SVCSOCK_REGION_RESP;
-	rqstp->rq_res.pages = r->resp + 1;
-	rqstp->rq_authop = &svcsock_region_auth;
-	rqstp->rq_server = xprt->xpt_server;
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-	rqstp->rq_arg.len = sizeof(r->args);
-	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_res.pages = rqstp->rq_next_page;
+	rqstp->rq_authop = svcauth_unix_kunit_ops(RPC_AUTH_UNIX);
+	svcsock_region_set_args(rqstp);
 
 	r->nregion = nregion;
 	r->region = kunit_kcalloc(test, nregion, sizeof(*r->region), GFP_KERNEL);
@@ -7322,6 +7339,9 @@ static struct svcsock_region *svcsock_region_alloc(struct kunit *test,
 		r->region[i] = svcsock_rx_alloc_page(test);
 		KUNIT_ASSERT_NOT_NULL(test, r->region[i]);
 	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, svcsock_region_scrub, r),
+			0);
 	/* Registered first, run last: the pages outlive every action. */
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			svcsock_rx_budget_off, NULL), 0);
@@ -7482,13 +7502,8 @@ static void svcsock_region_free_dr(struct svcsock_region *r,
 	if (rqstp->rq_deferred == dr)
 		rqstp->rq_deferred = NULL;
 	/* As svc_alloc_arg() does before the next call: no rq_arg in dr. */
-	if (rqstp->rq_arg.head[0].iov_base == dr->args) {
-		rqstp->rq_arg.head[0].iov_base = r->args;
-		rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-		rqstp->rq_arg.tail[0].iov_len = 0;
-		rqstp->rq_arg.page_len = 0;
-		rqstp->rq_arg.len = sizeof(r->args);
-	}
+	if (rqstp->rq_arg.head[0].iov_base == dr->args)
+		svcsock_region_set_args(rqstp);
 
 	svc_tcp_release_ctxt(&r->fx->svsk->sk_xprt, dr->xprt_ctxt);
 	dr->xprt_ctxt = NULL;
@@ -8039,7 +8054,7 @@ static void svcsock_rx_region_share_test(struct kunit *test)
 	svc_tcp_rx_region_unconfine(rqstp);
 	svcsock_region_free_dr(r, dr);
 	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_arg.head[0].iov_base,
-			    (void *)r->args);
+			    (void *)svcsock_region_args(test, r));
 
 	/*
 	 * At the share the connection takes no new request, but it still
@@ -9189,12 +9204,12 @@ static void svcsock_rx_region_over_budget_test(struct kunit *test)
 	rqstp->rq_arg.pages = &pay;
 	rqstp->rq_arg.page_base = 0;
 	rqstp->rq_arg.page_len = 100;
-	rqstp->rq_arg.len = sizeof(r->args) + 100;
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS + 100;
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
 	clear_bit(RQ_DROPME, &rqstp->rq_flags);
 	rqstp->rq_arg.pages = NULL;
 	rqstp->rq_arg.page_len = 0;
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_parked"),
 			parked + 2);
 	ubuf->ops->complete(NULL, ubuf, true);
@@ -11536,12 +11551,8 @@ static void svcsock_region_release(struct svcsock_region *r,
 	rqstp->rq_xprt_ctxt = NULL;
 	if (dr->arg_page_len)
 		svcsock_region_unswap(rqstp, dr);
-	rqstp->rq_arg.pages = NULL;
-	rqstp->rq_arg.page_len = 0;
-	rqstp->rq_arg.tail[0].iov_len = 0;
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-	rqstp->rq_arg.len = sizeof(r->args);
+	/* As svc_alloc_arg() does before the next call. */
+	svcsock_region_set_args(rqstp);
 	rqstp->rq_deferred = NULL;
 	svcsock_region_free_dr(r, dr);
 }
@@ -11621,9 +11632,9 @@ static void svcsock_rx_region_arg_pages_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svcsock_rx_budget_stat(c, "avail"),
 			avail + credit);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.page_len, 0U);
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.head[0].iov_base = svcsock_region_args(test, r);
+	rqstp->rq_arg.head[0].iov_len = SVCSOCK_REGION_ARGS;
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
 			unconfined);
 	held = atomic_read(&svsk->sk_rx_region_inflight);
@@ -11709,9 +11720,9 @@ static struct ubuf_info *svcsock_region_park_loan(struct kunit *test,
 	KUNIT_ASSERT_PTR_EQ(test, rqstp->rq_xprt_ctxt, (void *)rqstp->rq_tcp_rx);
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
 	clear_bit(RQ_DROPME, &rqstp->rq_flags);
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.head[0].iov_base = svcsock_region_args(test, r);
+	rqstp->rq_arg.head[0].iov_len = SVCSOCK_REGION_ARGS;
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	return ubuf;
 }
 
@@ -11755,7 +11766,8 @@ static void svcsock_rx_region_park_other_thread_test(struct kunit *test)
 {
 	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
 	struct svc_rqst *rqstp = r->fx->rqstp;
-	struct svc_rqst *other = svcsock_rx_alloc_request(test, r->fx, 4);
+	struct svc_rqst *other = svcsock_rx_real_request(test, rqstp->rq_server,
+							 r->fx->svsk);
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	bool tainted = test_taint(TAINT_WARN);
 	struct ubuf_info *ubuf = svcsock_region_park_loan(test, r);
@@ -11819,7 +11831,7 @@ static void svcsock_rx_region_replay_payload_test(struct kunit *test)
 	enum { PAY = PAGE_SIZE + 100, TAIL = 8 };
 	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
 	struct svc_rqst *rqstp = r->fx->rqstp;
-	unsigned int len = sizeof(r->args) + PAY + TAIL;
+	unsigned int len = SVCSOCK_REGION_ARGS + PAY + TAIL;
 	struct svc_deferred_req *dr;
 	struct page *pay[2];
 	struct ubuf_info *ubuf;
@@ -11841,7 +11853,7 @@ static void svcsock_rx_region_replay_payload_test(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, pay[i]);
 		get_random_bytes(page_address(pay[i]), PAGE_SIZE);
 	}
-	get_random_bytes(r->args, sizeof(r->args));
+	get_random_bytes(svcsock_region_args(test, r), SVCSOCK_REGION_ARGS);
 	get_random_bytes(tail, sizeof(tail));
 	rqstp->rq_arg.pages = pay;
 	rqstp->rq_arg.page_base = 0;
@@ -11854,7 +11866,7 @@ static void svcsock_rx_region_replay_payload_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
 	clear_bit(RQ_DROPME, &rqstp->rq_flags);
 	/* The received buffers are reused: the replay must not read them. */
-	memset(r->args, 0, sizeof(r->args));
+	memset(svcsock_region_args(test, r), 0, SVCSOCK_REGION_ARGS);
 	memset(tail, 0, sizeof(tail));
 	for (i = 0; i < 2; i++)
 		memset(page_address(pay[i]), 0, PAGE_SIZE);
@@ -11869,7 +11881,7 @@ static void svcsock_rx_region_replay_payload_test(struct kunit *test)
 	dr = svcsock_region_replay(test, r);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.len, len);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.head[0].iov_len,
-			sizeof(r->args));
+			SVCSOCK_REGION_ARGS);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.page_len, (unsigned int)PAY);
 	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_arg.pages, rqstp->rq_pages + 1);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.tail[0].iov_len, sizeof(tail));
@@ -11884,8 +11896,8 @@ static void svcsock_rx_region_replay_payload_test(struct kunit *test)
 	rqstp->rq_arg.pages = NULL;
 	rqstp->rq_arg.page_len = 0;
 	rqstp->rq_arg.tail[0].iov_len = 0;
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.head[0].iov_base = svcsock_region_args(test, r);
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	svcsock_region_free_dr(r, dr);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 }
@@ -11907,7 +11919,7 @@ static void svcsock_rx_region_arg_clamp_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pay);
 	rqstp->rq_arg.pages = &pay;
 	rqstp->rq_arg.page_len = 100;
-	rqstp->rq_arg.len = sizeof(r->args) + 100;
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS + 100;
 	rqstp->rq_next_page = rqstp->rq_page_end - 3;
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
 	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
@@ -11918,7 +11930,7 @@ static void svcsock_rx_region_arg_clamp_test(struct kunit *test)
 	rqstp->rq_next_page = next;
 	rqstp->rq_arg.pages = NULL;
 	rqstp->rq_arg.page_len = 0;
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 }
 
@@ -11959,9 +11971,9 @@ static void svcsock_rx_region_no_defer_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
 	svc_tcp_rx_region_unconfine(rqstp);
 	svcsock_region_free_dr(r, dr);
-	rqstp->rq_arg.head[0].iov_base = r->args;
-	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
-	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_arg.head[0].iov_base = svcsock_region_args(test, r);
+	rqstp->rq_arg.head[0].iov_len = SVCSOCK_REGION_ARGS;
+	rqstp->rq_arg.len = SVCSOCK_REGION_ARGS;
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
 			unconfined);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
