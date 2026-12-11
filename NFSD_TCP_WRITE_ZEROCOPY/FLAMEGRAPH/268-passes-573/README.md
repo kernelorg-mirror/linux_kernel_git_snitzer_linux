@@ -46,4 +46,32 @@ regression against 565 is this round's to chase with profiles (Mike:
 
 ## Results
 
-(running)
+`passes268.sh 2268`, 22:18 to 22:28.  The settled setting was applied
+cleanly before each pass and held after it.  Summaries in this
+directory ([write-2268.log](write-2268.log),
+[read-2269.log](read-2269.log), [passes268.log](passes268.log)); the
+full run logs are on the client in `/var/tmp/tardis2-runlogs`
+(`t2-r2268`, `t2-r2269`, `passes-268`, `bringup-1211.log`).
+
+| run | pass | result | port a | port b | drives | new kernel warnings |
+|---|---|---|---|---|---|---|
+| t2-r2268 | WRITE | **79.19 PASS** | 38.90 (wire 39.26), 54.7 / 71.8 ms | 40.29 (wire 40.69), 52.7 / 69.7 ms | writing 9.7 to 9.8 (a), 10.1 (b), busiest 91% / 93%, none stepped down | 0 |
+| t2-r2269 | READ | **77.00 FAIL** | 37.95, 7.07 / 8.59 ms | 39.05, 6.87 / 8.36 ms | reading 9.6 to 9.7 (a), 9.8 to 9.9 (b), busiest 98% / 99% | 0 |
+
+Completion times are mean / p99.  The WRITE pass had ring drops (13
+on port a, 107 on b) with no FIFO drops.
+
+- **WRITE holds:** 79.19 against build 565's 78.78 to 78.92
+  (round 266), above the 77.6 mark.
+- **READ fails the 81.0 mark, as build 565 did, and is not a
+  regression against it.**  At 77.00 it is below 80.0, so it was not
+  run again.  Build 565 read 77.15 to 79.89 at the settled setting in
+  round 266, also FAIL, with the drives 98 to 100% busy at 9.6 to 10.0
+  GB/s each.  This READ has the drives in the same state (98 to 99%
+  busy, 9.6 to 9.9 each).  That is round 264's mesh congestion, not a
+  new cost in 573's server: the drives are the limit in both.  77.00 is
+  0.15 below 565's lowest (77.15, t2-r2251), from one run; that is
+  small beside 565's own 2.7 GB/s spread.
+- **No perf work is called for by these two passes.**  A profile would
+  be the next step only if a READ falls clearly below 565's range, or
+  the drives are not the limit.

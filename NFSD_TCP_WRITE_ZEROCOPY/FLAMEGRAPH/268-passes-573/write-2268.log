@@ -1,0 +1,8 @@
+22:23:17 t2-r2268 write check: PASS | total 79.19 GB/s | no drive stepped down | new kernel warnings 0
+    port a enp161s0f0: 38.90 GB/s (fio, after the warm-up); in the 10 s window: wire 39.26 GB/s, FIFO drops 0, ring drops 13, rings 25/25/25/25%
+      write: 38.90 GB/s, 4.6k IOPS, completion 54.66 ms mean, 71.83 ms at the 99th percentile
+    port b enp164s0f0: 40.29 GB/s (fio, after the warm-up); in the 10 s window: wire 40.69 GB/s, FIFO drops 0, ring drops 107, rings 25/26/26/23%
+      write: 40.29 GB/s, 4.8k IOPS, completion 52.73 ms mean, 69.73 ms at the 99th percentile
+    drives of a (/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3): 4, each writing 9.7 to 9.8 GB/s, busiest 91% busy
+    drives of b (/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7): 4, each writing 10.1 to 10.1 GB/s, busiest 93% busy
+22:23:21 after: settled.sh audit rest: the settled setting
