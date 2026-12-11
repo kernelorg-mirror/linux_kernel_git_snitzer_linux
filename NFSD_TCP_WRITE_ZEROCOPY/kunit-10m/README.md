@@ -434,3 +434,41 @@ a KUnit thread.
 The 14 cases that failed in both runs are open: each is a test whose
 expectation, or a fixture, the canary's code has moved past, or a real
 regression.  Each is to be read against the code it tests.
+
+### sunrpc-svcsock-rx on a real svc_rqst (11 December)
+
+Mike, on the suite's hand-built request: "suspiciously like 'fake'
+crap".  It was the cause.  The fixture `kzalloc`s a `struct svc_rqst` and
+sets `rq_arg` to one page of head and `page_len` 0.  No server thread has
+such a request.  Since Chuck's "SUNRPC: Add svc_rqst_set_arg_len()",
+`svc_tcp_rx_publish()` checks a record against `rq_arg`'s capacity, so
+every record of more than a page failed to publish (`-EMSGSIZE`, the
+one-time warning at `svcsock.c:6556`).  The warning then failed
+`svcsock_rx_region_over_budget_test`'s no-warning check.
+
+Commits (code, then KUnit interface, then KUnit tests):
+
+- "SUNRPC: expose svc_alloc_arg() for the KUnit suites".
+- "SUNRPC: test the copied WRITE placement on a real svc_rqst":
+  `svcsock_rx_real_fixture()` (a real service, a request from
+  `svc_rqst_alloc()` with `rq_arg` from `svc_alloc_arg()`, the
+  connection's state sized as `svc_setup_socket()` sizes it; the svc_sock
+  holds no socket yet), and the two failing cases moved to it.
+- "SUNRPC: empty a stopped record before freeing the real test request".
+- "SUNRPC: drop the past-arena case of the WRITE placement test": a real
+  request's arena is `sv_max_mesg` in pages plus three, and the receive
+  refuses a longer record, so a padded record never overflows it.  The
+  case needed the fake's four pages.
+- "SUNRPC: check the over-budget case's taint only if the suite set it":
+  `TAINT_WARN` lasts until reboot, whatever set it.
+
+`svcsock_kunit` alone on c10m (sunrpc `032E8DAA94775C3556FAF44`, the
+module built from `d95a0a2cb8bf8`): sunrpc-svcsock-rx 282/283, the skip
+`svcsock_rx_arena_bound_test` on 4 KiB pages; clnt-shards 8/8,
+svcauth-modref 2/2.  Was 262/284.
+
+Next (Mike: "then 3"): move the suite's other cases off the hand-built
+request, a few to a commit, running the suite after each.  45 uses: 28
+at 4 pages (the smallest real service has 5), 10 at 8 (`bufsize` 16384),
+2 at 16 (49152), 1 at 2 (no real request is so small), 2 sized by hand;
+and 9 second requests built by hand.
