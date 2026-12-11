@@ -15,6 +15,7 @@
 #include <linux/sunrpc/xdr.h>
 
 #include <linux/atomic.h>
+#include <linux/percpu-refcount.h>
 #include <linux/rcupdate.h>
 #include <linux/uidgid.h>
 #include <linux/utsname.h>
@@ -55,6 +56,13 @@ struct rpc_cred {
 	unsigned long		cr_flags;	/* various flags */
 	refcount_t		cr_count;	/* ref count */
 	const struct cred	*cr_cred;
+	/*
+	 * With RPCAUTH_CRED_PERCPU set, every reference is counted here and
+	 * cr_count is unused: a cred shared by many CPUs' calls is taken and
+	 * put without writing a shared cacheline. Once the cred leaves its
+	 * slot, the ref is killed and its remaining holders share one count.
+	 */
+	struct percpu_ref	cr_refs;
 
 	/* per-flavor data */
 };
@@ -62,6 +70,7 @@ struct rpc_cred {
 #define RPCAUTH_CRED_UPTODATE	1
 #define RPCAUTH_CRED_HASHED	2
 #define RPCAUTH_CRED_NEGATIVE	3
+#define RPCAUTH_CRED_PERCPU	5
 
 const struct cred *rpc_machine_cred(void);
 
@@ -100,6 +109,7 @@ struct rpc_auth_create_args {
 /* Flags for rpcauth_lookupcred() */
 #define RPCAUTH_LOOKUP_NEW		0x01	/* Accept an uninitialised cred */
 #define RPCAUTH_LOOKUP_ASYNC		0x02	/* Don't block waiting for memory */
+#define RPCAUTH_LOOKUP_NOWAIT		0x04	/* No reclaim (NOWAIT leg) */
 
 /*
  * Client authentication ops
@@ -189,7 +199,11 @@ char *			rpcauth_stringify_acceptor(struct rpc_cred *);
 static inline
 struct rpc_cred *get_rpccred(struct rpc_cred *cred)
 {
-	if (cred != NULL && refcount_inc_not_zero(&cred->cr_count))
+	if (cred == NULL)
+		return NULL;
+	if (test_bit(RPCAUTH_CRED_PERCPU, &cred->cr_flags))
+		return percpu_ref_tryget(&cred->cr_refs) ? cred : NULL;
+	if (refcount_inc_not_zero(&cred->cr_count))
 		return cred;
 	return NULL;
 }

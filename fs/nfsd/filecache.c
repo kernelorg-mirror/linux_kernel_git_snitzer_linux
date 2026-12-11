@@ -258,6 +258,7 @@ nfsd_file_alloc(struct net *net, struct inode *inode, unsigned char need,
 	nf->nf_dio_offset_align = 0;
 	nf->nf_dio_read_offset_align = 0;
 	nf->nf_dio_seg_boundary = 0;
+	nf->nf_rtc_alloc = false;
 	return nf;
 }
 

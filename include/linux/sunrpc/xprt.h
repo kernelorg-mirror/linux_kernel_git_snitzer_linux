@@ -30,6 +30,10 @@
 #define RPC_MAXCWND(xprt)	((xprt)->max_reqs << RPC_CWNDSHIFT)
 #define RPCXPRT_CONGESTED(xprt) ((xprt)->cong >= (xprt)->cwnd)
 
+/* Requests and bytes one xprt_transmit() sends after the caller's own */
+#define XPRT_XMIT_BATCH_REQS	16
+#define XPRT_XMIT_BATCH_BYTES	(128 * 1024)
+
 #define RPC_GSS_SEQNO_ARRAY_SIZE 3U
 
 enum rpc_display_format_t {
@@ -88,6 +92,8 @@ struct rpc_rqst {
 	size_t			rq_callsize;
 	void			*rq_rbuffer;	/* Reply XDR decode buffer */
 	size_t			rq_rcvsize;
+	void			*rq_spare_buf;	/* rpc_free() keeps its buffer here for the
+						 * next RPC on this slot; survives slot reuse */
 	size_t			rq_xmit_bytes_sent;	/* total bytes sent */
 	size_t			rq_reply_bytes_recvd;	/* total reply bytes */
 							/* received */
@@ -175,6 +181,7 @@ struct rpc_xprt_ops {
 					   struct xdr_buf *buf);
 	int		(*send_request)(struct rpc_rqst *req);
 	void		(*abort_send_request)(struct rpc_rqst *req);
+	void		(*flush_send)(struct rpc_xprt *xprt);
 	void		(*wait_for_reply_request)(struct rpc_task *task);
 	void		(*timer)(struct rpc_xprt *xprt, struct rpc_task *task);
 	void		(*release_request)(struct rpc_task *task);
@@ -219,6 +226,29 @@ enum xprt_transports {
 struct rpc_sysfs_xprt;
 #define XPRT_RECV_TABLE_SIZE	256	/* a power of two */
 
+/*
+ * Completions one receive pass hands back to the layer above, to be done
+ * together when the pass has run its legs. Only the thread named by @owner
+ * may use it (rpc_leg_batch_get()); @flush is set by the first user.
+ * The pass hands the batch over before any leg that may sleep, and before a
+ * batched task restarts, queues or gains a holder (__rpc_execute()), so a held
+ * completion never waits behind anything that blocks on what its waiter holds
+ * and a batched task either finishes in the pass or has already handed over.
+ * @cur is the task that added last: a pass-local marker, compared, never
+ * dereferenced by the pass.
+ */
+#define RPC_LEG_BATCH_MAX	8
+struct rpc_leg_batch {
+	struct task_struct	*owner;
+	void			(*flush)(struct rpc_leg_batch *);
+	unsigned int		n;
+	void			*item[RPC_LEG_BATCH_MAX];
+	const struct rpc_task	*cur;
+	unsigned int		own_max;	/* B-1: set by the pass around its pass-end flush only */
+	unsigned int		nown;
+	struct rpc_task		*own[RPC_LEG_BATCH_MAX];
+};
+
 struct rpc_xprt {
 	struct kref		kref;		/* Reference count */
 	const struct rpc_xprt_ops *ops;		/* transport methods */
@@ -243,6 +273,9 @@ struct rpc_xprt {
 	unsigned int		max_reqs;	/* max number of slots */
 	unsigned int		min_reqs;	/* min number of slots */
 	unsigned int		num_reqs;	/* total slots */
+	unsigned int		slot_used;	/* slots owned by tasks */
+	unsigned int		slot_peak;	/* max slot_used this period */
+	unsigned long		slot_period;	/* decay period start, jiffies */
 	unsigned long		state;		/* transport state */
 	unsigned char		resvport   : 1,	/* use a reserved port */
 				reuseport  : 1; /* reuse port on reconnect */
@@ -287,6 +320,7 @@ struct rpc_xprt {
 
 	struct list_head	xmit_queue;	/* Send queue */
 	atomic_long_t		xmit_queuelen;
+	bool			xmit_more_pending; /* send lock holder only */
 
 	struct svc_xprt		*bc_xprt;	/* NFSv4.1 backchannel */
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)
@@ -345,7 +379,12 @@ struct rpc_xprt {
 	 */
 	struct rpc_rqst		*recv_table[XPRT_RECV_TABLE_SIZE]
 						____cacheline_aligned;
+	struct rpc_leg_batch	leg_batch;	/* the receive pass's, see above */
+	struct rpc_task		*leg_owed;	/* xprt_leg_defer() slot */
 };
+
+/* leg_owed while a receive pass holds recv_mutex and no deferred leg */
+#define XPRT_LEG_PASS		((struct rpc_task *)1UL)
 
 /*
  * Queue receive work for @xprt on its home CPU, the CPU whose tasks
@@ -474,6 +513,11 @@ void			xprt_adjust_cwnd(struct rpc_xprt *xprt, struct rpc_task *task, int result
 struct rpc_rqst *	xprt_lookup_rqst(struct rpc_xprt *xprt, __be32 xid);
 void			xprt_update_rtt(struct rpc_task *task);
 void			xprt_complete_rqst(struct rpc_task *task, int copied);
+bool			xprt_leg_defer(struct rpc_xprt *xprt, struct rpc_task *task);
+void			xprt_recv_round_open(struct rpc_xprt *xprt);
+struct rpc_task		*xprt_leg_owed_take(struct rpc_xprt *xprt);
+void			xprt_complete_rqst_deferred(struct rpc_task *task, int copied,
+						    struct rpc_task **deferred);
 void			xprt_pin_rqst(struct rpc_rqst *req);
 void			xprt_unpin_rqst(struct rpc_rqst *req);
 void			xprt_release_rqst_cong(struct rpc_task *task);
@@ -485,6 +529,8 @@ void			xprt_conditional_disconnect(struct rpc_xprt *xprt, unsigned int cookie);
 bool			xprt_lock_connect(struct rpc_xprt *, struct rpc_task *, void *);
 void			xprt_unlock_connect(struct rpc_xprt *, void *);
 void			xprt_release_write(struct rpc_xprt *, struct rpc_task *);
+int			xprt_lock_killable(struct rpc_xprt *);
+void			xprt_unlock_killable(struct rpc_xprt *);
 
 /*
  * Reserved bit positions in xprt->state
@@ -570,6 +616,48 @@ static inline void xprt_clear_binding(struct rpc_xprt *xprt)
 static inline int xprt_test_and_set_binding(struct rpc_xprt *xprt)
 {
 	return test_and_set_bit(XPRT_BINDING, &xprt->state);
+}
+
+/* True if @task's leg may not sleep (rpc_call_ops.rpc_leg_nosleep): it may be batched. */
+static inline bool rpc_leg_nosleep(const struct rpc_task *task)
+{
+	return task->tk_ops && task->tk_ops->rpc_leg_nosleep;
+}
+
+/*
+ * The batch of the receive pass @task's leg runs in, or NULL. NULL for a leg
+ * that may sleep (the pass flushes before such a leg, so it must not add to
+ * the batch), and NULL unless the pass holds the task's only reference
+ * (tk_count == 1: the task is async, as every pass task is). Nothing takes a
+ * reference on a task mid-leg (the submitter's rpc_run_task() holds its own
+ * before the task can complete), so a count of 1 stays 1 until the pass-end
+ * flush or until __rpc_execute() sees it change and flushes. A task with
+ * another holder releases its slot at once: that holder's release of the task
+ * (calldata, which pins the session and slot table) may run before the flush.
+ */
+static inline struct rpc_leg_batch *rpc_leg_batch_get(const struct rpc_task *task)
+{
+	struct rpc_xprt *xprt = task->tk_xprt;
+
+	if (xprt && READ_ONCE(xprt->leg_batch.owner) == current && rpc_leg_nosleep(task) &&
+	    atomic_read(&task->tk_count) == 1)
+		return &xprt->leg_batch;
+	return NULL;
+}
+
+/* Add @item, from @task's leg, to @b (b->n < RPC_LEG_BATCH_MAX); the owner only. */
+static inline void rpc_leg_batch_add(struct rpc_leg_batch *b, const struct rpc_task *task, void *item)
+{
+	b->cur = task;
+	b->item[b->n++] = item;
+}
+
+/* Hand over what the pass has collected; the owner only. Puts no reference. */
+static inline void rpc_leg_batch_flush(struct rpc_leg_batch *b)
+{
+	if (b->n)
+		b->flush(b);
+	b->cur = NULL;
 }
 
 void xprt_set_offline_locked(struct rpc_xprt *xprt, struct rpc_xprt_switch *xps);

@@ -14,6 +14,7 @@
 #include <linux/ktime.h>
 #include <linux/sunrpc/types.h>
 #include <linux/spinlock.h>
+#include <linux/llist.h>
 #include <linux/wait_bit.h>
 #include <linux/workqueue.h>
 #include <linux/sunrpc/xdr.h>
@@ -32,7 +33,10 @@ struct rpc_message {
 struct rpc_call_ops;
 struct rpc_wait_queue;
 struct rpc_wait {
-	struct list_head	list;		/* wait queue links */
+	union {
+		struct list_head	list;	/* wait queue links */
+		struct llist_node	llnode;	/* on rpc_wait_queue.lockless, not yet absorbed */
+	};
 	struct list_head	links;		/* Links to related tasks */
 	struct list_head	timer_list;	/* Timer list */
 };
@@ -70,6 +74,15 @@ struct rpc_task {
 	union {
 		struct work_struct	tk_work;	/* Async task work queue */
 		struct rpc_wait		tk_wait;	/* RPC wait */
+		struct {				/* rpc_wake_up_finish_deferred_many() */
+			struct work_struct work;	/* aliases tk_work */
+			struct rpc_task	*next;		/* over tk_wait.timer_list.next */
+		} tk_chain;
+		struct {				/* a held free: memory to its node */
+			struct llist_node node;		/* on a per-(CPU, node) list */
+			void		(*free)(void *);	/* frees tk_calldata, or NULL */
+			struct rpc_free_batch *batch;	/* owes the list's queue */
+		} tk_ofree;
 	} u;
 
 	/*
@@ -99,7 +112,7 @@ struct rpc_task {
 	unsigned char		tk_priority : 2,/* Task priority */
 				tk_garb_retry : 2,
 				tk_cred_retry : 2;
-	unsigned char		tk_shard;	/* index of the tk_task shard */
+	unsigned char		tk_shard;	/* tk_client->cl_task_shards[] index */
 };
 
 typedef void			(*rpc_action)(struct rpc_task *);
@@ -109,6 +122,14 @@ struct rpc_call_ops {
 	void (*rpc_call_done)(struct rpc_task *, void *);
 	void (*rpc_count_stats)(struct rpc_task *, void *);
 	void (*rpc_release)(void *);
+	/*
+	 * Opt-in: a leg of this task's ops, and the tail of its completion, may
+	 * allocate or sleep briefly but never blocks on a lock, completion or slot
+	 * table that a slot waiter can hold while it waits for a slot, so a
+	 * receive pass may keep its completions batched (rpc_leg_batch) across it.
+	 * Any other task makes the pass hand the batch over before the leg runs.
+	 */
+	bool rpc_leg_nosleep;
 };
 
 struct rpc_task_setup {
@@ -122,6 +143,7 @@ struct rpc_task_setup {
 	struct workqueue_struct *workqueue;
 	unsigned short flags;
 	signed char priority;
+	bool inline_nowait;	/* set by rpc_inline_ok() for RPC_INLINE_NOWAIT */
 };
 
 /*
@@ -151,6 +173,26 @@ struct rpc_task_setup {
 #define RPC_WAS_SENT(t)		((t)->tk_flags & RPC_TASK_SENT)
 #define RPC_IS_MOVEABLE(t)	((t)->tk_flags & RPC_TASK_MOVEABLE)
 
+/*
+ * Caller class of an async task whose submitter asks rpc_inline_ok()
+ * whether the task may run its first leg in the submitter
+ * (RPC_TASK_INLINE_OK).  The class is set at the call site; the decision
+ * is rpc_inline_ok()'s alone.
+ */
+enum rpc_inline_class {
+	RPC_INLINE_DIRECT,	/* O_DIRECT pgio or commit, not NOWAIT */
+	RPC_INLINE_NOWAIT,	/* NOWAIT pgio: the submitter must not block */
+	RPC_INLINE_PAGECACHE,	/* page-cache pgio or commit */
+};
+
+/*
+ * Stack the submitter must have left for an inline first leg: the deepest
+ * leg (transmit down to the NIC driver, or direct reclaim under
+ * memalloc_nofs) plus margin.  Provisional value; the measured one
+ * replaces it.
+ */
+#define RPC_INLINE_STACK_MIN	(8 * 1024)
+
 enum {
 	RPC_TASK_RUNNING,
 	RPC_TASK_QUEUED,
@@ -158,6 +200,13 @@ enum {
 	RPC_TASK_NEED_XMIT,
 	RPC_TASK_NEED_RECV,
 	RPC_TASK_MSG_PIN_WAIT,
+	RPC_TASK_LEG_NOWAIT,	/* first leg admitted as RPC_INLINE_NOWAIT */
+	RPC_TASK_LEG_HANDOFF,	/* NOWAIT leg hit a would-block point */
+	RPC_TASK_XMIT_PARKED,	/* call_transmit waits on xprt->pending */
+	RPC_TASK_XMIT_KICKED,	/* woken unsent from the park: owes a lock try */
+	RPC_TASK_LEG_SOCKBUSY,	/* LEG_HANDOFF because the socket was owned */
+	RPC_TASK_SLEEP_LOCKLESS,	/* queued on a lockless queue: __rpc_execute commits lock-free */
+	RPC_TASK_HELD_FREE,	/* in rpc_free_task_batch()'s release: rpc_task_free_owner() */
 };
 
 #define rpc_test_and_set_running(t) \
@@ -198,7 +247,9 @@ struct rpc_wait_queue {
 	unsigned char		maxpriority;		/* maximum priority (0 if queue is not a priority queue) */
 	unsigned char		priority;		/* current priority */
 	unsigned char		nr;			/* # tasks remaining for cookie */
+	unsigned char		fifo;			/* no per-owner grouping within a priority level */
 	unsigned int		qlen;			/* total # tasks waiting in queue */
+	struct llist_head	*lockless;		/* parkers' llist: rpc_sleep_on_lockless() */
 	struct rpc_timer	timer_list;
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG) || IS_ENABLED(CONFIG_TRACEPOINTS)
 	const char *		name;
@@ -217,6 +268,16 @@ struct rpc_wait_queue {
  */
 struct rpc_task *rpc_new_task(const struct rpc_task_setup *);
 struct rpc_task *rpc_run_task(const struct rpc_task_setup *);
+struct rw_semaphore;
+bool		rpc_inline_ok(struct rpc_task_setup *setup,
+			      enum rpc_inline_class class,
+			      struct rw_semaphore *invalidate_lock);
+#if IS_ENABLED(CONFIG_KUNIT)
+bool		__rpc_inline_ok(const struct rpc_task_setup *setup,
+				enum rpc_inline_class class,
+				struct rw_semaphore *invalidate_lock,
+				struct rw_semaphore *mmap_lock);
+#endif
 struct rpc_task *rpc_run_bc_task(struct rpc_rqst *req,
 		struct rpc_timeout *timeout);
 void		rpc_put_task(struct rpc_task *);
@@ -247,6 +308,8 @@ void		rpc_sleep_on_timeout(struct rpc_wait_queue *queue,
 					unsigned long timeout);
 void		rpc_sleep_on(struct rpc_wait_queue *, struct rpc_task *,
 					rpc_action action);
+void		rpc_sleep_on_locked(struct rpc_wait_queue *, struct rpc_task *,
+					rpc_action action);
 void		rpc_sleep_on_priority_timeout(struct rpc_wait_queue *queue,
 					struct rpc_task *task,
 					unsigned long timeout,
@@ -256,10 +319,42 @@ void		rpc_sleep_on_priority(struct rpc_wait_queue *,
 					int priority);
 void		rpc_wake_up_queued_task(struct rpc_wait_queue *,
 					struct rpc_task *);
-void		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
+void		rpc_wake_up_queued_task_deferred(struct rpc_wait_queue *,
+						 struct rpc_task *,
+						 struct rpc_task **);
+bool		rpc_execute_deferred(struct rpc_task *, bool hold_free);
+void		rpc_free_task(struct rpc_task *);
+
+/* A receive pass's owed remote-free queues: rpc_free_task_batch() */
+#define RPC_FREE_BATCH_MAX	4
+struct rpc_free_node;
+struct rpc_free_batch {
+	unsigned int		n;
+	struct rpc_free_node	*fn[RPC_FREE_BATCH_MAX];
+};
+void		rpc_free_task_batch(struct rpc_task *, struct rpc_free_batch *);
+void		rpc_free_batch_flush(struct rpc_free_batch *);
+void		rpc_task_free_owner(struct rpc_task *, void *, void (*)(void *));
+void		rpc_free_nodes_sync(void);
+bool		rpc_wake_up_queued_task_set_status(struct rpc_wait_queue *,
 						   struct rpc_task *,
 						   int);
 void		rpc_wake_up(struct rpc_wait_queue *);
+void		rpc_wake_up_locked(struct rpc_wait_queue *);
+void		rpc_init_lockless_wait_queue(struct rpc_wait_queue *, const char *,
+					struct llist_head *);
+void		rpc_sleep_on_lockless(struct rpc_wait_queue *, struct llist_head *,
+					struct rpc_task *, rpc_action);
+bool		rpc_unpark_self(struct rpc_wait_queue *, struct rpc_task *);
+#if IS_ENABLED(CONFIG_SUNRPC_SCHED_KUNIT_TEST)
+enum { RPC_SCHED_HOOK_RUNNABLE, RPC_SCHED_HOOK_PRE_ADD };
+extern void (*rpc_sched_kunit_hook)(unsigned int point, struct rpc_task *task);
+#endif
+#if IS_ENABLED(CONFIG_KUNIT)
+/* VISIBLE_IF_KUNIT in sched.c */
+bool		rpc_task_sleep_commit(struct rpc_task *);
+bool		rpc_task_lockless_sleep(struct rpc_wait_queue *, struct rpc_task *);
+#endif
 struct rpc_task *rpc_wake_up_next(struct rpc_wait_queue *);
 struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 					struct rpc_wait_queue *,
@@ -268,6 +363,23 @@ struct rpc_task *rpc_wake_up_first_on_wq(struct workqueue_struct *wq,
 struct rpc_task *rpc_wake_up_first(struct rpc_wait_queue *,
 					bool (*)(struct rpc_task *, void *),
 					void *);
+struct rpc_task *rpc_wake_up_first_deferred(struct rpc_wait_queue *,
+					bool (*)(struct rpc_task *, void *),
+					void *, struct rpc_task **);
+struct rpc_task *rpc_wake_up_first_deferred_locked(struct rpc_wait_queue *,
+					bool (*)(struct rpc_task *, void *),
+					void *, struct rpc_task **);
+void		rpc_wake_up_finish_deferred(struct rpc_task *);
+unsigned int	rpc_wake_up_finish_deferred_many(struct list_head *woken, bool own_runs);
+#if IS_ENABLED(CONFIG_KUNIT)
+unsigned int	rpc_wake_chain_count(unsigned int n, bool own_runs);
+void		rpc_free_task_on_node(struct rpc_task *task, int nid,
+				      struct rpc_free_batch *b);
+void		rpc_free_task_held(struct rpc_task *task, struct rpc_free_batch *b,
+				   bool remote);
+void		__rpc_task_free_owner(struct rpc_task *task, void *obj,
+				      void (*free)(void *), bool remote);
+#endif
 void		rpc_wake_up_status(struct rpc_wait_queue *, int);
 void		rpc_delay(struct rpc_task *, unsigned long);
 int		rpc_malloc(struct rpc_task *);
@@ -285,6 +397,50 @@ extern struct workqueue_struct *rpciod_workqueue;
 extern struct workqueue_struct *xprtiod_workqueue;
 void		rpc_prepare_task(struct rpc_task *task);
 gfp_t		rpc_task_gfp_mask(void);
+
+/*
+ * True while @task runs its NOWAIT first leg in its submitter.  rpciod and
+ * xprtiod are workqueue workers, so a bit left set after the leg is inert;
+ * admission refuses a submitter with current_work, so PF_WQ_WORKER tells
+ * them apart.
+ * Send sites pass xprt->snd_task, the task current runs.
+ */
+static inline bool rpc_task_in_nowait_leg(const struct rpc_task *task)
+{
+	return test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate) &&
+	       !(current->flags & PF_WQ_WORKER);
+}
+
+/*
+ * True while an async task runs its first leg in its submitter: the task
+ * opted in (rpc_inline_ok()) and this is not a workqueue worker.  rpc_inline_ok()
+ * refuses workqueue workers, so every later leg, on rpciod, is one.
+ */
+static inline bool rpc_task_in_inline_leg(const struct rpc_task *task)
+{
+	return RPC_IS_ASYNC(task) && (task->tk_flags & RPC_TASK_INLINE_OK) &&
+	       !(current->flags & PF_WQ_WORKER);
+}
+
+/*
+ * May a tk_action step run the step it just set as tk_action at once?  Only
+ * where __rpc_execute() would run it next anyway: no tk_rpc_status pending
+ * (a tk_action runs only with no tk_callback), and not an inline first leg,
+ * which hands the task to rpciod before it decodes a reply or exits.  The
+ * step must not have queued it.
+ */
+static inline bool rpc_task_may_fold(const struct rpc_task *task)
+{
+	return !READ_ONCE(task->tk_rpc_status) && !rpc_task_in_inline_leg(task);
+}
+
+/* Allocation mask for @task's own allocations: no reclaim in a NOWAIT leg. */
+static inline gfp_t rpc_task_leg_gfp(const struct rpc_task *task)
+{
+	if (rpc_task_in_nowait_leg(task))
+		return GFP_NOWAIT | __GFP_NOWARN;
+	return rpc_task_gfp_mask();
+}
 
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG) || IS_ENABLED(CONFIG_TRACEPOINTS)
 static inline const char * rpc_qname(const struct rpc_wait_queue *q)

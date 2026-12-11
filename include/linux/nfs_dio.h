@@ -85,6 +85,32 @@ static inline u32 nfs_dio_joint_boundary(u32 seg_boundary)
 	return seg_boundary ?: PAGE_SIZE;
 }
 
+/* The mask of nfs_dio_joint_boundary(@seg_boundary): 0 if gaps are free. */
+static inline u32 nfs_dio_joint_mask(u32 seg_boundary)
+{
+	u32 boundary = nfs_dio_joint_boundary(seg_boundary);
+
+	return boundary ? boundary - 1 : 0;
+}
+
+/*
+ * The two per-fragment tests of the direct I/O split, shared with the
+ * receive path that predicts the split before the file (and so its
+ * policy) is known: does a fragment at page offset @off, @len bytes long,
+ * meet @mem_align; and is the joint between a fragment ending at page
+ * offset @end and the next starting at @next a memory gap under
+ * @seg_mask (nfs_dio_joint_mask())?
+ */
+static inline bool nfs_dio_frag_mem_aligned(u32 off, size_t len, u32 mem_align)
+{
+	return !((off | len) & (mem_align - 1));
+}
+
+static inline bool nfs_dio_joint_gap(u32 end, u32 next, u32 seg_mask)
+{
+	return (end | next) & seg_mask;
+}
+
 #define NFS_DIO_MAX_SEGS	3
 
 struct nfs_dio_seg {

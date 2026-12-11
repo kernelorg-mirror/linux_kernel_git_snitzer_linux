@@ -115,6 +115,7 @@ xfs_inode_alloc(
 	ip->i_af.if_format = XFS_DINODE_FMT_EXTENTS;
 	memset(&ip->i_df, 0, sizeof(ip->i_df));
 	ip->i_flags = 0;
+	ip->i_dw_len = 0;
 	ip->i_delayed_blks = 0;
 	ip->i_diflags2 = mp->m_ino_geo.new_diflags2;
 	ip->i_nblocks = 0;
@@ -336,6 +337,7 @@ xfs_reinit_inode(
 	unsigned long		state = inode_state_read_once(inode);
 
 	error = inode_init_always(mp->m_super, inode);
+	XFS_I(inode)->i_dw_len = 0;
 
 	inode->i_ino = ino;
 	set_nlink(inode, nlink);

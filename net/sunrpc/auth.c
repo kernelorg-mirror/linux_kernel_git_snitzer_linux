@@ -17,6 +17,7 @@
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/gss_api.h>
 #include <linux/spinlock.h>
+#include <kunit/visibility.h>
 
 #include <trace/events/sunrpc.h>
 
@@ -658,6 +659,8 @@ rpcauth_bindcred(struct rpc_task *task, const struct cred *cred, int flags)
 
 	if (flags & RPC_TASK_ASYNC)
 		lookupflags |= RPCAUTH_LOOKUP_NEW | RPCAUTH_LOOKUP_ASYNC;
+	if (rpc_task_in_nowait_leg(task))
+		lookupflags |= RPCAUTH_LOOKUP_NOWAIT;
 	if (task->tk_op_cred)
 		/* Task must use exactly this rpc_cred */
 		new = get_rpccred(task->tk_op_cred);
@@ -687,6 +690,10 @@ put_rpccred(struct rpc_cred *cred)
 {
 	if (cred == NULL)
 		return;
+	if (test_bit(RPCAUTH_CRED_PERCPU, &cred->cr_flags)) {
+		percpu_ref_put(&cred->cr_refs);
+		return;
+	}
 	rcu_read_lock();
 	if (refcount_dec_and_test(&cred->cr_count))
 		goto destroy;
@@ -852,9 +859,15 @@ rpcauth_invalcred(struct rpc_task *task)
 {
 	struct rpc_cred *cred = task->tk_rqstp->rq_cred;
 
-	if (cred)
+	/*
+	 * An AUTH_UNIX rpc_cred is shared by every call of its identity and
+	 * unx_refresh() cannot fail, so it is always up to date: a timeout
+	 * on one call must not make a sibling's refresh look incomplete.
+	 */
+	if (cred && cred->cr_auth->au_flavor != RPC_AUTH_UNIX)
 		clear_bit(RPCAUTH_CRED_UPTODATE, &cred->cr_flags);
 }
+EXPORT_SYMBOL_IF_KUNIT(rpcauth_invalcred);
 
 int
 rpcauth_uptodatecred(struct rpc_task *task)

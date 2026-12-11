@@ -22,7 +22,7 @@ static struct dentry *nfsd_top_dir __read_mostly;
  *
  * Splice is used only on exports whose effective read I/O mode is
  * buffered, so this setting is independent of io_cache_read and
- * read_io=.
+ * read_io=; with the %2 io_cache_read default no READ splices.
  */
 
 static int nfsd_dsr_get(void *data, u64 *val)
@@ -47,8 +47,8 @@ DEFINE_DEBUGFS_ATTRIBUTE(nfsd_dsr_fops, nfsd_dsr_get, nfsd_dsr_set, "%llu\n");
  *   %1: NFS READ will use dontcache (buffered IO w/ dropbehind)
  *   %2: NFS READ will use direct IO
  *
- * The NFSv3 READ run-to-completion fast path serves only direct;
- * changing this turns it on or off for the next receive.
+ * The default is %2.  The NFSv3 READ run-to-completion fast path serves only
+ * direct; any other mode's READ runs on a thread, from the next op.
  * This setting takes immediate effect for all NFS versions,
  * all exports without an explicit read_io= setting, and in all
  * NFSD net namespaces.
@@ -137,8 +137,8 @@ DEFINE_SHOW_ATTRIBUTE(nfsd_rtc_stats);
 /*
  * /sys/kernel/debug/nfsd/export_borrow
  *
- * Per-thread export borrow counters, summed over CPUs: NFSv3 file handles
- * served from one of the thread's cached exports (hit), lookups whose key
+ * Per-thread export borrow counters, summed over CPUs: NFSv3 and NFSv4
+ * file handles served from one of the thread's cached exports (hit), lookups whose key
  * was the entry used last (mru, stale ones included), entries filled on
  * a miss (fill), fills that dropped a live entry to make room (evict),
  * requests that took the plain lookup (skip), slot drains, and returns
@@ -186,9 +186,8 @@ void nfsd_debugfs_init(void)
 	 *
 	 * Y: an NFSv3 READ (WRITE) whose io_cache_read (io_cache_write) mode
 	 * is direct runs to completion on a work item.  N: it runs on an nfsd
-	 * thread with its mode unchanged.  rtc_read defaults to Y and
-	 * rtc_write to N.  Each takes effect from the next receive and the
-	 * next op.
+	 * thread with its mode unchanged.  Both default to Y.  Each takes
+	 * effect from the next receive and the next op.
 	 */
 	debugfs_create_bool("rtc_read", 0644, nfsd_top_dir,
 			    &nfsd_rtc_read_on);

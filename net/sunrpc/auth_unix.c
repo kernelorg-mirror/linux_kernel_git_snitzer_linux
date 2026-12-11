@@ -12,6 +12,7 @@
 #include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/mempool.h>
+#include <linux/percpu.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/auth.h>
 #include <linux/user_namespace.h>
@@ -24,6 +25,37 @@
 static struct rpc_auth		unix_auth;
 static const struct rpc_credops	unix_credops;
 static mempool_t		*unix_pool;
+
+/*
+ * The cred this CPU last built. An rpc_cred holds nothing but its struct
+ * cred, and unx_match() compares every cred field unx_marshal() encodes,
+ * so calls with a matching identity share it, not one per RPC.
+ *
+ * A slot cred is RPCAUTH_CRED_PERCPU: its references live in cr_refs, so
+ * the get on the submitting CPU and the put on the completing CPU touch
+ * only CPU-local counters.  The slot owns the initial reference; the
+ * cred leaving the slot is killed (switched to an atomic count), and the
+ * last put frees it after an RCU grace period, so a lookup that read the
+ * slot under RCU either takes a live reference or misses.
+ */
+static DEFINE_PER_CPU(struct rpc_cred __rcu *, unix_cred_cache);
+
+static int unx_match(struct auth_cred *acred, struct rpc_cred *cred, int flags);
+static void unx_free_cred_callback(struct rcu_head *head);
+
+static void unx_release_cred(struct percpu_ref *ref)
+{
+	struct rpc_cred *cred = container_of(ref, struct rpc_cred, cr_refs);
+
+	call_rcu(&cred->cr_rcu, unx_free_cred_callback);
+}
+
+/* Drop the slot's reference on a cred that has left it */
+static void unx_unslot(struct rpc_cred *cred)
+{
+	if (cred)
+		percpu_ref_kill(&cred->cr_refs);
+}
 
 static struct rpc_auth *
 unx_create(const struct rpc_auth_create_args *args, struct rpc_clnt *clnt)
@@ -43,18 +75,46 @@ unx_destroy(struct rpc_auth *auth)
 static struct rpc_cred *unx_lookup_cred(struct rpc_auth *auth,
 					struct auth_cred *acred, int flags)
 {
+	struct rpc_cred __rcu **slot = raw_cpu_ptr(&unix_cred_cache);
 	struct rpc_cred *ret;
+	bool from_reserve = false;
+	gfp_t gfp;
 
-	ret = kmalloc_obj(*ret, rpc_task_gfp_mask());
+	rcu_read_lock();
+	ret = rcu_dereference(*slot);
+	if (ret && unx_match(acred, ret, flags) &&
+	    percpu_ref_tryget_live_rcu(&ret->cr_refs)) {
+		rcu_read_unlock();
+		return ret;
+	}
+	rcu_read_unlock();
+
+	gfp = (flags & RPCAUTH_LOOKUP_NOWAIT) ?
+		GFP_NOWAIT | __GFP_NOWARN : rpc_task_gfp_mask();
+	ret = kmalloc_obj(*ret, gfp);
 	if (!ret) {
 		if (!(flags & RPCAUTH_LOOKUP_ASYNC))
 			return ERR_PTR(-ENOMEM);
 		ret = mempool_alloc(unix_pool, GFP_NOWAIT);
 		if (!ret)
 			return ERR_PTR(-ENOMEM);
+		from_reserve = true;
 	}
 	rpcauth_init_cred(ret, acred, auth, &unix_credops);
 	ret->cr_flags = 1UL << RPCAUTH_CRED_UPTODATE;
+	/*
+	 * A reserve element, or one without per-CPU counters, is the
+	 * caller's alone (cr_count 1): never park it in a slot. The per-CPU
+	 * allocation never blocks, so it cannot wait on pcpu_alloc_mutex
+	 * behind memory that this task's writeback has to free.
+	 */
+	if (from_reserve || percpu_ref_init(&ret->cr_refs, unx_release_cred,
+					    0, GFP_NOWAIT | __GFP_NOWARN))
+		return ret;
+	/* the initial reference is the slot's; take the caller's */
+	percpu_ref_get(&ret->cr_refs);
+	__set_bit(RPCAUTH_CRED_PERCPU, &ret->cr_flags);
+	unx_unslot(unrcu_pointer(xchg(slot, RCU_INITIALIZER(ret))));
 	return ret;
 }
 
@@ -63,6 +123,8 @@ unx_free_cred_callback(struct rcu_head *head)
 {
 	struct rpc_cred *rpc_cred = container_of(head, struct rpc_cred, cr_rcu);
 
+	if (test_bit(RPCAUTH_CRED_PERCPU, &rpc_cred->cr_flags))
+		percpu_ref_exit(&rpc_cred->cr_refs);
 	put_cred(rpc_cred->cr_cred);
 	mempool_free(rpc_cred, unix_pool);
 }
@@ -217,6 +279,18 @@ int __init rpc_init_authunix(void)
 
 void rpc_destroy_authunix(void)
 {
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		unx_unslot(unrcu_pointer(xchg(per_cpu_ptr(&unix_cred_cache, cpu),
+					      NULL)));
+	/*
+	 * unx_free_cred_callback() uses unix_pool.  The first barrier runs
+	 * each kill's switch to atomic, whose final put queues the free; the
+	 * second runs the free.
+	 */
+	rcu_barrier();
+	rcu_barrier();
 	mempool_destroy(unix_pool);
 }
 

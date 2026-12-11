@@ -91,6 +91,7 @@ nfs4_file_open(struct inode *inode, struct file *filp)
 	nfs_fscache_open_file(inode, filp);
 	err = 0;
 	filp->f_mode |= FMODE_CAN_ODIRECT;
+	nfs_file_open_nowait(filp);
 	if (test_bit(NFS_CONTEXT_O_DIRECT, &ctx->flags))
 		filp->f_flags |= O_DIRECT;
 
@@ -444,6 +445,21 @@ static int nfs4_setlease(struct file *file, int arg, struct file_lease **lease,
 	return nfs4_proc_setlease(file, arg, lease, priv);
 }
 
+/*
+ * fsync(2) must leave the server holding the file's mtime/ctime too. Under a
+ * write delegation with delegated timestamps the server does not update them
+ * on WRITE, so after the data is stable send them (fdatasync sends nothing).
+ */
+static int nfs4_file_fsync(struct file *file, loff_t start, loff_t end,
+			   int datasync)
+{
+	int ret = nfs_file_fsync(file, start, end, datasync);
+
+	if (ret == 0)
+		ret = nfs4_push_delegated_mtime(file_inode(file), !!datasync);
+	return ret;
+}
+
 const struct file_operations nfs4_file_operations = {
 	.read_iter	= nfs_file_read,
 	.write_iter	= nfs_file_write,
@@ -451,7 +467,7 @@ const struct file_operations nfs4_file_operations = {
 	.open		= nfs4_file_open,
 	.flush		= nfs4_file_flush,
 	.release	= nfs_file_release,
-	.fsync		= nfs_file_fsync,
+	.fsync		= nfs4_file_fsync,
 	.lock		= nfs_lock,
 	.flock		= nfs_flock,
 	.splice_read	= nfs_file_splice_read,

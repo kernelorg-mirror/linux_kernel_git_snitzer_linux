@@ -7,9 +7,10 @@ NFSD IO MODES
 Overview
 ========
 
-NFSD has historically always used buffered IO when servicing READ and
-WRITE operations. BUFFERED is NFSD's default IO mode, but it is possible
-to override that default to use either DONTCACHE or DIRECT IO modes.
+DIRECT is NFSD's default IO mode: READ and WRITE stay off the page cache
+LRU, using direct IO where they can and dropping their pages behind them
+(DONTCACHE) otherwise. It is possible to override that default to use
+either BUFFERED or DONTCACHE IO modes.
 
 Experimental NFSD debugfs interfaces are available to allow the NFSD IO
 mode used for READ and WRITE to be configured independently. See both:
@@ -18,7 +19,7 @@ mode used for READ and WRITE to be configured independently. See both:
 - /sys/kernel/debug/nfsd/io_cache_write
 
 The default value for both io_cache_read and io_cache_write reflects
-NFSD's default IO mode (which is NFSD_IO_BUFFERED=0).
+NFSD's default IO mode (which is NFSD_IO_DIRECT=2).
 
 Based on the configured settings, NFSD's IO will either be:
 
@@ -55,7 +56,7 @@ with the same meanings as the corresponding debugfs values.
 
 An export without an explicit ``read_io=`` (or ``write_io=``) setting
 follows the global ``io_cache_read`` (or ``io_cache_write``) knob, so
-the effective default for both reads and writes remains buffered IO.
+the effective default for both reads and writes is DIRECT IO.
 An explicit per-export setting pins that export's IO mode regardless
 of the global knob.
 
@@ -75,8 +76,8 @@ Run-to-completion switches
 An NFSv3 READ or WRITE whose IO mode is DIRECT can be served to
 completion on the connection's work item instead of an nfsd thread.
 /sys/kernel/debug/nfsd/rtc_read and /sys/kernel/debug/nfsd/rtc_write
-switch that path on and off per direction. rtc_read defaults to Y and
-rtc_write to N. Set to N, that direction's READ (or WRITE) runs on an
+switch that path on and off per direction. Both default to Y.
+Set to N, that direction's READ (or WRITE) runs on an
 nfsd thread, still in its own io_cache_read (or io_cache_write) mode:
 neither switch changes a mode, and no mode changes a switch. With both
 N, or with each Y direction's mode not DIRECT, receives go straight to

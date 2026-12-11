@@ -17,6 +17,8 @@
 #include <linux/sunrpc/msg_prot.h>
 #include <linux/sunrpc/sched.h>
 #include <linux/sunrpc/xdr.h>
+#include <net/inet_sock.h>
+#include <net/tcp.h>
 #include <linux/export.h>
 
 #include "socklib.h"
@@ -158,30 +160,43 @@ int csum_partial_copy_to_xdr(struct xdr_buf *xdr, struct sk_buff *skb)
 }
 
 static inline int xprt_sendmsg(struct socket *sock, struct msghdr *msg,
-			       size_t seek)
+			       size_t seek, bool owned)
 {
+	int ret;
+
 	if (seek)
 		iov_iter_advance(&msg->msg_iter, seek);
-	return sock_sendmsg(sock, msg);
+	if (!owned)
+		return sock_sendmsg(sock, msg);
+	/* tcp_sendmsg() without lock_sock(): only flags that cannot sleep */
+	DEBUG_NET_WARN_ON_ONCE(!(msg->msg_flags & MSG_DONTWAIT) ||
+			       msg->msg_controllen ||
+			       (msg->msg_flags & (MSG_ZEROCOPY | MSG_FASTOPEN)) ||
+			       inet_test_bit(DEFER_CONNECT, sock->sk));
+	/* sk_flush_backlog() may cond_resched(): suspend P1 (non_block_start) */
+	non_block_end();
+	ret = tcp_sendmsg_locked(sock->sk, msg, msg_data_left(msg));
+	non_block_start();
+	return ret;
 }
 
 static int xprt_send_kvec(struct socket *sock, struct msghdr *msg,
-			  struct kvec *vec, size_t seek)
+			  struct kvec *vec, size_t seek, bool owned)
 {
 	iov_iter_kvec(&msg->msg_iter, ITER_SOURCE, vec, 1, vec->iov_len);
-	return xprt_sendmsg(sock, msg, seek);
+	return xprt_sendmsg(sock, msg, seek, owned);
 }
 
 static int xprt_send_pagedata(struct socket *sock, struct msghdr *msg,
 			      struct xdr_buf *xdr, size_t base,
-			      unsigned int splice)
+			      unsigned int splice, bool owned)
 {
 	int ret;
 
 	iov_iter_bvec(&msg->msg_iter, ITER_SOURCE, xdr->bvec, xdr_buf_pagecount(xdr),
 		      xdr->page_len + xdr->page_base);
 	msg->msg_flags |= splice;
-	ret = xprt_sendmsg(sock, msg, base + xdr->page_base);
+	ret = xprt_sendmsg(sock, msg, base + xdr->page_base, owned);
 	msg->msg_flags &= ~MSG_SPLICE_PAGES;
 	return ret;
 }
@@ -193,7 +208,7 @@ static int xprt_send_pagedata(struct socket *sock, struct msghdr *msg,
  */
 static int xprt_send_rm_and_kvec(struct socket *sock, struct msghdr *msg,
 				 rpc_fraghdr marker, struct kvec *vec,
-				 size_t base)
+				 size_t base, bool owned)
 {
 	struct kvec iov[2] = {
 		[0] = {
@@ -205,7 +220,7 @@ static int xprt_send_rm_and_kvec(struct socket *sock, struct msghdr *msg,
 	size_t len = iov[0].iov_len + iov[1].iov_len;
 
 	iov_iter_kvec(&msg->msg_iter, ITER_SOURCE, iov, 2, len);
-	return xprt_sendmsg(sock, msg, base);
+	return xprt_sendmsg(sock, msg, base, owned);
 }
 
 /**
@@ -221,6 +236,8 @@ static int xprt_send_rm_and_kvec(struct socket *sock, struct msghdr *msg,
  *
  * @base: starting position in the buffer
  * @marker: stream record marker field
+ * @more: another record follows, so the final piece keeps MSG_MORE
+ * @owned: the caller owns @sock's TCP socket (lock_sock_try())
  * @sent_p: return the total number of bytes successfully queued for sending
  *
  * Return values:
@@ -229,7 +246,8 @@ static int xprt_send_rm_and_kvec(struct socket *sock, struct msghdr *msg,
  */
 int xprt_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 		      struct xdr_buf *xdr, unsigned int base,
-		      rpc_fraghdr marker, unsigned int *sent_p)
+		      rpc_fraghdr marker, bool more, bool owned,
+		      unsigned int *sent_p)
 {
 	unsigned int rmsize = marker ? sizeof(marker) : 0;
 	unsigned int remainder = rmsize + xdr->len - base;
@@ -252,13 +270,14 @@ int xprt_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 		unsigned int len = want - base;
 
 		remainder -= len;
-		if (remainder == 0)
+		if (remainder == 0 && !more)
 			msg->msg_flags &= ~MSG_MORE;
 		if (rmsize)
 			err = xprt_send_rm_and_kvec(sock, msg, marker,
-						    &xdr->head[0], base);
+						    &xdr->head[0], base, owned);
 		else
-			err = xprt_send_kvec(sock, msg, &xdr->head[0], base);
+			err = xprt_send_kvec(sock, msg, &xdr->head[0], base,
+					     owned);
 		if (remainder == 0 || err != len)
 			goto out;
 		*sent_p += err;
@@ -271,9 +290,9 @@ int xprt_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 		unsigned int len = xdr->page_len - base;
 
 		remainder -= len;
-		if (remainder == 0)
+		if (remainder == 0 && !more)
 			msg->msg_flags &= ~MSG_MORE;
-		err = xprt_send_pagedata(sock, msg, xdr, base, splice);
+		err = xprt_send_pagedata(sock, msg, xdr, base, splice, owned);
 		if (remainder == 0 || err != len)
 			goto out;
 		*sent_p += err;
@@ -284,8 +303,9 @@ int xprt_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 
 	if (base >= xdr->tail[0].iov_len)
 		goto out;
-	msg->msg_flags &= ~MSG_MORE;
-	err = xprt_send_kvec(sock, msg, &xdr->tail[0], base);
+	if (!more)
+		msg->msg_flags &= ~MSG_MORE;
+	err = xprt_send_kvec(sock, msg, &xdr->tail[0], base, owned);
 out:
 	msg->msg_flags |= splice;
 	if (err > 0) {

@@ -62,6 +62,8 @@ struct nfsd_file {
 	u32			nf_dio_read_offset_align;
 	/* nfs_dio_policy encoding, 0 = not reported */
 	u32			nf_dio_seg_boundary;
+	/* an rtc WRITE said -EAGAIN: it needs block allocation */
+	bool			nf_rtc_alloc;
 };
 
 int nfsd_file_cache_init(void);

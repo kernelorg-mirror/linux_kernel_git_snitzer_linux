@@ -55,6 +55,8 @@
 #include <linux/utsname.h>
 #include <linux/freezer.h>
 #include <linux/iversion.h>
+#include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 
 #include "nfs4_fs.h"
 #include "delegation.h"
@@ -777,13 +779,26 @@ static bool _nfs4_is_integrity_protected(struct nfs_client *clp)
 	return (flavor == RPC_AUTH_GSS_KRB5I) || (flavor == RPC_AUTH_GSS_KRB5P);
 }
 
+/*
+ * cl_last_renewal is the latest send time of a reply that renewed the lease.
+ * Every SEQUENCE reply lands here, and nearly all of them carry a jiffies
+ * timestamp no later than the stored one, so the common case is one read.
+ * A later timestamp is stored by try_cmpxchg(), which only ever moves the
+ * value forward; a racing store fails the compare and is re-checked, so the
+ * result is the same maximum the lock gave.  Every writer after the client is
+ * published goes through here (nfs4_init_ds_session included), so no store
+ * moves the value backwards; nfs4_alloc_client()'s is before publication.
+ */
 void do_renew_lease(struct nfs_client *clp, unsigned long timestamp)
 {
-	spin_lock(&clp->cl_lock);
-	if (time_before(clp->cl_last_renewal,timestamp))
-		clp->cl_last_renewal = timestamp;
-	spin_unlock(&clp->cl_lock);
+	unsigned long last = READ_ONCE(clp->cl_last_renewal);
+
+	do {
+		if (!time_before(last, timestamp))
+			return;
+	} while (!try_cmpxchg(&clp->cl_last_renewal, &last, timestamp));
 }
+EXPORT_SYMBOL_IF_KUNIT(do_renew_lease);
 
 void renew_lease(const struct nfs_server *server, unsigned long timestamp)
 {
@@ -806,48 +821,74 @@ void nfs4_init_sequence(struct nfs_client *clp,
 	res->sr_slot_ops = clp->cl_mvops->sequence_slot_ops;
 }
 
-static void nfs41_release_slot(struct nfs4_slot *slot)
+/* Give back the slots of one receive pass's batch: one stripe lock take serves as many as it can. */
+static void nfs41_release_batch(struct rpc_leg_batch *b)
 {
-	struct nfs4_session *session;
+	struct nfs4_slot **slots = (struct nfs4_slot **)b->item;
+	struct nfs4_slot_table *tbl = slots[0]->table;
+	unsigned int n = b->n, left, i;
+	unsigned int notify = 0;
+
+	b->n = 0;
+	for (i = 0; i < n; i++)
+		if (slots[i]->slot_nr > READ_ONCE(tbl->target_highest_slotid))
+			notify |= BIT(i);
+	left = nfs4_slot_offer_many(tbl, slots, n, b->own_max ? b : NULL);
+	if (left < n) {
+		smp_mb();	/* B26: SB8; the seq_nr++ before the waiter check */
+		nfs4_slot_waitq_wake(tbl);	/* seq_nr changed: referring-call waiters */
+	}
+	for (i = 0; i < left; i++) {
+		bool last = notify & BIT(i);
+
+		if (nfs4_slot_put(tbl, slots[i]->slot_nr))
+			nfs4_slot_top_shrink(tbl, slots[i]->slot_nr);	/* idle: the top law */
+		if (last && nfs4_slot_tbl_empty(tbl))
+			nfs41_notify_server(tbl->session->clp);
+	}
+}
+
+/* @b: the receive pass's batch (rpc_leg_batch_get()) to defer the hand-off to, or NULL */
+static void nfs41_release_slot(struct nfs4_slot *slot, struct rpc_leg_batch *b,
+			       const struct rpc_task *task)
+{
 	struct nfs4_slot_table *tbl;
-	bool send_new_highest_used_slotid = false;
+	bool notify;
 
 	if (!slot)
 		return;
 	tbl = slot->table;
-	session = tbl->session;
 
 	/* Bump the slot sequence number */
 	if (slot->seq_done)
-		slot->seq_nr++;
+		WRITE_ONCE(slot->seq_nr, slot->seq_nr + 1);	/* nfs4_slot_seqid_in_use reads it lock-free */
 	slot->seq_done = 0;
 
-	spin_lock(&tbl->slot_tbl_lock);
-	/* Be nice to the server: try to ensure that the last transmitted
-	 * value for highest_user_slotid <= target_highest_slotid
-	 */
-	if (tbl->highest_used_slotid > tbl->target_highest_slotid)
-		send_new_highest_used_slotid = true;
-
-	if (nfs41_wake_and_assign_slot(tbl, slot)) {
-		send_new_highest_used_slotid = false;
-		goto out_unlock;
+	if (b && b->n < RPC_LEG_BATCH_MAX &&
+	    (!b->n || ((struct nfs4_slot *)b->item[0])->table == tbl)) {
+		b->flush = nfs41_release_batch;
+		rpc_leg_batch_add(b, task, slot);
+		return;
 	}
-	nfs4_free_slot(tbl, slot);
 
-	if (tbl->highest_used_slotid != NFS4_NO_SLOT)
-		send_new_highest_used_slotid = false;
-out_unlock:
-	spin_unlock(&tbl->slot_tbl_lock);
-	if (send_new_highest_used_slotid)
-		nfs41_notify_server(session->clp);
-	if (waitqueue_active(&tbl->slot_waitq))
-		wake_up_all(&tbl->slot_waitq);
+	/* Be nice to the server: try to ensure that the last transmitted
+	 * value for highest_used_slotid <= target_highest_slotid
+	 */
+	notify = slot->slot_nr > READ_ONCE(tbl->target_highest_slotid);
+	if (nfs4_slot_offer(tbl, slot)) {
+		smp_mb();	/* B26: SB8; the seq_nr++ above before the waiter check */
+		nfs4_slot_waitq_wake(tbl);	/* seq_nr changed: referring-call waiters */
+		return;
+	}
+	if (nfs4_slot_put(tbl, slot->slot_nr))
+		nfs4_slot_top_shrink(tbl, slot->slot_nr);	/* idle: the top law */
+	if (notify && nfs4_slot_tbl_empty(tbl))
+		nfs41_notify_server(tbl->session->clp);
 }
 
 static void nfs41_sequence_free_slot(struct nfs4_sequence_res *res)
 {
-	nfs41_release_slot(res->sr_slot);
+	nfs41_release_slot(res->sr_slot, NULL, NULL);
 	res->sr_slot = NULL;
 }
 
@@ -940,7 +981,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 * The slot id we used was probably retired. Try again
 		 * using a different slot id.
 		 */
-		if (slot->slot_nr < slot->table->target_highest_slotid)
+		if (slot->slot_nr < READ_ONCE(slot->table->target_highest_slotid))
 			goto session_recover;
 		goto retry_nowait;
 	case -NFS4ERR_SEQ_MISORDERED:
@@ -955,7 +996,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 * to the server on the same slot.
 		 */
 		if ((s32)(slot->seq_nr - slot->seq_nr_last_acked) > 1) {
-			slot->seq_nr--;
+			WRITE_ONCE(slot->seq_nr, slot->seq_nr - 1);
 			if (task->tk_msg.rpc_proc != &nfs4_procedures[NFSPROC4_CLNT_SEQUENCE]) {
 				nfs4_probe_sequence(clp, task->tk_msg.rpc_cred, slot);
 				res->sr_slot = NULL;
@@ -972,7 +1013,7 @@ static int nfs41_sequence_process(struct rpc_task *task,
 		 *
 		 * Restart the search after a delay.
 		 */
-		slot->seq_nr = slot->seq_nr_highest_sent;
+		WRITE_ONCE(slot->seq_nr, slot->seq_nr_highest_sent);
 		goto out_retry;
 	case -NFS4ERR_BADSESSION:
 	case -NFS4ERR_DEADSESSION:
@@ -994,7 +1035,7 @@ session_recover:
 	nfs41_sequence_free_slot(res);
 	goto out;
 retry_new_seq:
-	++slot->seq_nr;
+	WRITE_ONCE(slot->seq_nr, slot->seq_nr + 1);
 retry_nowait:
 	if (rpc_restart_call_prepare(task)) {
 		nfs41_sequence_free_slot(res);
@@ -1013,8 +1054,10 @@ int nfs41_sequence_done(struct rpc_task *task, struct nfs4_sequence_res *res)
 {
 	if (!nfs41_sequence_process(task, res))
 		return 0;
-	if (res->sr_slot != NULL)
-		nfs41_sequence_free_slot(res);
+	if (res->sr_slot != NULL) {
+		nfs41_release_slot(res->sr_slot, rpc_leg_batch_get(task), task);
+		res->sr_slot = NULL;
+	}
 	return 1;
 
 }
@@ -1101,18 +1144,9 @@ int nfs4_setup_sequence(struct nfs_client *client,
 	if (session)
 		tbl = &session->fc_slot_table;
 
-	spin_lock(&tbl->slot_tbl_lock);
-	/* The state manager will wait until the slot table is empty */
-	if (nfs4_slot_tbl_draining(tbl) && !args->sa_privileged)
-		goto out_sleep;
-
-	slot = nfs4_alloc_slot(tbl);
-	if (IS_ERR(slot)) {
-		if (slot == ERR_PTR(-ENOMEM))
-			goto out_sleep_timeout;
-		goto out_sleep;
-	}
-	spin_unlock(&tbl->slot_tbl_lock);
+	slot = nfs4_slot_get(tbl, task, args);
+	if (!slot)
+		return -EAGAIN;	/* queued: DRAINING, a full table, or behind sleepers */
 
 	nfs4_sequence_attach_slot(args, res, slot);
 
@@ -1121,24 +1155,6 @@ out_start:
 	nfs41_sequence_res_init(res);
 	rpc_call_start(task);
 	return 0;
-out_sleep_timeout:
-	/* Try again in 1/4 second */
-	if (args->sa_privileged)
-		rpc_sleep_on_priority_timeout(&tbl->slot_tbl_waitq, task,
-				jiffies + (HZ >> 2), RPC_PRIORITY_PRIVILEGED);
-	else
-		rpc_sleep_on_timeout(&tbl->slot_tbl_waitq, task,
-				NULL, jiffies + (HZ >> 2));
-	spin_unlock(&tbl->slot_tbl_lock);
-	return -EAGAIN;
-out_sleep:
-	if (args->sa_privileged)
-		rpc_sleep_on_priority(&tbl->slot_tbl_waitq, task,
-				RPC_PRIORITY_PRIVILEGED);
-	else
-		rpc_sleep_on(&tbl->slot_tbl_waitq, task, NULL);
-	spin_unlock(&tbl->slot_tbl_lock);
-	return -EAGAIN;
 }
 EXPORT_SYMBOL_GPL(nfs4_setup_sequence);
 
@@ -3346,6 +3362,115 @@ static struct nfs4_state *nfs4_do_open(struct inode *dir,
 	return res;
 }
 
+/* Private: a stateid error raced a stateid change; never leaves the pusher. */
+#define NFS4_PUSH_MTIME_RESEND 1
+
+static int _nfs4_push_delegated_mtime(struct inode *inode);
+
+/**
+ * nfs4_push_delegated_mtime - send the delegated mtime after a full fsync
+ * @inode: inode that was just fsync'd successfully
+ * @datasync: true for fdatasync (nothing is sent)
+ *
+ * A write delegation with delegated timestamps makes the server stop
+ * updating mtime/ctime on WRITE, so the server only learns the client's
+ * mtime from SETATTR or DELEGRETURN. POSIX fsync covers the timestamps, so
+ * send one SETATTR(TIME_DELEG_MODIFY) under the delegation stateid when the
+ * inode mtime differs from the one the server holds. No GETATTR is asked
+ * for: the client owns the times under the delegation and a reply (the
+ * server clamps and sets ctime) must not move them backwards.
+ *
+ * A stateid error means the delegation is being returned, recalled or
+ * revoked; DELEGRETURN or state recovery then owns the timestamps, so it is
+ * ignored and not an fsync error (no recovery is started from fsync). If
+ * the inode holds a write delegation with a different stateid than the one
+ * sent (seqid bump or reclaim after a server reboot), the push is resent
+ * once with the current stateid and mtime.
+ * NFS4ERR_DELAY and NFS4ERR_GRACE back off and retry, re-reading the stateid
+ * and mtime each time; every other error is mapped to an errno. On a hard
+ * mount fsync waits while they are retried, e.g. when the client clock is
+ * ahead of the server's, in backoff steps of at most 15 s. The backoff is
+ * killable only, not interruptible: this path also serves O_SYNC writes
+ * through generic_write_sync, and -ERESTARTSYS there would fail or restart
+ * a write whose data is already committed (O_APPEND would append twice).
+ *
+ * Return: 0, or a negative errno.
+ */
+int nfs4_push_delegated_mtime(struct inode *inode, bool datasync)
+{
+	struct nfs_server *server = NFS_SERVER(inode);
+	struct nfs4_exception exception = { };
+	bool resent = false;
+	int err;
+
+	if (datasync)
+		return 0;
+	do {
+		err = _nfs4_push_delegated_mtime(inode);
+		if (err == NFS4_PUSH_MTIME_RESEND) {
+			if (!resent) {
+				resent = true;
+				exception.retry = 1;
+				continue;
+			}
+			err = 0;
+			break;
+		}
+		err = nfs4_handle_exception(server, err, &exception);
+	} while (exception.retry);
+	return err;
+}
+
+static int _nfs4_push_delegated_mtime(struct inode *inode)
+{
+	struct nfs_server *server = NFS_SERVER(inode);
+	struct nfs4_delegattr dattr = { .mtime_set = true };
+	struct nfs_setattrargs arg = {
+		.fh		= NFS_FH(inode),
+		.server		= server,
+		.delegattr	= &dattr,
+	};
+	struct nfs_setattrres res = { .server = server };
+	struct rpc_message msg = {
+		.rpc_proc	= &nfs4_procedures[NFSPROC4_CLNT_SETATTR],
+		.rpc_argp	= &arg,
+		.rpc_resp	= &res,
+	};
+	const struct cred *cred = NULL;
+	int status;
+
+	if (!nfs4_delegation_time_to_push(inode, false, &arg.stateid,
+					  &dattr.mtime, &cred))
+		return 0;
+	/* A write delegation implies read: send atime too, as DELEGRETURN does. */
+	dattr.atime = inode_get_atime(inode);
+	dattr.atime_set = true;
+	msg.rpc_cred = cred;
+	status = nfs4_call_sync(server->client, server, &msg, &arg.seq_args,
+				&res.seq_res, 1);
+	put_cred(cred);
+	trace_nfs4_setattr(inode, &arg.stateid, status);
+	switch (status) {
+	case 0:
+		nfs4_delegation_time_pushed(inode, &arg.stateid, &dattr.mtime);
+		break;
+	case -NFS4ERR_BAD_STATEID:
+	case -NFS4ERR_OLD_STATEID:
+	case -NFS4ERR_STALE_STATEID:
+	case -NFS4ERR_EXPIRED:
+	case -NFS4ERR_ADMIN_REVOKED:
+	case -NFS4ERR_DELEG_REVOKED: {
+		nfs4_stateid cur;
+
+		status = 0;
+		if (nfs4_copy_delegation_stateid(inode, FMODE_WRITE, &cur, NULL) &&
+		    !nfs4_stateid_match(&cur, &arg.stateid))
+			status = NFS4_PUSH_MTIME_RESEND;
+	}
+	}
+	return status;
+}
+
 static int _nfs4_do_setattr(struct inode *inode,
 			    struct nfs_setattrargs *arg,
 			    struct nfs_setattrres *res,
@@ -4187,55 +4312,157 @@ int nfs4_server_capabilities(struct nfs_server *server, struct nfs_fh *fhandle)
 	return err;
 }
 
-static void test_fs_location_for_trunking(struct nfs4_fs_location *location,
-					  struct nfs_client *clp,
-					  struct nfs_server *server)
+/* An fs_locations server address queued for session trunk discovery. */
+struct nfs4_trunk_addr {
+	struct list_head	list;
+	unsigned short		port;
+	bool			mount;
+	unsigned int		len;
+	char			name[];	/* NUL-terminated */
+};
+
+/* Create the test transport for @args; a KUnit hook, no server needed. */
+VISIBLE_IF_KUNIT int nfs4_trunk_setup(struct nfs_client *clp,
+				      struct xprt_create *args,
+				      struct rpc_add_xprt_test *rpcdata)
 {
-	int i;
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_setup, clp, args, rpcdata);
+	return rpc_clnt_add_xprt(clp->cl_rpcclient, args,
+				 rpc_clnt_setup_test_and_add_xprt, rpcdata);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_setup);
 
-	for (i = 0; i < location->nservers; i++) {
-		struct nfs4_string *srv_loc = &location->servers[i];
-		struct sockaddr_storage addr;
-		size_t addrlen;
-		struct xprt_create xprt_args = {
-			.ident = 0,
-			.net = clp->cl_net,
-		};
-		struct nfs4_add_xprt_data xprtdata = {
-			.clp = clp,
-		};
-		struct rpc_add_xprt_test rpcdata = {
-			.add_xprt_test = clp->cl_mvops->session_trunk,
-			.data = &xprtdata,
-		};
-		char *servername = NULL;
+/* Test @name and, if it is a trunk of @clp's session, add its transport. */
+VISIBLE_IF_KUNIT void nfs4_trunk_probe(struct nfs_client *clp, char *name,
+				       unsigned int len, unsigned short port,
+				       bool mount)
+{
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct sockaddr *sap;
+	unsigned int i;
 
-		if (!srv_loc->len)
-			continue;
+	struct sockaddr_storage addr;
+	struct xprt_create xprt_args = {
+		.ident = 0,
+		.net = clp->cl_net,
+		.dstaddr = (struct sockaddr *)&addr,
+		.servername = name,
+	};
+	struct nfs4_add_xprt_data xprtdata = {
+		.clp = clp,
+	};
+	struct rpc_add_xprt_test rpcdata = {
+		.data = &xprtdata,
+	};
 
-		addrlen = nfs_parse_server_name(srv_loc->data, srv_loc->len,
-						&addr, sizeof(addr),
-						clp->cl_net, server->port);
-		if (!addrlen)
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_probe, clp, name, len, port, mount);
+	rpcdata.add_xprt_test = clp->cl_mvops->session_trunk;
+	sap = (struct sockaddr *)&addr;
+	xprt_args.servername = mount ? clp->cl_hostname : name;	/* TLS peer name */
+	xprt_args.addrlen = nfs_parse_server_name(name, len, &addr, sizeof(addr),
+						  clp->cl_net, port);
+	if (!xprt_args.addrlen || nfs_client_trunk_room(clp, sap))
+		return;
+	xprtdata.cred = nfs4_get_clid_cred(clp);
+	nfs4_trunk_setup(clp, &xprt_args, &rpcdata);
+	if (xprtdata.cred)
+		put_cred(xprtdata.cred);
+	if (nfs_client_trunk_room(clp, sap) == -EEXIST)		/* admitted */
+		for (i = 1; i < clp->cl_nconnect; i++)
+			if (rpc_clnt_add_xprt(clnt, &xprt_args, NULL, NULL) < 0)
+				break;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_probe);
+
+/*
+ * Probe the queued addresses in order.  An entry stays listed while it is
+ * probed, so nfs4_trunk_add_async() does not queue its address again.  Once
+ * this work holds the only reference, no mount needs a transport: entries
+ * are freed unprobed.  The test and the unlink are under one cl_trunk_lock
+ * hold, so an add either sees the entry gone or holds a reference that makes
+ * this work probe it.  A probe already running is not cancelled: each of its
+ * RPCs (NULL ping, then EXCHANGE_ID) is bounded by one RPC major timeout of
+ * @clp's rpc_clnt, except while the server answers EXCHANGE_ID with
+ * NFS4ERR_DELAY, which nfs4_test_session_trunk() retries.
+ */
+void nfs4_trunk_work(struct work_struct *work)
+{
+	struct nfs_client *clp = container_of(work, struct nfs_client,
+					      cl_trunk_work);
+	struct nfs4_trunk_addr *ta;
+
+	spin_lock(&clp->cl_trunk_lock);
+	while ((ta = list_first_entry_or_null(&clp->cl_trunk_addrs,
+					      struct nfs4_trunk_addr, list))) {
+		if (refcount_read(&clp->cl_count) > 1) {
+			spin_unlock(&clp->cl_trunk_lock);
+			nfs4_trunk_probe(clp, ta->name, ta->len, ta->port, ta->mount);
+			spin_lock(&clp->cl_trunk_lock);
+		}
+		list_del(&ta->list);
+		kfree(ta);
+	}
+	spin_unlock(&clp->cl_trunk_lock);
+	nfs_put_client(clp);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_work);
+
+/**
+ * nfs4_trunk_add_async - add a session trunk to @clp off the caller's path
+ * @clp: nfs_client the caller holds a reference to
+ * @name: server address (not NUL-terminated)
+ * @len: length of @name
+ * @port: port for a @name that carries none
+ * @mount: @name is the address of a new mount of this server (TLS peer is
+ *         @clp's hostname); false for an fs_locations entry
+ *
+ * Queue @name for nfs4_trunk_work() unless it is already queued or being
+ * probed with @port.  The work holds one reference to @clp from the time its
+ * list becomes non-empty until it has emptied the list.  An allocation
+ * failure drops @name.
+ */
+void nfs4_trunk_add_async(struct nfs_client *clp,
+					   const char *name, unsigned int len,
+					   unsigned short port, bool mount)
+{
+	struct nfs4_trunk_addr *ta, *pos;
+	bool first;
+
+	KUNIT_STATIC_STUB_REDIRECT(nfs4_trunk_add_async, clp, name, len, port, mount);
+	if (!len)
+		return;
+	ta = kmalloc(struct_size(ta, name, len + 1), GFP_KERNEL);
+	if (!ta)
+		return;
+	ta->port = port;
+	ta->mount = mount;
+	ta->len = len;
+	memcpy(ta->name, name, len);
+	ta->name[len] = '\0';
+
+	spin_lock(&clp->cl_trunk_lock);
+	list_for_each_entry(pos, &clp->cl_trunk_addrs, list) {
+		if (pos->port == port && pos->mount == mount && pos->len == len &&
+		    !memcmp(pos->name, name, len)) {
+			spin_unlock(&clp->cl_trunk_lock);
+			kfree(ta);
 			return;
-		xprt_args.dstaddr = (struct sockaddr *)&addr;
-		xprt_args.addrlen = addrlen;
-		servername = kmalloc(srv_loc->len + 1, GFP_KERNEL);
-		if (!servername)
-			return;
-		memcpy(servername, srv_loc->data, srv_loc->len);
-		servername[srv_loc->len] = '\0';
-		xprt_args.servername = servername;
+		}
+	}
+	first = list_empty(&clp->cl_trunk_addrs);
+	list_add_tail(&ta->list, &clp->cl_trunk_addrs);
+	spin_unlock(&clp->cl_trunk_lock);
 
-		xprtdata.cred = nfs4_get_clid_cred(clp);
-		rpc_clnt_add_xprt(clp->cl_rpcclient, &xprt_args,
-				  rpc_clnt_setup_test_and_add_xprt,
-				  &rpcdata);
-		if (xprtdata.cred)
-			put_cred(xprtdata.cred);
-		kfree(servername);
+	/*
+	 * An empty list means the work has finished with it, so it is not
+	 * pending and this queue_work() succeeds.
+	 */
+	if (first) {
+		refcount_inc(&clp->cl_count);
+		WARN_ON_ONCE(!queue_work(system_dfl_long_wq, &clp->cl_trunk_work));
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_trunk_add_async);
 
 static bool _is_same_nfs4_pathname(struct nfs4_pathname *path1,
 				   struct nfs4_pathname *path2)
@@ -4263,7 +4490,7 @@ static int _nfs4_discover_trunking(struct nfs_server *server,
 	struct nfs_client *clp = server->nfs_client;
 	const struct nfs4_state_maintenance_ops *ops =
 		clp->cl_mvops->state_renewal_ops;
-	int status = -ENOMEM, i;
+	int status = -ENOMEM, i, j;
 
 	cred = ops->get_state_renewal_cred(clp);
 	if (cred == NULL) {
@@ -4282,17 +4509,21 @@ static int _nfs4_discover_trunking(struct nfs_server *server,
 	if (!locations->fattr)
 		goto out_free_2;
 
-	status = nfs4_proc_get_locations(server, fhandle, locations, page,
-					 cred);
+	status = clp->cl_mvops->mig_recovery_ops->get_locations(server, fhandle,
+								 locations, page,
+								 cred);
 	if (status)
 		goto out_free_3;
 
 	for (i = 0; i < locations->nlocations; i++) {
+		struct nfs4_fs_location *loc = &locations->locations[i];
+
 		if (!_is_same_nfs4_pathname(&locations->fs_path,
-					&locations->locations[i].rootpath))
+					&loc->rootpath))
 			continue;
-		test_fs_location_for_trunking(&locations->locations[i], clp,
-					      server);
+		for (j = 0; j < loc->nservers; j++)
+			nfs4_trunk_add_async(clp, loc->servers[j].data,
+					     loc->servers[j].len, server->port, false);
 	}
 out_free_3:
 	kfree(locations->fattr);
@@ -4305,25 +4536,19 @@ out_put_cred:
 	return status;
 }
 
-static int nfs4_discover_trunking(struct nfs_server *server,
-				  struct nfs_fh *fhandle)
+VISIBLE_IF_KUNIT int nfs4_discover_trunking(struct nfs_server *server,
+					   struct nfs_fh *fhandle)
 {
-	struct nfs4_exception exception = {
-		.interruptible = true,
-	};
 	struct nfs_client *clp = server->nfs_client;
-	int err = 0;
 
 	if (!nfs4_has_session(clp))
-		goto out;
-	do {
-		err = nfs4_handle_exception(server,
-				_nfs4_discover_trunking(server, fhandle),
-				&exception);
-	} while (exception.retry);
-out:
-	return err;
+		return 0;
+	if ((server->flags & NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT) &&
+	    !nfs4_trunk_default_ok(clp))
+		return 0;
+	return _nfs4_discover_trunking(server, fhandle);
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_discover_trunking);
 
 static int _nfs4_lookup_root(struct nfs_server *server, struct nfs_fh *fhandle,
 			     struct nfs_fattr *fattr)
@@ -9369,7 +9594,9 @@ static void nfs4_init_channel_attrs(struct nfs41_create_session_args *args,
 	args->fc_attrs.max_rqst_sz = max_rqst_sz;
 	args->fc_attrs.max_resp_sz = max_resp_sz;
 	args->fc_attrs.max_ops = NFS4_MAX_OPS;
-	args->fc_attrs.max_reqs = max_session_slots;
+	/* never ask for more than the fixed table can use */
+	args->fc_attrs.max_reqs = min_t(u32, max_session_slots,
+					 NFS4_SLOT_TOP_FIXED + 1);
 
 	dprintk("%s: Fore Channel : max_rqst_sz=%u max_resp_sz=%u "
 		"max_ops=%u max_reqs=%u\n",
@@ -9693,7 +9920,7 @@ static struct rpc_task *_nfs41_proc_sequence(struct nfs_client *clp,
 out_put_clp:
 	nfs_put_client(clp);
 out_err:
-	nfs41_release_slot(slot);
+	nfs41_release_slot(slot, NULL, NULL);
 	return ret;
 }
 

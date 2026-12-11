@@ -24,6 +24,7 @@ struct nfs_delegation {
 	__u64 change_attr;
 	unsigned long test_gen;
 	unsigned long flags;
+	struct timespec64 pushed_mtime; /* last mtime the server holds, under ->lock */
 	refcount_t refcount;
 	spinlock_t lock;
 	struct list_head entry;
@@ -76,6 +77,11 @@ int nfs4_proc_delegreturn(struct inode *inode, const struct cred *cred,
 int nfs4_open_delegation_recall(struct nfs_open_context *ctx, struct nfs4_state *state, const nfs4_stateid *stateid);
 int nfs4_lock_delegation_recall(struct file_lock *fl, struct nfs4_state *state, const nfs4_stateid *stateid);
 bool nfs4_copy_delegation_stateid(struct inode *inode, fmode_t flags, nfs4_stateid *dst, const struct cred **cred);
+bool nfs4_delegation_time_to_push(struct inode *inode, bool datasync,
+		nfs4_stateid *stateid, struct timespec64 *mtime,
+		const struct cred **cred);
+void nfs4_delegation_time_pushed(struct inode *inode,
+		const nfs4_stateid *stateid, const struct timespec64 *mtime);
 bool nfs4_refresh_delegation_stateid(nfs4_stateid *dst, struct inode *inode);
 
 struct nfs_delegation *nfs4_get_valid_delegation(const struct inode *inode);
@@ -118,6 +124,19 @@ static inline int nfs_have_delegated_atime(struct inode *inode)
 {
 	return NFS_PROTO(inode)->have_delegation(inode, FMODE_READ,
 						 NFS_DELEGATION_FLAG_TIME);
+}
+
+/*
+ * fsync(2) (not fdatasync) under a write delegation with delegated
+ * timestamps must hand the server the client's mtime if it is not the one
+ * the server already holds.
+ */
+static inline bool nfs_fsync_deleg_time_push(bool datasync, bool have_time_deleg_write,
+					     const struct timespec64 *mtime,
+					     const struct timespec64 *pushed)
+{
+	return !datasync && have_time_deleg_write &&
+	       !timespec64_equal(mtime, pushed);
 }
 
 static inline int nfs_have_delegated_mtime(struct inode *inode)

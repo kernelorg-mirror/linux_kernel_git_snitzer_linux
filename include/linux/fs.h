@@ -372,6 +372,11 @@ struct readahead_control;
 #define IOCB_NOSERIAL		(1 << 26)
 /* Cooperating kernel caller accepts an internal geometry result. */
 #define IOCB_DIO_GEOMETRY	(1 << 27)
+/*
+ * Kernel-internal, set by nfsd on its WRITE kiocbs: the file system may keep
+ * the c/mtime update in core (I_DIRTY_TIME), as a lazytime mount does.
+ */
+#define IOCB_LAZYTIME		(1 << 28)
 
 /* for use in trace events */
 #define TRACE_IOCB_STRINGS \
@@ -392,7 +397,8 @@ struct readahead_control;
 	{ IOCB_HAS_METADATA,	"AIO_HAS_METADATA" }, \
 	{ IOCB_DONTCACHE_NOKICK, "DONTCACHE_NOKICK" }, \
 	{ IOCB_DONTCACHE_DELAYED, "DONTCACHE_DELAYED" }, \
-	{ IOCB_NOSERIAL,	"NOSERIAL" }
+	{ IOCB_NOSERIAL,	"NOSERIAL" }, \
+	{ IOCB_LAZYTIME,	"LAZYTIME" }
 
 struct kiocb {
 	struct file		*ki_filp;

@@ -39,8 +39,12 @@
 #include <linux/nsproxy.h>
 #include <linux/pid_namespace.h>
 #include <linux/nfslocalio.h>
+#include <kunit/visibility.h>
 
 #include "nfs4_fs.h"
+#if IS_ENABLED(CONFIG_NFS_V4)
+#include "nfs4session.h"
+#endif
 #include "callback.h"
 #include "delegation.h"
 #include "iostat.h"
@@ -140,6 +144,237 @@ void unregister_nfs_version(struct nfs_subversion *nfs)
 EXPORT_SYMBOL_GPL(unregister_nfs_version);
 
 /*
+ * Transport growth for an nfs_client created without nconnect=.
+ *
+ * Such a client starts on one transport.  Once a period it samples its
+ * rpc_clnt's transports: a connected one with tasks queued on its sending
+ * queue (waiting for the transport write lock, which the TCP transport
+ * takes per send) is waiting, unless its holder waits for socket write
+ * space; an idle one (connected or not) is not, and one that is not
+ * connected but has tasks queued is left out: it is connecting or in
+ * reconnect backoff, holding its write lock for the connect, so its queue
+ * says nothing about send capacity.  A transport out of write space is
+ * limited by the network or the server, which another transport does not
+ * relieve, so it is counted but not waiting.  When more than
+ * half of the counted transports are waiting in two periods running, it
+ * adds as many transports as it has, at most NFS_GROW_STEP_MAX at a time:
+ * nfsd closes the oldest unvalidated connection past 64 server-wide, so a
+ * doubling step stays under that.  It stops at NFS_MAX_CONNECTIONS.
+ * Transports are never removed.
+ *
+ * A transport's write lock is held either by a task sending on a CPU or
+ * by one waiting for write space, which is not counted as waiting.  So a
+ * load submitted from k CPUs keeps at most about k transports waiting,
+ * whichever way sunrpc's nconnect_percpu routes tasks to transports, and
+ * stops growing once there are 2k or more (a one-CPU load stops at 2); a
+ * load across every CPU keeps doubling, and a client of an unreachable
+ * server does not grow.  With nconnect_percpu=Y each submitting CPU sends
+ * on its own transport and an added one stays idle and unconnected until
+ * a CPU is routed to it; with N (the default) tasks go round-robin to the
+ * least-queued transports, so an added transport connects and carries
+ * load at once, and the bound comes from the k senders alone.  queuelen
+ * (every outstanding RPC) and the backlog (TCP grows slots to 65536) do
+ * not say a transport is the limit.
+ *
+ * A v4.1+ client is capped by its session's fore-channel slot table: a task
+ * that finds every slot busy sleeps on the table before it reaches a
+ * transport, so no sending queue forms.  There a connected transport also
+ * counts as waiting when the table has waiters (outside a drain) and the
+ * transport has a reply outstanding.  The count then goes 1, 2, 4, 8, 16,
+ * 32, 64, 96, 128: 8 steps of two periods each (one to arm, one to add),
+ * so at least 16 s from the first saturated period.  (Worked example with
+ * today's values of NFS_GROW_STEP_MAX, NFS_MAX_CONNECTIONS and
+ * NFS_GROW_PERIOD; the literals follow from those constants.)  The signal
+ * cannot tell a slow connection from a slow server: ANY slot-saturated v4.1+ load,
+ * including one limited by a slow or disk-bound server, grows to
+ * NFS_MAX_CONNECTIONS and never shrinks (transports are never removed),
+ * stopped earlier only by idle transports (nothing outstanding, not waiting).
+ */
+#define NFS_GROW_PERIOD		HZ
+#define NFS_GROW_STEP_MAX	32U
+
+/* One address of the switch: entry 0 is cl_addr's IP on one port, or unbound */
+struct nfs_grow_addr {
+	struct rpc_xprt	*xprt;		/* first transport seen; NULL for entry 0 */
+	unsigned int	n;
+};
+
+struct nfs_grow_sample {
+	const struct nfs_client	*clp;
+	const struct sockaddr	*sap;	/* trunk room: the address asked about */
+	unsigned short		port;	/* entry 0 port: cl_addr's, else the first bound xprt's */
+	bool			exists;	/* a transport to sap is in the switch */
+	bool			slot_wait;	/* v4.1+: tasks wait for a session slot */
+	struct nfs_grow_addr	addr[NFS_MAX_TRANSPORTS];
+	unsigned int		naddrs;
+	unsigned int	nxprts;
+	unsigned int	counted;	/* idle, or connected */
+	unsigned int	waiting;	/* connected, with a sending queue and not out of
+					 * write space or, with slot_wait, a reply outstanding */
+};
+
+static int nfs_grow_sample_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt,
+				void *data)
+{
+	struct nfs_grow_sample *sample = data;
+
+	bool queued = READ_ONCE(xprt->sending.qlen);
+	struct sockaddr *xsap = (struct sockaddr *)&xprt->addr;
+	const struct sockaddr *csap = (const struct sockaddr *)&sample->clp->cl_addr;
+	unsigned short xport = rpc_get_port(xsap);
+	unsigned int i;
+
+	sample->nxprts++;
+	if (sample->sap && rpc_cmp_addr_port(xsap, sample->sap))
+		sample->exists = true;
+	if (!sample->port)
+		sample->port = rpc_get_port(csap);
+	if (rpc_cmp_addr(xsap, csap) && !sample->port)
+		sample->port = xport;
+	/* Entry 0: the primary IP on the one primary port, or unbound */
+	if (rpc_cmp_addr(xsap, csap) && (!xport || xport == sample->port)) {
+		sample->addr[0].n++;
+	} else {
+		for (i = 1; i < sample->naddrs; i++)
+			if (rpc_cmp_addr_port(xsap, (struct sockaddr *)
+					      &sample->addr[i].xprt->addr))
+				break;
+		if (i < sample->naddrs) {
+			sample->addr[i].n++;
+		} else if (sample->naddrs < NFS_MAX_TRANSPORTS) {
+			sample->addr[i].xprt = xprt_get(xprt);
+			sample->addr[i].n = 1;
+			sample->naddrs++;
+		}
+	}
+	if (!xprt_connected(xprt)) {
+		if (!queued)
+			sample->counted++;
+		return 0;
+	}
+	sample->counted++;
+	/*
+	 * A session client's tasks queue for a slot before they reach a
+	 * transport, so with the slot table full they show here only as
+	 * replies outstanding on the transports that carry them.  Only a
+	 * connected transport gets here: a disconnected one is never waiting.
+	 */
+	if ((queued && !test_bit(XPRT_WRITE_SPACE, &xprt->state)) ||
+	    (sample->slot_wait && READ_ONCE(xprt->pending.qlen)))
+		sample->waiting++;
+	return 0;
+}
+
+/*
+ * Do tasks wait for a fore-channel slot of @clp's v4.1+ session, outside a
+ * drain (session recovery, where the wait is not demand)?  Read once per
+ * period, by the growth work only; nfs4_shutdown_client() cancels that work
+ * before the session is destroyed.
+ * tbl->waiters (bit i: stripe i may have a sleeper) and the draining bit are
+ * read without a lock on purpose: a stale read only shifts a sample by one
+ * period, and the work takes no lock.  The mask is a superset of the real
+ * waiters: a bit is set before the task sleeps and cleared under the stripe
+ * lock only by a hand-off, a wake-all or a failed sleep, so a waiter that is
+ * signalled or cancelled leaves its bit set until the next slot release.  The
+ * sample can therefore read "waiting" with no sleeper (a false positive, so
+ * growth can continue to the cap while the table is full and the waiters are
+ * gone) but never misses a real waiter.
+ */
+static bool nfs_grow_slot_wait(struct nfs_client *clp)
+{
+#if IS_ENABLED(CONFIG_NFS_V4)
+	struct nfs4_session *session = READ_ONCE(clp->cl_session);
+
+	return session &&
+	       READ_ONCE(session->fc_slot_table.waiters) &&
+	       !nfs4_slot_tbl_draining(&session->fc_slot_table);
+#else
+	return false;
+#endif
+}
+
+static void nfs_client_grow_work(struct work_struct *work)
+{
+	struct nfs_client *clp = container_of(to_delayed_work(work),
+					      struct nfs_client, cl_grow_work);
+	struct rpc_clnt *clnt = clp->cl_rpcclient;
+	struct nfs_grow_sample sample = {
+		.clp = clp, .naddrs = 1, .slot_wait = nfs_grow_slot_wait(clp),
+	};
+	/* rpc_create()'s transport arguments for cl_addr, which it does not keep */
+	struct xprt_create args = {
+		.net		= clp->cl_net,
+		.ident		= clp->cl_proto,
+		.dstaddr	= (struct sockaddr *)&clp->cl_addr,
+		.addrlen	= clp->cl_addrlen,
+		.servername	= clp->cl_hostname,
+	};
+	unsigned int n, i, best;
+	bool grow;
+
+	rpc_clnt_iterate_for_each_xprt(clnt, nfs_grow_sample_xprt, &sample);
+	if (sample.nxprts >= NFS_MAX_CONNECTIONS)
+		goto out;
+	grow = 2 * sample.waiting > sample.counted;
+	if (!grow || !clp->cl_grow_ready) {
+		/* Only this work reads or writes cl_grow_ready */
+		clp->cl_grow_ready = grow;
+	} else {
+		/* Two periods running */
+		clp->cl_grow_ready = false;
+		n = min3(sample.nxprts, NFS_GROW_STEP_MAX,
+			 NFS_MAX_CONNECTIONS - sample.nxprts);
+		while (n--) {
+			/* The address holding the fewest transports, first on a tie */
+			best = 0;
+			for (i = 1; i < sample.naddrs; i++)
+				if (sample.addr[i].n < sample.addr[best].n)
+					best = i;
+			sample.addr[best].n++;
+			if (best) {
+				struct rpc_xprt *x = sample.addr[best].xprt;
+
+				args.dstaddr = (struct sockaddr *)&x->addr;
+				args.addrlen = x->addrlen;
+				args.servername = x->servername;
+			} else {
+				args.dstaddr = (struct sockaddr *)&clp->cl_addr;
+				args.addrlen = clp->cl_addrlen;
+				args.servername = clp->cl_hostname;
+			}
+			/* -EAGAIN: the transport switch is gone */
+			if (rpc_clnt_add_xprt(clnt, &args, NULL, NULL) == -EAGAIN)
+				goto out;
+		}
+	}
+	schedule_delayed_work(&clp->cl_grow_work, NFS_GROW_PERIOD);
+out:
+	for (i = 1; i < sample.naddrs; i++)
+		xprt_put(sample.addr[i].xprt);
+}
+
+/**
+ * nfs_client_start_grow - start transport growth for a new nfs_client
+ * @clp: nfs_client whose cl_rpcclient was just created
+ *
+ * Only an NFSv3 or NFSv4 TCP client that was created without nconnect= grows,
+ * over the addresses in its transport switch; every other client keeps the
+ * transports it was created with.  cl_hostname is the servername each added
+ * transport needs.
+ * nfs_free_client() cancels the work before it shuts the rpc_clnt down.
+ */
+void nfs_client_start_grow(struct nfs_client *clp)
+{
+	if (clp->cl_nconnect ||
+	    (clp->rpc_ops->version != 3 && clp->rpc_ops->version != 4) ||
+	    clp->cl_proto != XPRT_TRANSPORT_TCP || !clp->cl_hostname ||
+	    test_bit(NFS_CS_DS, &clp->cl_flags))
+		return;
+	schedule_delayed_work(&clp->cl_grow_work, NFS_GROW_PERIOD);
+}
+EXPORT_SYMBOL_GPL(nfs_client_start_grow);
+
+/*
  * Allocate a shared client record
  *
  * Since these are allocated/deallocated very rarely, we don't
@@ -179,7 +414,13 @@ struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *cl_init)
 	clp->cl_flags = cl_init->init_flags;
 	clp->cl_proto = cl_init->proto;
 	clp->cl_nconnect = cl_init->nconnect;
-	clp->cl_max_connect = cl_init->max_connect ? cl_init->max_connect : 1;
+	if (cl_init->ntrunk) {
+		memcpy(clp->cl_trunk, cl_init->trunk,
+		       cl_init->ntrunk * sizeof(clp->cl_trunk[0]));
+		clp->cl_ntrunk = cl_init->ntrunk;
+	}
+	INIT_DEFERRABLE_WORK(&clp->cl_grow_work, nfs_client_grow_work);
+	clp->cl_max_connect = cl_init->max_connect;
 	clp->cl_net = get_net_track(cl_init->net, &clp->cl_ns_tracker, GFP_KERNEL);
 
 #if IS_ENABLED(CONFIG_NFS_LOCALIO)
@@ -208,6 +449,40 @@ error_0:
 	return ERR_PTR(err);
 }
 EXPORT_SYMBOL_GPL(nfs_alloc_client);
+
+/* The address cap: a stored 0 means "not given". */
+unsigned int nfs_client_max_connect(const struct nfs_client *clp)
+{
+	if (clp->cl_max_connect)
+		return clp->cl_max_connect;
+	return clp->rpc_ops->version == 4 && clp->cl_minorversion ?
+	       NFS_MAX_TRANSPORTS : 1;
+}
+EXPORT_SYMBOL_GPL(nfs_client_max_connect);
+
+/*
+ * Room for one more address in @clp's switch: -EEXIST if @sap is there (takes
+ * precedence), -ENOSPC at the address or transport cap, else 0.  The caller
+ * serialises (the trunk work).  The walk always completes.
+ */
+int nfs_client_trunk_room(struct nfs_client *clp, const struct sockaddr *sap)
+{
+	struct nfs_grow_sample sample = { .clp = clp, .sap = sap, .naddrs = 1 };
+	unsigned int i;
+	int ret = 0;
+
+	rpc_clnt_iterate_for_each_xprt(clp->cl_rpcclient, nfs_grow_sample_xprt,
+				       &sample);
+	if (sample.exists)
+		ret = -EEXIST;
+	else if (sample.naddrs >= nfs_client_max_connect(clp) ||
+		 sample.nxprts + max(clp->cl_nconnect, 1U) > NFS_MAX_CONNECTIONS)
+		ret = -ENOSPC;
+	for (i = 1; i < sample.naddrs; i++)
+		xprt_put(sample.addr[i].xprt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nfs_client_trunk_room);
 
 #if IS_ENABLED(CONFIG_NFS_V4)
 static void nfs_cleanup_cb_ident_idr(struct net *net)
@@ -265,6 +540,9 @@ void nfs_free_client(struct nfs_client *clp)
 {
 	nfs_localio_free_client(clp);
 
+	/* No transport is added once the rpc_clnt is being shut down */
+	cancel_delayed_work_sync(&clp->cl_grow_work);
+
 	/* -EIO all pending I/O */
 	if (!IS_ERR(clp->cl_rpcclient))
 		rpc_shutdown_client(clp->cl_rpcclient);
@@ -302,19 +580,66 @@ void nfs_put_client(struct nfs_client *clp)
 EXPORT_SYMBOL_GPL(nfs_put_client);
 
 /*
+ * Is the addr= + trunkaddr= set of @data the set of @clp, in any order?  Both
+ * sets hold no address twice, so of equal size inclusion is equality.  The
+ * caller, nfs_client_addr_match(), sends two plain mounts elsewhere.
+ */
+VISIBLE_IF_KUNIT bool nfs_trunk_same_set(const struct nfs_client *clp,
+					 const struct nfs_client_initdata *data)
+{
+	const struct sockaddr *a = (const struct sockaddr *)data->addr;
+	unsigned int i, j;
+
+	if (clp->cl_ntrunk != data->ntrunk)
+		return false;
+	for (i = 0; i <= data->ntrunk; i++) {
+		if (i)
+			a = (const struct sockaddr *)&data->trunk[i - 1];
+		if (rpc_cmp_addr_port(a, (const struct sockaddr *)&clp->cl_addr))
+			continue;
+		for (j = 0; j < clp->cl_ntrunk; j++)
+			if (rpc_cmp_addr_port(a, (const struct sockaddr *)&clp->cl_trunk[j]))
+				break;
+		if (j == clp->cl_ntrunk)
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_trunk_same_set);
+
+/*
+ * May @clp carry the server address(es) of @data?  A trunkaddr= set shares
+ * only with the same set, in any order, so a plain mount never joins a set
+ * client nor a set mount a plain one.  Two plain mounts match on the full
+ * socket address, or on any address of the client's xprt_switch.
+ */
+VISIBLE_IF_KUNIT bool nfs_client_addr_match(const struct nfs_client *clp,
+					    const struct nfs_client_initdata *data)
+{
+	const struct sockaddr *sap = (const struct sockaddr *)data->addr;
+
+	if (data->ntrunk || clp->cl_ntrunk)
+		return nfs_trunk_same_set(clp, data);
+	if (rpc_cmp_addr_port(sap, (const struct sockaddr *)&clp->cl_addr))
+		return true;
+	/* Match all xprt_switch full socket addresses */
+	return !IS_ERR(clp->cl_rpcclient) &&
+	       rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient, sap);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_client_addr_match);
+
+/*
  * Find an nfs_client on the list that matches the initialisation data
  * that is supplied.
  */
 static struct nfs_client *nfs_match_client(const struct nfs_client_initdata *data)
 {
 	struct nfs_client *clp;
-	const struct sockaddr *sap = (struct sockaddr *)data->addr;
 	struct nfs_net *nn = net_generic(data->net, nfs_net_id);
 	int error;
 
 again:
 	list_for_each_entry(clp, &nn->nfs_client_list, cl_share_link) {
-	        const struct sockaddr *clap = (struct sockaddr *)&clp->cl_addr;
 		/* Don't match clients that failed to initialise properly */
 		if (clp->cl_cons_state < 0)
 			continue;
@@ -346,13 +671,8 @@ again:
 		    test_bit(NFS_CS_DS, &clp->cl_flags))
 			continue;
 
-		/* Match the full socket address */
-		if (!rpc_cmp_addr_port(sap, clap))
-			/* Match all xprt_switch full socket addresses */
-			if (IS_ERR(clp->cl_rpcclient) ||
-                            !rpc_clnt_xprt_switch_has_addr(clp->cl_rpcclient,
-							   sap))
-				continue;
+		if (!nfs_client_addr_match(clp, data))
+			continue;
 
 		/* Match the xprt security policy */
 		if (clp->cl_xprtsec.policy != data->xprtsec.policy)
@@ -533,6 +853,45 @@ void nfs_init_timeout_values(struct rpc_timeout *to, int proto,
 }
 EXPORT_SYMBOL_GPL(nfs_init_timeout_values);
 
+static_assert(ARRAY_SIZE(((struct nfs_client *)0)->cl_trunk) ==
+	      NFS_MAX_TRUNK_ADDRS - 1);
+
+/*
+ * Spread the nconnect transports of an NFSv3 trunkaddr= client over its
+ * address set, round-robin: transport i goes to address i mod (set size), so
+ * address a holds floor(N/k) + (a < N mod k) of N over k.  Transport 0 is
+ * rpc_create()'s, to cl_addr; the rest enter the switch through
+ * rpc_clnt_add_xprt() as rpc_create()'s nconnect loop adds them.  A transport
+ * that cannot be added costs the client that one transport.
+ *
+ * Each is joined by rpc_clnt_test_and_add_xprt(): a NULL ping on the new
+ * transport, which enters the switch only if it answers.  A dead member is
+ * dropped (logged by rpc_cb_add_xprt_done()), so it never carries an RPC and
+ * never blocks the post-MOUNT probe.  count_addr is false: the set, not
+ * max_connect, bounds the addresses, and nconnect repeats stay tested.
+ */
+static void nfs_add_trunk_xprts(struct nfs_client *clp)
+{
+	struct xprt_create args = {
+		.net		= clp->cl_net,
+		.ident		= clp->cl_proto,
+		.servername	= clp->cl_hostname,
+	};
+	struct rpc_add_xprt_ctl ctl = { };	/* count_addr false: no limit here */
+	unsigned int i;
+
+	/* Transport 0 is rpc_create()'s, on cl_addr */
+	for (i = 1; i < clp->cl_nconnect; i++) {
+		/* One family, so one address length */
+		args.addrlen = clp->cl_addrlen;
+		args.dstaddr = nfs_trunk_member(clp, i);
+		if (rpc_clnt_add_xprt(clp->cl_rpcclient, &args,
+				      rpc_clnt_test_and_add_xprt, &ctl) ==
+		    -EAGAIN)
+			break;
+	}
+}
+
 /*
  * Create an RPC client handle
  */
@@ -545,7 +904,7 @@ int nfs_create_rpc_client(struct nfs_client *clp,
 	struct rpc_create_args args = {
 		.net		= clp->cl_net,
 		.protocol	= clp->cl_proto,
-		.nconnect	= clp->cl_nconnect,
+		.nconnect	= clp->cl_ntrunk ? 1 : clp->cl_nconnect,
 		.address	= (struct sockaddr *)&clp->cl_addr,
 		.addrsize	= clp->cl_addrlen,
 		.timeout	= cl_init->timeparms,
@@ -588,7 +947,9 @@ int nfs_create_rpc_client(struct nfs_client *clp,
 
 	clnt->cl_principal = clp->cl_principal;
 	clp->cl_rpcclient = clnt;
-	clnt->cl_max_connect = clp->cl_max_connect;
+	clnt->cl_max_connect = nfs_client_max_connect(clp);
+	if (clp->cl_ntrunk)
+		nfs_add_trunk_xprts(clp);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nfs_create_rpc_client);
@@ -704,7 +1065,8 @@ struct nfs_client *nfs_init_client(struct nfs_client *clp,
 	if (error < 0) {
 		nfs_put_client(clp);
 		clp = ERR_PTR(error);
-	}
+	} else
+		nfs_client_start_grow(clp);
 	return clp;
 }
 EXPORT_SYMBOL_GPL(nfs_init_client);
@@ -765,6 +1127,8 @@ static int nfs_init_server(struct nfs_server *server,
 		.timeparms = &timeparms,
 		.cred = server->cred,
 		.nconnect = ctx->nfs_server.nconnect,
+		.trunk = ctx->nfs_server.trunk,
+		.ntrunk = ctx->nfs_server.ntrunk,
 		.init_flags = (1UL << NFS_CS_REUSEPORT),
 		.xprtsec = ctx->xprtsec,
 	};
@@ -978,16 +1342,21 @@ static int nfs_probe_fsinfo(struct nfs_server *server, struct nfs_fh *mntfh, str
 		nfs_server_publish_name_caps(server);
 	}
 
-	if (clp->rpc_ops->discover_trunking != NULL &&
-			(server->caps & NFS_CAP_FS_LOCATIONS &&
-			 (server->flags & NFS_MOUNT_TRUNK_DISCOVERY))) {
-		error = clp->rpc_ops->discover_trunking(server, mntfh);
-		if (error < 0)
-			return error;
-	}
-
 	return 0;
 }
+
+/* Discovery is advisory: one attempt, the result is dropped. */
+VISIBLE_IF_KUNIT void nfs_server_discover_trunking(struct nfs_server *server,
+						   struct nfs_fh *mntfh)
+{
+	struct nfs_client *clp = server->nfs_client;
+
+	if (clp->rpc_ops->discover_trunking != NULL &&
+	    (server->caps & NFS_CAP_FS_LOCATIONS) &&
+	    (server->flags & NFS_MOUNT_TRUNK_DISCOVERY))
+		clp->rpc_ops->discover_trunking(server, mntfh);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs_server_discover_trunking);
 
 /*
  * Grab the destination's particulars, including lease expiry time.
@@ -1007,6 +1376,8 @@ int nfs_probe_server(struct nfs_server *server, struct nfs_fh *mntfh)
 	/* Sanity: the probe won't work if the destination server
 	 * does not recognize the migrated FH. */
 	error = nfs_probe_fsinfo(server, mntfh, fattr);
+	if (!error)
+		nfs_server_discover_trunking(server, mntfh);
 
 	nfs_free_fattr(fattr);
 	return error;
@@ -1102,6 +1473,7 @@ struct nfs_server *nfs_alloc_server(void)
 	INIT_LIST_HEAD(&server->ss_src_copies);
 
 	atomic_set(&server->active, 0);
+	INIT_WORK(&server->deactivate_work, nfs_sb_deactive_workfn);
 	atomic_long_set(&server->nr_active_delegations, 0);
 
 	server->io_stats = nfs_alloc_iostats();

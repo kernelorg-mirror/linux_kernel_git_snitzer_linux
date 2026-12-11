@@ -797,6 +797,8 @@ xfs_fs_inode_init_once(
 	INIT_LIST_HEAD(&ip->i_noserial_dios);
 	mutex_init(&ip->i_noserial_serial);
 	mutex_init(&ip->i_noserial_eof);
+	spin_lock_init(&ip->i_dw_lock);
+	seqcount_spinlock_init(&ip->i_dw_seq, &ip->i_dw_lock);
 }
 
 /*

@@ -822,13 +822,10 @@ static void nfs4_callback_free_slot(struct nfs4_session *session,
 {
 	struct nfs4_slot_table *tbl = &session->bc_slot_table;
 
-	spin_lock(&tbl->slot_tbl_lock);
-	/*
-	 * Let the state manager know callback processing done.
-	 * A single slot, so highest used slotid is either 0 or -1
-	 */
-	nfs4_free_slot(tbl, slot);
-	spin_unlock(&tbl->slot_tbl_lock);
+	/* A back-channel table has no rpc waiter and the put is never entered with slot_tbl_lock held (R-lock) */
+	WARN_ON_ONCE(READ_ONCE(tbl->waiters));
+	/* Let the state manager know callback processing done */
+	nfs4_slot_put(tbl, slot->slot_nr);
 }
 
 static void nfs4_cb_free_slot(struct cb_process_state *cps)

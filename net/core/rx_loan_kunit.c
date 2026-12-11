@@ -6,9 +6,11 @@
  */
 
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma_evict.h>
 #include <linux/delay.h>
 #include <linux/gfp.h>
 #include <linux/kthread.h>
@@ -1384,16 +1386,37 @@ static void rx_loan_region_write_cap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
 }
 
+static void rx_loan_kunit_dev_restore(void *data)
+{
+	page_pool_rx_region_kunit_param("dev", data, NULL);
+}
+
+/* rx_region_dev is @val for the test, and what it was after. */
+static void rx_loan_kunit_dev_list(struct kunit *test, const char *val)
+{
+	char *saved = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("dev", NULL,
+							      saved), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_dev_restore, saved), 0);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("dev", val, NULL),
+			0);
+}
+
 /*
  * The computed size on the qualified shapes: kNFSd's floor is two
  * double-buffered records of one maximum payload (1 MiB) per thread,
- * nrthreads * 4 * (payload pages + 1).
+ * nrthreads * 4 * (payload pages + 1), and with a device listed a demand
+ * comes with the write budget's headroom.
  */
 static void rx_loan_region_size_for_test(struct kunit *test)
 {
 	unsigned long big = 1UL << 30;	/* pages: no memory cap */
 	unsigned long payload = (1UL << 20) >> PAGE_SHIFT;
 
+	rx_loan_kunit_dev_list(test, "rx-loan-listed");
 	/* Nothing asks: no region. */
 	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_size_for(0, 0, big), 0UL);
 	/* A READ server whose NIC has no page_pool, 192 threads. */
@@ -1406,7 +1429,8 @@ static void rx_loan_region_size_for_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test,
 			page_pool_rx_region_kunit_size_for(256,
 				8 * 4 * (payload + 1), big),
-			roundup_pow_of_two(256 + 8 * 4 * (payload + 1)));
+			roundup_pow_of_two(256 + 8 * 4 * (payload + 1) +
+					   RX_LOAN_REGION_WRITE_HEADROOM));
 	/* At least one maximum READ. */
 	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_size_for(1, 0, big),
 			roundup_pow_of_two(PAGE_POOL_RX_REGION_READ_MIN));
@@ -2196,6 +2220,40 @@ static void rx_loan_region_param_test(struct kunit *test)
 }
 
 /*
+ * A failed carve is re-armed by a write of page_pool.rx_region_pages and
+ * by one of rx_region_read_pages (its parameter and debugfs file share the
+ * setter), as by sunrpc.svc_tcp_rx_region_reads=Y (svcsock_kunit.c).
+ * read_pages re-arms only while no region exists, so the case needs none.
+ */
+static void rx_loan_region_rearm_test(struct kunit *test)
+{
+	unsigned int pages, read_pages;
+	bool failed;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region is carved already");
+	rx_loan_kunit_region_save(test);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("pages", "4096",
+							      NULL), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_EQ(test, pages, 4096U);
+	KUNIT_EXPECT_FALSE(test, failed);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("read_pages",
+				"0", NULL), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_FALSE(test, failed);
+
+	page_pool_rx_region_kunit_config(0, 0, true);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_read_param(0), 0);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_FALSE(test, failed);
+}
+
+/*
  * Region accounting across a resize, over real KUnit regions: the pages are
  * a region's own, and resizing one is removing it and publishing another,
  * as page_pool_rx_region_reap() and the next pool's carve do.  Nothing is
@@ -2647,6 +2705,22 @@ struct rx_loan_kunit_pp {
 	struct page *taken[RX_LOAN_KUNIT_PP_LARGE_WRITE];
 };
 
+/* READ descriptors are boot-lifetime state: forget what a case bound. */
+static void rx_loan_kunit_txs_forget(void *data)
+{
+	rx_loan_kunit_txs_reset();
+}
+
+static int rx_loan_kunit_txs_allocs;
+
+static bool rx_loan_kunit_txs_alloc_fails(unsigned long nr, void **txs,
+					  u32 **links,
+					  struct rx_loan_tx_chain **chains)
+{
+	rx_loan_kunit_txs_allocs++;
+	return false;
+}
+
 static void rx_loan_kunit_pp_destroy(void *data)
 {
 	struct rx_loan_kunit_pp *pp = data;
@@ -2666,9 +2740,9 @@ static void rx_loan_kunit_pp_remove(void *data)
  * A region of 1 << @order pages of its own and a pool bound to it (to
  * @dev's slot when @dev is set), both gone with the test.
  */
-static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
-						       unsigned int order,
-						       struct device *dev)
+static struct rx_loan_kunit_pp *rx_loan_kunit_pp_region(struct kunit *test,
+							unsigned int order,
+							unsigned long nr_read)
 {
 	struct rx_loan_kunit_pp *pp;
 	int ret;
@@ -2682,12 +2756,22 @@ static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, pp->base);
 	split_page(pp->base, order);
 	ret = page_pool_rx_region_kunit_install(pp->base, 1UL << order,
-						RX_LOAN_KUNIT_PP_READ);
+						nr_read);
 	if (ret)
 		rx_loan_kunit_carved_free(pp->base, order);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			rx_loan_kunit_pp_remove, pp), 0);
+	return pp;
+}
+
+static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
+						       unsigned int order,
+						       struct device *dev)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_region(test, order,
+						RX_LOAN_KUNIT_PP_READ);
+
 	pp->pool = page_pool_rx_region_kunit_pool_dev(dev);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pp->pool));
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
@@ -2699,6 +2783,54 @@ static struct rx_loan_kunit_pp *rx_loan_kunit_pp_order(struct kunit *test,
 static struct rx_loan_kunit_pp *rx_loan_kunit_pp(struct kunit *test)
 {
 	return rx_loan_kunit_pp_order(test, RX_LOAN_KUNIT_CARVED_ORDER, NULL);
+}
+
+/* A region, @nr_read pages for READs, sized so a READ can bind it; READ descriptors fail. */
+static void rx_loan_kunit_txs_region(struct kunit *test, unsigned long nr_read)
+{
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	/* a configured size is what lets a READ bind the region */
+	rx_loan_kunit_region_save(test);
+	page_pool_rx_region_kunit_config(1UL << RX_LOAN_KUNIT_CARVED_ORDER, 0,
+					 false);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_txs_forget, NULL), 0);
+	rx_loan_kunit_txs_allocs = 0;
+	rx_loan_kunit_pp_region(test, RX_LOAN_KUNIT_CARVED_ORDER, nr_read);
+}
+
+/*
+ * A failed READ descriptor allocation is not for the boot: later sends
+ * make no attempt until a second has passed, then the next binds.
+ */
+static void rx_loan_tx_bind_transient_failure_test(struct kunit *test)
+{
+	rx_loan_kunit_txs_region(test, RX_LOAN_KUNIT_PP_READ);
+	kunit_activate_static_stub(test, rx_loan_txs_alloc,
+				   rx_loan_kunit_txs_alloc_fails);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_allocs, 1);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_allocs, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_span(), 0UL);
+
+	kunit_deactivate_static_stub(test, rx_loan_txs_alloc);
+	rx_loan_kunit_txs_retry_now();
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_NE(test, rx_loan_tx_span(), 0UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 1UL);
+}
+
+/* A region with no READ partition lends its write partition to READs. */
+static void rx_loan_tx_bind_read_fallback_test(struct kunit *test)
+{
+	rx_loan_kunit_txs_region(test, 0);
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_bind());
+	KUNIT_EXPECT_NE(test, rx_loan_tx_span(), 0UL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), 0UL);
 }
 
 static bool rx_loan_kunit_pp_in_region(const struct rx_loan_kunit_pp *pp,
@@ -3170,7 +3302,1681 @@ static void rx_loan_region_fallback_healthy_put_test(struct kunit *test)
 	}
 }
 
+/*
+ * Default write budgets, region pages and bound pools: the stand-in gives
+ * the region's size and read split, the fixture's region the bound pools.
+ */
+#define RX_LOAN_KUNIT_RINGS_LEFT	64	/* write pages credit may take */
+
+/* A default (unconfigured) write budget, as a netns's or nvmet-tcp's. */
+static struct rx_loan_budget *rx_loan_kunit_default_budget(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_budget(test, 0, 0);
+
+	WRITE_ONCE(lb->cfg_default, true);
+	rx_loan_budget_reconfigure(lb);
+	return lb;
+}
+
+static void rx_loan_kunit_pool_destroy(void *pool)
+{
+	page_pool_destroy(pool);
+}
+
+/* One more pool bound to the fixture's region, gone with the test. */
+static struct page_pool *rx_loan_kunit_rings_pool(struct kunit *test)
+{
+	struct page_pool *pool = page_pool_rx_region_kunit_pool();
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_pool_destroy, pool), 0);
+	return pool;
+}
+
+/*
+ * A stand-in whose write partition is @rings ring pages of bound pools,
+ * the headroom and RX_LOAN_KUNIT_RINGS_LEFT more.
+ */
+static void rx_loan_kunit_rings_standin(struct kunit *test,
+					unsigned long rings)
+{
+	rx_loan_kunit_standin(test, rings + RX_LOAN_REGION_WRITE_HEADROOM +
+			      RX_LOAN_KUNIT_RINGS_LEFT + RX_LOAN_KUNIT_PP_READ,
+			      RX_LOAN_KUNIT_PP_READ);
+}
+
+/*
+ * With a pool bound (none waits, so the NIC term is 0) its ring draws on
+ * the write partition with no credit charged: the default write budget is
+ * the partition less the ring and the headroom, and 0 when they cover it.
+ */
+static void rx_loan_region_write_rings_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	unsigned long ring = pp->pool->p.pool_size;
+	struct rx_loan_budget *lb;
+
+	KUNIT_ASSERT_TRUE(test, page_pool_rx_region_pools_bound());
+	rx_loan_kunit_rings_standin(test, ring);
+	lb = rx_loan_kunit_default_budget(test);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb),
+			(long)RX_LOAN_KUNIT_RINGS_LEFT);
+
+	/* A partition the ring and headroom cover leaves no write budget. */
+	rx_loan_kunit_region(ring + RX_LOAN_REGION_WRITE_HEADROOM +
+			     RX_LOAN_KUNIT_PP_READ, RX_LOAN_KUNIT_PP_READ);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, 0U);
+}
+
+/*
+ * A pool attaching takes its ring from the default write budget, at the
+ * next reconfigure, and gives it back when it detaches.
+ */
+static void rx_loan_region_write_rings_attach_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	unsigned long ring = pp->pool->p.pool_size;
+	struct rx_loan_budget *lb;
+	struct page_pool *second;
+
+	rx_loan_kunit_rings_standin(test, 2 * ring);
+	lb = rx_loan_kunit_default_budget(test);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)(ring + RX_LOAN_KUNIT_RINGS_LEFT));
+
+	second = rx_loan_kunit_rings_pool(test);
+	KUNIT_EXPECT_EQ(test, second->p.pool_size, ring);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+
+	kunit_release_action(test, rx_loan_kunit_pool_destroy, second);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)(ring + RX_LOAN_KUNIT_RINGS_LEFT));
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb),
+			(long)(ring + RX_LOAN_KUNIT_RINGS_LEFT));
+}
+
+/*
+ * Parking does not move a pool's ring: a page parked in the pool's cache
+ * or stack, or put back to the region, leaves the default write budget as
+ * it was, and so does the pool's rebinding.
+ */
+static void rx_loan_region_write_rings_park_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	unsigned long ring = pp->pool->p.pool_size;
+	struct rx_loan_budget *lb;
+	struct page *page;
+	bool direct;
+
+	rx_loan_kunit_rings_standin(test, ring);
+	lb = rx_loan_kunit_default_budget(test);
+	KUNIT_ASSERT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+	for (direct = false;; direct = true) {
+		page = page_pool_alloc_pages(pp->pool, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, page);
+		rx_loan_budget_reconfigure(lb);
+		KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+		page_pool_put_full_page(pp->pool, page, direct);
+		rx_loan_budget_reconfigure(lb);
+		KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+		if (direct)
+			break;
+	}
+	rx_loan_kunit_pp_repool(test, pp, NULL);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+}
+
+/*
+ * With no listed device no pool binds: the default write budget is the
+ * whole write partition, as before rings were left out.
+ */
+static void rx_loan_region_write_no_rings_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	rx_loan_kunit_rings_standin(test, 0);
+	lb = rx_loan_kunit_default_budget(test);
+	KUNIT_EXPECT_FALSE(test, page_pool_rx_region_pools_bound());
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)(RX_LOAN_REGION_WRITE_HEADROOM +
+						RX_LOAN_KUNIT_RINGS_LEFT));
+}
+
+/*
+ * A pool attaching while credit is held shrinks the default write budget
+ * below it: the credit stays held, avail goes below 0, and the return
+ * leaves avail at the new budget.
+ */
+static void rx_loan_region_write_rings_held_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	const u32 held = 2 * RX_LOAN_KUNIT_RINGS_LEFT;
+	unsigned long ring = pp->pool->p.pool_size;
+	struct rx_loan_kunit_waiter a;
+	struct rx_loan_budget *lb;
+
+	rx_loan_kunit_rings_standin(test, 2 * ring);
+	lb = rx_loan_kunit_default_budget(test);
+	rx_loan_kunit_waiter_init(&a, false, 0);
+	KUNIT_ASSERT_TRUE(test, rx_loan_admit(lb, NULL, &a.w, &a.cr, held,
+					      false));
+
+	rx_loan_kunit_rings_pool(test);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+	KUNIT_EXPECT_EQ(test, a.cr.credit, held);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb),
+			(long)RX_LOAN_KUNIT_RINGS_LEFT - held);
+
+	rx_loan_kunit_return(&a);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb),
+			(long)RX_LOAN_KUNIT_RINGS_LEFT);
+}
+
+/*
+ * A pool its driver destroys with a page still out (in an skb, a receive
+ * queue or a loan) has no ring any more: its ring leaves the default write
+ * budget at the destroy, not when its last page comes back and it is freed,
+ * and the free takes nothing more out.
+ */
+static void rx_loan_region_write_rings_destroy_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	unsigned long ring = pp->pool->p.pool_size;
+	struct rx_loan_budget *lb;
+	struct page_pool *second;
+	struct page *page;
+
+	rx_loan_kunit_rings_standin(test, 2 * ring);
+	lb = rx_loan_kunit_default_budget(test);
+	second = page_pool_rx_region_kunit_pool();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(second));
+	page = page_pool_alloc_pages(second, GFP_KERNEL);
+	if (!page)
+		page_pool_destroy(second);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_ring_pages(), 2 * ring);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget, (u32)RX_LOAN_KUNIT_RINGS_LEFT);
+
+	page_pool_destroy(second);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_ring_pages(), ring);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget,
+			(u32)(ring + RX_LOAN_KUNIT_RINGS_LEFT));
+
+	/* The page back, the pool is freed: its unbind leaves the term. */
+	page_pool_put_full_page(second, page, false);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_release(second), 0);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_ring_pages(), ring);
+	rx_loan_budget_reconfigure(lb);
+	KUNIT_EXPECT_EQ(test, lb->budget,
+			(u32)(ring + RX_LOAN_KUNIT_RINGS_LEFT));
+}
+
+/*
+ * A listed device's pool, created as a driver creates it, attaches to the
+ * region that exists (page_pool_rx_region_get()) with its ring, sized by
+ * its pool size, in the term; destroyed, its ring leaves the term.
+ */
+static void rx_loan_region_write_rings_listed_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	struct page_pool_params params = {
+		.order = 0,
+		.pool_size = pp->pool->p.pool_size / 4,
+		.nid = NUMA_NO_NODE,
+	};
+	unsigned long ring = pp->pool->p.pool_size;
+	struct page_pool *pool;
+
+	params.dev = kunit_device_register(test, "rx-loan-listed");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, params.dev);
+	rx_loan_kunit_dev_list(test, dev_name(params.dev));
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_ring_pages(), ring);
+
+	pool = page_pool_create(&params);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_pool_destroy, pool), 0);
+	KUNIT_EXPECT_PTR_EQ(test, pool->rx_region, pp->pool->rx_region);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_ring_pages(),
+			ring + params.pool_size);
+
+	kunit_release_action(test, rx_loan_kunit_pool_destroy, pool);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_ring_pages(), ring);
+}
+
+/*
+ * The smallest shape at the computed size: one listed device with one
+ * queue whose ring is 1024 pages (the fixture's pool, bound, so the NIC
+ * term is 0) and nvmet-tcp the only consumer.  The write partition a carve
+ * computes for that ring and the consumers' demand leaves a default write
+ * budget of at least the demand once the pool is bound: never 0, so
+ * lending is on.  nvmet-tcp's floor is private to its driver; the least
+ * demand any consumer asks, one page, is the tightest case of it, checked
+ * through rx_loan_region_write_default() for one queue and through the
+ * size formula for 1 to 32 such queues.
+ */
+static void rx_loan_region_write_default_size_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp(test);
+	unsigned long big = 1UL << 30;	/* pages: no memory cap */
+	unsigned long ring = pp->pool->p.pool_size;
+	unsigned long nr, nr_read, q;
+	struct rx_loan_budget *lb;
+
+	rx_loan_kunit_dev_list(test, "rx-loan-listed");
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_ring_pages(), ring);
+	nr = page_pool_rx_region_kunit_split_for(ring, 1, 0, big, &nr_read);
+	rx_loan_kunit_standin(test, nr, nr_read);
+	lb = rx_loan_kunit_default_budget(test);
+	KUNIT_EXPECT_GT(test, lb->budget, 0U);
+	KUNIT_EXPECT_EQ(test, lb->budget + ring + RX_LOAN_REGION_WRITE_HEADROOM,
+			nr - nr_read);
+
+	for (q = 1; q <= 32; q++) {
+		nr = page_pool_rx_region_kunit_split_for(q * ring, 1, 0, big,
+							 &nr_read);
+		KUNIT_EXPECT_GT_MSG(test, nr - nr_read,
+				    q * ring + RX_LOAN_REGION_WRITE_HEADROOM,
+				    "%lu queues", q);
+	}
+}
+
+/*
+ * Region off and no listed device: behaviour is unchanged.  With demand
+ * and no device listed (kNFSd's confined READs carve such a region, and no
+ * pool can bind to it) the computed write partition is the demand rounded
+ * up as before overlay 45, with no write headroom: the default budget
+ * leaves the headroom out only while pools are bound.  One kNFSd thread's
+ * floor, 4 * (payload pages + 1), is at least one maximum READ.  With a
+ * device listed the same demand comes with the headroom.
+ */
+static void rx_loan_region_write_unlisted_size_test(struct kunit *test)
+{
+	unsigned long big = 1UL << 30;	/* pages: no memory cap */
+	unsigned long demand = 4 * (((1UL << 20) >> PAGE_SHIFT) + 1);
+	unsigned long nr, nr_read;
+
+	rx_loan_kunit_dev_list(test, "");
+	nr = page_pool_rx_region_kunit_split_for(0, demand, 0, big, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr - nr_read, roundup_pow_of_two(demand));
+
+	rx_loan_kunit_dev_list(test, "rx-loan-listed");
+	nr = page_pool_rx_region_kunit_split_for(0, demand, 0, big, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr - nr_read,
+			roundup_pow_of_two(demand +
+					   RX_LOAN_REGION_WRITE_HEADROOM));
+}
+
+/*
+ * The carves the test sees start: how many, and the size the first
+ * computed on a host of @ram pages.
+ */
+struct rx_loan_kunit_carve {
+	unsigned long ram;
+	int calls;
+	unsigned long nr;
+};
+
+static void rx_loan_kunit_carve_seen(void *arg)
+{
+	struct rx_loan_kunit_carve *seen = arg;
+
+	if (!seen->calls++)
+		seen->nr = page_pool_rx_region_kunit_carve_size(seen->ram);
+}
+
+/* A carve's allocation that fails, as on a fragmented host. */
+static struct page *rx_loan_kunit_no_pages(void *arg, unsigned long nr)
+{
+	return NULL;
+}
+
+static void rx_loan_kunit_carve_off(void *data)
+{
+	page_pool_rx_region_kunit_pages(NULL, NULL);
+	page_pool_rx_region_kunit_on_carve(NULL, NULL);
+}
+
+static const unsigned long rx_loan_kunit_queues[] = {
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+	17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+};
+
+static void rx_loan_kunit_queues_desc(const unsigned long *q, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%lu queues", *q);
+}
+
+KUNIT_ARRAY_PARAM(rx_loan_kunit_queues, rx_loan_kunit_queues,
+		  rx_loan_kunit_queues_desc);
+
+/*
+ * The region a listed device's pools are carved, with no region yet and
+ * none of its pools waiting: one listed device brings up its queues, each
+ * a pool whose ring is 1024 pages, and nvmet-tcp has registered its
+ * demand (no rx_region_pages override) beside what is already asked for
+ * (another consumer's demand, a live kNFSd's, and other listed devices'
+ * waiting rings, both counted), then takes its first connection
+ * (rx_loan_region_carve()).  Whichever carve comes first, at a pool's
+ * creation (page_pool_rx_region_get()) or at the connection, it is sized
+ * for every ring of the device: the default write budget it leaves once
+ * they are bound, the write partition less every waiting ring's pages and
+ * RX_LOAN_REGION_WRITE_HEADROOM, is not 0, so lending is on, at each
+ * queue count.  The consumer's floor, its READ floor too as nvmet-tcp's
+ * is, is one page: the tightest case of nvmet-tcp's, as in
+ * rx_loan_region_write_default_size_test.  The carve is seen as it starts
+ * and its allocation fails: no region outlives the case for another
+ * consumer's READs to hold, and none they hold is freed or resized.
+ */
+static void rx_loan_region_write_pool_carve_test(struct kunit *test)
+{
+	const unsigned long *q = test->param_value;
+	struct page_pool_params params = {
+		.order = 0,
+		.pool_size = 1024,
+		.nid = NUMA_NO_NODE,
+	};
+	struct rx_loan_kunit_carve *seen;
+	struct rx_loan_consumer *c;
+	unsigned long i, nr, nr_read, demand, nic;
+	struct page_pool *pool;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	rx_loan_kunit_region_save(test);
+	page_pool_rx_region_kunit_config(0, 0, false);
+	params.dev = kunit_device_register(test, "rx-loan-carve");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, params.dev);
+	rx_loan_kunit_dev_list(test, dev_name(params.dev));
+	seen = kunit_kzalloc(test, sizeof(*seen), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, seen);
+	seen->ram = 1UL << 30;	/* pages: no memory cap */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_carve_off, NULL), 0);
+	page_pool_rx_region_kunit_on_carve(rx_loan_kunit_carve_seen, seen);
+	page_pool_rx_region_kunit_pages(rx_loan_kunit_no_pages, NULL);
+
+	demand = page_pool_rx_region_kunit_demand(&nic);
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_EQ(test, rx_loan_consumer_register(c, NULL, "nvmet-tcp",
+							1), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_consumer_stop, c), 0);
+	nr = page_pool_rx_region_kunit_split_for(nic + *q * params.pool_size,
+			demand + c->floor,
+			page_pool_rx_region_kunit_read_demand(), seen->ram,
+			&nr_read);
+
+	for (i = 0; i < *q; i++) {
+		pool = page_pool_create(&params);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				rx_loan_kunit_pool_destroy, pool), 0);
+	}
+	rx_loan_region_carve();
+
+	KUNIT_EXPECT_EQ(test, seen->calls, 1);
+	KUNIT_EXPECT_EQ_MSG(test, seen->nr, nr,
+			    "%lu queues: not sized for every ring", *q);
+	KUNIT_EXPECT_GT_MSG(test, seen->nr - nr_read,
+			    nic + *q * params.pool_size +
+			    RX_LOAN_REGION_WRITE_HEADROOM,
+			    "%lu queues: default write budget 0", *q);
+}
+
+/* A first READ's carve, stalled where it allocates the region's pages. */
+struct rx_loan_kunit_stall {
+	struct completion entered, release, done;
+	bool bound;
+};
+
+static void rx_loan_kunit_alloc_stall(void *arg)
+{
+	struct rx_loan_kunit_stall *st = arg;
+
+	complete(&st->entered);
+	wait_for_completion(&st->release);
+}
+
+static int rx_loan_kunit_first_read(void *arg)
+{
+	struct rx_loan_kunit_stall *st = arg;
+
+	st->bound = page_pool_rx_region_bind_reads();
+	complete(&st->done);
+	return 0;
+}
+
+static void rx_loan_kunit_alloc_off(void *data)
+{
+	page_pool_rx_region_kunit_on_alloc(NULL, NULL);
+}
+
+/*
+ * A first READ never waits for the region's allocation, and the allocation
+ * runs without rx_region_mutex.  alloc_contig_pages() migrates pages and
+ * can wait on a locked folio whose I/O only an nfsd thread can complete (a
+ * loopback mount, an nvmet-tcp loopback device): a kNFSd READ that carved
+ * under the mutex hung every other READ behind it (LK-117 c006).  The case
+ * stalls the allocation as that folio did, from a thread that is not the
+ * test's, so bind_reads() runs as an nfsd thread's would.  The READ returns
+ * unbound while the carve is stalled, and the mutex is free.
+ */
+static void rx_loan_region_first_read_carve_test(struct kunit *test)
+{
+	struct rx_loan_kunit_stall *st;
+	struct task_struct *t;
+	bool locked, returned;
+
+	if (page_pool_rx_region_size())
+		kunit_skip(test, "a region is carved or configured already");
+	rx_loan_kunit_region_save(test);
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	init_completion(&st->entered);
+	init_completion(&st->release);
+	init_completion(&st->done);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_alloc_off, NULL), 0);
+	page_pool_rx_region_kunit_on_alloc(rx_loan_kunit_alloc_stall, st);
+	page_pool_rx_region_kunit_config(PAGE_POOL_RX_REGION_READ_MIN, 0,
+					 false);
+
+	t = kthread_run(rx_loan_kunit_first_read, st, "rx-loan-first-read");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	if (!wait_for_completion_timeout(&st->entered, 10 * HZ)) {
+		complete_all(&st->release);
+		wait_for_completion(&st->done);
+		page_pool_rx_region_kunit_flush();
+		page_pool_rx_region_kunit_remove(true);
+		KUNIT_FAIL(test, "the first READ carved no region");
+		return;
+	}
+	locked = page_pool_rx_region_kunit_locked();
+	returned = wait_for_completion_timeout(&st->done, 2 * HZ);
+	/* Let it go before judging, so a failing case does not hang. */
+	complete_all(&st->release);
+	if (!returned)
+		wait_for_completion(&st->done);
+	page_pool_rx_region_kunit_flush();
+	KUNIT_EXPECT_FALSE_MSG(test, locked,
+			       "the region is allocated under rx_region_mutex");
+	KUNIT_EXPECT_TRUE_MSG(test, returned,
+			      "a first READ waits for the region's allocation");
+	KUNIT_EXPECT_FALSE(test, st->bound);
+	page_pool_rx_region_kunit_remove(true);
+}
+
+/* A consumer carve that starts while a READ's carve is stalled. */
+struct rx_loan_kunit_icreq {
+	struct rx_loan_kunit_stall *st;
+	struct completion done;
+	bool released, early;
+};
+
+static int rx_loan_kunit_consumer_carve(void *arg)
+{
+	struct rx_loan_kunit_icreq *rc = arg;
+
+	rx_loan_region_carve();
+	rc->early = !READ_ONCE(rc->released);
+	/* complete_all(): the case waits on it more than once. */
+	complete_all(&rc->done);
+	return 0;
+}
+
+/*
+ * A consumer that carves while another carve allocates waits for that
+ * carve, as it waited on rx_region_mutex before the allocation dropped it,
+ * and returns only once it has published or failed: nvmet-tcp decides once,
+ * at a queue's ICReq, whether that queue lends (rx_loan_region_lends()
+ * right after rx_loan_region_carve()), so a carve that returned with no
+ * region left the queue stock for its whole life.  One listed device's
+ * pool waits and nvmet-tcp has registered its demand; a first READ's carve
+ * (the READ worker) is stalled where it allocates, and nvmet-tcp's carve
+ * then runs from another thread, as at an ICReq.  It must still be in the
+ * carve when the stall is let go.  On UML the allocation itself fails (no
+ * CONTIG_ALLOC), so the case checks the wait, not a region.
+ */
+static void rx_loan_region_consumer_waits_carve_test(struct kunit *test)
+{
+	struct page_pool_params params = {
+		.order = 0,
+		.pool_size = 1024,
+		.nid = NUMA_NO_NODE,
+	};
+	struct rx_loan_kunit_icreq *rc;
+	struct rx_loan_kunit_stall *st;
+	struct rx_loan_consumer *c;
+	struct page_pool *pool;
+	struct task_struct *t;
+	bool waited;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	rx_loan_kunit_region_save(test);
+	page_pool_rx_region_kunit_config(0, 0, false);
+	params.dev = kunit_device_register(test, "rx-loan-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, params.dev);
+	rx_loan_kunit_dev_list(test, dev_name(params.dev));
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_EQ(test, rx_loan_consumer_register(c, NULL, "nvmet-tcp",
+							1), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_consumer_stop, c), 0);
+	pool = page_pool_create(&params);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_pool_destroy, pool), 0);
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	rc = kunit_kzalloc(test, sizeof(*rc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	KUNIT_ASSERT_NOT_NULL(test, rc);
+	init_completion(&st->entered);
+	init_completion(&st->release);
+	init_completion(&st->done);
+	init_completion(&rc->done);
+	rc->st = st;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			rx_loan_kunit_alloc_off, NULL), 0);
+	page_pool_rx_region_kunit_on_alloc(rx_loan_kunit_alloc_stall, st);
+
+	t = kthread_run(rx_loan_kunit_first_read, st, "rx-loan-first-read");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	if (!wait_for_completion_timeout(&st->entered, 10 * HZ)) {
+		complete_all(&st->release);
+		wait_for_completion(&st->done);
+		page_pool_rx_region_kunit_flush();
+		KUNIT_FAIL(test, "the first READ carved no region");
+		return;
+	}
+	t = kthread_run(rx_loan_kunit_consumer_carve, rc, "rx-loan-icreq");
+	if (IS_ERR(t)) {
+		complete_all(&st->release);
+		page_pool_rx_region_kunit_flush();
+		KUNIT_FAIL(test, "no consumer thread");
+		return;
+	}
+	/* Still in the carve after 2 s (a returned one sets early). */
+	wait_for_completion_timeout(&rc->done, 2 * HZ);
+	WRITE_ONCE(rc->released, true);
+	complete_all(&st->release);
+	waited = wait_for_completion_timeout(&rc->done, 10 * HZ);
+	wait_for_completion(&st->done);
+	page_pool_rx_region_kunit_flush();
+	if (!waited)
+		/* The carve has ended: rc must outlive the thread. */
+		wait_for_completion(&rc->done);
+	KUNIT_EXPECT_TRUE_MSG(test, waited,
+			      "the consumer did not return once the carve ended");
+	KUNIT_EXPECT_FALSE_MSG(test, rc->early,
+			       "a consumer carve returned while another carve allocated");
+	page_pool_rx_region_kunit_remove(true);
+}
+
+#ifdef CONFIG_UML
+/*
+ * dma_evict() on UML records each call (page_pool_dma_evict_kunit_record());
+ * the um value is 3 (F1|F2) under KUnit, so these run the shipped gates.
+ * The sites are DMA_EVICT_F1 (rx pool returns) and DMA_EVICT_F2
+ * (rx_region_give).  An eviction is looked up by the page address.
+ */
+static unsigned int rx_loan_kunit_evicts(struct page *page,
+					 unsigned int *sites)
+{
+	return page_pool_dma_evict_kunit_find(page_address(page), sites);
+}
+
+/* A page of a starved pool: its put goes straight to the region (G1, F1). */
+static struct page *rx_loan_kunit_evict_page(struct kunit *test,
+					     struct rx_loan_kunit_pp *pp)
+{
+	const unsigned long low = RX_LOAN_KUNIT_LOW(
+					rx_loan_kunit_pp_shard().cap);
+	struct page *page;
+
+	rx_loan_kunit_pp_level(test, pp, low);
+	page = page_pool_alloc_pages(pp->pool, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_TRUE(test, rx_loan_kunit_pp_in_region(pp, page));
+	return page;
+}
+
+/*
+ * Case 1: exactly one eviction per returned page on each gate: G1 with F1
+ * (a pool put, no slot), G2 (a slotted pool's page on its way back), G1
+ * with F2 (a give of fewer than a batch) and G3 (a bulk give).
+ */
+static void rx_loan_dma_evict_once_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "rx-loan-evict");
+	struct rx_loan_kunit_pp *pp;
+	unsigned int n, sites, i;
+	struct page *page, *pg[40];
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev,
+							   DMA_BIT_MASK(64)), 0);
+	pp = rx_loan_kunit_pp_order(test, RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+
+	page = rx_loan_kunit_evict_page(test, pp);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F1);
+
+	/* G2: a slotted pool parks the page; it is evicted on its way out. */
+	rx_loan_kunit_pp_repool(test, pp, dev);
+	KUNIT_ASSERT_NE(test, pp->pool->rx_region_dev, 0);
+	page = page_pool_alloc_pages(pp->pool, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_TRUE(test, rx_loan_kunit_pp_in_region(pp, page));
+	/* Direct put: the page parks in the alloc cache with its slot live. */
+	page_pool_put_full_page(pp->pool, page, true);
+	page_pool_dma_evict_kunit_reset();
+	/* Destroy returns the cache first (G2), then the slot walk. */
+	rx_loan_kunit_pp_repool(test, pp, NULL);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F1);
+
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false, pg,
+							     1), 1U);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_rx_region_give_pages(pg, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[0], &sites), 1U);
+	KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+
+	n = 40;
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false, pg,
+							     n), n);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_rx_region_give_pages(pg, n);
+	for (i = 0; i < n; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[i],
+							   &sites), 1U);
+		KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+	}
+}
+
+/*
+ * Case 3: tiles lent to a pending write (taken, not given) give no
+ * eviction; giving them back through rx_loan_tile_give(), as
+ * svc_tcp_rx_bounce_done() does, gives one each.
+ */
+static void rx_loan_dma_evict_tile_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	struct bio_vec *tiles = kunit_kcalloc(test, 4, sizeof(*tiles),
+					      GFP_KERNEL);
+	struct page *page[4];
+	unsigned int i, sites;
+
+	KUNIT_ASSERT_NOT_NULL(test, tiles);
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	page_pool_dma_evict_kunit_reset();
+	KUNIT_ASSERT_TRUE(test, rx_loan_tile_take(tiles, 4));
+	for (i = 0; i < 4; i++) {
+		page[i] = tiles[i].bv_page;
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				0U);
+	}
+	/* Giving two leaves the other two lent and unevicted. */
+	rx_loan_tile_give(tiles, 2);
+	for (i = 0; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				i < 2 ? 1U : 0U);
+		if (i < 2)
+			KUNIT_EXPECT_EQ(test, sites,
+					(unsigned int)DMA_EVICT_F2);
+	}
+	rx_loan_tile_give(tiles + 2, 2);
+	for (i = 2; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page[i], &sites),
+				1U);
+		KUNIT_EXPECT_EQ(test, sites, (unsigned int)DMA_EVICT_F2);
+	}
+}
+
+/*
+ * Case 4: a frag-shared pool page (pp_ref_count 2) gives no eviction on the
+ * first put and one on the last.
+ */
+static void rx_loan_dma_evict_frag_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	struct page *page = rx_loan_kunit_evict_page(test, pp);
+	unsigned int sites;
+
+	page_pool_fragment_page(page, 2);
+	page_pool_dma_evict_kunit_reset();
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 0U);
+	page_pool_put_full_page(pp->pool, page, false);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(page, &sites), 1U);
+}
+
+/*
+ * Case 5: a page another holder references (ref != 1) escapes with no
+ * eviction, in a small give and in a bulk one; the rest of a bulk give is
+ * evicted.
+ */
+static void rx_loan_dma_evict_escaped_test(struct kunit *test)
+{
+	struct rx_loan_kunit_pp *pp = rx_loan_kunit_pp_order(test,
+			RX_LOAN_KUNIT_PP_LARGE_ORDER, NULL);
+	unsigned long part[4], escaped;
+	unsigned int n, i, sites;
+	struct page *pg[40];
+
+	rx_loan_kunit_pp_level(test, pp, rx_loan_kunit_pp_shard().cap);
+	for (n = 1; n <= 40; n += 39) {
+		KUNIT_ASSERT_EQ(test, page_pool_rx_region_take_pages(false,
+				pg, n), n);
+		get_page(pg[0]);
+		page_pool_rx_region_kunit_part(false, part);
+		escaped = part[3];
+		page_pool_dma_evict_kunit_reset();
+		page_pool_rx_region_give_pages(pg, n);
+		page_pool_rx_region_kunit_part(false, part);
+		KUNIT_EXPECT_EQ(test, part[3], escaped + 1);
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_evicts(pg[0],
+							   &sites), 0U);
+		put_page(pg[0]);
+		for (i = 1; i < n; i++)
+			KUNIT_EXPECT_EQ(test,
+					rx_loan_kunit_evicts(pg[i],
+							     &sites), 1U);
+	}
+}
+#endif /* CONFIG_UML */
+
+/* READ-partition page waiters over a stand-in partition. */
+#define RX_LOAN_KUNIT_TXW_PAGES	16
+
+struct rx_loan_kunit_txw_region {
+	struct page	*all[RX_LOAN_KUNIT_TXW_PAGES];
+	struct page	*stack[RX_LOAN_KUNIT_TXW_PAGES];
+};
+
+struct rx_loan_kunit_txw {
+	struct rx_loan_tx_waiter w;
+	struct page		*pages[RX_LOAN_KUNIT_TXW_PAGES];
+	struct completion	done;
+	bool			dying;
+	int			pinned;
+	int			woken;
+	int			order;
+};
+
+static bool rx_loan_kunit_txw_pin(struct rx_loan_tx_waiter *w)
+{
+	struct rx_loan_kunit_txw *tw =
+		container_of(w, struct rx_loan_kunit_txw, w);
+
+	if (tw->dying)
+		return false;
+	tw->pinned++;
+	return true;
+}
+
+static void rx_loan_kunit_txw_wake(struct rx_loan_tx_waiter *w)
+{
+	struct rx_loan_kunit_txw *tw =
+		container_of(w, struct rx_loan_kunit_txw, w);
+
+	tw->woken++;
+	tw->order = ++rx_loan_kunit_seq;
+	complete(&tw->done);
+}
+
+static const struct rx_loan_tx_waiter_ops rx_loan_kunit_txw_ops = {
+	.pin	= rx_loan_kunit_txw_pin,
+	.wake	= rx_loan_kunit_txw_wake,
+};
+
+static const struct rx_loan_tx_ops rx_loan_kunit_txw_tx_ops = {
+	.ubuf.complete	= rx_loan_tx_complete,
+	.release	= rx_loan_tx_give,
+};
+
+static void rx_loan_kunit_txw_region_free(void *data)
+{
+	struct rx_loan_kunit_txw_region *r = data;
+	int i;
+
+	rx_loan_kunit_tx_region(NULL, 0);
+	for (i = 0; i < RX_LOAN_KUNIT_TXW_PAGES; i++)
+		if (r->all[i])
+			__free_page(r->all[i]);
+}
+
+/* A partition of @n free pages. */
+static void rx_loan_kunit_txw_region(struct kunit *test, unsigned int n)
+{
+	struct rx_loan_kunit_txw_region *r = kunit_kzalloc(test, sizeof(*r),
+							   GFP_KERNEL);
+	int i, ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	ret = kunit_add_action_or_reset(test, rx_loan_kunit_txw_region_free,
+					r);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (i = 0; i < n; i++) {
+		r->all[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, r->all[i]);
+		r->stack[i] = r->all[i];
+	}
+	rx_loan_kunit_tx_region(r->stack, n);
+}
+
+static void rx_loan_kunit_txw_unwait(void *data)
+{
+	rx_loan_tx_unwait(data);
+}
+
+/* A waiter for @need pages, off the list by the end of the test. */
+static struct rx_loan_kunit_txw *rx_loan_kunit_txw(struct kunit *test,
+						   unsigned int need)
+{
+	struct rx_loan_kunit_txw *tw = kunit_kzalloc(test, sizeof(*tw),
+						     GFP_KERNEL);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, tw);
+	INIT_LIST_HEAD(&tw->w.node);
+	init_completion(&tw->done);
+	tw->w.need = need;
+	tw->w.ops = &rx_loan_kunit_txw_ops;
+	ret = kunit_add_action_or_reset(test, rx_loan_kunit_txw_unwait,
+					&tw->w);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	return tw;
+}
+
+/* A send of @n pages taken the ordinary way, NULL if they are short. */
+static struct rx_loan_tx *rx_loan_kunit_txw_send(unsigned int n)
+{
+	struct page *pages[RX_LOAN_KUNIT_TXW_PAGES];
+
+	if (rx_loan_tx_take_pages(pages, n) != n)
+		return NULL;
+	return rx_loan_tx_make(pages, n, &rx_loan_kunit_txw_tx_ops);
+}
+
+static struct rx_loan_tx *rx_loan_kunit_txw_sent(struct rx_loan_kunit_txw *tw)
+{
+	return rx_loan_tx_make(tw->pages, tw->w.need,
+			       &rx_loan_kunit_txw_tx_ops);
+}
+
+/* A READ that finds the partition short joins, and a give wakes it. */
+static void rx_loan_tx_wait_wake_test(struct kunit *test)
+{
+	struct rx_loan_kunit_txw *a = rx_loan_kunit_txw(test, 4);
+	struct rx_loan_tx *s1, *s2;
+
+	rx_loan_kunit_txw_region(test, 8);
+	s1 = rx_loan_kunit_txw_send(1);
+	s2 = rx_loan_kunit_txw_send(5);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	KUNIT_ASSERT_NOT_NULL(test, s2);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&a->w, a->pages), 0U);
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_waited());
+	/* It holds nothing, and its own failed takes do not wake it. */
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 2U);
+	KUNIT_EXPECT_EQ(test, a->woken, 0);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 0U);
+
+	rx_loan_tx_give(s1);
+	KUNIT_EXPECT_EQ(test, a->pinned, 1);
+	KUNIT_EXPECT_EQ(test, a->woken, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 0U);
+	KUNIT_EXPECT_EQ(test, a->woken, 1);
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_waited());
+
+	rx_loan_tx_give(s2);
+	KUNIT_EXPECT_EQ(test, a->woken, 2);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 4U);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+
+	/* Off the list: nothing more wakes it. */
+	rx_loan_tx_give(rx_loan_kunit_txw_sent(a));
+	KUNIT_EXPECT_EQ(test, a->woken, 2);
+	KUNIT_EXPECT_EQ(test, a->pinned, 2);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+}
+
+/*
+ * Only the oldest retries: a younger one whose pages are free waits for it,
+ * and is woken as it leaves.  An ordinary take that fails wakes the oldest.
+ */
+static void rx_loan_tx_wait_fifo_test(struct kunit *test)
+{
+	struct rx_loan_kunit_txw *a = rx_loan_kunit_txw(test, 6);
+	struct rx_loan_kunit_txw *b = rx_loan_kunit_txw(test, 1);
+	struct rx_loan_tx *s1, *s2;
+
+	rx_loan_kunit_txw_region(test, 8);
+	s1 = rx_loan_kunit_txw_send(4);
+	s2 = rx_loan_kunit_txw_send(4);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	KUNIT_ASSERT_NOT_NULL(test, s2);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&a->w, a->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&b->w, b->pages), 0U);
+
+	rx_loan_tx_give(s1);
+	KUNIT_EXPECT_EQ(test, a->woken, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&b->w, b->pages), 0U);
+	KUNIT_EXPECT_EQ(test, b->woken, 0);
+
+	KUNIT_EXPECT_NULL(test, rx_loan_kunit_txw_send(5));
+	KUNIT_EXPECT_EQ(test, a->woken, 2);
+	KUNIT_EXPECT_EQ(test, b->woken, 0);
+	/* Woken and yet to retry: not woken again. */
+	KUNIT_EXPECT_NULL(test, rx_loan_kunit_txw_send(5));
+	KUNIT_EXPECT_EQ(test, a->woken, 2);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 0U);
+
+	rx_loan_tx_give(s2);
+	KUNIT_EXPECT_EQ(test, a->woken, 3);
+	KUNIT_EXPECT_EQ(test, b->woken, 0);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 6U);
+	KUNIT_EXPECT_EQ(test, b->woken, 1);
+	KUNIT_EXPECT_LT(test, a->order, b->order);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_retry(&b->w, b->pages), 1U);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 1U);
+	rx_loan_tx_give(rx_loan_kunit_txw_sent(a));
+	rx_loan_tx_give(rx_loan_kunit_txw_sent(b));
+}
+
+/*
+ * Every page is held by the sends of READs that have more READs waiting:
+ * the waiters hold no pages, so each send that ends lets the oldest go on,
+ * and all finish, in order.
+ */
+static void rx_loan_tx_wait_no_deadlock_test(struct kunit *test)
+{
+	enum { NR = 8, MAX_STEPS = 64 };
+	struct rx_loan_kunit_txw *tw[NR];
+	struct rx_loan_tx *sent[NR + 2];
+	int i, first = 0, last = 0, next = 0, step;
+
+	rx_loan_kunit_txw_region(test, 16);
+	for (i = 0; i < 2; i++) {
+		sent[last] = rx_loan_kunit_txw_send(8);
+		KUNIT_ASSERT_NOT_NULL(test, sent[last]);
+		last++;
+	}
+	KUNIT_ASSERT_EQ(test, rx_loan_kunit_tx_free(), 0U);
+	for (i = 0; i < NR; i++) {
+		tw[i] = rx_loan_kunit_txw(test, i % 2 ? 16 : 5);
+		KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&tw[i]->w, tw[i]->pages),
+				0U);
+	}
+	for (step = 0; step < MAX_STEPS && (next < NR || first < last);
+	     step++) {
+		if (first < last)
+			rx_loan_tx_give(sent[first++]);
+		/* Whoever is woken retries, until none of them gets pages. */
+		while (next < NR) {
+			bool woken = try_wait_for_completion(&tw[next]->done);
+
+			for (i = next + 1; i < NR; i++)
+				KUNIT_ASSERT_FALSE(test,
+						   completion_done(&tw[i]->done));
+			if (!woken || !rx_loan_tx_retry(&tw[next]->w,
+							tw[next]->pages))
+				break;
+			sent[last++] = rx_loan_kunit_txw_sent(tw[next++]);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, next, (int)NR);
+	KUNIT_EXPECT_EQ(test, first, last);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 16U);
+}
+
+struct rx_loan_kunit_txw_giver {
+	struct completion	go;
+	struct rx_loan_tx	*tx;
+};
+
+static int rx_loan_kunit_txw_give_fn(void *data)
+{
+	struct rx_loan_kunit_txw_giver *g = data;
+
+	while (!kthread_should_stop()) {
+		struct rx_loan_tx *tx;
+
+		wait_for_completion_timeout(&g->go, HZ);
+		tx = xchg(&g->tx, NULL);
+		if (tx)
+			rx_loan_tx_give(tx);
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * A give between a failed take and the join finds no waiter to wake: the
+ * join takes again.  Racing it on another task, one of the two always sees
+ * the other.
+ */
+static void rx_loan_tx_wait_race_test(struct kunit *test)
+{
+	struct rx_loan_kunit_txw *a = rx_loan_kunit_txw(test, 4);
+	struct rx_loan_kunit_txw_giver g = {};
+	struct task_struct *t;
+	struct rx_loan_tx *s;
+	unsigned int got;
+	int i, lost = 0;
+
+	rx_loan_kunit_txw_region(test, 8);
+	s = rx_loan_kunit_txw_send(8);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_take_pages(a->pages, 4), 0U);
+	rx_loan_tx_give(s);
+	KUNIT_EXPECT_EQ(test, a->woken, 0);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_wait(&a->w, a->pages), 4U);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	rx_loan_tx_give(rx_loan_kunit_txw_sent(a));
+
+	init_completion(&g.go);
+	t = kthread_run(rx_loan_kunit_txw_give_fn, &g, "rx_loan_txw");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t));
+	for (i = 0; i < 2000 && !lost; i++) {
+		s = rx_loan_kunit_txw_send(8);
+		if (!s) {
+			lost = i + 1;
+			break;
+		}
+		reinit_completion(&a->done);
+		WRITE_ONCE(g.tx, s);
+		complete(&g.go);
+		if (i & 1)
+			cond_resched();
+		got = rx_loan_tx_wait(&a->w, a->pages);
+		while (!got && !lost) {
+			if (!wait_for_completion_timeout(&a->done, HZ))
+				lost = i + 1;
+			else
+				got = rx_loan_tx_retry(&a->w, a->pages);
+		}
+		if (got)
+			rx_loan_tx_give(rx_loan_kunit_txw_sent(a));
+	}
+	complete_all(&g.go);
+	kthread_stop(t);
+	KUNIT_EXPECT_EQ(test, lost, 0);
+	if (g.tx)
+		rx_loan_tx_give(g.tx);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+}
+
+/*
+ * A waiter being torn down wakes the next if it was the oldest and nobody
+ * if it was not; one whose pin declines is dropped for the next.
+ */
+static void rx_loan_tx_unwait_test(struct kunit *test)
+{
+	struct rx_loan_kunit_txw *a = rx_loan_kunit_txw(test, 8);
+	struct rx_loan_kunit_txw *b = rx_loan_kunit_txw(test, 2);
+	struct rx_loan_kunit_txw *c = rx_loan_kunit_txw(test, 2);
+	struct rx_loan_kunit_txw *d = rx_loan_kunit_txw(test, 2);
+	struct rx_loan_tx *s1, *s2;
+
+	rx_loan_kunit_txw_region(test, 8);
+	s1 = rx_loan_kunit_txw_send(6);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&a->w, a->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&b->w, b->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&c->w, c->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&d->w, d->pages), 0U);
+
+	/* b is not the oldest: a is not woken for it. */
+	rx_loan_tx_unwait(&b->w);
+	KUNIT_EXPECT_TRUE(test, list_empty(&b->w.node));
+	KUNIT_EXPECT_EQ(test, a->woken + b->woken + c->woken + d->woken, 0);
+
+	/* a is: c may go on with what is free. */
+	rx_loan_tx_unwait(&a->w);
+	KUNIT_EXPECT_EQ(test, a->woken, 0);
+	KUNIT_EXPECT_EQ(test, c->woken, 1);
+	KUNIT_EXPECT_EQ(test, d->woken, 0);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_retry(&c->w, c->pages), 2U);
+	KUNIT_EXPECT_EQ(test, d->woken, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&d->w, d->pages), 0U);
+
+	/* d's release has begun: the give passes it over for a. */
+	a->w.need = 6;
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&a->w, a->pages), 0U);
+	d->dying = true;
+	s2 = rx_loan_kunit_txw_sent(c);
+	rx_loan_tx_give(s1);
+	KUNIT_EXPECT_EQ(test, d->woken, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&d->w.node));
+	KUNIT_EXPECT_EQ(test, a->woken, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&d->w, d->pages), 0U);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_retry(&a->w, a->pages), 6U);
+	rx_loan_tx_unwait(&d->w);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	rx_loan_tx_give(s2);
+	rx_loan_tx_give(rx_loan_kunit_txw_sent(a));
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+}
+
+static bool rx_loan_kunit_pin_declined(struct rx_loan_waiter *w)
+{
+	container_of(w, struct rx_loan_kunit_waiter, w)->pinned++;
+	return false;
+}
+
+static const struct rx_loan_waiter_ops rx_loan_kunit_declined_ops = {
+	.pin	= rx_loan_kunit_pin_declined,
+	.wake	= rx_loan_kunit_wake,
+};
+
+/*
+ * An exact request whose pin declines is not woken and keeps no credit,
+ * charge or count, the overrun included; the next is granted instead.
+ */
+static void rx_loan_exact_pin_declined_test(struct kunit *test)
+{
+	struct rx_loan_kunit_waiter g, p1, p2, p3;
+	struct rx_loan_consumer *c;
+	struct rx_loan_budget *lb;
+	long base;
+
+	rx_loan_kunit_standin(test, 1024, 0);
+	base = rx_loan_region_out();
+	lb = rx_loan_kunit_budget(test, 16, 0);
+	c = rx_loan_kunit_consumer(test, "declined");
+	rx_loan_kunit_waiter_init(&g, true, 16);
+	rx_loan_kunit_waiter_init(&p1, true, 8);
+	rx_loan_kunit_waiter_init(&p2, true, 32);
+	rx_loan_kunit_waiter_init(&p3, true, 10);
+	p1.w.ops = &rx_loan_kunit_declined_ops;
+	p2.w.ops = &rx_loan_kunit_declined_ops;
+	p1.w.budget = lb;
+	p2.w.budget = lb;
+	KUNIT_ASSERT_EQ(test, rx_loan_grant(lb, c, &g.w), 0);
+	rx_loan_park(lb, c, &p1.w);
+	rx_loan_park(lb, c, &p2.w);
+	rx_loan_park(lb, c, &p3.w);
+	KUNIT_EXPECT_EQ(test, p1.pinned + p2.pinned + p3.pinned, 0);
+
+	rx_loan_grant_return(lb, c, g.w.credit, g.w.reserve);
+	KUNIT_EXPECT_EQ(test, p1.pinned, 1);
+	KUNIT_EXPECT_EQ(test, p1.woken, 0);
+	KUNIT_EXPECT_EQ(test, p1.w.credit, 0U);
+	KUNIT_EXPECT_FALSE(test, rx_loan_waiting(&p1.w));
+	KUNIT_EXPECT_EQ(test, p2.pinned, 1);
+	KUNIT_EXPECT_EQ(test, p2.woken, 0);
+	KUNIT_EXPECT_EQ(test, p2.w.credit + p2.w.over, 0U);
+	KUNIT_EXPECT_FALSE(test, rx_loan_waiting(&p2.w));
+	KUNIT_EXPECT_EQ(test, lb->overrun, 0ULL);
+	KUNIT_EXPECT_EQ(test, p3.woken, 1);
+	KUNIT_EXPECT_EQ(test, p3.w.credit, 10U);
+	KUNIT_EXPECT_EQ(test, lb->read_granted, 1ULL);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 1L);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&c->out_write), 10L);
+	rx_loan_kunit_expect_out(test, lb, 16, base);
+
+	/* Its release unwaits it, which changes nothing more. */
+	rx_loan_unwait(&p1.w);
+	rx_loan_unwait(&p2.w);
+	rx_loan_grant_return(lb, c, p3.w.credit, p3.w.reserve);
+	flush_work(&lb->kick_work);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&c->out_write), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 16L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), base);
+	rx_loan_consumer_unregister(c);
+	rx_loan_kunit_region(0, 0);
+}
+
+/*
+ * A READ budget sized to a stand-in region's read partition, nothing of it
+ * used: rx_loan_read_pool_pages() gives it all @read_pages.
+ */
+static struct rx_loan_budget *rx_loan_kunit_read_budget(struct kunit *test,
+							unsigned long pages,
+							unsigned long read_pages)
+{
+	struct rx_loan_budget *lb;
+
+	rx_loan_kunit_standin(test, pages, read_pages);
+	lb = rx_loan_kunit_budget(test, 0, 0);
+	lb->read = true;
+	rx_loan_budget_request(lb, 0, 0, false);
+	KUNIT_ASSERT_EQ(test, lb->budget, (unsigned int)read_pages);
+	return lb;
+}
+
+/* A READ budget's credit is charged to the region but for avail and reserve. */
+static void rx_loan_kunit_expect_read_out(struct kunit *test,
+					  struct rx_loan_budget *lb)
+{
+	long free, budget;
+
+	spin_lock_bh(&lb->lock);
+	free = lb->avail + lb->reserve;
+	budget = lb->budget;
+	spin_unlock_bh(&lb->lock);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), budget - free);
+}
+
+static long rx_loan_kunit_stocked(struct rx_loan_budget *lb, int cpu)
+{
+	return atomic_long_read(&per_cpu_ptr(lb->stock, cpu)->pages);
+}
+
+struct rx_loan_kunit_returner {
+	struct rx_loan_budget		*lb;
+	struct rx_loan_consumer		*c;
+	struct rx_loan_kunit_waiter	*g;
+	int				n;
+};
+
+/* Return each grant to the stock it came from, wherever this runs. */
+static long rx_loan_kunit_return_fn(void *arg)
+{
+	struct rx_loan_kunit_returner *r = arg;
+	int i;
+
+	for (i = 0; i < r->n; i++)
+		rx_loan_grant_return_cpu(r->lb, r->c, r->g[i].w.credit,
+					 r->g[i].w.reserve, r->g[i].w.cpu);
+	return 0;
+}
+
+/* On online CPU @cpu if there is one (< nr_cpu_ids), else here. */
+static void rx_loan_kunit_return_on(struct rx_loan_kunit_returner *r,
+				    unsigned int cpu)
+{
+	if (cpu < nr_cpu_ids)
+		work_on_cpu(cpu, rx_loan_kunit_return_fn, r);
+	else
+		rx_loan_kunit_return_fn(r);
+}
+
+/*
+ * READ stocks hold region-charged credit: grants on one CPU and returns
+ * on another keep the region's total equal to what is out of avail, and
+ * at quiesce every charge is refunded and every page is back.
+ */
+static void rx_loan_read_stock_balance_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_read_budget(test, 512, 256);
+	struct rx_loan_kunit_returner r = { .lb = lb, .n = 48 };
+	unsigned int a, b;
+	int i, bad = 0;
+
+	r.g = kunit_kcalloc(test, r.n, sizeof(*r.g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r.g);
+	migrate_disable();
+	a = smp_processor_id();
+	for (i = 0; i < r.n; i++) {
+		rx_loan_kunit_waiter_init(&r.g[i], true, 4);
+		if (rx_loan_grant(lb, NULL, &r.g[i].w) || r.g[i].w.cpu != a)
+			bad++;
+	}
+	migrate_enable();
+	KUNIT_ASSERT_EQ(test, bad, 0);
+	KUNIT_EXPECT_GT(test, rx_loan_kunit_stocked(lb, a), 0L);
+	rx_loan_kunit_expect_read_out(test, lb);
+
+	b = cpumask_any_but(cpu_online_mask, a);
+	rx_loan_kunit_return_on(&r, b);
+	if (b < nr_cpu_ids)
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_stocked(lb, b), 0L);
+	KUNIT_EXPECT_LE(test, rx_loan_kunit_stocked(lb, a),
+			(long)RX_LOAN_STOCK_MAX);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	rx_loan_kunit_expect_read_out(test, lb);
+
+	/* Quiesced: the stocks drained, every charge is refunded. */
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 256L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/* A resize with READ credit stocked and in flight balances once it is back. */
+static void rx_loan_read_stock_resize_test(struct kunit *test)
+{
+	struct rx_loan_kunit_returner r = { .n = 8 };
+	struct rx_loan_budget *lb;
+	int i, bad = 0;
+
+	/* No read partition: the pool is what the write side leaves. */
+	rx_loan_kunit_standin(test, 512, 0);
+	lb = rx_loan_kunit_budget(test, 0, 0);
+	lb->read = true;
+	rx_loan_budget_request(lb, 256, 0, false);
+	KUNIT_ASSERT_EQ(test, lb->budget, 256U);
+	r.lb = lb;
+
+	r.g = kunit_kcalloc(test, r.n, sizeof(*r.g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r.g);
+	for (i = 0; i < r.n; i++) {
+		rx_loan_kunit_waiter_init(&r.g[i], true, 4);
+		bad += !!rx_loan_grant(lb, NULL, &r.g[i].w);
+	}
+	KUNIT_ASSERT_EQ(test, bad, 0);
+	rx_loan_kunit_expect_read_out(test, lb);
+
+	/* The write side takes 128 more pages: the pool shrinks. */
+	rx_loan_budget_request(lb, 384, 0, false);
+	KUNIT_EXPECT_EQ(test, lb->budget, 128U);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 32L);
+	rx_loan_kunit_expect_read_out(test, lb);
+
+	rx_loan_kunit_return_fn(&r);
+	rx_loan_kunit_expect_read_out(test, lb);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 128L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/*
+ * A consumer holding its share takes no more, though this CPU's stock
+ * still holds pre-charged credit; the other consumer's is untouched.
+ */
+static void rx_loan_read_stock_share_stall_test(struct kunit *test)
+{
+	struct rx_loan_kunit_returner r = { .n = 0 };
+	struct rx_loan_kunit_waiter extra;
+	struct rx_loan_budget *lb;
+	struct rx_loan_consumer *c;
+	unsigned long o;
+	long share, stocked;
+	int i, bad = 0;
+
+	rx_loan_kunit_standin(test, 1024, 0);
+	o = rx_loan_kunit_others(test, 1024);
+	rx_loan_kunit_region(128 * (o + 2), 128 * (o + 2));
+	lb = rx_loan_kunit_budget(test, 0, 0);
+	lb->read = true;
+	rx_loan_budget_request(lb, 0, 0, false);
+	c = rx_loan_kunit_consumer(test, "stall");
+	rx_loan_kunit_consumer(test, "stall-other");
+	share = rx_loan_consumer_share(c);
+	KUNIT_ASSERT_EQ(test, share, 128L);
+	KUNIT_ASSERT_GE(test, (long)lb->budget, 2 * share);
+	r.lb = lb;
+	r.c = c;
+	r.g = kunit_kcalloc(test, share, sizeof(*r.g), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r.g);
+
+	migrate_disable();
+	for (i = 0; i < share; i++) {
+		rx_loan_kunit_waiter_init(&r.g[i], true, 1);
+		bad += !!rx_loan_grant(lb, c, &r.g[i].w);
+	}
+	r.n = share;
+	stocked = rx_loan_kunit_stocked(lb, smp_processor_id());
+	rx_loan_kunit_waiter_init(&extra, true, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_grant(lb, c, &extra.w), -EAGAIN);
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, bad, 0);
+	KUNIT_EXPECT_GT(test, stocked, 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_consumer_out(c, true), share);
+	rx_loan_kunit_expect_read_out(test, lb);
+
+	rx_loan_kunit_return_fn(&r);
+	KUNIT_EXPECT_EQ(test, rx_loan_consumer_out(c, true), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), (long)lb->budget);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/*
+ * The region refuses a write charge that READ stocks' charge crowds out:
+ * the refusal's kick drains them, refunding it, and the charge then fits.
+ * A KUnit budget is not on the region's list: its kick is run by hand.
+ */
+static void rx_loan_read_stock_region_refusal_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_read_budget(test, 256, 128);
+	struct rx_loan_budget *wlb = rx_loan_kunit_budget(test, 0, 0);
+	long fit = 256 - 1;	/* all but the grant's page */
+	struct rx_loan_kunit_waiter g;
+
+	rx_loan_kunit_waiter_init(&g, true, 1);
+	KUNIT_ASSERT_EQ(test, rx_loan_grant(lb, NULL, &g.w), 0);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(),
+			1L + RX_LOAN_STOCK_BATCH);
+	KUNIT_EXPECT_FALSE(test, rx_loan_region_take(fit, wlb, NULL));
+
+	schedule_work(&lb->kick_work);
+	flush_work(&lb->kick_work);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 1L);
+	KUNIT_EXPECT_TRUE(test, rx_loan_region_take(fit, wlb, NULL));
+	rx_loan_region_put(fit, false);
+
+	rx_loan_grant_return_cpu(lb, NULL, g.w.credit, g.w.reserve, g.w.cpu);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 128L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/*
+ * Within a batch of the region's end a READ grant is made but stocks
+ * nothing, and its declined refill is no waiter: the shortage flags and
+ * the refusal count stay as they were.  While the region drains, a refill
+ * with room declines too.
+ */
+static void rx_loan_read_stock_refill_quiet_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_read_budget(test, 256, 128);
+	struct rx_loan_budget *wlb = rx_loan_kunit_budget(test, 0, 0);
+	long fill = 256 - RX_LOAN_STOCK_BATCH;	/* the page fits, a batch not */
+	struct rx_loan_kunit_waiter g;
+	long denied, stocked;
+	unsigned int cpu;
+
+	rx_loan_kunit_region(256, 128);	/* no shortage flags */
+	KUNIT_ASSERT_TRUE(test, rx_loan_region_take(fill, wlb, NULL));
+	denied = rx_loan_kunit_region_denied();
+	rx_loan_kunit_waiter_init(&g, true, 1);
+	migrate_disable();
+	cpu = smp_processor_id();
+	KUNIT_EXPECT_EQ(test, rx_loan_grant(lb, NULL, &g.w), 0);
+	stocked = rx_loan_kunit_stocked(lb, cpu);
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, stocked, 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), fill + 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_region_denied(), denied);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_region_flags(), 0);
+	rx_loan_region_put(fill, false);
+
+	/* A real refusal drains the stocks: no refill until it ends. */
+	KUNIT_EXPECT_FALSE(test, rx_loan_region_take(256, wlb, NULL));
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_region_flags() & 2, 2);
+	spin_lock_bh(&lb->lock);
+	stocked = rx_loan_stock_refill_locked(lb);
+	spin_unlock_bh(&lb->lock);
+	KUNIT_EXPECT_EQ(test, stocked, 0L);
+	rx_loan_kunit_region(256, 128);
+
+	rx_loan_grant_return_cpu(lb, NULL, g.w.credit, g.w.reserve, g.w.cpu);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 128L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/*
+ * After a refusal has drained the READ stocks, a READ return refunds the
+ * region rather than restock, so the write waiter it was short for is
+ * granted; the kick after that charge lets the READ budget stock again.
+ * KUnit budgets are not on the region's list: their kicks run by hand.
+ */
+static void rx_loan_read_return_drain_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_read_budget(test, 256, 128);
+	struct rx_loan_budget *wlb = rx_loan_kunit_budget(test, 256, 0);
+	struct rx_loan_kunit_waiter g, p;
+
+	rx_loan_kunit_waiter_init(&g, true, 4);
+	KUNIT_ASSERT_EQ(test, rx_loan_grant(lb, NULL, &g.w), 0);
+	KUNIT_ASSERT_EQ(test, rx_loan_region_out(),
+			4L + RX_LOAN_STOCK_BATCH);
+
+	/* A page more than the region less the READ: refused, it parks. */
+	rx_loan_kunit_waiter_init(&p, true, 256 - 4 + 1);
+	rx_loan_park(wlb, NULL, &p.w);
+	KUNIT_EXPECT_EQ(test, p.woken, 0);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_region_flags() & 2, 2);
+	schedule_work(&lb->kick_work);
+	flush_work(&lb->kick_work);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 4L);
+
+	/* The READ returns while the region drains: no restock. */
+	rx_loan_grant_return_cpu(lb, NULL, g.w.credit, g.w.reserve, g.w.cpu);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_stocked(lb, g.w.cpu), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+	schedule_work(&wlb->kick_work);
+	flush_work(&wlb->kick_work);
+	KUNIT_EXPECT_EQ(test, p.woken, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 253L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_region_flags() & 2, 0);
+
+	/* The drain is over: the next kick lets the READ budget stock. */
+	schedule_work(&lb->kick_work);
+	flush_work(&lb->kick_work);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(lb->contended));
+
+	if (!p.woken) {
+		rx_loan_unwait(&p.w);
+		return;
+	}
+	rx_loan_grant_return(wlb, NULL, p.w.credit, p.w.reserve);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 128L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(wlb), 256L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/*
+ * The second grant is lockless, from the stock the first one filled on
+ * CPU A.  Returned on CPU B, its credit goes back to A's stock, with no
+ * lock: avail does not move.  Needs a second online CPU.
+ */
+static void rx_loan_read_return_origin_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_read_budget(test, 512, 256);
+	struct rx_loan_kunit_returner r = { .lb = lb, .n = 2 };
+	struct rx_loan_kunit_waiter g[2];
+	long stock_a, stock_b, avail;
+	unsigned int a, b;
+
+	r.g = g;
+	rx_loan_kunit_waiter_init(&g[0], true, 4);
+	rx_loan_kunit_waiter_init(&g[1], true, 4);
+	migrate_disable();
+	a = smp_processor_id();
+	KUNIT_EXPECT_EQ(test, rx_loan_grant(lb, NULL, &g[0].w), 0);
+	stock_a = rx_loan_kunit_stocked(lb, a);
+	avail = lb->avail;
+	KUNIT_EXPECT_EQ(test, rx_loan_grant(lb, NULL, &g[1].w), 0);
+	migrate_enable();
+	KUNIT_EXPECT_EQ(test, stock_a, (long)RX_LOAN_STOCK_BATCH);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_stocked(lb, a), stock_a - 4);
+	KUNIT_EXPECT_EQ(test, lb->avail, avail);
+	KUNIT_EXPECT_EQ(test, (unsigned int)g[1].w.cpu, a);
+	b = cpumask_any_but(cpu_online_mask, a);
+	if (b >= nr_cpu_ids) {
+		rx_loan_kunit_return_fn(&r);
+		kunit_skip(test, "needs a second online CPU");
+	}
+	stock_a = rx_loan_kunit_stocked(lb, a);
+	stock_b = rx_loan_kunit_stocked(lb, b);
+
+	r.g = &g[1];
+	r.n = 1;
+	rx_loan_kunit_return_on(&r, b);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_stocked(lb, a), stock_a + 4);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_stocked(lb, b), stock_b);
+	KUNIT_EXPECT_EQ(test, lb->avail, avail);
+	r.g = &g[0];
+	rx_loan_kunit_return_fn(&r);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	rx_loan_kunit_expect_read_out(test, lb);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 256L);
+	KUNIT_EXPECT_EQ(test, rx_loan_region_out(), 0L);
+}
+
+/* A budget is contended, so stocks nothing, until its first apply's kick. */
+static void rx_loan_budget_init_contended_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = kunit_kzalloc(test, sizeof(*lb),
+						  GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, lb);
+	KUNIT_ASSERT_EQ(test, rx_loan_budget_init(lb, false), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(lb->contended));
+	rx_loan_budget_request(lb, 64, 0, false);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(lb->contended));
+	rx_loan_budget_destroy(lb);
+}
+
+/* A parked request never granted is unlinked by rx_loan_unwait(). */
+static void rx_loan_park_unwait_test(struct kunit *test)
+{
+	struct rx_loan_budget *lb = rx_loan_kunit_budget(test, 16, 0);
+	struct rx_loan_kunit_waiter g, p;
+
+	rx_loan_kunit_waiter_init(&g, true, 16);
+	rx_loan_kunit_waiter_init(&p, true, 1);
+	KUNIT_ASSERT_EQ(test, rx_loan_grant(lb, NULL, &g.w), 0);
+	KUNIT_EXPECT_EQ(test, rx_loan_grant(lb, NULL, &p.w), -EAGAIN);
+	rx_loan_park(lb, NULL, &p.w);
+	KUNIT_EXPECT_TRUE(test, rx_loan_waiting(&p.w));
+	KUNIT_EXPECT_PTR_EQ(test, p.w.budget, lb);
+
+	/* Its owner is freeing it: unwait first. */
+	rx_loan_unwait(&p.w);
+	KUNIT_EXPECT_FALSE(test, rx_loan_waiting(&p.w));
+	KUNIT_EXPECT_TRUE(test, list_empty(&lb->waiters));
+
+	rx_loan_grant_return(lb, NULL, g.w.credit, g.w.reserve);
+	KUNIT_EXPECT_EQ(test, p.woken, 0);
+	KUNIT_EXPECT_EQ(test, rx_loan_read_inflight(lb), 0L);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_avail(lb), 16L);
+}
+
 static struct kunit_case rx_loan_test_cases[] = {
+#ifdef CONFIG_UML
+	KUNIT_CASE(rx_loan_dma_evict_once_test),
+	KUNIT_CASE(rx_loan_dma_evict_tile_test),
+	KUNIT_CASE(rx_loan_dma_evict_frag_test),
+	KUNIT_CASE(rx_loan_dma_evict_escaped_test),
+#endif
+	KUNIT_CASE(rx_loan_region_write_rings_test),
+	KUNIT_CASE(rx_loan_region_write_rings_attach_test),
+	KUNIT_CASE(rx_loan_region_write_rings_park_test),
+	KUNIT_CASE(rx_loan_region_write_no_rings_test),
+	KUNIT_CASE(rx_loan_region_write_rings_held_test),
+	KUNIT_CASE(rx_loan_region_write_rings_destroy_test),
+	KUNIT_CASE(rx_loan_region_write_rings_listed_test),
+	KUNIT_CASE(rx_loan_region_write_default_size_test),
+	KUNIT_CASE(rx_loan_region_write_unlisted_size_test),
+	KUNIT_CASE_PARAM(rx_loan_region_write_pool_carve_test,
+			 rx_loan_kunit_queues_gen_params),
 	KUNIT_CASE(rx_loan_region_starved_put_test),
 	KUNIT_CASE(rx_loan_region_healthy_put_test),
 	KUNIT_CASE(rx_loan_region_starved_frag_test),
@@ -3183,6 +4989,7 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_fallback_recycle_test),
 	KUNIT_CASE(rx_loan_region_fallback_read_test),
 	KUNIT_CASE(rx_loan_region_param_test),
+	KUNIT_CASE(rx_loan_region_rearm_test),
 	KUNIT_CASE(rx_loan_region_publish_lends_test),
 	KUNIT_CASE(rx_loan_region_size_for_test),
 	KUNIT_CASE(rx_loan_consumer_share_test),
@@ -3232,6 +5039,25 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_region_read_pickup_test),
 	KUNIT_CASE(rx_loan_consumer_read_cache_test),
 	KUNIT_CASE(rx_loan_region_write_cap_test),
+	KUNIT_CASE(rx_loan_region_first_read_carve_test),
+	KUNIT_CASE(rx_loan_region_consumer_waits_carve_test),
+	KUNIT_CASE(rx_loan_tx_bind_transient_failure_test),
+	KUNIT_CASE(rx_loan_tx_bind_read_fallback_test),
+	KUNIT_CASE(rx_loan_tx_wait_wake_test),
+	KUNIT_CASE(rx_loan_tx_wait_fifo_test),
+	KUNIT_CASE(rx_loan_tx_wait_no_deadlock_test),
+	KUNIT_CASE(rx_loan_tx_wait_race_test),
+	KUNIT_CASE(rx_loan_tx_unwait_test),
+	KUNIT_CASE(rx_loan_exact_pin_declined_test),
+	KUNIT_CASE(rx_loan_read_stock_balance_test),
+	KUNIT_CASE(rx_loan_read_stock_resize_test),
+	KUNIT_CASE(rx_loan_read_stock_share_stall_test),
+	KUNIT_CASE(rx_loan_read_stock_region_refusal_test),
+	KUNIT_CASE(rx_loan_read_stock_refill_quiet_test),
+	KUNIT_CASE(rx_loan_read_return_drain_test),
+	KUNIT_CASE(rx_loan_read_return_origin_test),
+	KUNIT_CASE(rx_loan_budget_init_contended_test),
+	KUNIT_CASE(rx_loan_park_unwait_test),
 	{}
 };
 

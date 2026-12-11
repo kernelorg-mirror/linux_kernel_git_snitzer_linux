@@ -14,6 +14,10 @@
 #include "netns.h"
 #include "trace.h"
 
+#if IS_ENABLED(CONFIG_KUNIT)
+#include <kunit/visibility.h>
+#endif
+
 #define NFSDDBG_FACILITY                NFSDDBG_PNFS
 
 struct nfs4_layout {
@@ -254,7 +258,7 @@ nfsd4_free_layout_stateid(struct nfs4_stid *stid)
 	if (ls->ls_recalled)
 		atomic_dec(&ls->ls_stid.sc_file->fi_lo_recalls);
 
-	kmem_cache_free(nfs4_layout_stateid_cache, ls);
+	kfree_rcu(ls, ls_stid.sc_rcu);	/* find_stateid_rcu() may read it */
 }
 
 static int
@@ -342,8 +346,8 @@ nfsd4_alloc_layout_stateid(struct nfsd4_compound_state *cstate,
 	}
 
 	spin_lock(&clp->cl_lock);
-	stp->sc_type = SC_TYPE_LAYOUT;
 	list_add(&ls->ls_perclnt, &clp->cl_lo_states);
+	smp_store_release(&stp->sc_type, SC_TYPE_LAYOUT);
 	spin_unlock(&clp->cl_lock);
 
 	spin_lock(&fp->fi_lock);
@@ -668,7 +672,7 @@ nfsd4_return_file_layouts(struct svc_rqst *rqstp,
 	if (!lrp->lrs_present) {
 		/* ls_mutex prevents a LAYOUTGET from adding another segment. */
 		spin_lock(&ls->ls_stid.sc_client->cl_lock);
-		ls->ls_stid.sc_status |= SC_STATUS_CLOSED;
+		WRITE_ONCE(ls->ls_stid.sc_status, ls->ls_stid.sc_status | SC_STATUS_CLOSED);
 		spin_unlock(&ls->ls_stid.sc_client->cl_lock);
 		trace_nfsd_layoutstate_unhash(&ls->ls_stid.sc_stateid);
 	}
@@ -1318,3 +1322,36 @@ nfsd4_exit_pnfs(void)
 			kfree(map);
 	}
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/*
+ * A published layout stid of @clp on @fp, with no layout, no lease and its
+ * fence work initialised but not queued; put it to free.
+ */
+struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
+					      struct nfs4_file *fp)
+{
+	struct nfs4_layout_stateid *ls;
+	struct nfs4_stid *stp;
+
+	stp = nfs4_alloc_stid(clp, nfs4_layout_stateid_cache,
+			      nfsd4_free_layout_stateid);
+	if (!stp)
+		return NULL;
+	get_nfs4_file(fp);
+	stp->sc_file = fp;
+	ls = layoutstateid(stp);
+	INIT_LIST_HEAD(&ls->ls_perclnt);
+	INIT_LIST_HEAD(&ls->ls_perfile);
+	spin_lock_init(&ls->ls_lock);
+	INIT_LIST_HEAD(&ls->ls_layouts);
+	mutex_init(&ls->ls_mutex);
+	mutex_init(&ls->ls_fence_mutex);
+	INIT_DELAYED_WORK(&ls->ls_fence_work, nfsd4_layout_fence_worker);
+	spin_lock(&clp->cl_lock);
+	smp_store_release(&stp->sc_type, SC_TYPE_LAYOUT);
+	spin_unlock(&clp->cl_lock);
+	return stp;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_new_layout_stid);
+#endif

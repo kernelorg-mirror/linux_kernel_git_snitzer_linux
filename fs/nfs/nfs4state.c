@@ -206,41 +206,19 @@ out:
 	return cred;
 }
 
-static void nfs4_end_drain_slot_table(struct nfs4_slot_table *tbl)
-{
-	if (test_and_clear_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state)) {
-		spin_lock(&tbl->slot_tbl_lock);
-		nfs41_wake_slot_table(tbl);
-		spin_unlock(&tbl->slot_tbl_lock);
-	}
-}
-
 static void nfs4_end_drain_session(struct nfs_client *clp)
 {
 	struct nfs4_session *ses = clp->cl_session;
 
 	if (clp->cl_slot_tbl) {
-		nfs4_end_drain_slot_table(clp->cl_slot_tbl);
+		nfs4_slot_tbl_end_drain(clp->cl_slot_tbl);
 		return;
 	}
 
 	if (ses != NULL) {
-		nfs4_end_drain_slot_table(&ses->bc_slot_table);
-		nfs4_end_drain_slot_table(&ses->fc_slot_table);
+		nfs4_slot_tbl_end_drain(&ses->bc_slot_table);
+		nfs4_slot_tbl_end_drain(&ses->fc_slot_table);
 	}
-}
-
-static int nfs4_drain_slot_tbl(struct nfs4_slot_table *tbl)
-{
-	set_bit(NFS4_SLOT_TBL_DRAINING, &tbl->slot_tbl_state);
-	spin_lock(&tbl->slot_tbl_lock);
-	if (tbl->highest_used_slotid != NFS4_NO_SLOT) {
-		reinit_completion(&tbl->complete);
-		spin_unlock(&tbl->slot_tbl_lock);
-		return wait_for_completion_interruptible(&tbl->complete);
-	}
-	spin_unlock(&tbl->slot_tbl_lock);
-	return 0;
 }
 
 static int nfs4_begin_drain_session(struct nfs_client *clp)
@@ -249,14 +227,14 @@ static int nfs4_begin_drain_session(struct nfs_client *clp)
 	int ret;
 
 	if (clp->cl_slot_tbl)
-		return nfs4_drain_slot_tbl(clp->cl_slot_tbl);
+		return nfs4_slot_tbl_drain(clp->cl_slot_tbl, true);
 
 	/* back channel */
-	ret = nfs4_drain_slot_tbl(&ses->bc_slot_table);
+	ret = nfs4_slot_tbl_drain(&ses->bc_slot_table, false);
 	if (ret)
 		return ret;
 	/* fore channel */
-	return nfs4_drain_slot_tbl(&ses->fc_slot_table);
+	return nfs4_slot_tbl_drain(&ses->fc_slot_table, true);
 }
 
 static void nfs41_finish_session_reset(struct nfs_client *clp)

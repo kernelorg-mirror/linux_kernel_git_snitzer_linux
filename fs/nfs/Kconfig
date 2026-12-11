@@ -242,3 +242,107 @@ config NFS_LOCALIO_KUNIT_TEST
 	  as the last choice.  These tests need no device or server.
 
 	  If unsure, say N.
+
+config NFS_DS_INLINE_KUNIT_TEST
+	tristate "KUnit tests for pNFS RPC_TASK_INLINE_OK" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that I/O on a server with a pNFS layout driver, on a
+	  data server's client or the mount's own, is never run with
+	  RPC_TASK_INLINE_OK, while a server without one is.  These tests
+	  need no server.
+
+	  If unsure, say N.
+
+config NFS_V4_TRUNK_KUNIT_TEST
+	tristate "KUnit tests for NFSv4.1 asynchronous trunk discovery" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the queue that tests fs_locations addresses for
+	  session trunking after the mount has returned: the mount does not
+	  wait for a probe, an address is probed once while it is queued,
+	  the work holds one nfs_client reference, and queued addresses are
+	  dropped once that is the only reference.  These tests need no
+	  server: the probe is a stub.
+
+	  If unsure, say N.
+
+config NFS_V3_TRUNKADDR_KUNIT_TEST
+	tristate "KUnit tests for the NFSv3 trunkaddr= address set" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && NFS_V3 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the trunkaddr= parser and validation, the spread
+	  of an nconnect over the address set, the order and stepping of the
+	  MOUNT loop, and which nfs_client may share a trunkaddr= set.
+	  These tests need no server.
+
+	  If unsure, say N.
+
+config NFS_DIRECT_DSYNC_KUNIT_TEST
+	tristate "KUnit tests for the stable_how of an NFS O_DIRECT write" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an O_DIRECT write opened O_DSYNC without O_SYNC
+	  asks the server for NFS_DATA_SYNC, an O_SYNC one for NFS_FILE_SYNC,
+	  and a multi-request write stays unstable; and that a flexfiles
+	  datasync (fdatasync, an aio O_DSYNC write's completion) sends an
+	  outstanding LAYOUTCOMMIT.  These tests need no server.
+
+	  If unsure, say N.
+
+config NFS_NOWAIT_AUTO_KUNIT_TEST
+	tristate "KUnit tests for the nfs.nowait_writable auto path choice" if !KUNIT_ALL_TESTS
+	depends on NFS_LOCALIO && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an io_uring NOWAIT direct write on a file opened
+	  under nfs.nowait_writable=auto is sent to io-wq when LOCALIO may
+	  serve it and stays inline over RPC, that Y and N keep their
+	  meaning, and how the parameter parses.  These tests need no
+	  server.
+
+	  If unsure, say N.
+
+config NFS_FSYNC_COMMIT_KUNIT_TEST
+	tristate "KUnit tests for the COMMIT count of an NFS fsync" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an fsync which already sent a whole-file COMMIT
+	  sends no second, page-less one, that a COMMIT older than the fsync
+	  or a direct-I/O COMMIT is not counted, that fdatasync owes none, that
+	  an fsync with nothing committed keeps its COMMIT after a DATA_SYNC
+	  or UNSTABLE WRITE reply and sends none after FILE_SYNC replies only,
+	  that a failed, mismatched or earlier COMMIT does not cover such a
+	  reply, and that a fresh inode owes one COMMIT.  These tests need no
+	  server.
+
+	  If unsure, say N.
+
+config NFS_FSYNC_DELEG_TIME_KUNIT_TEST
+	tristate "KUnit tests for the delegated-timestamp push of an NFS fsync" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that an fsync under a write delegation with delegated
+	  timestamps pushes the cached mtime to the server only when it
+	  differs from the last value pushed, and that fdatasync and a file
+	  without that delegation never push.  These tests need no server.
+
+	  If unsure, say N.
+
+config NFS_DIRECT_WCC_KUNIT_TEST
+	tristate "KUnit tests for the attributes of an NFS O_DIRECT WRITE reply" if !KUNIT_ALL_TESTS
+	depends on NFS_FS && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests that the post-op attributes of an O_DIRECT WRITE reply
+	  are not applied to the inode, which only marks the change attribute,
+	  times and block count stale, while a buffered WRITE reply's
+	  attributes are applied.  These tests need no server.
+
+	  If unsure, say N.

@@ -14,6 +14,8 @@
 #include <linux/in.h>
 #include <linux/module.h>
 #include <linux/net.h>
+#include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <linux/sunrpc/svcsock.h>
@@ -56,6 +58,30 @@ static void nfsd_kunit_env_free(void *data)
 	svc_destroy(&env->serv);
 }
 
+static void nfsd_kunit_lo_down(void *dev)
+{
+	rtnl_lock();
+	dev_close(dev);
+	rtnl_unlock();
+}
+
+/* A built-in KUnit run starts before anything brings up lo. */
+static void nfsd_kunit_lo_up(struct kunit *test)
+{
+	struct net_device *lo = init_net.loopback_dev;
+	int err;
+
+	if (netif_running(lo))
+		return;
+	rtnl_lock();
+	err = dev_open(lo, NULL);
+	rtnl_unlock();
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, nfsd_kunit_lo_down, lo),
+			0);
+}
+
 /**
  * nfsd_kunit_env_init - give a test a service and a connected transport
  * @test: the test
@@ -76,6 +102,8 @@ static void nfsd_kunit_env_init(struct kunit *test, struct svc_program *program)
 	struct module *owner;
 	int port, ret;
 
+	/* Before the service binds 127.0.0.1; closed after it is gone. */
+	nfsd_kunit_lo_up(test);
 	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, env);
 	env->serv = svc_create(program, PAGE_SIZE * 4, nfsd_kunit_thread);

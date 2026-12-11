@@ -39,6 +39,7 @@
 #include <linux/mount.h>
 #include <linux/filelock.h>
 #include <linux/sched/mm.h>
+#include <linux/iversion.h>
 
 static const struct vm_operations_struct xfs_file_vm_ops;
 
@@ -270,6 +271,34 @@ out_discard:
 	return ret;
 }
 
+/*
+ * Mapping lookup for an async single-block DIO read that does not hold the
+ * iolock.  iomap_dio_read_simple() has already raised i_dio_count.  Every
+ * IOLOCK_EXCL holder that removes or moves blocks inside EOF calls
+ * inode_dio_wait() after it has the lock, so either we see the writer here
+ * and fall back to the locked path, or the writer sees our i_dio_count and
+ * waits for the bio.  This needs a full barrier between each side's store
+ * and load: atomic_inc() here and down_write()'s locked cmpxchg provide it
+ * on x86 only, which is why the caller is gated on CONFIG_X86.
+ */
+#if defined(CONFIG_X86) && !defined(CONFIG_PREEMPT_RT)
+static int
+xfs_read_iomap_begin_nolock(
+	struct inode		*inode,
+	loff_t			offset,
+	loff_t			length,
+	unsigned		flags,
+	struct iomap		*iomap,
+	struct iomap		*srcmap)
+{
+	smp_mb__after_atomic();
+	if (atomic_long_read(&inode->i_rwsem.count) & RWSEM_WRITER_LOCKED)
+		return -ENOTBLK;
+	return xfs_read_iomap_begin(inode, offset, length, flags, iomap,
+			srcmap);
+}
+#endif
+
 STATIC ssize_t
 xfs_file_dio_read(
 	struct kiocb		*iocb,
@@ -293,6 +322,22 @@ xfs_file_dio_read(
 	} else {
 		file_accessed(iocb->ki_filp);
 	}
+
+	/*
+	 * An async read drops the shared iolock as soon as the bio is
+	 * submitted and relies on i_dio_count from then on.  For the
+	 * single-block case rely on it from the start and leave the iolock
+	 * cacheline alone.  -ENOTBLK leaves @to untouched: retry locked.
+	 */
+#if defined(CONFIG_X86) && !defined(CONFIG_PREEMPT_RT)
+	if (!user && !is_sync_kiocb(iocb) &&
+	    !mapping_stable_writes(iocb->ki_filp->f_mapping)) {
+		ret = iomap_dio_read_simple(iocb, to,
+				xfs_read_iomap_begin_nolock, 0);
+		if (ret != -ENOTBLK)
+			return ret;
+	}
+#endif
 
 	ret = xfs_ilock_iocb(iocb, XFS_IOLOCK_SHARED);
 	if (ret)
@@ -670,6 +715,44 @@ xfs_file_write_zero_eof(
 }
 
 /*
+ * c/mtime update for a write whose kernel caller (nfsd) set IOCB_LAZYTIME:
+ * what xfs_vn_update_time() does on a lazytime mount when no i_version
+ * increment is due.  The timestamps change in core and I_DIRTY_TIME leaves
+ * them to sync_lazytime, the next transaction that logs the inode, or
+ * writeback, as on a lazytime mount (an inode already I_DIRTY_SYNC keeps
+ * that state, also as there).  Returns false when kiocb_modified() must do the
+ * work: a lazytime or read-only mount (already lazy, or no update), privileges
+ * to remove (!IS_NOSEC), a NOCMTIME inode or file, a file not open for write
+ * (FMODE_WRITER, as file_modified_flags() checks), or an i_version increment
+ * due.
+ */
+static bool
+xfs_file_lazy_cmtime(
+	struct file		*file)
+{
+	struct inode		*inode = file_inode(file);
+	struct timespec64	now, mtime, ctime;
+
+	if ((inode->i_sb->s_flags & (SB_LAZYTIME | SB_RDONLY)) ||
+	    !IS_NOSEC(inode) || IS_NOCMTIME(inode) ||
+	    (file->f_mode & (FMODE_NOCMTIME | FMODE_WRITER)) != FMODE_WRITER)
+		return false;
+	if (IS_I_VERSION(inode) && inode_iversion_need_inc(inode))
+		return false;
+
+	now = current_time(inode);
+	mtime = inode_get_mtime(inode);
+	ctime = inode_get_ctime(inode);
+	if (timespec64_equal(&mtime, &now) && timespec64_equal(&ctime, &now))
+		return true;
+
+	trace_xfs_update_time(XFS_I(inode));
+	inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+	__mark_inode_dirty(inode, I_DIRTY_TIME);
+	return true;
+}
+
+/*
  * Common pre-write limit and setup checks.
  *
  * Called with the iolock held either shared and exclusive according to
@@ -746,6 +829,10 @@ restart:
 		if (error)
 			return error;
 	}
+
+	if ((iocb->ki_flags & IOCB_LAZYTIME) &&
+	    xfs_file_lazy_cmtime(iocb->ki_filp))
+		return 0;
 
 	error = kiocb_modified(iocb);
 	if (defer_cmtime && error == -EAGAIN) {

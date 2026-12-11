@@ -131,6 +131,7 @@ init_sunrpc(void)
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
 	rpc_register_sysctl();
 #endif
+	svc_reply_recycle_init();
 	svc_init_xprt_sock();	/* svc sock transport */
 	init_socket_xprt();	/* clnt sock transport */
 	rpc_xprt_numa_map_check();

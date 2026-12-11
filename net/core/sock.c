@@ -3893,6 +3893,29 @@ void noinline lock_sock_nested(struct sock *sk, int subclass)
 }
 EXPORT_SYMBOL(lock_sock_nested);
 
+/**
+ * lock_sock_try - take ownership of a socket without sleeping
+ * @sk: socket
+ *
+ * As lock_sock(), but returns false with nothing taken when another context
+ * owns @sk, instead of waiting for it.  On true the caller owns @sk and
+ * releases it with release_sock().  May be called where sleeping is not
+ * allowed, with bottom halves enabled.
+ */
+bool lock_sock_try(struct sock *sk)
+{
+	spin_lock_bh(&sk->sk_lock.slock);
+	if (sock_owned_by_user_nocheck(sk)) {
+		spin_unlock_bh(&sk->sk_lock.slock);
+		return false;
+	}
+	sk->sk_lock.owned = 1;
+	spin_unlock_bh(&sk->sk_lock.slock);
+	mutex_acquire(&sk->sk_lock.dep_map, 0, 1, _RET_IP_);
+	return true;
+}
+EXPORT_SYMBOL_GPL(lock_sock_try);
+
 void release_sock(struct sock *sk)
 {
 	spin_lock_bh(&sk->sk_lock.slock);
