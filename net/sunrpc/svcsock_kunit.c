@@ -12458,7 +12458,7 @@ static void svcsock_rx_gate_midpage_joint_copied_test(struct kunit *test)
 	const unsigned int first_len = PAGE_SIZE / 2 - 7 * XDR_UNIT;
 	const unsigned int len = sizeof(rpc_fraghdr) +
 				 svcsock_rx_gate_body(shape);
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct page *pages[2];
 	unsigned int refs[2];
 	struct sk_buff *skb;
