@@ -1,0 +1,209 @@
+# KUnit test plan: the canary with David Flynn's 10M-IOPS work (10 December)
+
+Mike, 10 December: "build a new kernel so we can run the
+NFSD_TCP_WRITE_ZEROCOPY Kunit tests; which now includes new tests because
+of changes added to the kernel-7.3/10M-IOPS-canary topic branch", and
+"update the test plan so that it takes into consideration any new testing
+that David Flynn added or documented in this tarball:
+`mike-canary-overlays-20261209.tar.gz`".
+
+This plan replaces the suite list of round 175's every-suite run
+(`HANDOFF-kunit-all.md`, `FLAMEGRAPH/175-xfs-ilock/kunit-all.sh`, 22
+November) for kernels from `kernel-7.3/canary` on.  That run had 14
+suites in 11 modules and nfsd.ko; this one has 28 modules and 4 nfsd.ko
+loads.
+
+## The kernel
+
+- Source: `kernel-7.3/canary` at `bd4a7f253b282` (tag
+  `v7.3.8-24.canary.1`), which carries `kernel-7.3/10M-IOPS-canary`
+  through "configs: enable the 10M-IOPS Kunit tests" (`db4810a78773c`).
+- Built on this host (the aarch64 dev box, 8 CPUs, one NUMA node, 4 KiB
+  pages) in `/root/kernel/worktrees/main73-dcv12` with
+  `build-kernel-on-host.sh --build-number 474 --scratch c10m`:
+  `7.3.8-24.hs.474.c10m.el9.aarch64+`, no warnings (log
+  `/root/kernel/build-474-c10m.log`), nfsd srcversion
+  `22FD6F1222F9DC9B8B7498F`.  Installed with stripped modules; dcv11
+  stays the GRUB default and c10m is set for the next boot only
+  (`grub2-reboot`).
+- Config: the canary's own `redhat/configs/kernel-7.3.8-aarch64.config`
+  (from `make -C redhat dist-configs`), reduced to this host's loaded
+  modules (`localmodconfig`), with the modules of the earlier dcv kernels
+  kept and every KUnit option below set `=m` again, then `olddefconfig`.
+  Saved as `kernel-aarch64-7.3.8-canary-localmod-kunit.config` in the
+  session's scratchpad.  `CONFIG_KUNIT=m`, `CONFIG_KPROBES=y`,
+  `CONFIG_PANIC_ON_OOPS=y`.
+
+## The suites
+
+New = a module, or an nfsd.ko suite, not in round 175's run; suites
+inside the other modules have gained cases since (the slot table, the
+NFSv4 export borrow, the rtc v4 and slot suites, among others).  The 13 options that `db4810a78773c`
+adds to `redhat/configs` are the 13 marked "new, 10M".
+
+| module | config | suites | cases | |
+|---|---|---|---|---|
+| `xdr_kunit` | `SUNRPC_XDR_KUNIT_TEST` | sunrpc-xdr-bvec | 10 | |
+| `cache_kunit` | `SUNRPC_CACHE_KUNIT_TEST` | sunrpc_cache | 3 | |
+| `svcauth_unix_kunit` | `SUNRPC_SVCAUTH_UNIX_KUNIT_TEST` | svcauth_unix_borrow | 12 | |
+| `auth_unix_kunit` | `SUNRPC_AUTH_UNIX_KUNIT_TEST` | sunrpc_auth_unix | 11 | new, 10M |
+| `svc_reply_recycle_kunit` | `SUNRPC_REPLY_RECYCLE_KUNIT_TEST` | sunrpc_reply_recycle | 14 | new |
+| `sched_kunit` | `SUNRPC_SCHED_KUNIT_TEST` | sunrpc_rpciod | 6 | new, 10M |
+| `xprt_slot_kunit` | `SUNRPC_XPRT_SLOT_KUNIT_TEST` | sunrpc_xprt_slot_trim | 4 | new, 10M |
+| `dio_nowait_kunit` | `IOMAP_DIO_NOWAIT_KUNIT_TEST` | iomap-dio-nowait | 14 | |
+| `rx_loan_kunit` | `RX_LOAN_KUNIT_TEST` | rx_loan | 95 | |
+| `nfs_v3_trunkaddr_kunit` | `NFS_V3_TRUNKADDR_KUNIT_TEST` | nfs_v3_trunkaddr | 36 | new, 10M |
+| `nfs4_trunk_kunit` | `NFS_V4_TRUNK_KUNIT_TEST` | nfs4-trunk-discovery, nfs4-trunk-cap | 20 | new, 10M |
+| `nfs_ds_inline_kunit` | `NFS_DS_INLINE_KUNIT_TEST` | nfs-ds-no-inline | 2 | new, 10M |
+| `nfs_direct_dsync_kunit` | `NFS_DIRECT_DSYNC_KUNIT_TEST` | nfs-direct-dsync | 15 | new, 10M |
+| `nfs_nowait_auto_kunit` | `NFS_NOWAIT_AUTO_KUNIT_TEST` | nfs-nowait-auto | 6 | new, 10M |
+| `nfs_fsync_commit_kunit` | `NFS_FSYNC_COMMIT_KUNIT_TEST` | nfs-fsync-commit | 16 | new, 10M |
+| `nfs_fsync_deleg_time_kunit` | `NFS_FSYNC_DELEG_TIME_KUNIT_TEST` | nfs-fsync-deleg-time | 6 | new, 10M |
+| `nfs_direct_wcc_kunit` | `NFS_DIRECT_WCC_KUNIT_TEST` | nfs-direct-write-wcc | 3 | new, 10M |
+| `localio_cpu_kunit` | `NFS_LOCALIO_KUNIT_TEST` | nfs-localio-completion-cpu, -write-stable, -copies, nfs-client-grow, nfs4-slot-table, nfs4-slot-table-stress | 210 | |
+| `xprt_kunit` | `SUNRPC_XPRT_KUNIT_TEST` | sunrpc_xprt_tcp_send, sunrpc_inline_first_leg, sunrpc_xprt_tcp_recv | 89 | new, 10M |
+| `nfsd_bvec_kunit` | `NFSD_BVEC_KUNIT_TEST` | nfsd-receive-bvec | 20 | |
+| `nfsd4_bvec_kunit` | `NFSD4_BVEC_KUNIT_TEST` | nfsd4-receive-bvec | 10 | |
+| `svc_pool_kunit` | `SUNRPC_SVC_POOL_KUNIT_TEST` | sunrpc-svc-pool | 30 | |
+| `svcsock_kunit` | `SUNRPC_SVCSOCK_KUNIT_TEST` | sunrpc-svcsock-rx, sunrpc-svcauth-modref, sunrpc-clnt-shards | 195 | |
+| nfsd.ko | `NFSD_EXPORT_BORROW_KUNIT_TEST` | sunrpc-nfsd-export-borrow | 52 | |
+| nfsd.ko | `NFSD4_FSLOCS_KUNIT_TEST` | sunrpc-nfsd4-fs-locations | 11 | new, 10M |
+| nfsd.ko | `NFSD_RTC_KUNIT_TEST` | sunrpc-nfsd-rtc, -rtc-lru, -rtc-v4, -rtc-v4-slot; sunrpc-nfsd-threads | 165 | |
+| `svc_rtc_kunit` | `SUNRPC_SVC_RTC_KUNIT_TEST` | sunrpc_svc_rtc | 70 | last |
+
+Cases are `KUNIT_CASE` lines in the source; parameterised cases run more
+than once.
+
+## What David's tarball says to expect
+
+`mike-canary-overlays-20261209.tar.gz` is 229 overlays on the canary of
+`0068cf260bfb` (not rebased onto today's canary).  Matched by subject,
+170 are in `kernel-7.3/canary`.  The 59 that are not are Hammerspace
+product features (0001-0034) and the items under "Not in this plan".
+Its own `build-results.txt`: no kernel was built for the package; the
+replay of all 229 is its check.  What it documents about the suites:
+
+- **Fairness of the lowest-first slot claim (0201, 0228):** KUnit with 8
+  concurrent takers, worst q 0.018 against a model of about 0.019, both
+  under the 0.025 limit.  This host has 8 CPUs: the same shape.  A worst
+  q above 0.025 is a failure.
+- **R5 shrink race (0187, 0219), `sunrpc-nfsd-rtc-v4-slot`:** runs until
+  slot 0 has acknowledged, and forces one acknowledgement if none came
+  in time, for slow (KASAN, 16 KiB page) hosts.  Expected `ok`.
+- **K22 (0200), `nfs4-slot-table`:** raises the slot limit without
+  sleeping in the claim's RCU section.  Expected `ok` with no
+  "sleeping function called from invalid context" in dmesg.
+- **The xprt kprobe cases (0210):** they skip without kprobes or
+  function argument access.  This kernel has both, so they run.
+- **`svc_pool_three_node_test` (0089):** skipped below three NUMA nodes.
+  This host has one: expect `skip`, not `not ok`.  On tardis2 (round
+  175) it failed, cause not found.
+- **The rtc parked ceiling (0088), `sunrpc_svc_rtc`:** tests the ceiling
+  below the counter's batch.  Round 175 predicted
+  `rtc_e2e_pool_serv_ceiling` and `rtc_e2e_pool_grow_decay` to fail on
+  the per-CPU count's lag; a `not ok` there is the known case, not a
+  new one.
+- **rx_loan's pool-carve case (0105, 0109):** runs beside another region
+  consumer; with none it runs as before.
+- **The real-socket fixtures (0062, 0064):** bring `lo` up themselves.
+- **Slot reuse, idle trim and decay (0207), AUTH_UNIX per-CPU slot creds
+  (0209):** the AUTH_UNIX suite skips its cases if the GFP_NOWAIT
+  per-CPU count cannot be allocated: a `skip` there is not a failure.
+- **Claimed-first-idle skip (0216):** `sunrpc-svc-pool`.  **Shrinker
+  scan (0218), in-use slot pin (0221), rtc re-arm (0225), READ_PLUS on
+  the rtc path (0227):** `sunrpc-nfsd-rtc-v4*`.  **NOWAIT direct writes
+  on non-pNFS NFSv4 (0214):** `nfs-nowait-auto`.
+
+## Not in this plan
+
+- **`nvmet-tcp-rx-loan`** (`tcp_rx_loan_kunit.c`, 41 cases): its option
+  needs `KUNIT=y`; the overlay that builds it with a modular KUnit
+  (0043) and its tx-case fix (0103) are not in the canary.
+- **The batched page cache insert** (0065, 0066, 0079-0081, mm/filemap
+  KUnit): not in the canary.
+- **idpf** (0130-0133, `idpf_kunit.c`): not in the canary, and no idpf
+  here.
+- **`open_nomode` selftest** (0086): its feature (0018, O_NOMODE) is a
+  Hammerspace overlay not in the canary.
+- `NFSD_STATE_KUNIT_TEST` and `SUNRPC_KUNIT_TEST`: off in
+  `redhat/configs`; not part of the series.
+
+## Running it
+
+After the boot into the c10m kernel: `uname -r` names `c10m`, kdump is
+armed (`/sys/kernel/kexec_crash_loaded` 1), no NFS mount, no client.
+Then, from this directory:
+
+    ./run.sh /var/tmp/kunit-10m-$(date +%m%d)
+
+It stops the NFS units, loads kunit `enable=1` with a filter that
+matches nothing, and runs each module of the table in its order with
+`filter_glob='*'`, copying `/sys/kernel/debug/kunit/*/results` to
+`results/<tag>.<suite>` before unloading.  The nfsd.ko suites run by
+reloading nfsd with the filter naming them.  `svc_rtc_kunit` runs
+last.  It writes `steps.log`, one `<step>.out` a step, `dmesg.txt` and
+`summary.txt` (totals and every `not ok`).
+
+## Recording results
+
+Each run's totals and every `not ok` go into "Results" below, in a docs
+commit of its own, before anything is changed.  A `not ok` not named in
+"What David's tarball says to expect" is new, and is Mike's to decide.
+
+## If the host goes down
+
+The last `kunit10m <step>: start` with no `done` in the previous boot's
+log (`journalctl -b -1 -k | grep kunit10m`) names the step; the
+`# Subtest` and `ok` lines before the oops name the case.  The dump is
+in `/var/crash/`.  Commit what was found before running anything again,
+and do not run that module again until the cause is understood; the
+modules after it in the order can be run on their own.
+
+## Results
+
+### Run 1, 10 December 23:03: the host went down in `nfs-direct-dsync`
+
+`/var/tmp/kunit-10m-1210/` on c10m; dump
+`/var/crash/127.0.0.1-2026-12-10-23:03:34/`.  The first 14 suites, in
+13 modules, passed, with no `not ok`, no skip and no warning:
+
+| suite | pass/total |
+|---|---|
+| sunrpc-xdr-bvec | 10/10 |
+| sunrpc_cache | 3/3 |
+| svcauth_unix_borrow | 12/12 |
+| sunrpc_auth_unix | 11/11 |
+| sunrpc_reply_recycle | 14/14 |
+| sunrpc_rpciod | 6/6 |
+| sunrpc_xprt_slot_trim | 4/4 |
+| iomap-dio-nowait | 14/14 |
+| rx_loan | 122/122 |
+| nfs_v3_trunkaddr | 36/36 |
+| nfs4-trunk-cap | 15/15 |
+| nfs4-trunk-discovery | 5/5 |
+| nfs-ds-no-inline | 2/2 |
+
+`nfs-direct-dsync` passed cases 1 to 13, then case 14,
+`direct_sync_dsync_failed_sync_fails_write_test`, oopsed (NULL pointer
+at 0x28, `panic_on_oops`): `nfs_direct_write_wait+0x54` from the test's
+`sync_write_done()`.  Nothing after it ran.
+
+**Cause: the test, not NFS.**  `sync_write_done()` (David's overlay 0166,
+"NFS: KUnit tests of the synchronous O_DSYNC direct write result")
+builds a `struct file` with `f_mapping` and a fake `->fsync` only: no
+`f_inode`, and a bare `struct inode`, not an `nfs_inode`.  In David's
+tree `nfs_direct_write_wait()` (overlay 0165) calls only
+`generic_write_sync()`, which reaches the fake `->fsync`.  On the
+canary, "NFS: a synchronous O_DSYNC direct write returns its sync
+error" sits on "NFS: Don't wait for other direct I/O after an O_DSYNC
+direct write" (ior-hard topic), so an O_DSYNC write takes
+`IS_SYNC(file_inode(iocb->ki_filp))` and `nfs_file_fsync_direct()`
+instead.  `file_inode()` is NULL: the load of `inode->i_sb` faults.
+Case 15, `direct_sync_dsync_returns_count_test`, takes the same path.
+Setting `f_inode` alone would not do: `__nfs_file_fsync()` then reads
+the NFS inode the fixture does not have.  The fix is Mike's to decide
+(the test adapted to the canary's O_DSYNC path, or the two cases
+limited to what that path lets a fake file reach).
+
+`nfs_direct_dsync_kunit` is not to be loaded again until then; the
+other modules run with `SKIP=dsync ./run.sh OUTDIR`.

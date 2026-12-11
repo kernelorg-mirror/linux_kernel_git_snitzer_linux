@@ -6,6 +6,12 @@ and the static QA gates. Distilled from the series' own qualification procedure
 (David Flynn / codex docs: `RATIONALE.md`, `BACKPORT-NOTES.md`,
 `CONFIG-DERIVATION.md`).
 
+**For kernels from `kernel-7.3/canary` (10 December on), the KUnit plan
+is [`kunit-10m/README.md`](kunit-10m/README.md):** the 28 modules and
+the suites linked into nfsd.ko, the 13 that David Flynn's 10M-IOPS work
+adds, what his overlays say to expect, and `kunit-10m/run.sh`.  The four
+suites below are where the series began.
+
 Two levels of testing, independent:
 
 1. **Bisect-safety / build** — does every commit build clean. Covered in
