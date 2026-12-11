@@ -1469,25 +1469,101 @@ static ssize_t xfs_file_dio_write_dispatch(struct kiocb *iocb,
  * flight, the folio fails that write's invalidation once it completes, and
  * its writeback stores over the direct write's data what the buffered write
  * read before it.  A synchronous direct write holds the IOLOCK across the
- * I/O: count it in i_noserial_dio for xfs_file_buffered_write(), which then
- * takes the IOLOCK exclusive, and wait out a buffered write already under
- * i_noserial_lock.  An asynchronous one drops the IOLOCK once queued, and
- * any buffered write can then reach its folio.
+ * I/O: list its file range in i_noserial_dios, so that an IOCB_NOSERIAL
+ * buffered write to a folio in that range takes the IOLOCK exclusive, and
+ * wait for the IOCB_NOSERIAL buffered writes in progress over that range
+ * (i_noserial_bws) to finish.  Both lists change and are searched under
+ * i_noserial_lock, so of a buffered write and a direct write that overlap,
+ * the one listed second sees the other.  Buffered writes and direct writes
+ * that do not overlap do not wait for each other.  An asynchronous direct
+ * write drops the IOLOCK once queued, and any buffered write can then reach
+ * its folio.
  */
+struct xfs_noserial_range {
+	struct list_head	list;
+	loff_t			start;
+	loff_t			end;		/* exclusive */
+};
+
+/*
+ * For A/B testing, xfs.noserial_mode:
+ *  0  serial: IOCB_NOSERIAL buffered writes to a file run one at a time,
+ *     under i_noserial_serial, as under i_noserial_lock before commit
+ *     a61a8d24aac03, and the sync direct write check is file-wide;
+ *  1  wide: they run beside each other; the sync direct write check is
+ *     file-wide, as in commit a61a8d24aac03;
+ *  2  range (default): the check covers overlapping ranges only.
+ * Each mode catches every real overlap.  A buffered write reads the mode
+ * once, so the mode may change while writes are in flight.
+ */
+static unsigned int xfs_noserial_mode = 2;
+module_param_named(noserial_mode, xfs_noserial_mode, uint, 0644);
+MODULE_PARM_DESC(noserial_mode,
+	"IOCB_NOSERIAL buffered writes: 0 serial, 1 file-wide sync DIO check, 2 range check (default)");
+
+static bool xfs_noserial_overlaps(struct list_head *head, loff_t start,
+				  loff_t end)
+{
+	struct xfs_noserial_range *r;
+
+	if (READ_ONCE(xfs_noserial_mode) < 2)
+		return !list_empty(head);
+	list_for_each_entry(r, head, list)
+		if (r->start < end && start < r->end)
+			return true;
+	return false;
+}
+
+static bool xfs_noserial_bws_clear(struct xfs_inode *ip,
+				   struct xfs_noserial_range *dr)
+{
+	bool busy;
+
+	spin_lock(&ip->i_noserial_lock);
+	busy = xfs_noserial_overlaps(&ip->i_noserial_bws, dr->start, dr->end);
+	spin_unlock(&ip->i_noserial_lock);
+	return !busy;
+}
+
+static void xfs_noserial_del(struct xfs_inode *ip,
+			     struct xfs_noserial_range *r)
+{
+	spin_lock(&ip->i_noserial_lock);
+	list_del(&r->list);
+	spin_unlock(&ip->i_noserial_lock);
+}
+
 static ssize_t xfs_file_dio_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct xfs_inode *ip = XFS_I(file_inode(iocb->ki_filp));
+	struct xfs_noserial_range dr;
 	bool sync = is_sync_kiocb(iocb);
 	ssize_t ret;
 
 	if (sync) {
-		atomic_inc(&ip->i_noserial_dio);
-		mutex_lock(&ip->i_noserial_lock);
-		mutex_unlock(&ip->i_noserial_lock);
+		/* An append learns its offset only under the IOLOCK. */
+		if (iocb->ki_flags & IOCB_APPEND) {
+			dr.start = 0;
+			dr.end = LLONG_MAX;
+		} else {
+			dr.start = iocb->ki_pos;
+			dr.end = iocb->ki_pos + iov_iter_count(from);
+		}
+		spin_lock(&ip->i_noserial_lock);
+		list_add(&dr.list, &ip->i_noserial_dios);
+		spin_unlock(&ip->i_noserial_lock);
+		if (!xfs_noserial_bws_clear(ip, &dr)) {
+			if (iocb->ki_flags & IOCB_NOWAIT) {
+				xfs_noserial_del(ip, &dr);
+				return -EAGAIN;
+			}
+			wait_var_event(&ip->i_noserial_bws,
+				       xfs_noserial_bws_clear(ip, &dr));
+		}
 	}
 	ret = xfs_file_dio_write_dispatch(iocb, from);
 	if (sync)
-		atomic_dec(&ip->i_noserial_dio);
+		xfs_noserial_del(ip, &dr);
 	return ret;
 }
 
@@ -1610,7 +1686,8 @@ xfs_file_buffered_write(
 	struct xfs_inode	*ip = XFS_I(inode);
 	ssize_t			ret;
 	bool			cleared_space = false;
-	bool			noserial, excl = false;
+	struct xfs_noserial_range br;
+	bool			noserial, serial = false, excl = false;
 	unsigned int		iolock;
 
 write_retry:
@@ -1639,31 +1716,52 @@ write_retry:
 		goto out;
 
 	/*
-	 * Under the shared IOLOCK, buffered writes still run one at a time
-	 * against each other, as under the exclusive one: only direct writes
-	 * run beside them.
+	 * Under the shared IOLOCK, IOCB_NOSERIAL buffered writes run beside
+	 * each other and beside direct writes.  Each lies within one folio and
+	 * within EOF, on a file with an extent size hint: the folio lock keeps
+	 * two of them in one folio apart, the mapping is the direct write's
+	 * (ILOCK), there is no delalloc to punch after a short write, and
+	 * i_size does not move.  List this write's range in i_noserial_bws
+	 * unless a synchronous direct write in flight overlaps it, see
+	 * xfs_file_dio_write().  The range is that of the largest folio the
+	 * mapping allows around the write: a folio already in the page cache
+	 * may be larger than the smallest one, and it is the folio that the
+	 * direct write's invalidation drops.
 	 */
 	noserial = iolock == XFS_IOLOCK_SHARED;
 	if (noserial) {
-		if (iocb->ki_flags & IOCB_NOWAIT) {
-			if (!mutex_trylock(&ip->i_noserial_lock)) {
-				ret = -EAGAIN;
-				goto out;
+		size_t fmax = mapping_max_folio_size(inode->i_mapping);
+
+		br.start = round_down(iocb->ki_pos, fmax);
+		br.end = round_up(iocb->ki_pos + iov_iter_count(from), fmax);
+		serial = READ_ONCE(xfs_noserial_mode) == 0;
+		if (serial) {
+			if (iocb->ki_flags & IOCB_NOWAIT) {
+				if (!mutex_trylock(&ip->i_noserial_serial)) {
+					ret = -EAGAIN;
+					goto out;
+				}
+			} else {
+				mutex_lock(&ip->i_noserial_serial);
 			}
-		} else {
-			mutex_lock(&ip->i_noserial_lock);
 		}
-		/*
-		 * A synchronous direct write in flight may be writing this
-		 * folio, see xfs_file_dio_write().  The exclusive IOLOCK waits
-		 * for it.
-		 */
-		if (atomic_read(&ip->i_noserial_dio)) {
-			mutex_unlock(&ip->i_noserial_lock);
+		spin_lock(&ip->i_noserial_lock);
+		if (xfs_noserial_overlaps(&ip->i_noserial_dios, br.start,
+					  br.end)) {
+			/*
+			 * A synchronous direct write in flight may be writing
+			 * this folio.  The exclusive IOLOCK waits for it.
+			 */
+			spin_unlock(&ip->i_noserial_lock);
+			if (serial)
+				mutex_unlock(&ip->i_noserial_serial);
+			serial = false;
 			xfs_iunlock(ip, iolock);
 			excl = true;
 			goto write_retry;
 		}
+		list_add(&br.list, &ip->i_noserial_bws);
+		spin_unlock(&ip->i_noserial_lock);
 	}
 
 	trace_xfs_file_buffered_write(iocb, from);
@@ -1673,8 +1771,19 @@ write_retry:
 		ret = iomap_file_buffered_write(iocb, from,
 				&xfs_buffered_write_iomap_ops,
 				&xfs_iomap_write_ops, NULL);
-	if (noserial)
-		mutex_unlock(&ip->i_noserial_lock);
+	if (noserial) {
+		/*
+		 * A direct write goes on the wait queue before it takes
+		 * i_noserial_lock to search i_noserial_bws.  If it took the
+		 * lock before this write's removal, the wait queue check in
+		 * wake_up_var(), after that removal, sees it; if after, it
+		 * finds the range gone.
+		 */
+		xfs_noserial_del(ip, &br);
+		wake_up_var(&ip->i_noserial_bws);
+		if (serial)
+			mutex_unlock(&ip->i_noserial_serial);
+	}
 
 	/*
 	 * If we hit a space limit, try to free up some lingering preallocated
