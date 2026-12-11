@@ -102,7 +102,11 @@ run_mod localio localio_cpu_kunit
 # Real sockets on lo.
 run_mod xprt xprt_kunit
 run_mod nfsdbvec nfsd_bvec_kunit
+# nfsd4_q35_session_replay_test makes sessions in nfsd's state: nfsd up.
+step nfsd-up systemctl start nfs-server
 run_mod nfsd4bvec nfsd4_bvec_kunit
+step nfsd-down systemctl stop $UNITS
+mountpoint -q /proc/fs/nfsd && umount /proc/fs/nfsd
 run_mod svcpool svc_pool_kunit
 run_mod svcsock svcsock_kunit
 # Linked into nfsd.ko.
