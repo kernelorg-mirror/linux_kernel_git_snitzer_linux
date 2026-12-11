@@ -1,3 +1,9 @@
+* Fri Dec 11 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.3]
+- Update 10M-IOPS-canary: the NFSv4.1 trunk KUnit suite frees its
+  iostats through its nfs_server, so the x86_64 EL10 build, where
+  __percpu is a named address space, no longer fails on its pointer
+  conversions
+
 * Fri Dec 11 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.2]
 - Update 10M-IOPS-canary: an rqst's TCP receive table is sized as its
   connection's, so a record that does not arrive in one receive pass is
