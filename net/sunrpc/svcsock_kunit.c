@@ -12140,10 +12140,11 @@ static struct svcsock_rx_empty *svcsock_rx_empty_alloc(struct kunit *test)
 	struct socket *ssock[1], *csock[1];
 
 	KUNIT_ASSERT_NOT_NULL(test, e);
-	e->fx = svcsock_rx_alloc_fixture(test, 8);
+	e->fx = svcsock_rx_real_fixture_pages(test, 8);
 	svcsock_rx_loopback_conns(test, ssock, csock, 1);
 	e->csock = csock[0];
-	e->pool = svcsock_rx_test_pool(test, e->fx);
+	/* The pool svc_xprt_enqueue() picks for the service: its only one. */
+	e->pool = &e->fx->rqstp->rq_server->sv_pools[0];
 	e->svsk = svcsock_rx_tcp_attach(test, e->fx->svsk, ssock[0]);
 	return e;
 }
@@ -12233,6 +12234,7 @@ static void svcsock_rx_complete_arrival_test(struct kunit *test)
 {
 	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
 	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	struct svc_rqst *next;
 	u8 rec[REC];
 	int ret;
 
@@ -12250,7 +12252,8 @@ static void svcsock_rx_complete_arrival_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
 	svcsock_rx_expect_enqueued(test, e);
 	svcsock_rx_empty_drain_pool(e);
-	ret = svcsock_rx_empty_pass(e, svcsock_rx_alloc_request(test, e->fx, 4));
+	next = svcsock_rx_real_request(test, e->fx->rqstp->rq_server, e->svsk);
+	ret = svcsock_rx_empty_pass(e, next);
 	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
 }
 
