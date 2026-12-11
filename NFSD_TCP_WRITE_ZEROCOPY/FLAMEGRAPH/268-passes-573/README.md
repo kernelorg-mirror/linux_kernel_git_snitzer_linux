@@ -142,3 +142,75 @@ What would decide it:
 - **Memory per byte back near 1.16 to 1.18:** the reuse is not taking
   effect on this kernel, through the switch's stats (pages reused,
   evicted) or a path that now copies.  The profile says which.
+
+### Results (third part)
+
+`passes268c.sh 2272`, 22:40 to 22:50.  Summaries are in this directory
+([frame-2272.log](frame-2272.log), [prof-2273.log](prof-2273.log),
+[passes268c.log](passes268c.log), `t2-r2272/frame.txt`,
+`t2-r2273/stages.txt`, `cstages.txt`, the leaf lists and
+`cycles-check.txt`).  The flame graphs and the full logs are on the
+client in `/var/tmp/tardis2-runlogs/t2-r2272` and `t2-r2273`.
+
+| run | pass | result | drives |
+|---|---|---|---|
+| t2-r2272 | READ, framed | **76.61 FAIL** | 9.5 to 9.9 GB/s each, 98 to 99% busy |
+| t2-r2273 | READ, profiled | **78.58 FAIL** | a 9.4 to 9.5, b 10.2 GB/s each |
+
+**Memory per byte, against round 266's key finding:**
+
+| | round 266 at Y (565) | t2-r2272 (573) |
+|---|---|---|
+| READ, GB/s | 78.21, 79.00 | 76.61 |
+| memory, a byte sent | 0.98, 1.00 | **1.01** |
+| memory, GB/s | 76.3, 78.7 | 77.4 |
+| DMA, GB/s | 156.4, 158.0 | 153.2 |
+| cache fills | 88.7, 90.2 | 86.9 |
+| drives' reads in flight | 15.2, 15.0 | 15.7 |
+
+**Pages reused early still hold on 573.**  The framed pass read 1.01
+memory bytes per byte sent, against 0.98 and 1.00, and against 1.16 to
+1.18 without the reuse.  The switch's stats over that pass: 252.8 M
+pages sent, 252.8 M reused, 53 k evicted, `sent_evicted` 0.  The
+memory saving is intact, so the READ shortfall is not lost reuse.
+
+**Server and client CPU a READ, against round 260's t2-r2189** (84.32
+GB/s, build 558, sunrpc FEAD):
+
+| | t2-r2189 | t2-r2273 | change |
+|---|---|---|---|
+| server, µs a READ (nfsd + rings) | 43.46 | 44.31 | +0.85 (+2%) |
+| server, k cycles a READ, nfsd CPUs staged | 47.33 | 50.54 | +3.2 |
+| server, k cycles a READ, rings staged | 39.58 | 38.08 | -1.5 |
+| client, µs a READ staged | 86.93 | 82.59 | -4.3 |
+| READs in the 8 s window | 2,576,932 | 2,408,978 | -6.5% |
+
+The stages that grew most on the server, in µs a READ: TCP/IP send
++0.81 (`skb_splice_from_iter` 1.02 to 1.30, `xeu_tx_tso` 0.57 to
+0.85), block, NVMe and iomap +0.48 (`bio_split_io_at` 0.145 to 0.252,
++74%), softirq +0.34.  sunrpc fell 0.37 (`svc_reply_recycle_take` gone
+from the top) and skb and page free fell 0.35.
+
+- **Neither host's CPU is the limit.**  The server costs 2% more a READ
+  than at 84.32 GB/s and keeps idle cycles (nfsd CPUs 24.43 k cycles
+  idle a READ).  The client costs less a READ than then.
+- **The drives are the limit, and they are slower per byte than
+  when READ held.**  In t2-r2189 they read 10.5 to 10.6 GB/s each.
+  Here they read 9.4 to 10.2 at 98 to 99% busy, with more reads in
+  flight (15.7 against 15.0 to 15.2).  Each drive command takes longer
+  or carries less.
+- **A lead: `bio_split_io_at` costs 74% more a READ.**  Same setup as
+  t2-r2189 (rsize 256 KiB, `max_sectors_kb` 256, 65 segments), so a
+  READ should be one drive command.  More splitting would mean more,
+  smaller commands per byte, which would keep the drives busier for the
+  same bytes.  It is not measured yet: the run's drive snapshots keep
+  sectors and busy time, not the number of commands.
+
+What would decide it, for Mike to choose:
+1. **The drives' commands per byte during a READ pass:** the read count
+   and sectors from `/proc/diskstats` (fields 4 and 6) before and after,
+   and a histogram of request sizes (`block_rq_issue`).  If a 256 KiB
+   READ becomes more than one command, find where it splits.
+2. **The drives alone on this boot** (round 266's `contrast-565a`, local
+   fio): if they read well below 104.69, the drives' state is part of
+   it.

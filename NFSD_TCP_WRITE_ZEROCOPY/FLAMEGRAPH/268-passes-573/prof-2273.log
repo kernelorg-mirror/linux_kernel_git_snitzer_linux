@@ -1,0 +1,5 @@
+22:50:47 t2-r2273: FAIL | total 78.58 GB/s | new kernel warnings 0 | drives a 9.4 to 9.5,b 10.2 to 10.2
+22:50:47 server: us a READ from counted cycles at 2.0 GHz: nfsd CPUs 25.27, rings 19.04, all 44.31
+22:50:47 client: us a READ from counted cycles at 3.6 GHz: all 82.59 (fio 1.66, kworker 63.43, idle CPUs' interrupts 9.58, other 7.92); k cycles a READ 297.31, in the idle loop, not staged 275.50
+22:50:47 k cycles a READ, profile staged + idle loop = all / perf stat: server nfsd CPUs 50.54 + 24.43 = 74.97 / 75.02, rings 38.08 + 13.03 = 51.11 / 51.21; client 297.31 + 275.50 = 572.81 / 572.62
+server perf: 
