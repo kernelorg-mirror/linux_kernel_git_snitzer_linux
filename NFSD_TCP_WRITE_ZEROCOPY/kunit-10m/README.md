@@ -521,3 +521,27 @@ calls (none writes the request, the connection or the service).  W=1
 clean.  To run on c10m: `./svcsock-one.sh /var/tmp/svcsock-A` (builds
 `svcsock_kunit.ko` in the build tree, loads it alone with kunit's filter
 open, writes `summary.txt`).
+
+### Batch C took the host down twice (11 December, 00:3x and 00:55)
+
+Batch C ("SUNRPC: move a third batch of svcsock receive cases to a real
+svc_rqst") went down twice.  The first time kdump had no room to save a
+dump (the old dumps filled `/var/crash`; Mike removed them).  The second
+dump (`/var/crash/127.0.0.1-2026-12-11-00:55:50/`) has the same oops as
+batch 1: "list_del corruption" in `svc_destroy()` ->
+`percpu_counter_destroy_many()`, this time in
+`svcsock_rx_small_record_split_test`, a case batch B had run clean.
+
+Cause: `svcsock_rx_append_fault_outer_close_test`, moved in batch C,
+calls `svcsock_rx_prepare_outer_receive()` -> `svcsock_rx_test_pool()`,
+which sets `fixture->rqstp->rq_server->sv_pools` to a pool built by hand.
+On a real service `svc_destroy()` destroys the hand pool's counter (which
+KUnit also destroys) and frees the real pool with its three counters
+still on the global percpu-counter list; a later service's teardown
+walks into the freed memory.  The batch-C review missed it: the write is
+two `->` levels deep, in a helper of a helper.  Every moved case is now
+scanned through all its helpers, at any depth: this was the only one.
+
+Fix: "SUNRPC: keep the outer-close fault case on the hand-built
+svc_rqst".  It joins the rework list: the outer-receive helpers should use
+the real service's own pool, not replace it.
