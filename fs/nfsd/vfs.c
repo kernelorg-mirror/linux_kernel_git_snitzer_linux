@@ -362,7 +362,7 @@ __nfsd_lookup(struct svc_rqst *rqstp, struct svc_fh *fhp, const char *name,
 	 * an NFSv4 stateid op uses the new filehandle without fh_verify().
 	 */
 	if (!err && crossed && nfsd_v4client(rqstp))
-		err = nfserrno(nfsd_setuser(&rqstp->rq_cred, exp));
+		err = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred, exp));
 
 	dput(dentry);
 	exp_put(exp);
@@ -1480,6 +1480,13 @@ static void nfsd_trace_write_dio(struct svc_rqst *rqstp, struct svc_fh *fhp,
 						    split->middle,
 						    split->suffix);
 		break;
+	case NFS_DIO_GAP_MISALIGNED:
+		trace_nfsd_write_dio_gap_misaligned(rqstp, fhp, offset, total,
+						    oa, ma, split->mem_offset,
+						    split->prefix,
+						    split->middle,
+						    split->suffix);
+		break;
 	}
 }
 
@@ -1492,6 +1499,7 @@ nfsd_write_dio_iters_init(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	struct nfs_dio_policy policy = {
 		.mem_align = nf->nf_dio_mem_align,
 		.offset_align = nf->nf_dio_offset_align,
+		.seg_boundary = nf->nf_dio_seg_boundary,
 		.min_middle_bytes = nfsd_direct_misaligned_min_bytes,
 		.dontcache = nfsd_direct_misaligned_dontcache,
 	};
@@ -1652,6 +1660,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	unsigned int		pflags = current->flags;
 	bool			restore_flags = false;
 	int			nvecs;
+	int			sync;
 
 	trace_nfsd_write_opened(rqstp, fhp, offset, *cnt);
 
@@ -1680,7 +1689,7 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	if (likely(!fhp->fh_use_wgather))
 		kiocb.ki_flags |= iocb_flags;
 
-	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxpages, payload);
+	nvecs = xdr_buf_to_bvec(rqstp->rq_bvec, rqstp->rq_maxbvecs, payload);
 	if (nvecs < 0) {
 		host_err = nvecs;
 		goto out_nfserr;
@@ -1701,20 +1710,32 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
-			kiocb.ki_flags = nfs_dio_dontcache_flags(kiocb.ki_flags |
-								 IOCB_DONTCACHE,
-								 false);
+			kiocb.ki_flags |= IOCB_DONTCACHE;
 		fallthrough;
 	case NFSD_IO_BUFFERED:
+		/*
+		 * Copy into the page cache without waiting for storage,
+		 * return the request's receive buffers, then make the
+		 * written range stable if the client asked for that.
+		 */
+		sync = kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
+		kiocb.ki_flags = nfs_dio_dontcache_flags(
+			kiocb.ki_flags & ~(IOCB_DSYNC | IOCB_SYNC), sync);
 		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
-					   kiocb.ki_flags);
+					   kiocb.ki_flags | sync);
 		trace_nfsd_write_vector(rqstp, fhp, offset, *cnt,
-					kiocb.ki_flags);
+					kiocb.ki_flags | sync);
 		iov_iter_bvec(&iter, ITER_SOURCE, rqstp->rq_bvec, nvecs, *cnt);
 		host_err = vfs_iocb_iter_write(file, &kiocb, &iter);
 		if (host_err < 0)
 			break;
 		*cnt = host_err;
+		if (!test_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags))
+			svc_rqst_release_payload(rqstp);
+		if (sync && *cnt)
+			host_err = vfs_fsync_range(file, offset,
+						   offset + *cnt - 1,
+						   !(sync & IOCB_SYNC));
 		break;
 	}
 	if (host_err < 0) {
