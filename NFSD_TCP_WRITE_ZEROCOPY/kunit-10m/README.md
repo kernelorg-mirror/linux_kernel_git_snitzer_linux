@@ -661,3 +661,19 @@ no READ reply on it is 10 pages.  The fixture also builds its own
 response array, region arrays and `rq_arg` head, and a stub `auth_ops`.
 Making it real changes what the cases model and their expected numbers:
 Mike's to decide.
+
+### The region fixture, faithful; no hand-built request left (11 December)
+
+Mike: "do option 1, the faithful version".  Done, with no crash; every run
+sunrpc-svcsock-rx 282/283, no warning, no `W` taint, 13 GB free.
+
+| run | change | commit |
+|---|---|---|
+| N | `svcsock_region_alloc()` on a real service of a nine-page payload (R = 10, the largest READ the cases make), with the request's own `rq_respages`, region arrays and size, the call in its first page and `rq_arg` laid out over its pages, the AUTH_UNIX ops a real call gets (`svcauth_unix_kunit_ops()`, already in sunrpc, so no reboot), and a teardown step that clears any stand-in region page left in a reply slot before `svc_rqst_free()`; `park_other_thread`'s second request real | "SUNRPC: build the region cases on a real service and svc_rqst" |
+| O | with R ten, only `share_many_conns` changed meaning (12 pages over 4 and over 2 were both under R): partition 24, READs of 6 | "SUNRPC: rescale the many-connections share case for R of ten pages" |
+| P | `svcsock_rx_bounce_env()` and `svcsock_rx_lazy_hold_setup()`, missed by the earlier listing, moved; the hand-built fixture removed | "SUNRPC: drop the svcsock suite's hand-built svc_rqst" |
+
+Every request in the svcsock suite now comes from `svc_rqst_alloc()` and
+`svc_alloc_arg()` on a real service.  What is still built by hand: the
+`svc_sock` (no socket behind most cases, or a socket with test proto
+ops), and, for the region cases, the transport's `svc_xprt_ops`.
