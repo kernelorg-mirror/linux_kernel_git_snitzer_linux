@@ -110,7 +110,7 @@ t2-r2254; iperf3 `-Z` reads 0.99), against 1.16 and 1.18 at N, 13 GB/s
 less memory, and READ 1.2 GB/s faster.  `settled.sh` holds it at Y on
 tardis2 since 10 December (`3befe0b758b5`); it reads Y on this boot.
 
-What runs, once part two has ended:
+What runs, once part two has ended ([passes268c.sh](passes268c.sh) `2272`; the switch's stats are kept before and after the framed pass):
 
 1. **t2-r2272, round 186's `frame.sh`:** an unprofiled READ pass with
    round 266's columns.  These are the mesh's memory requests and cache
