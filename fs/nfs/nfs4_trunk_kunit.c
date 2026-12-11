@@ -643,7 +643,9 @@ static void f2_port0_alias_cap_test(struct kunit *test)
 
 static void f2_free_stats(void *data)
 {
-	nfs_free_iostats(data);
+	struct nfs_server *server = data;
+
+	nfs_free_iostats(server->io_stats);
 }
 
 static struct nfs_server *f2_server(struct kunit *test, struct nfs_client *clp,
@@ -656,9 +658,9 @@ static struct nfs_server *f2_server(struct kunit *test, struct nfs_client *clp,
 	server->flags = flags;
 	server->port = F2_PORT;
 	server->io_stats = nfs_alloc_iostats();
-	KUNIT_ASSERT_NOT_NULL(test, server->io_stats);
-	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, f2_free_stats,
-							   server->io_stats));
+	if (!server->io_stats)
+		KUNIT_FAIL_AND_ABORT(test, "nfs_alloc_iostats() failed");
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, f2_free_stats, server));
 	return server;
 }
 
