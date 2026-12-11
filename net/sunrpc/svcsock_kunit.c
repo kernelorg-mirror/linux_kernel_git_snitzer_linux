@@ -3782,8 +3782,8 @@ static void svcsock_rx_bounce_reserve_test(struct kunit *test)
 		BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200,
 		ALIGN = PAGE_SIZE - 96,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
-	struct svcsock_rx_fixture *other = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
+	struct svcsock_rx_fixture *other = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svc_tcp_rx_budget *c;
@@ -5986,7 +5986,7 @@ static void svcsock_rx_exclusion_table_test(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		struct svcsock_rx_fixture *fixture =
-			svcsock_rx_alloc_fixture(test, 4);
+			svcsock_rx_real_fixture_pages(test, 5);
 		struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 		u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 		struct svcsock_rx_actor_state actor = {};
@@ -6651,7 +6651,7 @@ static void svcsock_rx_locked_head_then_materialize_test(struct kunit *test)
 		TAIL_LEN = 64,
 		BODY_LEN = PREFIX_LEN + MERGE_LEN + TAIL_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -9783,7 +9783,7 @@ static void svcsock_rx_credit_stock_learn_test(struct kunit *test)
 static void svcsock_rx_bounce_stocked_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 300, OFFSET = 8, LEN = 200, ALIGN = 512 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svc_tcp_rx_budget *c;
@@ -12405,7 +12405,7 @@ static void svcsock_rx_gate_tiled_write_loaned_test(struct kunit *test)
 	const unsigned int first_len = PAGE_SIZE - 7 * XDR_UNIT;
 	const unsigned int len = sizeof(rpc_fraghdr) +
 				 svcsock_rx_gate_body(shape);
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	struct svcsock_rx_actor_state actor = {};
 	read_descriptor_t desc = { .count = len };
