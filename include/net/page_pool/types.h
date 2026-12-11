@@ -275,6 +275,8 @@ struct page_pool {
 	struct page_pool_rx_region *rx_region;
 	/* 1 + the region's slot for the device the pool maps for, or 0 */
 	u8 rx_region_dev;
+	/* its ring left the region's ring term; under rx_region_mutex */
+	bool rx_region_ring_out;
 };
 
 struct page *page_pool_alloc_pages(struct page_pool *pool, gfp_t gfp);

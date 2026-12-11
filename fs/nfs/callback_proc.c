@@ -576,7 +576,7 @@ __be32 nfs4_callback_sequence(void *argp, void *resp,
 	status = validate_seqid(tbl, slot, args);
 	if (status)
 		goto out_unlock;
-	if (!nfs4_try_to_lock_slot(tbl, slot)) {
+	if (!nfs4_slot_claim_id_locked(tbl, args->csa_slotid)) {
 		status = htonl(NFS4ERR_DELAY);
 		goto out_unlock;
 	}
@@ -606,7 +606,7 @@ __be32 nfs4_callback_sequence(void *argp, void *resp,
 	 * If CB_SEQUENCE returns an error, then the state of the slot
 	 * (sequence ID, cached reply) MUST NOT change.
 	 */
-	slot->seq_nr = args->csa_sequenceid;
+	WRITE_ONCE(slot->seq_nr, args->csa_sequenceid);	/* marked for uniformity; the lock-free reader runs on the fore channel only */
 out_unlock:
 	spin_unlock(&tbl->slot_tbl_lock);
 

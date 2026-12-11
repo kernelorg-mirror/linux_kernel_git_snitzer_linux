@@ -2,21 +2,25 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <kunit/static_stub.h>
 #include <kunit/skbuff.h>
 
 #include <linux/bitmap.h>
 #include <linux/delay.h>
+#include <linux/etherdevice.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/workqueue.h>
 #include <linux/sched.h>
 #include <linux/net.h>
+#include <linux/panic.h>
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <net/sock.h>
 #include <linux/percpu_counter.h>
 #include <linux/skbuff.h>
+#include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/msg_prot.h>
 #include <linux/sunrpc/svcauth.h>
 #include <linux/sunrpc/svcsock.h>
@@ -29,6 +33,8 @@
 #include <net/rx_loan.h>
 #include <net/tcp.h>
 #include <net/xdp.h>
+
+#include "netns.h"
 
 #define SVCSOCK_RX_TEST_PROGRAM	100003
 #define SVCSOCK_RX_TEST_VERSION	3
@@ -491,6 +497,27 @@ static const struct svc_xprt_ops svcsock_rx_test_xprt_ops = {
 	.xpo_has_wspace	= svcsock_rx_test_has_wspace,
 };
 
+/* The one pool the transport enqueues on, empty. */
+static struct svc_pool *svcsock_rx_test_pool(struct kunit *test,
+					     struct svcsock_rx_fixture *fixture)
+{
+	struct svc_pool *pool;
+	int ret;
+
+	pool = kunit_kzalloc(test, sizeof(*pool), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pool);
+	lwq_init(&pool->sp_xprts);
+	init_llist_head(&pool->sp_idle_threads);
+	ret = percpu_counter_init(&pool->sp_sockets_queued, 0, GFP_KERNEL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = kunit_add_action_or_reset(test,
+					svcsock_rx_destroy_pool_counter,
+					&pool->sp_sockets_queued);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	fixture->rqstp->rq_server->sv_pools = pool;
+	return pool;
+}
+
 static struct svc_pool *
 svcsock_rx_prepare_outer_receive(struct kunit *test,
 				 struct svcsock_rx_fixture *fixture,
@@ -521,17 +548,7 @@ svcsock_rx_prepare_outer_receive(struct kunit *test,
 	fixture->svsk->sk_sock = sock;
 	fixture->svsk->sk_sk = sock->sk;
 
-	pool = kunit_kzalloc(test, sizeof(*pool), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, pool);
-	lwq_init(&pool->sp_xprts);
-	init_llist_head(&pool->sp_idle_threads);
-	ret = percpu_counter_init(&pool->sp_sockets_queued, 0, GFP_KERNEL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	ret = kunit_add_action_or_reset(test,
-					svcsock_rx_destroy_pool_counter,
-					&pool->sp_sockets_queued);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	fixture->rqstp->rq_server->sv_pools = pool;
+	pool = svcsock_rx_test_pool(test, fixture);
 
 	fixture->svsk->sk_xprt.xpt_ops = &svcsock_rx_test_xprt_ops;
 	kref_init(&fixture->svsk->sk_xprt.xpt_ref);
@@ -727,6 +744,269 @@ static void svcsock_rx_small_record_copied_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->lt.refs_acquired, 0U);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), refs);
 	kunit_kfree_skb(test, skb);
+}
+
+/*
+ * The placement case's hook, standing in for nfs3svc_rx_target() (sunrpc
+ * cannot link nfsd; nfsd_bvec_kunit.c runs the real hook and decoder): its
+ * record's data is at 64 + the handle's length (AUTH_UNIX with an empty
+ * credential, a null verifier), offset3's low word at 48 + that, and it
+ * names nothing before the data length word (at 60 + that) is readable.  It
+ * reports any offset, sector aligned or not, so that the transport's own
+ * guards are what decline.
+ */
+static u32 svcsock_rx_place_hook(u32 vers, u32 proc, const __be32 *head,
+				 unsigned int len, struct svc_rx_place *place)
+{
+	unsigned int fh, count_end;
+
+	/* as nfs3svc_rx_target(): nothing is named until the data length is */
+	if (!place || len < 44)
+		return 0;
+	fh = be32_to_cpu(head[40 / XDR_UNIT]);
+	count_end = 64 + fh;
+	if (fh > 64 || len < count_end)
+		return 0;
+	place->payload = 64 + fh;
+	place->align = offset_in_page(be32_to_cpu(head[(48 + fh) / XDR_UNIT]));
+	return 0;
+}
+
+static void svcsock_rx_place_unhook(void *unused)
+{
+	svc_rx_target_unregister(SVCSOCK_RX_TEST_PROGRAM);
+}
+
+struct svcsock_rx_place_case {
+	const char	*name;
+	u32		offset;		/* offset3's low word */
+	u32		data;		/* count3 and the data's length */
+	u32		auth;
+	bool		two_frags;	/* the header in a first fragment */
+	bool		save_restore;	/* save+restore after the first skb */
+	unsigned int	pad;		/* expected; 0: not placed */
+	unsigned int	fh;		/* file handle length (0: 32) */
+	unsigned int	first;		/* wire bytes of the first skb (0: 1024) */
+	unsigned int	second;		/* wire bytes of the second skb (0: 1024) */
+};
+
+/*
+ * The table holds at 4, 16 and 64 KiB pages: PS is a page of data, and a
+ * pad that depends on the page size is offset3's offset in a page less P
+ * (P96: P = 96, the 32-byte handle; P128: the 64-byte one), mod PAGE_SIZE.
+ * Pads that do not depend on it (offset3 512 or 1536) stay literal.
+ */
+#define PS		PAGE_SIZE
+#define P96(off)	((unsigned int)(((off) - 96) & ~PAGE_MASK))
+#define P128(off)	((unsigned int)(((off) - 128) & ~PAGE_MASK))
+
+static const struct svcsock_rx_place_case svcsock_rx_place_cases[] = {
+	{ "align-0", 0, PS, RPC_AUTH_UNIX, false, false, P96(0) },
+	{ "align-512", 512, PS, RPC_AUTH_UNIX, false, false, 416 },
+	{ "align-1536", 1536, PS, RPC_AUTH_UNIX, false, false, 1440 },
+	{ "auth-null", PS, PS, RPC_AUTH_NULL, false, false, P96(PS) },
+	/* the transport's guards, whatever the hook says */
+	{ "pad-not-xdr", 1, PS, RPC_AUTH_UNIX, false, false, 0 },
+	{ "header-past-head", 4, PS, RPC_AUTH_UNIX, false, false, 0 },
+	/* pad P96(0) + P + 3 pages + 512 overflows the 4-page arena */
+	{ "past-arena", 0, 3 * PS + 512, RPC_AUTH_UNIX, false, false, 0 },
+	{ "gss", 0, PS, RPC_AUTH_GSS, false, false, 0 },
+	{ "two-fragments", 0, PS, RPC_AUTH_UNIX, true, false, 0 },
+	/* pad pushes the 3680-byte record onto a second page */
+	{ "save-restore", 0, 3584, RPC_AUTH_UNIX, false, true, P96(0) },
+	/* the header split by a segment: the first skb ends N past the prefix */
+	{ "split-28", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 28 },
+	/* the first skb ends exactly at the end of the call prefix */
+	{ "split-0", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 },
+	/* a split that is not a whole number of words */
+	{ "split-30", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 30 },
+	/* three skbs: two pending rounds (body 56, then 76 of 96 needed) */
+	{ "split-3way", 0, PS, RPC_AUTH_UNIX, false, false, P96(0), 0,
+	  sizeof(rpc_fraghdr) + 28 + 28, 20 },
+	/* the head fills 512 bytes with no payload named (fh > 64): baseline */
+	{ "split-no-payload", 0, PS, RPC_AUTH_UNIX, false, false, 0, 80,
+	  sizeof(rpc_fraghdr) + 28 + 28, 600 },
+	{ "split-84", 0, PS, RPC_AUTH_UNIX, false, false, P128(0), 64,
+	  sizeof(rpc_fraghdr) + 28 + 84 },
+	{ "split-1448", 512, PS, RPC_AUTH_UNIX, false, false, 416, 0, 1448 },
+	{ "split-28-save-restore", 0, 3584, RPC_AUTH_UNIX, false, true,
+	  P96(0), 0, sizeof(rpc_fraghdr) + 28 + 28 },
+	/* a control: GSS declines at the first call, never pending (as base) */
+	{ "split-gss", 0, PS, RPC_AUTH_GSS, false, false, 0, 0,
+	  sizeof(rpc_fraghdr) + 28 + 28 },
+};
+
+#undef P128
+#undef P96
+#undef PS
+
+static void svcsock_rx_place_desc(const struct svcsock_rx_place_case *c,
+				  char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(svcsock_rx_place, svcsock_rx_place_cases,
+		  svcsock_rx_place_desc);
+
+/*
+ * A copied NFSv3 WRITE is placed so that its payload starts at offset3's
+ * offset in a page (pad = align - P, mod PAGE_SIZE), and only where the
+ * published head stays XDR aligned, holds the whole header and the record
+ * fits the arena; else it keeps the baseline layout.  Either way the
+ * published xdr_buf decodes: the header inline in the head, then the data.
+ * COPY mode only: no fixture leaves a WRITE payload in MIXED arena holes.
+ */
+static void svcsock_rx_write_placement_copy_test(struct kunit *test)
+{
+	enum { FRAG1 = 512 };
+	const struct svcsock_rx_place_case *c = test->param_value;
+	const unsigned int FH = c->fh ? c->fh : 32;
+	const unsigned int P = 28 + 12 + 4 + FH + 20;
+	unsigned int body_len = P + c->data;
+	unsigned int frags = c->two_frags ? 2 : 1;
+	unsigned int wire = frags * sizeof(rpc_fraghdr) + body_len;
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_rqst *rqstp = fixture->rqstp;
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	u8 *record = kunit_kzalloc(test, wire, GFP_KERNEL);
+	u8 *body = kunit_kzalloc(test, body_len, GFP_KERNEL);
+	u8 *out = kunit_kzalloc(test, body_len, GFP_KERNEL);
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = wire };
+	struct xdr_buf payload;
+	struct xdr_stream xdr;
+	unsigned int i, pad, at, nskb = 0;
+	struct sk_buff *skb;
+	bool tainted = test_taint(TAINT_WARN);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	KUNIT_ASSERT_NOT_NULL(test, body);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_EQ(test, svc_rx_target_register(SVCSOCK_RX_TEST_PROGRAM,
+						     svcsock_rx_place_hook), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_place_unhook, NULL), 0);
+	svc_tcp_rx_copy_below = body_len;
+	svcsock_rx_fill_body(body, body_len, RPC_CALL, c->auth);
+	put_unaligned_be32(0, body + 28);		/* cred length */
+	put_unaligned_be32(RPC_AUTH_NULL, body + 32);	/* verf flavor */
+	put_unaligned_be32(0, body + 36);		/* verf length */
+	put_unaligned_be32(FH, body + 40);		/* fh length */
+	memset(body + 44, 0x5a, FH);
+	put_unaligned_be32(0, body + 44 + FH);		/* offset3 hi */
+	put_unaligned_be32(c->offset, body + 48 + FH);	/* offset3 lo */
+	put_unaligned_be32(c->data, body + 52 + FH);	/* count3 */
+	put_unaligned_be32(2, body + 56 + FH);		/* FILE_SYNC */
+	put_unaligned_be32(c->data, body + 60 + FH);	/* data length */
+	for (i = P; i < body_len; i++)
+		body[i] = (u8)(i * 7 + 1);
+	if (c->two_frags) {
+		svcsock_rx_fill_fragment(record, body, 0, FRAG1, false);
+		svcsock_rx_fill_fragment(record + sizeof(rpc_fraghdr) + FRAG1,
+					 body, FRAG1, body_len - FRAG1, true);
+	} else {
+		svcsock_rx_fill_fragment(record, body, 0, body_len, true);
+	}
+
+	/* Feed the record in 1 KiB skbs, the first fragment in its own. */
+	for (i = 0; i < wire; ) {
+		unsigned int n = min_t(unsigned int, wire - i,
+				       c->two_frags && !i ?
+				       sizeof(rpc_fraghdr) + FRAG1 :
+				       !i && c->first ? c->first :
+				       nskb == 1 && c->second ? c->second :
+				       1024);
+		struct page *page;
+		unsigned int refs;
+
+		skb = svcsock_rx_build_page_skb(test, record + i, n, &page,
+						&refs);
+		ret = svcsock_rx_run_actor(rqstp, &actor, &desc, skb, 0, n);
+		KUNIT_ASSERT_EQ(test, ret, (int)n);
+		kunit_kfree_skb(test, skb);
+		if (!i && c->save_restore) {
+			KUNIT_ASSERT_FALSE(test, actor.complete);
+			KUNIT_EXPECT_EQ(test, (unsigned int)state->pad,
+					c->first ? 0 : c->pad);
+			KUNIT_ASSERT_EQ(test,
+					svc_tcp_save_pages(fixture->svsk, rqstp),
+					0);
+			KUNIT_ASSERT_EQ(test,
+					svc_tcp_restore_pages(fixture->svsk,
+							      rqstp), 0);
+			KUNIT_ASSERT_PTR_EQ(test, rqstp->rq_tcp_rx, state);
+			KUNIT_EXPECT_EQ(test, (unsigned int)state->pad,
+					c->first ? 0 : c->pad);
+		}
+		i += n;
+		nskb++;
+	}
+	KUNIT_ASSERT_TRUE(test, actor.complete);
+	/* a record that ends without a named payload is not left pending */
+	KUNIT_EXPECT_FALSE(test, state->place_pending);
+	if (!c->two_frags)
+		KUNIT_ASSERT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_publish(fixture->svsk, rqstp), 0);
+	/* as svc_alloc_arg() sets it: the pages after the head's page */
+	rqstp->rq_arg.pages = rqstp->rq_pages + 1;
+
+	pad = (u8 *)rqstp->rq_arg.head[0].iov_base -
+	      (u8 *)page_address(rqstp->rq_pages[0]);
+	kunit_info(test, "pad %u head %zu page_len %u", pad,
+		   rqstp->rq_arg.head[0].iov_len, rqstp->rq_arg.page_len);
+	KUNIT_EXPECT_EQ(test, pad, c->pad);
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(pad, XDR_UNIT));
+	KUNIT_EXPECT_TRUE(test, IS_ALIGNED(rqstp->rq_arg.head[0].iov_len,
+					   XDR_UNIT));
+	KUNIT_ASSERT_EQ(test, rqstp->rq_arg.len, body_len);
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(&rqstp->rq_arg, 0, out,
+						      body_len), 0);
+	for (i = 0; i < body_len && out[i] == body[i]; i++)
+		;
+	if (i < body_len)
+		kunit_info(test, "first difference at %u: %02x, want %02x",
+			   i, out[i], body[i]);
+	KUNIT_EXPECT_EQ(test, i, body_len);
+	/*
+	 * As a decoder reads it: the header inline, then the data.  A
+	 * two-fragment record may take the loan layout (head = the call
+	 * prefix), depending on the skb count against the bvec table, so its
+	 * header may cross into the pages; nfsd's decoder has a scratch page
+	 * for that (svcxdr_init_decode()), and so does this stream.
+	 */
+	xdr_init_decode(&xdr, &rqstp->rq_arg, rqstp->rq_arg.head[0].iov_base,
+			NULL);
+	if (c->two_frags) {
+		void *scratch = kunit_kzalloc(test, P, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, scratch);
+		xdr_set_scratch_buffer(&xdr, scratch, P);
+	}
+	KUNIT_EXPECT_NOT_NULL(test, xdr_inline_decode(&xdr, P));
+	KUNIT_EXPECT_TRUE(test, xdr_stream_subsegment(&xdr, &payload,
+						      c->data));
+	if (pad) {
+		/* the data starts at offset3's offset in a page */
+		at = pad + P;
+		KUNIT_EXPECT_EQ(test, offset_in_page(at),
+				offset_in_page(c->offset));
+		KUNIT_EXPECT_MEMEQ(test,
+				   (u8 *)page_address(rqstp->rq_pages[at / PAGE_SIZE]) +
+					offset_in_page(at),
+				   body + P,
+				   min_t(size_t, c->data,
+					 PAGE_SIZE - offset_in_page(at)));
+	}
+	/* a WARN from an earlier suite in this boot is not this test's */
+	if (!tainted)
+		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	else
+		kunit_info(test, "TAINT_WARN set at entry: WARN check vacuous");
 }
 
 /*
@@ -4913,12 +5193,74 @@ static void svcsock_rx_loopback_up(struct kunit *test)
 			svcsock_rx_loopback_down, lo), 0);
 }
 
+static void svcsock_rx_region_dev_restore(void *saved)
+{
+	page_pool_rx_region_kunit_param("dev", saved, NULL);
+}
+
+/* List @dev (page_pool.rx_region_dev) until the case ends. */
+static void svcsock_rx_region_dev(struct kunit *test, const char *dev)
+{
+	char *saved = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_GT(test,
+			page_pool_rx_region_kunit_param("dev", NULL, saved), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  svcsock_rx_region_dev_restore,
+						  saved), 0);
+	KUNIT_ASSERT_EQ(test, page_pool_rx_region_kunit_param("dev", dev, NULL),
+			0);
+}
+
+/*
+ * The ingress of a loopback connection: none listed (a loopback mount), a
+ * NIC listed but not lo (a NIC without a region pool), then lo listed, as
+ * a region NIC would be.
+ */
+static const char * const svcsock_rx_ingress_dev[] = {
+	"", "rx-region-other-nic", "lo",
+};
+
+static const struct net_device_ops svcsock_rx_stacked_ops = {};
+
+static void svcsock_rx_stacked_down(void *dev)
+{
+	unregister_netdev(dev);
+	free_netdev(dev);
+}
+
+/*
+ * A device stacked on a NIC (a VLAN, bond, bridge, VRF or tunnel): no
+ * parent bus device, not loopback.  Registered until the case ends.
+ */
+static struct net_device *svcsock_rx_stacked_dev(struct kunit *test)
+{
+	struct net_device *dev = alloc_etherdev(0);
+	int err;
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->netdev_ops = &svcsock_rx_stacked_ops;
+	err = register_netdev(dev);
+	if (err)
+		free_netdev(dev);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	err = kunit_add_action_or_reset(test, svcsock_rx_stacked_down, dev);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_ASSERT_NULL(test, dev->dev.parent);
+	return dev;
+}
+
 /*
  * TCP sizes a connection's first window from its listener and never
  * shrinks it. From a listener with a large buffer the window is already
  * above what the region clamp allows when the accepted socket is held;
  * from a held listener (its buffer and ratio only) it opens within the
- * clamp, and the connection, held before its first read, keeps it there.
+ * clamp, and the connection, held before its first read when its ingress
+ * device is listed for the region, keeps it there.  One whose ingress
+ * device is not listed (loopback, another NIC) is not held: TCP's own
+ * buffer, unlocked.
  */
 static void svcsock_rx_listener_window_test(struct kunit *test)
 {
@@ -4939,7 +5281,8 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
 	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
 
-	for (held = 0; held < 2; held++) {
+	/* 0: a stock listener; 1..: a held one, by svcsock_rx_ingress_dev[]. */
+	for (held = 0; held <= ARRAY_SIZE(svcsock_rx_ingress_dev); held++) {
 		KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET,
 				SOCK_STREAM, IPPROTO_TCP, &lsock), 0);
 		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
@@ -4978,11 +5321,23 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 			KUNIT_EXPECT_GT(test, READ_ONCE(tp->rcv_wnd), (u32)want);
 			continue;
 		}
-		/* svc_tcp_init(): held before its first read. */
+		/* svc_tcp_init(): held before its first read, if it may lend. */
+		KUNIT_ASSERT_EQ(test, ssock->sk->sk_rx_dst_ifindex,
+				init_net.loopback_dev->ifindex);
+		svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[held - 1]);
 		child = svcsock_rx_credit_sock(test);
 		child->sk_sock = ssock;
 		child->sk_sk = ssock->sk;
 		svc_tcp_rx_hold_conn(child);
+		if (held < ARRAY_SIZE(svcsock_rx_ingress_dev)) {
+			KUNIT_EXPECT_FALSE_MSG(test, child->sk_rx_held,
+					       "ingress %s listed \"%s\"",
+					       init_net.loopback_dev->name,
+					       svcsock_rx_ingress_dev[held - 1]);
+			KUNIT_EXPECT_FALSE(test, ssock->sk->sk_userlocks &
+						 SOCK_RCVBUF_LOCK);
+			continue;
+		}
 		KUNIT_EXPECT_TRUE(test, child->sk_rx_held);
 		KUNIT_EXPECT_EQ(test, READ_ONCE(ssock->sk->sk_rcvbuf), SZ_256K);
 		KUNIT_EXPECT_TRUE(test, ssock->sk->sk_userlocks & SOCK_RCVBUF_LOCK);
@@ -5009,10 +5364,12 @@ static void svcsock_rx_listener_window_test(struct kunit *test)
 
 /*
  * A held listener must leave its connections TCP's own window scale: one
- * that never lends (a TLS session, svc_tcp_rx_hold_drop()) opens its
- * window past the hold, up to tcp_rmem, as one from a stock listener
- * does.  A lock or a window clamp on the listener fixes a small scale at
- * the SYN that no later release can widen.
+ * that never lends (a TLS session, svc_tcp_rx_hold_drop(), or one whose
+ * ingress device is not listed for the region) opens its window past the
+ * hold, up to tcp_rmem, as one from a stock listener does.  A lock or a
+ * window clamp on the listener fixes a small scale at the SYN that no
+ * later release can widen.  An ingress device the listing cannot judge
+ * (not known, gone, stacked on a NIC) is held.
  */
 static void svcsock_rx_listener_wscale_test(struct kunit *test)
 {
@@ -5022,9 +5379,10 @@ static void svcsock_rx_listener_wscale_test(struct kunit *test)
 	};
 	struct socket *lsock, *csock, *ssock;
 	struct svc_sock *svsk, *child;
+	int ifindex[3], held;
 	u8 wscale[2];
 	struct tcp_sock *tp;
-	int held;
+	unsigned int i, j;
 
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			svcsock_rx_budget_off, NULL), 0);
@@ -5078,9 +5436,51 @@ static void svcsock_rx_listener_wscale_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test,
 				   ssock->sk->sk_userlocks & SOCK_RCVBUF_LOCK);
 
-		/* Held before its first read, then found not to lend (TLS). */
+		/*
+		 * A budget that lends, an ingress device (lo) that cannot
+		 * deliver region pages: not held either.
+		 */
 		svc_tcp_rx_budget_kunit_configure(40, 10, 150);
 		svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+		KUNIT_ASSERT_EQ(test, ssock->sk->sk_rx_dst_ifindex,
+				init_net.loopback_dev->ifindex);
+		for (i = 0; i < ARRAY_SIZE(svcsock_rx_ingress_dev) - 1; i++) {
+			svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[i]);
+			svc_tcp_rx_hold_conn(child);
+			KUNIT_EXPECT_FALSE_MSG(test, child->sk_rx_held,
+					       "listed \"%s\"",
+					       svcsock_rx_ingress_dev[i]);
+			KUNIT_EXPECT_FALSE(test, ssock->sk->sk_userlocks &
+						 SOCK_RCVBUF_LOCK);
+			KUNIT_EXPECT_GT(test,
+					(u32)U16_MAX << tp->rx_opt.rcv_wscale,
+					(u32)SZ_256K);
+		}
+
+		/*
+		 * An ingress device not known yet (0), with no device at its
+		 * index, or stacked on a NIC the listing cannot name: held,
+		 * with nothing listed.
+		 */
+		svcsock_rx_region_dev(test, "");
+		ifindex[0] = 0;
+		ifindex[1] = INT_MAX;
+		ifindex[2] = svcsock_rx_stacked_dev(test)->ifindex;
+		for (j = 0; j < ARRAY_SIZE(ifindex); j++) {
+			WRITE_ONCE(ssock->sk->sk_rx_dst_ifindex, ifindex[j]);
+			svc_tcp_rx_hold_conn(child);
+			KUNIT_EXPECT_TRUE_MSG(test, child->sk_rx_held,
+					      "ingress ifindex %d", ifindex[j]);
+			svc_tcp_rx_hold_drop(child);
+		}
+		WRITE_ONCE(ssock->sk->sk_rx_dst_ifindex,
+			   init_net.loopback_dev->ifindex);
+
+		/*
+		 * lo listed, as a region NIC: held before its first read, then
+		 * found not to lend (TLS).
+		 */
+		svcsock_rx_region_dev(test, svcsock_rx_ingress_dev[i]);
 		svc_tcp_rx_hold_conn(child);
 		KUNIT_ASSERT_TRUE(test, child->sk_rx_held);
 		svc_tcp_rx_hold_drop(child);
@@ -5869,6 +6269,146 @@ static void svcsock_rx_skb_region_pages_test(struct kunit *test)
 }
 
 /*
+ * The lazy hold of svc_tcp_recv_skb() on a connection svc_tcp_rx_hold_conn()
+ * left unheld: a real socket, its transport, and an skb carrying one region
+ * page.  The receive clamp is in force (svc_tcp_rx_rcvbuf_effective()) and
+ * there is no TLS session, so only the connection's budget decides.
+ */
+static struct sk_buff *
+svcsock_rx_lazy_hold_setup(struct kunit *test,
+			   struct svcsock_rx_fixture **out)
+{
+	static const u8 bytes[64];
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_sock *svsk = fixture->svsk;
+	struct svcsock_rx_pp *pp;
+	struct sk_buff *skb;
+	struct socket *sock;
+	struct page *page;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, svcsock_rx_budget_off,
+						  NULL), 0);
+	KUNIT_ASSERT_EQ(test, sock_create_kern(&init_net, AF_INET, SOCK_STREAM,
+					       IPPROTO_TCP, &sock), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, svcsock_rx_sock_release,
+						  sock), 0);
+	svsk->sk_sock = sock;
+	svsk->sk_sk = sock->sk;
+	page = svcsock_rx_alloc_pp_page(test, &pp);
+	svcsock_rx_bind_region(test, pp->pool);
+	skb = svcsock_rx_build_linear_skb(test, bytes, 0);
+	get_page(page);
+	skb_add_rx_frag(skb, 0, page, 0, sizeof(bytes), PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_skb_region_pages(skb, 0, 0, skb->len),
+			1U);
+
+	/* No budget at accept, nor a default one: not held. */
+	svc_tcp_rx_budget_kunit_configure(0, 0, 150);
+	svc_tcp_rx_budget_kunit_default(0, 0);
+	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+	svc_tcp_rx_hold_conn(svsk);
+	KUNIT_ASSERT_FALSE(test, svsk->sk_rx_held);
+	KUNIT_ASSERT_FALSE(test, svsk->sk_rx_hold_pending);
+	*out = fixture;
+	return skb;
+}
+
+/* The actor sees @skb with nothing to read: only the lazy hold runs. */
+/* This relies on the hold being decided before the desc->count test. */
+static bool svcsock_rx_lazy_hold_pending(struct kunit *test,
+					 struct svcsock_rx_fixture *fixture,
+					 struct sk_buff *skb)
+{
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = 0 };
+
+	KUNIT_EXPECT_EQ(test, svcsock_rx_run_actor(fixture->rqstp, &actor,
+						   &desc, skb, 0, skb->len), 0);
+	return fixture->svsk->sk_rx_hold_pending;
+}
+
+/*
+ * A connection whose budget is 0 copies every record, so a region page
+ * does not hold it: it keeps TCP's own buffer, unlocked.  Under a lazy
+ * hold that ignores the budget it is set pending and, once the read
+ * releases the socket, held for life.
+ */
+static void svcsock_rx_lazy_hold_expect_none(struct kunit *test,
+					     struct svcsock_rx_fixture *fixture,
+					     struct sk_buff *skb)
+{
+	struct svc_sock *svsk = fixture->svsk;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_FALSE_MSG(test,
+				       svcsock_rx_lazy_hold_pending(test,
+								    fixture,
+								    skb),
+				       "budget 0, region page %d", i);
+		/* As svc_tcp_recvfrom() does once the read releases it. */
+		if (svsk->sk_rx_hold_pending)
+			svc_tcp_rx_hold_buffer(svsk);
+		KUNIT_EXPECT_FALSE(test, svsk->sk_rx_held);
+	}
+	KUNIT_EXPECT_FALSE(test, svsk->sk_sk->sk_userlocks & SOCK_RCVBUF_LOCK);
+}
+
+/* No budget anywhere: svc_tcp_rx_loans is off. */
+static void svcsock_rx_lazy_hold_budget_none_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+
+	svcsock_rx_lazy_hold_expect_none(test, fixture, skb);
+}
+
+/*
+ * A budget is requested, so svc_tcp_rx_loans is on, but the clamp below
+ * SVC_TCP_RX_RCVBUF_MIN leaves the connection's own budget at 0 while
+ * svc_tcp_rx_rcvbuf_effective() is not.
+ */
+static void svcsock_rx_lazy_hold_budget_zero_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+
+	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
+	svc_tcp_rx_budget_kunit_rcvbuf(svc_tcp_rx_kunit_rcvbuf_min() - 1);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_in_force(), 0UL);
+	svcsock_rx_lazy_hold_expect_none(test, fixture, skb);
+}
+
+/*
+ * A connection whose budget lends only after accept is set pending by its
+ * next region page and held when that read releases the socket
+ * (svc_tcp_recvfrom()), before its next read.
+ */
+static void svcsock_rx_lazy_hold_late_budget_test(struct kunit *test)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct sk_buff *skb = svcsock_rx_lazy_hold_setup(test, &fixture);
+	struct svc_sock *svsk = fixture->svsk;
+
+	svc_tcp_rx_budget_kunit_configure(40, 10, 150);
+	svc_tcp_rx_budget_kunit_rcvbuf(SZ_256K);
+	KUNIT_EXPECT_TRUE(test, svcsock_rx_lazy_hold_pending(test, fixture,
+							     skb));
+	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_held);
+	svc_tcp_rx_hold_buffer(svsk);
+	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_held);
+	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_hold_pending);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(svsk->sk_sk->sk_rcvbuf), SZ_256K);
+	KUNIT_EXPECT_TRUE(test, svsk->sk_sk->sk_userlocks & SOCK_RCVBUF_LOCK);
+	/* Held: a later region page leaves it so. */
+	KUNIT_EXPECT_FALSE(test, svcsock_rx_lazy_hold_pending(test, fixture,
+							      skb));
+	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_held);
+}
+
+/*
  * A loan of a region page raises the record's region count; a loan of a
  * plain page-pool page does not.  Charge measures what a record holds by it.
  */
@@ -6574,6 +7114,8 @@ struct svcsock_region {
 };
 
 #define SVCSOCK_REGION_RESP	12
+/* The stand-in region's write partition. */
+#define SVCSOCK_REGION_WRITE	4096
 
 /* Defined with the parameter tests below. */
 static void svcsock_rx_param_save(struct kunit *test, const char *name);
@@ -6585,6 +7127,12 @@ static void svcsock_rx_conn_share(struct kunit *test, const char *val)
 	KUNIT_ASSERT_EQ(test,
 			svc_tcp_rx_budget_kunit_param("conn_share", val, NULL),
 			0);
+}
+
+/* Return what the fixture's request still holds (nothing: a no-op). */
+static void svcsock_region_unhold(void *rqstp)
+{
+	svc_tcp_rx_region_unconfine(rqstp);
 }
 
 static void svcsock_region_off(void *unused)
@@ -6677,9 +7225,25 @@ static struct svcsock_region *svcsock_region_alloc(struct kunit *test,
 			svcsock_rx_budget_default_off, NULL), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			svcsock_region_off, NULL), 0);
+	/*
+	 * A split stand-in region (design M6): READs are region READs only
+	 * with a READ partition (unsplit READs take the normal path), so
+	 * @budget pages are split off for reads and the READ pool is
+	 * @budget, as the transport budget was.  The write side is large
+	 * enough for the suite's default budgets.  svcsock_region_off()
+	 * resets it to 0, 0.
+	 */
+	svc_tcp_rx_budget_kunit_region(SVCSOCK_REGION_WRITE + budget, budget);
 	svc_tcp_rx_budget_kunit_configure(budget, 0, 100);
 	svc_tcp_rx_region_kunit_read_region(r->region, nregion);
 	svc_tcp_rx_region_kunit_reads(true);
+	/*
+	 * Registered last, run first: a READ still held when a case stops
+	 * early returns its credit to the read pool, which (unlike a
+	 * transport budget) outlives the case.
+	 */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_region_unhold, rqstp), 0);
 	return r;
 }
 
@@ -6688,7 +7252,7 @@ static long svcsock_budget_stat(struct kunit *test, struct svc_tcp_rx_budget *c,
 				const char *name)
 {
 	size_t n = strlen(name);
-	char buf[512];
+	char buf[1024];
 	const char *p = buf;
 	long v;
 
@@ -6764,13 +7328,21 @@ static struct ubuf_info *svcsock_region_send(struct svcsock_region *r,
 	return ubuf;
 }
 
-/* Take the oldest request replayed on @r's transport, as svc_recv() would. */
-static struct svc_deferred_req *svcsock_region_replay(struct kunit *test,
-						      struct svcsock_region *r)
+/*
+ * Take the oldest request replayed on @r's transport into @rqstp, as
+ * svc_recv() does: svc_deferred_recv() rebuilds rq_arg and hands back the
+ * deferral's context.
+ */
+static struct svc_deferred_req *
+svcsock_region_replay_on(struct kunit *test, struct svcsock_region *r,
+			 struct svc_rqst *rqstp)
 {
 	struct svc_xprt *xprt = &r->fx->svsk->sk_xprt;
-	struct svc_rqst *rqstp = r->fx->rqstp;
+	unsigned long ready = BIT(XPT_CONN) | BIT(XPT_CLOSE) |
+			      BIT(XPT_HANDSHAKE) | BIT(XPT_DATA) |
+			      BIT(XPT_DEFERRED);
 	struct svc_deferred_req *dr;
+	unsigned long flags;
 
 	KUNIT_ASSERT_FALSE(test, list_empty(&xprt->xpt_deferred));
 	dr = list_last_entry(&xprt->xpt_deferred, struct svc_deferred_req,
@@ -6778,18 +7350,50 @@ static struct svc_deferred_req *svcsock_region_replay(struct kunit *test,
 	list_del_init(&dr->handle.recent);
 	rqstp->rq_deferred = dr;
 	clear_bit(RQ_DROPME, &rqstp->rq_flags);
-	rqstp->rq_next_page = r->resp + 1;
+	/* Not ready, so svc_xprt_received() enqueues nothing; busy again. */
+	flags = xprt->xpt_flags & ready;
+	xprt->xpt_flags &= ~ready;
+	KUNIT_EXPECT_EQ(test, svc_deferred_kunit_recv(rqstp),
+			(int)((dr->argslen << 2) + dr->arg_page_len));
+	xprt->xpt_flags |= flags | BIT(XPT_BUSY);
 	return dr;
+}
+
+static struct svc_deferred_req *svcsock_region_replay(struct kunit *test,
+						      struct svcsock_region *r)
+{
+	struct svc_rqst *rqstp = r->fx->rqstp;
+
+	rqstp->rq_next_page = r->resp + 1;
+	return svcsock_region_replay_on(test, r, rqstp);
 }
 
 /* Free a parked request the way free_deferred() does. */
 static void svcsock_region_free_dr(struct svcsock_region *r,
 				   struct svc_deferred_req *dr)
 {
-	if (r->fx->rqstp->rq_deferred == dr)
-		r->fx->rqstp->rq_deferred = NULL;
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct page *page, *next;
+
+	if (rqstp->rq_deferred == dr)
+		rqstp->rq_deferred = NULL;
+	/* As svc_alloc_arg() does before the next call: no rq_arg in dr. */
+	if (rqstp->rq_arg.head[0].iov_base == dr->args) {
+		rqstp->rq_arg.head[0].iov_base = r->args;
+		rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+		rqstp->rq_arg.tail[0].iov_len = 0;
+		rqstp->rq_arg.page_len = 0;
+		rqstp->rq_arg.len = sizeof(r->args);
+	}
+
+	svc_tcp_release_ctxt(&r->fx->svsk->sk_xprt, dr->xprt_ctxt);
+	dr->xprt_ctxt = NULL;
 	if (dr->rx_region.parked)
 		svc_tcp_rx_region_park_free(&dr->rx_region);
+	list_for_each_entry_safe(page, next, &dr->arg_pages, lru) {
+		list_del(&page->lru);
+		put_page(page);
+	}
 	kfree(dr);
 }
 
@@ -6899,6 +7503,244 @@ static void svcsock_rx_region_unconfine_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
 			unconfined + 1);
+}
+
+/* What a forced carve failure case changes, to undo at its end. */
+struct svcsock_carve_failed {
+	struct svcsock_rx_region_params saved;
+	struct page *base;		/* the pages the second carve gets */
+	bool fail;			/* the carve's allocation fails */
+	unsigned int carves;
+};
+
+/* The allocation a carve makes, in place of alloc_contig_pages(). */
+static struct page *svcsock_carve_failed_pages(void *arg, unsigned long nr)
+{
+	struct svcsock_carve_failed *f = arg;
+
+	return f->fail || nr != SVCSOCK_RX_REGION_PAGES ? NULL : f->base;
+}
+
+static void svcsock_carve_failed_carving(void *arg)
+{
+	struct svcsock_carve_failed *f = arg;
+
+	f->carves++;
+}
+
+static void svcsock_carve_failed_off(void *data)
+{
+	struct svcsock_carve_failed *f = data;
+	unsigned long i;
+
+	page_pool_rx_region_kunit_pages(NULL, NULL);
+	page_pool_rx_region_kunit_on_carve(NULL, NULL);
+	/* The region's pages are the case's: given back here, not reaped. */
+	page_pool_rx_region_kunit_remove(false);
+	page_pool_rx_region_kunit_config(f->saved.pages, f->saved.read_pages,
+					 f->saved.failed);
+	for (i = 0; i < SVCSOCK_RX_REGION_PAGES; i++)
+		__free_page(f->base + i);
+}
+
+/*
+ * Case 1 (RED): a bound region with no READ split confines no READ: the
+ * READ returns 0 before any share, credit or count and is not held, so it
+ * takes the normal path; it never lands in the WRITE partition.
+ */
+static void svcsock_rx_region_read_unsplit_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 8);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svc_sock *svsk = r->fx->svsk;
+	long unconfined, unbound;
+
+	svc_tcp_rx_budget_kunit_region(64, 0);
+	unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	unbound = svcsock_region_stat(test, r, "read_unbound");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound);
+	if (svc_rqst_rx_region_held(rqstp))
+		svc_tcp_rx_region_unconfine(rqstp);
+}
+
+/*
+ * A carve that fails is reported once and is not retried until a write of
+ * svc_tcp_rx_region_reads=Y re-arms it: each READ meanwhile is unconfined
+ * and counted in read_unbound as well as read_unconfined, and an ineligible
+ * READ only in read_unconfined.  After the re-arm, a READ's bind carves
+ * the region, and a READ is then admitted.
+ */
+static void svcsock_rx_region_carve_failed_test(struct kunit *test)
+{
+	struct svcsock_carve_failed *f;
+	struct svcsock_region *r;
+	struct svc_rqst *rqstp;
+	struct page *base;
+	long unbound, unconfined, admitted;
+	unsigned int pages, read_pages;
+	bool failed;
+
+	if (page_pool_rx_region_size())
+		kunit_skip(test, "a region is carved or configured already");
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	base = alloc_pages(GFP_KERNEL, SVCSOCK_RX_REGION_ORDER);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	split_page(base, SVCSOCK_RX_REGION_ORDER);
+	f->base = base;
+	f->fail = true;
+	page_pool_rx_region_kunit_params(&f->saved.pages, &f->saved.read_pages,
+					 &f->saved.failed);
+	r = svcsock_region_alloc(test, 8, 8);
+	rqstp = r->fx->rqstp;
+	/* Undone first: the region goes before the fixture's budgets. */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_carve_failed_off, f), 0);
+	/*
+	 * No stand-in READ pages and no stand-in region: a READ binds the
+	 * real region.  It is split (half for READs, the READ pool): an
+	 * unsplit region confines no READ, so the last READ below would take
+	 * the normal path, not be admitted.
+	 */
+	svc_tcp_rx_region_kunit_read_region(NULL, 0);
+	svc_tcp_rx_budget_kunit_region(0, 0);
+	page_pool_rx_region_kunit_config(SVCSOCK_RX_REGION_PAGES,
+					 SVCSOCK_RX_REGION_PAGES / 2, false);
+	page_pool_rx_region_kunit_on_carve(svcsock_carve_failed_carving, f);
+	page_pool_rx_region_kunit_pages(svcsock_carve_failed_pages, f);
+	unbound = svcsock_region_stat(test, r, "read_unbound");
+	unconfined = svcsock_region_stat(test, r, "read_unconfined");
+
+	/* The first READ's carve fails: unconfined, as unbound. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, f->carves, 1U);
+	page_pool_rx_region_kunit_params(&pages, &read_pages, &failed);
+	KUNIT_EXPECT_TRUE(test, failed);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+
+	/* Not retried: no second carve, no second warning. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_EQ(test, f->carves, 1U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+
+	/*
+	 * An ineligible READ is unconfined for its own reason (TLS: not the
+	 * oversized reply-pages arm, a WARN_ON_ONCE that would taint the run
+	 * and blind case 7's WARN check).
+	 */
+	set_bit(XPT_TLS_SESSION, &r->fx->svsk->sk_xprt.xpt_flags);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	clear_bit(XPT_TLS_SESSION, &r->fx->svsk->sk_xprt.xpt_flags);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 3);
+
+	/* Re-armed by the write: the next READ's bind carves the region. */
+	f->fail = false;
+	svc_tcp_rx_region_kunit_reads(true);
+	KUNIT_EXPECT_TRUE(test, page_pool_rx_region_bind_reads());
+	KUNIT_EXPECT_EQ(test, f->carves, 2U);
+	KUNIT_EXPECT_TRUE(test, page_pool_rx_region_exists());
+
+	/*
+	 * A READ is then admitted.  Its descriptors come from the stand-in
+	 * pages: real ones would outlive the case (rx_loan_tx_bind()).
+	 */
+	svc_tcp_rx_region_kunit_read_region(r->region, r->nregion);
+	admitted = svcsock_region_stat(test, r, "read_admitted");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unbound"),
+			unbound + 2);
+	svc_tcp_rx_region_unconfine(rqstp);
+}
+
+static int svcsock_txs_allocs;
+
+/* The READ descriptor allocation fails, as a transient shortage would. */
+static bool svcsock_txs_alloc_fails(unsigned long nr, void **txs, u32 **links,
+				    struct rx_loan_tx_chain **chains)
+{
+	svcsock_txs_allocs++;
+	return false;
+}
+
+static void svcsock_txs_forget(void *unused)
+{
+	rx_loan_kunit_txs_reset();
+}
+
+/*
+ * The kNFSd half of rx_loan_tx_bind_transient_failure_test: a READ through
+ * svc_tcp_rx_region_read() and the real rx_loan_tx_bind() (no stand-in READ
+ * partition, a real contiguous region).  While the bind fails the READ is
+ * served unconfined "unbound"; once the bind has recovered the next READ is
+ * confined (admitted), and the unbound count does not move.
+ */
+static void svcsock_rx_region_bind_recovers_test(struct kunit *test)
+{
+	struct svcsock_rx_region_params *saved;
+	struct svcsock_region *r;
+	struct svc_rqst *rqstp;
+	long unconfined, admitted;
+	unsigned long failures;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_txs_forget, NULL), 0);
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	page_pool_rx_region_kunit_params(&saved->pages, &saved->read_pages,
+					 &saved->failed);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_rx_region_bind_off, saved), 0);
+	r = svcsock_region_alloc(test, 8, 8);
+	rqstp = r->fx->rqstp;
+	/* The real READ partition, not the stand-in. */
+	svc_tcp_rx_region_kunit_read_region(NULL, 0);
+	/* A configured size is what lets a READ bind the region. */
+	page_pool_rx_region_kunit_config(2 * SVCSOCK_RX_REGION_BIG, 0, false);
+	svcsock_rx_region_contig(test, 2 * SVCSOCK_RX_REGION_BIG,
+				 SVCSOCK_RX_REGION_BIG);
+	svcsock_txs_allocs = 0;
+	unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	admitted = svcsock_region_stat(test, r, "read_admitted");
+	failures = rx_loan_kunit_txs_failures();
+
+	kunit_activate_static_stub(test, rx_loan_txs_alloc,
+				   svcsock_txs_alloc_fails);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_txs_allocs, 1);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_txs_failures(), failures + 1);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted);
+
+	kunit_deactivate_static_stub(test, rx_loan_txs_alloc);
+	rx_loan_kunit_txs_retry_now();
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_admitted"),
+			admitted + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined + 1);
+	svc_tcp_rx_region_unconfine(rqstp);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
 }
 
 /*
@@ -7092,6 +7934,8 @@ static void svcsock_rx_region_share_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 4);
 	svc_tcp_rx_region_unconfine(rqstp);
 	svcsock_region_free_dr(r, dr);
+	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_arg.head[0].iov_base,
+			    (void *)r->args);
 
 	/*
 	 * At the share the connection takes no new request, but it still
@@ -7157,19 +8001,20 @@ static void svcsock_rx_region_share_test(struct kunit *test)
 }
 
 /*
- * Park READs of @sizes pages on @r's transport behind a receive waiter, so
- * they reserve the share and wait for credit, then return the credit.  The
- * connection is at its share; every READ, granted while parked, still
- * replays and is admitted, and the share and credit come back whole.
+ * Park READs of @sizes pages on @r's transport behind an 8-page READ that
+ * another connection, @o, holds on the read pool (budget 12, so 4 are
+ * left), so they reserve the share and wait for credit, then return that
+ * READ's credit.  (READs and receives no longer share a budget: every
+ * region READ draws on the read pool.)  The connection is at its share;
+ * every READ, granted while parked, still replays and is admitted, and the
+ * share and credit come back whole.
  */
 static void svcsock_region_park_at_share(struct kunit *test,
 					 struct svcsock_region *r,
+					 struct svcsock_region *o,
 					 const unsigned int *sizes,
 					 unsigned int n)
 {
-	struct svc_tcp_rx_state *s1 = svcsock_rx_alloc_state(test, 64);
-	struct svc_tcp_rx_state *s2 = svcsock_rx_alloc_state(test, 64);
-	struct svc_sock *sr = svcsock_rx_credit_sock_forget(test);
 	struct svc_sock *svsk = r->fx->svsk;
 	struct svc_rqst *rqstp = r->fx->rqstp;
 	struct socket *saved = svsk->sk_sock, *sock;
@@ -7178,11 +8023,11 @@ static void svcsock_region_park_at_share(struct kunit *test,
 
 	sock = kunit_kzalloc(test, sizeof(*sock), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, sock);
-	/* Budget 12: a 7-page record (cost 8) admits, a second one waits. */
+	/* With transport wakes on (the fixture mutes them). */
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_set(12), 0);
-	KUNIT_ASSERT_TRUE(test, svc_tcp_rx_credit_admit(sr, s1, 7 * PAGE_SIZE));
-	KUNIT_ASSERT_FALSE(test, svc_tcp_rx_credit_admit(sr, s2, 7 * PAGE_SIZE));
-	KUNIT_ASSERT_FALSE(test, list_empty(&sr->sk_rx_wait.node));
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(o->fx->rqstp, 8), 0);
+	KUNIT_ASSERT_TRUE(test, svc_rqst_rx_region_held(o->fx->rqstp));
+	KUNIT_ASSERT_EQ(test, svcsock_region_credit(test, r), 4);
 
 	for (i = 0; i < n; i++) {
 		KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, sizes[i]),
@@ -7192,11 +8037,8 @@ static void svcsock_region_park_at_share(struct kunit *test,
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_waiters"), n);
 	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_region_stalled);
 
-	/* The credit returns; the woken receive takes and returns its own. */
-	svc_tcp_rx_credit_release(s1);
-	svcsock_region_settle();
-	KUNIT_ASSERT_TRUE(test, svc_tcp_rx_credit_admit(sr, s2, 7 * PAGE_SIZE));
-	svc_tcp_rx_credit_release(s2);
+	/* The other connection's credit returns: every READ is granted. */
+	svc_tcp_rx_region_unconfine(o->fx->rqstp);
 	svcsock_region_settle();
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_waiters"), 0);
 	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), n);
@@ -7223,21 +8065,26 @@ static void svcsock_region_park_at_share(struct kunit *test,
 }
 
 /*
- * K20 (review-p4-r1 M1).  Two maximum READs park for credit and together
- * reach the share exactly; a READ larger than a small share (a connection
- * holding nothing may take one) parks the same way.  Once granted, the
- * stalled connection still replays them; before the fix nothing woke it.
+ * K20 (review-p4-r1 M1).  Two maximum READs and a 2-page one park for
+ * credit and together reach the share exactly; a READ larger than a small
+ * share (a connection holding nothing may take one) parks the same way.
+ * Once granted, the stalled connection still replays them; before the fix
+ * nothing woke it.
  */
 static void svcsock_rx_region_share_park_test(struct kunit *test)
 {
-	static const unsigned int two_max[] = { 5, 5 }, one_large[] = { 7 };
+	static const unsigned int two_max_small[] = { 5, 5, 2 }, one_large[] = { 7 };
+	struct svcsock_region *o = svcsock_region_alloc(test, 12, 12);
+	/* Allocated last: its stand-in pages are the ones READs take. */
 	struct svcsock_region *r = svcsock_region_alloc(test, 12, 12);
 
-	/* sv_max_payload 4 pages: a maximum READ is 5, the share 10. */
-	svcsock_region_park_at_share(test, r, two_max, ARRAY_SIZE(two_max));
+	/* sv_max_payload 4 pages: a maximum READ is 5, the share 12. */
+	svcsock_region_park_at_share(test, r, o, two_max_small,
+				     ARRAY_SIZE(two_max_small));
 	/* A share of 6 and a READ of 7. */
 	svcsock_rx_conn_share(test, "6");
-	svcsock_region_park_at_share(test, r, one_large, ARRAY_SIZE(one_large));
+	svcsock_region_park_at_share(test, r, o, one_large,
+				     ARRAY_SIZE(one_large));
 }
 
 /*
@@ -7341,10 +8188,10 @@ static void svcsock_rx_region_rtc_miss_grant_test(struct kunit *test)
 }
 
 /*
- * RQ_RTC_MISS set before region admission (decode): the attempt is
- * abandoned whatever it finds, so a READ it would serve unconfined (span)
- * is counted by the thread rerun alone, once.  An rtc attempt that has
- * not missed is counted.
+ * RQ_RTC_MISS set before region admission (decode).  Rewritten (design r2
+ * §2.4, §6 row 8): a READ larger than the partition's span is admitted for
+ * the span, never served unconfined, so neither the rtc attempt (missed or
+ * not) nor the thread rerun counts it.
  */
 static void svcsock_rx_region_rtc_miss_early_test(struct kunit *test)
 {
@@ -7354,29 +8201,35 @@ static void svcsock_rx_region_rtc_miss_early_test(struct kunit *test)
 
 	r->fx->svsk->sk_xprt.xpt_server->sv_max_payload = 8 * PAGE_SIZE;
 	set_bit(RQ_RTC_TRY, &rqstp->rq_flags);
-	/* an rtc attempt that has not missed is still counted */
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 6), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 1);
+			unconfined);
 	svc_rtc_miss(rqstp, SVC_RTC_FB_REGION_PARK);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 6), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 1);
+			unconfined);
 
 	clear_bit(RQ_RTC_TRY, &rqstp->rq_flags);
 	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 6), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 2);
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 4);
+	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
+			0);
 }
 
 /*
- * K21 (review-p4-r1 m4).  A READ that fits the partition but not what it
- * can still lend once pages escaped is served unconfined, without parking;
- * one that fits the shrunk capacity is still admitted.
+ * K21 (review-p4-r1 m4).  Rewritten (design r2 §2.4, §6 row 8): a READ that
+ * fits the partition but not what it can still lend once pages escaped is
+ * admitted for the shrunk span, without parking or counting; one that fits
+ * the shrunk capacity is admitted whole.
  */
 static void svcsock_rx_region_escaped_capacity_test(struct kunit *test)
 {
@@ -7388,9 +8241,12 @@ static void svcsock_rx_region_escaped_capacity_test(struct kunit *test)
 	r->fx->svsk->sk_xprt.xpt_server->sv_max_payload = 8 * PAGE_SIZE;
 	svc_tcp_rx_region_kunit_escape(3);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 6), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
+			5);
+	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 1);
+			unconfined);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_parked"),
 			parked);
 	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
@@ -7402,33 +8258,30 @@ static void svcsock_rx_region_escaped_capacity_test(struct kunit *test)
 }
 
 /*
- * K8.  Off, a call that cannot be parked, a READ larger than the reply
- * pages, and a READ larger than the region's read partition (1b: no longer
- * larger than the budget, which the oldest READ overruns) are served
- * unconfined.
+ * K8 (rewritten, design r2 §1, §2.4).  Off, a READ is not a region READ:
+ * normal path, uncounted.  A READ larger than the partition's span is
+ * admitted for the span (a short READ), never served unconfined.  The
+ * arg-pages and reply-pages exits of base K8 are case 10 (slice 3) and the
+ * §2.5 WARN (slice 4).  RED (span): the base serves it unconfined.
  */
 static void svcsock_rx_region_unconfined_test(struct kunit *test)
 {
-	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 16);
 	struct svc_rqst *rqstp = r->fx->rqstp;
 	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
 
+	svcsock_rx_conn_share(test, "16");
 	svc_tcp_rx_region_kunit_reads(false);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
 	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
 	svc_tcp_rx_region_kunit_reads(true);
-	rqstp->rq_arg.page_len = PAGE_SIZE;	/* a WRITE payload rides along */
-	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
-	rqstp->rq_arg.page_len = 0;
-	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp,
-						     SVCSOCK_REGION_RESP), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
-	/* 9 pages fit the reply but not the 8-page partition. */
+	/* 9 pages fit the reply but not the 8-page partition: 8 held. */
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 9), 0);
-	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 0U);
+	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 3);
+			unconfined);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
 			0);
@@ -7559,12 +8412,11 @@ static void svcsock_rx_region_busy_escape_test(struct kunit *test)
 }
 
 /*
- * K12.  Shared topology: a READ draws the budget its transport's namespace
- * has, else the default budget, else (Q-A, no budget anywhere) the global
- * read pool.  Only the initial namespace can be driven here: another
- * namespace's budget needs a real net, so its case is covered by the same
- * svc_tcp_rx_budget_for() selection with the initial namespace's budget
- * off.
+ * K12.  A region READ draws on the read pool (the namespace's READ budget)
+ * whatever budget its transport's receive draws on: its namespace's, the
+ * default, or none.  An unsplit region has no region READs (case 1), so
+ * the transport budgets are never READ budgets.  Only the initial
+ * namespace can be driven here.
  */
 static void svcsock_rx_region_shared_budget_test(struct kunit *test)
 {
@@ -7578,53 +8430,42 @@ static void svcsock_rx_region_shared_budget_test(struct kunit *test)
 					   "read_admitted");
 	long pool = svcsock_region_stat_of(test, svsk, SVC_TCP_RX_STATS_POOL,
 					   "read_admitted");
+	int i;
 
-	/* The namespace's own budget. */
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
-	KUNIT_ASSERT_TRUE(test, svc_rqst_rx_region_held(rqstp));
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_INIT, "read_inflight"), 1);
-	svc_tcp_rx_region_unconfine(rqstp);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_INIT, "read_admitted"), init + 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_DEFAULT, "read_admitted"), dflt);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_POOL, "read_admitted"), pool);
-
-	/* No budget there: the default one. */
-	svc_tcp_rx_budget_kunit_configure(0, 0, 100);
-	svc_tcp_rx_budget_kunit_rcvbuf(svc_tcp_rx_kunit_rcvbuf_min());
-	svc_tcp_rx_budget_kunit_default(6, 0);
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
-	KUNIT_ASSERT_TRUE(test, svc_rqst_rx_region_held(rqstp));
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_DEFAULT, "read_inflight"), 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_DEFAULT, "avail"), 4);
-	svc_tcp_rx_region_unconfine(rqstp);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_DEFAULT, "read_admitted"), dflt + 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_INIT, "read_admitted"), init + 1);
-
-	/* No budget anywhere: the global read pool, unmetered. */
-	svc_tcp_rx_budget_kunit_default(0, 0);
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
-	KUNIT_ASSERT_TRUE(test, svc_rqst_rx_region_held(rqstp));
-	svc_tcp_rx_region_unconfine(rqstp);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_POOL, "read_admitted"), pool + 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
-			 SVC_TCP_RX_STATS_DEFAULT, "read_admitted"), dflt + 1);
+	for (i = 0; i < 3; i++) {
+		if (i == 1) {
+			/* No budget in the namespace: the default one. */
+			svc_tcp_rx_budget_kunit_configure(0, 0, 100);
+			svc_tcp_rx_budget_kunit_rcvbuf(
+				svc_tcp_rx_kunit_rcvbuf_min());
+			svc_tcp_rx_budget_kunit_default(6, 0);
+		} else if (i == 2) {
+			/* No budget anywhere. */
+			svc_tcp_rx_budget_kunit_default(0, 0);
+		}
+		KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+		KUNIT_ASSERT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
+				 SVC_TCP_RX_STATS_POOL, "read_inflight"), 1);
+		KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
+				 SVC_TCP_RX_STATS_POOL, "avail"), 6);
+		svc_tcp_rx_region_unconfine(rqstp);
+		KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
+				 SVC_TCP_RX_STATS_POOL, "read_admitted"),
+				pool + i + 1);
+		KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
+				 SVC_TCP_RX_STATS_INIT, "read_admitted"), init);
+		KUNIT_EXPECT_EQ(test, svcsock_region_stat_of(test, svsk,
+				 SVC_TCP_RX_STATS_DEFAULT, "read_admitted"),
+				dflt);
+	}
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 }
 
 /*
  * K13.  RQ_SECURE is saved when a READ first parks and kept by every later
- * park of the same request, whatever the thread running it has set.  The
- * restore itself (svc_deferred_recv()) is static in svc_xprt.c and not
- * reachable from here: this checks what it restores from.
+ * park of the same request, whatever the thread running it has set; each
+ * replay (svc_deferred_recv()) restores it.
  */
 static void svcsock_rx_region_park_secure_test(struct kunit *test)
 {
@@ -7661,7 +8502,8 @@ static void svcsock_rx_region_park_secure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
 	clear_bit(RQ_DROPME, &rqstp->rq_flags);
 	KUNIT_EXPECT_NULL(test, rqstp->rq_deferred);
-	KUNIT_EXPECT_FALSE(test, test_bit(RQ_SECURE, &rqstp->rq_flags));
+	/* The replay restored it from the deferral. */
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_SECURE, &rqstp->rq_flags));
 	KUNIT_EXPECT_TRUE(test, dr->secure);
 	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_waiters"), 1);
@@ -7669,8 +8511,10 @@ static void svcsock_rx_region_park_secure_test(struct kunit *test)
 	/* C returns: B is granted, and the second replay is admitted. */
 	uc->ops->complete(NULL, uc, true);
 	svcsock_region_settle();
+	clear_bit(RQ_SECURE, &rqstp->rq_flags);
 	KUNIT_ASSERT_PTR_EQ(test, svcsock_region_replay(test, r), dr);
 	KUNIT_EXPECT_TRUE(test, dr->secure);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_SECURE, &rqstp->rq_flags));
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
 	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
 	svc_tcp_rx_region_unconfine(rqstp);
@@ -7770,7 +8614,8 @@ static void svcsock_rx_region_overrun_test(struct kunit *test)
 }
 
 /*
- * K16.  A live budget change with READs in flight moves the free count by
+ * K16.  A live change of the READ partition (the read pool's budget) with
+ * READs in flight moves the free count by
  * the change (it may go negative) and, once every READ has returned, leaves
  * it exactly at the new budget.
  */
@@ -7786,10 +8631,13 @@ static void svcsock_rx_region_live_change_test(struct kunit *test)
 	ub = svcsock_region_send(r, 1);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 1);
 
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_set(10), 0);
+	/* The READ partition, the read pool's budget, is resized live. */
+	svc_tcp_rx_budget_kunit_region(SVCSOCK_REGION_WRITE + 10, 10);
+	svc_tcp_rx_budget_kunit_init();
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "budget"), 10);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 5);
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_set(4), 0);
+	svc_tcp_rx_budget_kunit_region(SVCSOCK_REGION_WRITE + 4, 4);
+	svc_tcp_rx_budget_kunit_init();
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "budget"), 4);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), -1);
 
@@ -7850,55 +8698,99 @@ static void svcsock_rx_region_drop_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 }
 
-/*
- * K18.  A receive admit is denied while an older READ is parked on the
- * budget, queues behind it, and is woken once the READ is granted.
- */
-static void svcsock_rx_region_recv_behind_read_test(struct kunit *test)
+/* A device ring: @n stand-in pages held outside READ credit and shares. */
+static const struct rx_loan_tx_ops svcsock_region_ring_ops = {
+	.ubuf.complete	= rx_loan_tx_complete,
+	.release	= rx_loan_tx_give,
+};
+
+static struct rx_loan_tx *svcsock_region_ring(struct kunit *test,
+					      unsigned int n)
 {
-	struct svcsock_region *r = svcsock_region_alloc(test, 8, 6);
-	struct svc_rqst *rqstp = r->fx->rqstp;
-	struct svc_tcp_rx_state *st = svcsock_rx_alloc_state(test, 64);
-	struct svc_sock *sr = svcsock_rx_credit_sock_forget(test);
-	struct svc_deferred_req *dr;
-	struct ubuf_info *ubuf;
+	struct page *pages[16];
 
-	/* Same budget, with transport wakes on (the helper mutes them). */
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_budget_kunit_set(6), 0);
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
-	ubuf = svcsock_region_send(r, 1);
-	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), -EAGAIN);
-	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	KUNIT_ASSERT_LE(test, n, 16U);
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_take_pages(pages, n), n);
+	return rx_loan_tx_make(pages, n, &svcsock_region_ring_ops);
+}
 
-	/* The record would fit (cost 2, 3 free) but the READ is older. */
-	KUNIT_EXPECT_FALSE(test, svc_tcp_rx_credit_admit(sr, st, PAGE_SIZE));
-	KUNIT_EXPECT_FALSE(test, list_empty(&sr->sk_rx_wait.node));
-	KUNIT_EXPECT_FALSE(test, st->cr.linked);
-	KUNIT_EXPECT_FALSE(test, test_bit(XPT_DATA, &sr->sk_xprt.xpt_flags));
+/* A bare page waiter: served-type with @served (pages set), else kicked. */
+struct svcsock_region_txw {
+	struct rx_loan_tx_waiter w;
+	struct page		*pages[16];
+	int			woken;
+	int			order;
+};
 
-	/* A's credit returns: the READ is granted, and the transport woken. */
-	ubuf->ops->complete(NULL, ubuf, true);
-	svcsock_region_settle();
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_waiters"), 0);
-	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &sr->sk_xprt.xpt_flags));
-	KUNIT_EXPECT_EQ(test, kref_read(&sr->sk_xprt.xpt_ref), 1U);
+static int svcsock_region_txw_seq;
 
-	dr = svcsock_region_replay(test, r);
-	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), 0);
-	svc_tcp_rx_region_unconfine(rqstp);
-	svcsock_region_free_dr(r, dr);
+static bool svcsock_region_txw_pin(struct rx_loan_tx_waiter *w)
+{
+	return true;
+}
 
-	KUNIT_EXPECT_TRUE(test, svc_tcp_rx_credit_admit(sr, st, PAGE_SIZE));
-	KUNIT_EXPECT_TRUE(test, st->cr.linked);
-	svc_tcp_rx_credit_release(st);
-	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 6);
+static void svcsock_region_txw_wake(struct rx_loan_tx_waiter *w)
+{
+	struct svcsock_region_txw *tw =
+		container_of(w, struct svcsock_region_txw, w);
+
+	tw->woken++;
+	tw->order = ++svcsock_region_txw_seq;
+}
+
+static const struct rx_loan_tx_waiter_ops svcsock_region_txw_ops = {
+	.pin	= svcsock_region_txw_pin,
+	.wake	= svcsock_region_txw_wake,
+};
+
+static void svcsock_region_txw_unwait(void *w)
+{
+	rx_loan_tx_unwait(w);
+}
+
+static struct svcsock_region_txw *svcsock_region_txw(struct kunit *test,
+						     unsigned int need,
+						     bool served)
+{
+	struct svcsock_region_txw *tw = kunit_kzalloc(test, sizeof(*tw),
+						      GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tw);
+	INIT_LIST_HEAD(&tw->w.node);
+	tw->w.need = need;
+	tw->w.ops = &svcsock_region_txw_ops;
+	tw->w.pages = served ? tw->pages : NULL;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+					svcsock_region_txw_unwait, &tw->w), 0);
+	return tw;
 }
 
 /*
- * K19 (Q-D).  A partition short of pages despite credit (device rings and
- * caches hold pages beyond the budget): the READ's credit and share go
- * back at once, it is counted as short and unconfined, and the reply that
- * holds the pages is untouched.
+ * The replayed request, or NULL (a failed expectation, no abort: a RED case
+ * on the base must still return the replies it sent, or the global read
+ * pool stays short for every later case).  With @xid, it must be that READ.
+ */
+static struct svc_deferred_req *svcsock_region_replay_xid(struct kunit *test,
+							  struct svcsock_region *r,
+							  u32 xid)
+{
+	struct svc_deferred_req *dr;
+
+	KUNIT_EXPECT_FALSE(test, list_empty(&r->fx->svsk->sk_xprt.xpt_deferred));
+	if (list_empty(&r->fx->svsk->sk_xprt.xpt_deferred))
+		return NULL;
+	dr = svcsock_region_replay(test, r);
+	if (xid)
+		KUNIT_EXPECT_EQ(test, be32_to_cpu(dr->rx_region.xid), xid);
+	return dr;
+}
+
+/*
+ * K19 / case 3 (short-admit, design r2 §2.1).  Credit is there, the
+ * partition's pages are not (a reply holds them): the READ keeps its credit
+ * and share and waits on the page FIFO (-EAGAIN, read_short = waited), is
+ * served at the next give and its replay holds the pages.  RED: the base
+ * returns the credit and serves it unconfined (why=short).
  */
 static void svcsock_rx_region_read_short_test(struct kunit *test)
 {
@@ -7906,32 +8798,511 @@ static void svcsock_rx_region_read_short_test(struct kunit *test)
 	struct svc_rqst *rqstp = r->fx->rqstp;
 	long shorts = svcsock_region_stat(test, r, "read_short");
 	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct svc_deferred_req *dr;
 	struct ubuf_info *ubuf;
 
-	/* Room for both READs in the connection's share. */
 	svcsock_rx_conn_share(test, "10");
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
 	ubuf = svcsock_region_send(r, 1);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 1U);
 
 	/* 3 pages of credit are there, 1 page is. */
-	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_DROPME, &rqstp->rq_flags));
 	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_short"),
 			shorts + 1);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
-			unconfined + 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_inflight"), 1);
-	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 9);
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 6);
 	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
-			3);
+			6);
+	KUNIT_EXPECT_TRUE(test, list_empty(&r->fx->svsk->sk_xprt.xpt_deferred));
 
+	/* The give serves the waiting READ: replayed, holding its pages. */
 	ubuf->ops->complete(NULL, ubuf, true);
 	svcsock_region_settle();
+	dr = svcsock_region_replay_xid(test, r, 0);
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 1U);
+		svc_tcp_rx_region_unconfine(rqstp);
+		svcsock_region_free_dr(r, dr);
+	}
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 4U);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 12);
 	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
 			0);
+}
+
+/*
+ * Case 4 (short-replay, §2.1).  A READ parked for credit is granted, but at
+ * its replay a ring holds pages: it page-waits holding the credit, and the
+ * ring's give replays it held.  RED: the base serves it unconfined.
+ */
+static void svcsock_rx_region_short_replay_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 4, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct svc_deferred_req *dr, *first;
+	struct ubuf_info *ubuf;
+	struct rx_loan_tx *ring;
+
+	svcsock_rx_conn_share(test, "10");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	ubuf = svcsock_region_send(r, 1);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	ring = svcsock_region_ring(test, 1);
+	ubuf->ops->complete(NULL, ubuf, true);
+	svcsock_region_settle();
+
+	/* Granted: 4 credit, 3 pages. */
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	/*
+	 * A re-park reuses the deferral (__svc_defer() takes rq_deferred);
+	 * the base did not (it is freed here then, never leaked).
+	 */
+	KUNIT_EXPECT_NULL(test, rqstp->rq_deferred);
+	if (rqstp->rq_deferred == dr) {
+		svcsock_region_free_dr(r, dr);
+		dr = NULL;
+	}
+
+	rx_loan_tx_give(ring);
+	svcsock_region_settle();
+	first = dr;
+	dr = svcsock_region_replay_xid(test, r, 0);
+	KUNIT_EXPECT_PTR_EQ(test, dr, first);
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 0U);
+		svc_tcp_rx_region_unconfine(rqstp);
+		svcsock_region_free_dr(r, dr);
+	}
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 4U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 4);
+}
+
+/*
+ * Case 5 (short-order, §2.1b, review r2 P1).  A kNFSd park, then a bare
+ * served-type and a bare kick-type waiter: one give serves the first two
+ * oldest first and kicks the third.  A served-type join with pages free
+ * takes them and is never listed; one whose take misses while a give lands
+ * in the window before it is listed (no kick: the list read empty) is still
+ * served.  RED: the base does not park the READ, never serves a waiter, and
+ * loses the windowed give (P1).
+ */
+static void svcsock_rx_region_short_order_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 16);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svcsock_region_txw *s = svcsock_region_txw(test, 1, true);
+	struct svcsock_region_txw *k = svcsock_region_txw(test, 1, false);
+	struct svcsock_region_txw *j = svcsock_region_txw(test, 2, true);
+	struct svcsock_region_txw *j2 = svcsock_region_txw(test, 2, true);
+	struct page *held[8];
+	struct svc_deferred_req *dr;
+	struct rx_loan_tx *ring;
+
+	svcsock_rx_conn_share(test, "16");
+	ring = svcsock_region_ring(test, 6);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&s->w, s->pages), 0U);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&k->w, k->pages), 0U);
+
+	rx_loan_tx_give(ring);
+	svcsock_region_settle();
+	/* The park, then s, served; k kicked behind them. */
+	KUNIT_EXPECT_FALSE(test,
+			   list_empty(&r->fx->svsk->sk_xprt.xpt_deferred));
+	KUNIT_EXPECT_EQ(test, s->woken, 1);
+	KUNIT_EXPECT_TRUE(test, list_empty(&s->w.node));
+	KUNIT_EXPECT_EQ(test, k->woken, 1);
+	KUNIT_EXPECT_LT(test, s->order, k->order);
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_retry(&k->w, k->pages), 1U);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 3U);
+	dr = svcsock_region_replay_xid(test, r, 0);
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		svc_tcp_rx_region_unconfine(rqstp);
+		svcsock_region_free_dr(r, dr);
+	}
+	ring = rx_loan_tx_make(s->pages, 1, &svcsock_region_ring_ops);
+	rx_loan_tx_give(ring);
+	ring = rx_loan_tx_make(k->pages, 1, &svcsock_region_ring_ops);
+	rx_loan_tx_give(ring);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+
+	/* n2: an empty list and pages free: taken, never listed. */
+	KUNIT_EXPECT_EQ(test, rx_loan_tx_wait(&j->w, j->pages), 2U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&j->w.node));
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	rx_loan_tx_give(rx_loan_tx_make(j->pages, 2, &svcsock_region_ring_ops));
+
+	/* P1: the join's take misses; a give lands before it is listed. */
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_take_pages(held, 8), 8U);
+	rx_loan_kunit_tx_give_in_window(held, 8);
+	if (rx_loan_tx_wait(&j2->w, j2->pages) != 2U) {
+		rx_loan_kunit_tx_window_finish();
+		KUNIT_EXPECT_EQ(test, j2->woken, 1);
+	}
+	KUNIT_EXPECT_TRUE(test, list_empty(&j2->w.node));
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	if (list_empty(&j2->w.node))
+		rx_loan_tx_give(rx_loan_tx_make(j2->pages, 2,
+						&svcsock_region_ring_ops));
+	rx_loan_tx_unwait(&j2->w);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+}
+
+/*
+ * Case 5a (code review r1 M1).  A served-type join whose need exceeds a span
+ * that shrank after its admission, no page outstanding (so no give will
+ * kick a pass): the join clamps to the span as the pass does and takes it,
+ * never left the head; with no span left it takes nothing and a pass serves
+ * it 0.  RED: the join takes the unclamped need, misses, and stays the head
+ * for good, every later READ waiting behind it.
+ */
+static void svcsock_rx_region_join_shrunk_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 16);
+	struct svcsock_region_txw *j = svcsock_region_txw(test, 8, true);
+	struct svcsock_region_txw *z = svcsock_region_txw(test, 2, true);
+	struct page *held[1];
+	unsigned int got;
+
+	(void)r;
+	/* One page escapes: gone from the free pages and from the span. */
+	KUNIT_ASSERT_EQ(test, rx_loan_tx_take_pages(held, 1), 1U);
+	svc_tcp_rx_region_kunit_escape(1);
+	got = rx_loan_tx_wait(&j->w, j->pages);
+	KUNIT_EXPECT_EQ(test, got, 7U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&j->w.node));
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	if (got)
+		rx_loan_tx_give(rx_loan_tx_make(j->pages, got,
+						&svcsock_region_ring_ops));
+	rx_loan_tx_unwait(&j->w);
+
+	/* No span left: taken nothing, served 0 by a pass, off the list. */
+	svc_tcp_rx_region_kunit_escape(8);
+	got = rx_loan_tx_wait(&z->w, z->pages);
+	KUNIT_EXPECT_EQ(test, got, 0U);
+	KUNIT_EXPECT_EQ(test, z->woken, 1);
+	KUNIT_EXPECT_EQ(test, z->w.need, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&z->w.node));
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	if (got)
+		rx_loan_tx_give(rx_loan_tx_make(z->pages, got,
+						&svcsock_region_ring_ops));
+	rx_loan_tx_unwait(&z->w);
+	svc_tcp_rx_region_kunit_escape(0);
+	rx_loan_tx_give(rx_loan_tx_make(held, 1, &svcsock_region_ring_ops));
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+}
+
+/*
+ * Case 7 (design §2.3, guard).  A READ over its budget waits for credit:
+ * parked, uncounted as unconfined, no WARNING (the dead over-budget arm is
+ * a WARN_ON_ONCE), and its replay after the return is held.  Fails if the
+ * READ is served (unconfined or held) without credit, or the WARN fires.
+ * Grant rows: rtc attempt (abandoned), head-only and arg-pages (parked).
+ * The share-wait row is cases 3 and share_park's; the suite is WARNING-free
+ * before this case (any earlier taint fails it).
+ */
+static void svcsock_rx_region_over_budget_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	long parked = svcsock_region_stat(test, r, "read_parked");
+	struct svc_deferred_req *dr;
+	struct ubuf_info *ubuf;
+	struct page *pay;
+
+	/* Every earlier case is WARNING-free: an existing taint is a failure. */
+	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+	/* Row rtc attempt: 3 of the 1 credit left, abandoned (RQ_RTC_MISS). */
+	set_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &rqstp->rq_flags));
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	clear_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
+	/* Row head-only: 3 of the 1 credit left, parked. */
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_parked"),
+			parked + 1);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
+	svcsock_region_free_dr(r, dr);
+
+	/* Row arg-pages (a WRITE+READ call): parked with its copy, held. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+	pay = svcsock_rx_alloc_page(test);
+	KUNIT_ASSERT_NOT_NULL(test, pay);
+	rqstp->rq_arg.pages = &pay;
+	rqstp->rq_arg.page_base = 0;
+	rqstp->rq_arg.page_len = 100;
+	rqstp->rq_arg.len = sizeof(r->args) + 100;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	rqstp->rq_arg.pages = NULL;
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.len = sizeof(r->args);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_parked"),
+			parked + 2);
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_EQ(test, dr->arg_page_len, 100U);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
+	svcsock_region_free_dr(r, dr);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 4);
+}
+
+/*
+ * Case 9a (design §2.5, guard).  A head-only call (no arg pages) with a
+ * maximum READ and the least reply room pc_read_pages leaves it (the READ
+ * and one page more) is admitted whole: not refused or sent outside
+ * (`reply-pages`).  Whether the arg-pages clamp (room - 1) applies is not
+ * observable: pc_read_pages bounds a head-only READ to pages < room, which
+ * room - 1 never cuts, and pages >= room is the reply-pages arm.
+ */
+static void svcsock_rx_region_head_max_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 8);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct page **next = rqstp->rq_next_page;
+
+	svcsock_rx_conn_share(test, "16");
+	/* A largest READ: 4 payload pages and its alignment page. */
+	rqstp->rq_next_page = rqstp->rq_page_end - 6;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 5), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, rqstp->rq_rx_region_count, 5U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	svc_tcp_rx_region_unconfine(rqstp);
+	rqstp->rq_next_page = next;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+}
+
+/*
+ * Case 6 (rtc page miss, §2.1a).  An rtc attempt granted credit whose pages
+ * are short abandons the call: 0 with RQ_RTC_MISS, credit and share back,
+ * uncounted; a thread reruns it.  RED: the base counts it unconfined
+ * (why=short) and leaves RQ_RTC_MISS clear.
+ */
+static void svcsock_rx_region_rtc_miss_pages_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 4, 12);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct ubuf_info *ubuf;
+
+	svcsock_rx_conn_share(test, "10");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	ubuf = svcsock_region_send(r, 1);
+	set_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_RTC_MISS, &rqstp->rq_flags));
+	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 9);
+	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
+			3);
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	clear_bit(RQ_RTC_TRY, &rqstp->rq_flags);
+	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
+	ubuf->ops->complete(NULL, ubuf, true);
+	svcsock_region_settle();
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 12);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 4U);
+}
+
+/*
+ * Case 13 (K-DL, §5).  The partition is one largest READ, all of it in sent
+ * replies; three READs all page-wait at once.  Freeing the replies one by
+ * one replays each park held, oldest first; with every page held again in a
+ * sent reply, a page return still replays the oldest.  RED: the base serves
+ * every one unconfined.  One rqstp issues the three READs: each park is a
+ * deferral (-EAGAIN, the thread is free), so no thread is blocked.  The
+ * one-give-one-head shape (READ = partition) is cases 14 and 15's.
+ */
+static void svcsock_rx_region_kdl_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 4, 16);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct ubuf_info *a1, *a2, *u;
+	struct svc_deferred_req *dr;
+	u32 xid;
+
+	svcsock_rx_conn_share(test, "16");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	a1 = svcsock_region_send(r, 1);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	a2 = svcsock_region_send(r, 1);
+	/* The whole partition is out before the three admits. */
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 0U);
+	for (xid = 1; xid <= 3; xid++) {
+		rqstp->rq_xid = cpu_to_be32(xid);
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2),
+				-EAGAIN);
+		clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	}
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 6);
+
+	/* Each step runs only if the last replayed (RED on the base). */
+	u = NULL;
+	a1->ops->complete(NULL, a1, true);
+	svcsock_region_settle();
+	dr = svcsock_region_replay_xid(test, r, 1);
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		u = svcsock_region_send(r, 1);
+		svcsock_region_free_dr(r, dr);
+	}
+	a2->ops->complete(NULL, a2, true);
+	svcsock_region_settle();
+	a2 = NULL;
+	dr = u ? svcsock_region_replay_xid(test, r, 2) : NULL;
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		a2 = svcsock_region_send(r, 1);
+		svcsock_region_free_dr(r, dr);
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 0U);
+	}
+	/* Every page is in a sent reply again: a return replays the oldest. */
+	if (u) {
+		u->ops->complete(NULL, u, true);
+		svcsock_region_settle();
+	}
+	dr = a2 ? svcsock_region_replay_xid(test, r, 3) : NULL;
+	if (dr) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+		KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+		svc_tcp_rx_region_unconfine(rqstp);
+		svcsock_region_free_dr(r, dr);
+	}
+	if (a2) {
+		a2->ops->complete(NULL, a2, true);
+		svcsock_region_settle();
+	}
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 4U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 16);
+}
+
+/*
+ * Case 14 (dead connections, §2.1b N1).  Three parks wait for pages, each
+ * near the span so one give serves one head, on a connection that dies:
+ * one give serves every park, each revisited and dropped, in one outer
+ * loop; the wake pass is on the stack once.  RED: the base parks
+ * none (unconfined).
+ */
+static void svcsock_rx_region_dead_served_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 4, 12);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct rx_loan_tx *ring;
+	unsigned int i;
+
+	svcsock_rx_conn_share(test, "12");
+	ring = svcsock_region_ring(test, 4);
+	for (i = 0; i < 3; i++) {
+		KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3),
+				-EAGAIN);
+		clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	}
+	KUNIT_EXPECT_TRUE(test, rx_loan_tx_waited());
+	set_bit(XPT_DEAD, &r->fx->svsk->sk_xprt.xpt_flags);
+	rx_loan_kunit_tx_depth_take();
+	rx_loan_tx_give(ring);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_depth_take(), 1U);
+	svcsock_region_settle();
+	KUNIT_EXPECT_FALSE(test, rx_loan_tx_waited());
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 4U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 12);
+	KUNIT_EXPECT_EQ(test, atomic_read(&r->fx->svsk->sk_rx_region_inflight),
+			0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&r->fx->svsk->sk_xprt.xpt_deferred));
+}
+
+/*
+ * Case 15 (head-of-line, §2.1b M2).  A kNFSd park at the head is never
+ * replayed (its connection is never dequeued); a kick-type waiter behind it:
+ * one give serves the head and kicks the second, which gets its pages.
+ * RED: the base parks nothing and the kick-type waiter takes at its join.
+ */
+static void svcsock_rx_region_head_of_line_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 16);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svcsock_region_txw *k = svcsock_region_txw(test, 2, false);
+	struct svc_deferred_req *dr;
+	struct rx_loan_tx *ring;
+	unsigned int got, got2;
+
+	svcsock_rx_conn_share(test, "16");
+	ring = svcsock_region_ring(test, 6);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	got = rx_loan_tx_wait(&k->w, k->pages);
+	KUNIT_EXPECT_EQ(test, got, 0U);
+	rx_loan_tx_give(ring);
+	svcsock_region_settle();
+	KUNIT_EXPECT_EQ(test, k->woken, 1);
+	got2 = rx_loan_tx_retry(&k->w, k->pages);
+	KUNIT_EXPECT_EQ(test, got2, 2U);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 3U);
+	if (got || got2)
+		rx_loan_tx_give(rx_loan_tx_make(k->pages, 2,
+						&svcsock_region_ring_ops));
+	/* The head, served but never replayed, is dropped at the end. */
+	if (!list_empty(&r->fx->svsk->sk_xprt.xpt_deferred)) {
+		dr = svcsock_region_replay(test, r);
+		svcsock_region_free_dr(r, dr);
+	}
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 16);
 }
 
 /*
@@ -7961,6 +9332,13 @@ static long svcsock_rx_stock(struct svc_tcp_rx_budget *c,
 	return svc_tcp_rx_budget_kunit_stock(c, op, n);
 }
 
+/* On another CPU: release the reply @rqstp holds. */
+static long svcsock_rx_unconfine_fn(void *rqstp)
+{
+	svc_tcp_rx_region_unconfine(rqstp);
+	return 0;
+}
+
 /*
  * Port of the old stock case, on the budget READs on the fixture's
  * transport draw on: a refill stocks a batch; takes and puts move credit
@@ -7975,8 +9353,9 @@ static void svcsock_rx_credit_stock_test(struct kunit *test)
 	struct svc_rqst *rqstp = r->fx->rqstp;
 	struct svc_tcp_rx_budget *c;
 	long full, v[8];
+	int cpu, other;
 
-	svcsock_rx_stock_pin(test);
+	cpu = svcsock_rx_stock_pin(test);
 	c = svc_tcp_rx_region_kunit_budget(r->fx->svsk, SVC_TCP_RX_STATS_READ);
 	/* The first READ applies the configuration. */
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 1), 0);
@@ -8047,6 +9426,22 @@ static void svcsock_rx_credit_stock_test(struct kunit *test)
 	svc_tcp_rx_region_unconfine(rqstp);
 	KUNIT_EXPECT_EQ(test, svcsock_rx_stock(c,
 				SVC_TCP_RX_KUNIT_STOCK_STOCKED, 0), 32L);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_inflight"), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), full);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+
+	/*
+	 * The reply carries the granting CPU: released on another, its
+	 * credit refills this CPU's stock, so all 32 can be taken here.
+	 */
+	other = svcsock_rx_stock_other(cpu);
+	if (other < 0)
+		return;	/* one CPU: no release elsewhere */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 2), 0);
+	work_on_cpu(other, svcsock_rx_unconfine_fn, rqstp);
+	KUNIT_EXPECT_TRUE(test, svcsock_rx_stock(c,
+				SVC_TCP_RX_KUNIT_STOCK_TAKE, 32));
+	svcsock_rx_stock(c, SVC_TCP_RX_KUNIT_STOCK_PUT, 32);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_inflight"), 0);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), full);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
@@ -8641,6 +10036,273 @@ static void svcsock_rx_floor_follows_threads_test(struct kunit *test)
 }
 
 /*
+ * A pooled server's threads, each recording the region a carve would make
+ * as it starts, as the first accept of the first thread to run would.
+ */
+#define SVCSOCK_RX_DSR_MAX	64
+
+static struct {
+	atomic_t	started;
+	int		fail_at;	/* the start that fails, or -1 */
+	unsigned long	seen[SVCSOCK_RX_DSR_MAX];
+} svcsock_rx_dsr;
+
+static int svcsock_rx_dsr_thread(void *data)
+{
+	struct svc_rqst *rqstp = data;
+	int n = atomic_fetch_inc(&svcsock_rx_dsr.started);
+
+	if (n < SVCSOCK_RX_DSR_MAX)
+		svcsock_rx_dsr.seen[n] =
+			page_pool_rx_region_kunit_carve_size(1UL << 30);
+	svc_thread_init_status(rqstp, n == svcsock_rx_dsr.fail_at ? -EIO : 0);
+	while (!svc_thread_should_stop(rqstp))
+		msleep(1);
+	svc_exit_thread(rqstp);
+	return 0;
+}
+
+struct svcsock_rx_dsr_env {
+	struct svc_serv	*serv;
+	char		mode[16];
+};
+
+static void svcsock_rx_dsr_free(void *data)
+{
+	struct svcsock_rx_dsr_env *env = data;
+
+	svc_set_num_threads(env->serv, 0, 0);
+	svc_destroy(&env->serv);
+	sunrpc_set_pool_mode(env->mode);
+}
+
+/*
+ * A pooled server of at least two pools, bound to the initial namespace's
+ * consumer with no threads, and the region's carve size with no demand.
+ */
+static struct svc_serv *svcsock_rx_dsr_serv(struct kunit *test,
+					    unsigned long *base)
+{
+	const unsigned long ram = 1UL << 30;
+	struct svcsock_rx_dsr_env *env;
+
+	svcsock_rx_skip_live_consumer(test);
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+	sunrpc_get_pool_mode(env->mode, sizeof(env->mode));
+	if (sunrpc_set_pool_mode("percpu"))
+		kunit_skip(test, "the pool mode is held");
+	env->serv = svc_create_pooled(&svcsock_rx_test_program, 1,
+				      NULL, &init_net, SZ_1M, svcsock_rx_dsr_thread);
+	if (!env->serv) {
+		sunrpc_set_pool_mode(env->mode);
+		kunit_skip(test, "no pooled server");
+	}
+	if (kunit_add_action_or_reset(test, svcsock_rx_dsr_free, env))
+		kunit_skip(test, "no cleanup");
+	if (svc_serv_nrpools(env->serv) < 2)
+		kunit_skip(test, "one pool: needs two cpus");
+	svcsock_rx_own_consumer(test, 0, SZ_1M);
+	svc_tcp_rx_consumer_start(&init_net, env->serv);
+	*base = page_pool_rx_region_kunit_carve_size(ram);
+	if (*base != page_pool_rx_region_kunit_size_for(0, 0, ram))
+		kunit_skip(test, "other receive demand is registered");
+	atomic_set(&svcsock_rx_dsr.started, 0);
+	svcsock_rx_dsr.fail_at = -1;
+	return env->serv;
+}
+
+/* The region a carve makes for @threads of @serv. */
+static unsigned long svcsock_rx_dsr_size(struct svc_serv *serv,
+					 unsigned long threads)
+{
+	unsigned long f = svc_tcp_rx_consumer_floor(threads,
+						    serv->sv_max_payload);
+	unsigned long nr_read;
+
+	return page_pool_rx_region_kunit_split_for(0, f, f, 1UL << 30,
+						   &nr_read);
+}
+
+/*
+ * The first accept can come from the first thread started, while the pools
+ * after its are still to be set: the region is carved for every thread the
+ * call sets, not for the pools set so far.
+ */
+static void svcsock_rx_carve_at_configured_threads_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int total, n, checked;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	total = 4 * svc_serv_nrpools(serv);
+	want = svcsock_rx_dsr_size(serv, total);
+	KUNIT_ASSERT_NE(test, want, svcsock_rx_dsr_size(serv, total / 2));
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&svcsock_rx_dsr.started), (int)total);
+	/* The threads record only the first SVCSOCK_RX_DSR_MAX starts. */
+	checked = min_t(unsigned int, total, ARRAY_SIZE(svcsock_rx_dsr.seen));
+	for (n = 0; n < checked; n++)
+		KUNIT_EXPECT_EQ_MSG(test, svcsock_rx_dsr.seen[n], want,
+				    "thread %u", n);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_carve_size(1UL << 30),
+			want);
+}
+
+/*
+ * nfsd_set_nrthreads() with several counts: the same entry publishes the
+ * per-pool counts before any pool starts, then each pool is set in turn.
+ * The counts are uneven, so a pool whose maximum is published after a
+ * thread started would carve a smaller region.
+ */
+static void svcsock_rx_dsr_per_pool_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int nrpools, total = 0, n, i;
+	int counts[8];
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = min_t(unsigned int, svc_serv_nrpools(serv),
+			ARRAY_SIZE(counts));
+	for (i = 0; i < nrpools; i++) {
+		counts[i] = i + 2;
+		total += counts[i];
+	}
+	want = svcsock_rx_dsr_size(serv, total);
+	KUNIT_ASSERT_NE(test, want, svcsock_rx_dsr_size(serv, counts[0]));
+
+	svc_pools_publish_threads(serv, 0, counts, nrpools, false);
+	for (i = 0; i < nrpools; i++)
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax,
+				    (unsigned int)counts[i], "pool %u", i);
+	for (i = 0; i < nrpools; i++)
+		KUNIT_ASSERT_EQ(test, svc_set_pool_threads(serv,
+					&serv->sv_pools[i], 0, counts[i]), 0);
+	KUNIT_ASSERT_EQ(test, atomic_read(&svcsock_rx_dsr.started), (int)total);
+	for (n = 0; n < total; n++)
+		KUNIT_EXPECT_EQ_MSG(test, svcsock_rx_dsr.seen[n], want,
+				    "thread %u", n);
+}
+
+/*
+ * Threads already run: lowering publishes the smaller ranges and stops to
+ * them, raising publishes the larger ranges and starts the missing threads
+ * of each pool (a start from a non-zero count), and a minimum is shared one
+ * per pool.
+ */
+static void svcsock_rx_dsr_raise_lower_test(struct kunit *test)
+{
+	unsigned long base;
+	struct svc_serv *serv;
+	unsigned int nrpools, total, i, sum;
+	int started;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = svc_serv_nrpools(serv);
+	total = 4 * nrpools;
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total / 2), 0);
+	for (i = 0, sum = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, pool->sp_nrthreads,
+				    "lowered, pool %u", i);
+		sum += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, sum, total / 2);
+
+	/* raise: each pool runs 2 and starts 2 more */
+	started = atomic_read(&svcsock_rx_dsr.started);
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, 0, total), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svcsock_rx_dsr.started) - started,
+			(int)(total / 2));
+	for (i = 0, sum = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, 4U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthreads, 4U, "pool %u", i);
+		sum += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, sum, total);
+
+	KUNIT_ASSERT_EQ(test, svc_set_num_threads(serv, nrpools, total), 0);
+	for (i = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmin, 1U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax, 4U, "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthreads, 4U, "pool %u", i);
+	}
+}
+
+/*
+ * A thread that does not start leaves the pools' maxima, which the routing
+ * reads, and the floor at the threads that run.
+ */
+static void svcsock_rx_dsr_start_failure_test(struct kunit *test)
+{
+	unsigned long base, want;
+	struct svc_serv *serv;
+	unsigned int total, per, i, running = 0;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	total = 4 * svc_serv_nrpools(serv);
+	per = total / svc_serv_nrpools(serv);
+	/* pool 0 starts, pool 1 starts one thread and its second fails */
+	svcsock_rx_dsr.fail_at = per + 1;
+
+	KUNIT_ASSERT_NE(test, svc_set_num_threads(serv, 0, total), 0);
+	for (i = 0; i < svc_serv_nrpools(serv); i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, pool->sp_nrthrmax,
+				    pool->sp_nrthreads, "pool %u", i);
+		running += pool->sp_nrthreads;
+	}
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmax, per);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[1].sp_nrthrmax, 1U);
+	/* with four or more cpus pool 1 is not the last: those after it got none */
+	for (i = 2; i < svc_serv_nrpools(serv); i++)
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax, 0U,
+				    "pool %u", i);
+	KUNIT_EXPECT_EQ(test, running, per + 1);
+	want = svcsock_rx_dsr_size(serv, running);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_carve_size(1UL << 30),
+			want);
+}
+
+/*
+ * With a minimum, a pool starts only to it: pool 0 starts its one thread,
+ * pool 1's fails.  The re-publish keeps min(min, running) of each pool, so
+ * pool 0 stays 1..1 and every pool after it is 0..0.
+ */
+static void svcsock_rx_dsr_start_failure_min_test(struct kunit *test)
+{
+	unsigned long base;
+	struct svc_serv *serv;
+	unsigned int nrpools, i;
+
+	serv = svcsock_rx_dsr_serv(test, &base);
+	nrpools = svc_serv_nrpools(serv);
+	svcsock_rx_dsr.fail_at = 1;
+
+	KUNIT_ASSERT_NE(test, svc_set_num_threads(serv, nrpools, 4 * nrpools),
+			0);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmin, 1U);
+	KUNIT_EXPECT_EQ(test, serv->sv_pools[0].sp_nrthrmax, 1U);
+	for (i = 1; i < nrpools; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmin, 0U,
+				    "pool %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, serv->sv_pools[i].sp_nrthrmax, 0U,
+				    "pool %u", i);
+	}
+}
+
+/*
  * nfsd registers its consumer as it starts a server, not with a listener.
  * A 1-thread server started first, then a new 192-thread one, re-binds
  * the consumer: its floor is the new server's, and the region carved then
@@ -8684,9 +10346,10 @@ static void svcsock_rx_pool_destroy(void *pool)
 }
 
 /*
- * The region is off unless rx_region_dev is set or
- * svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it
- * does not enable one.  With neither set, a one-thread server's demand
+ * The region is carved when rx_region_dev is set or at kNFSd's first
+ * READ while svc_tcp_rx_region_reads=Y; autosize sizes a region once
+ * opted in, it does not enable one.  With neither (the suite runs with
+ * confinement off), a one-thread server's demand
  * sizes a region (small enough to carve, so that a default that enabled
  * it would show), yet a pool created on a device, the carve
  * svc_tcp_accept() makes and a READ leave none carved.
@@ -8706,7 +10369,8 @@ static void svcsock_rx_region_default_off_test(struct kunit *test)
 	svcsock_rx_skip_live_consumer(test);
 	buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, buf);
-	/* The defaults: no device listed, an auto size, READs unconfined. */
+	/* No device listed, an auto size, and READs unconfined
+	 * (the suite's setting, and the default). */
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("dev", NULL, buf), 0);
 	KUNIT_EXPECT_STREQ(test, buf, "\n");
 	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_param("pages", NULL, buf), 0);
@@ -9247,10 +10911,10 @@ static void svcsock_rx_release_published_test(struct kunit *test)
 
 /*
  * Share sizing.  R is one largest READ with its direct-I/O
- * alignment page; B = max(R, min(2048, partition / connections)); a
- * largest READ is admitted while the connection holds at most min(B, 2R),
- * any other while it holds at most B.  The region fixture has R = 5 (a
- * 4-page largest READ) and, over one connection, B = its partition.
+ * alignment page; B = max(R, min(2048, partition / connections)); every
+ * READ, a largest one included, is admitted while the connection holds at
+ * most B.  The region fixture has R = 5 (a 4-page largest READ) and, over
+ * one connection, B = its partition.
  */
 
 /* Admit an @n-page READ on @r's transport and hand its reply to TCP. */
@@ -9299,10 +10963,10 @@ static void svcsock_rx_tcp_detach(void *data)
 }
 
 /* What svc_setup_socket() does with @sock: a TCP transport. */
-static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
-					    struct socket *sock)
+static struct svc_sock *svcsock_rx_tcp_attach(struct kunit *test,
+					     struct svc_sock *svsk,
+					     struct socket *sock)
 {
-	struct svc_sock *svsk = svcsock_rx_alloc_fixture(test, 8)->svsk;
 	struct sock *sk = sock->sk;
 	int ret;
 
@@ -9321,9 +10985,18 @@ static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
 	return svsk;
 }
 
+static struct svc_sock *svcsock_rx_tcp_init(struct kunit *test,
+					    struct socket *sock)
+{
+	return svcsock_rx_tcp_attach(test,
+				     svcsock_rx_alloc_fixture(test, 8)->svsk,
+				     sock);
+}
+
 /* @n accepted loopback connections in @ssock, and their listener. */
 static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 						struct socket **ssock,
+						struct socket **csocks,
 						unsigned int n)
 {
 	struct sockaddr_in addr = {
@@ -9355,6 +11028,8 @@ static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 		ret = kernel_connect(csock, (struct sockaddr_unsized *)&addr,
 				     sizeof(addr), 0);
 		KUNIT_ASSERT_EQ(test, ret, 0);
+		if (csocks)
+			csocks[i] = csock;
 		KUNIT_ASSERT_EQ(test, kernel_accept(lsock, &ssock[i], 0), 0);
 		ret = kunit_add_action_or_reset(test, svcsock_rx_sock_release,
 						ssock[i]);
@@ -9364,8 +11039,37 @@ static struct socket *svcsock_rx_loopback_conns(struct kunit *test,
 }
 
 /*
- * S1.  The formula: R the floor, B capped at 2048 pages, a largest READ
- * held to min(B, 2R), any smaller READ to B; a nonzero conn_share is that
+ * S1a.  A largest READ is held to B like any other, not to two replies
+ * (RTC-DECLINE): with B above 2R its share is B, and the third of three
+ * pipelined largest READs on one connection is admitted, not parked.
+ */
+static void svcsock_rx_region_share_max_read_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 40, 40);
+	struct svc_sock *svsk = r->fx->svsk;
+	const unsigned int rr = 3;	/* R: 2-page payload plus one */
+	struct ubuf_info *ubuf[3] = {};
+	unsigned int i;
+
+	svsk->sk_xprt.xpt_server->sv_max_payload = 2 * PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 40), 40U);
+	/* Each reply is sent and completed on every path, pass or fail. */
+	for (i = 0; i < ARRAY_SIZE(ubuf); i++) {
+		ubuf[i] = svcsock_region_admit_send(test, r, rr);
+		KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight),
+				(int)(rr * (i + 1)));
+	}
+	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
+	for (i = 0; i < ARRAY_SIZE(ubuf); i++)
+		svcsock_region_complete(ubuf[i]);
+	/* A refused READ was parked: free it, so a failure leaks nothing. */
+	while (!list_empty(&svsk->sk_xprt.xpt_deferred))
+		svcsock_region_free_dr(r, svcsock_region_replay(test, r));
+}
+
+/*
+ * S1.  The formula: R the floor, B capped at 2048 pages, every READ held
+ * to B, a largest one included; a nonzero conn_share is that
  * many pages for every READ.  No transport is open, which counts as one.
  */
 static void svcsock_rx_region_share_rule_test(struct kunit *test)
@@ -9375,27 +11079,21 @@ static void svcsock_rx_region_share_rule_test(struct kunit *test)
 	const unsigned long big = 1UL << 20, mid = r + r / 2;
 
 	svsk->sk_xprt.xpt_server->sv_max_payload = SZ_1M;
-	/* A large partition: B is 2048, a largest READ still 2R. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 2048U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r - 1, big), 2048U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, big),
-			min(2048U, 2 * r));
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1000), max(r, 1000U));
+	/* A large partition: B is 2048, for a largest READ too. */
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 2048U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1000), max(r, 1000U));
 	/* Between R and 2R: B for every READ. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, mid), (unsigned int)mid);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, mid), (unsigned int)mid);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, mid), (unsigned int)mid);
 	/* Under R: one largest READ, the floor. */
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, r - 1), r);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, r - 1), r);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 0), r);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r - 1), r);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 0), r);
 
 	/* The manual share: that many pages for every READ, no reply term. */
 	svcsock_rx_conn_share(test, "7");
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 7U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, big), 7U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, r, 1), 7U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 7U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1), 7U);
 	svcsock_rx_conn_share(test, "0");
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, big), 2048U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, big), 2048U);
 }
 
 /*
@@ -9411,79 +11109,79 @@ static void svcsock_rx_region_share_conns_test(struct kunit *test)
 
 	/* R = 5: the partition (1200 pages) over the connections is B. */
 	svsk->sk_xprt.xpt_server->sv_max_payload = 4 * PAGE_SIZE;
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
-	lsock = svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
+	lsock = svcsock_rx_loopback_conns(test, ssock, NULL,
+					 ARRAY_SIZE(ssock));
 	l = svcsock_rx_tcp_init(test, lsock);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 	for (i = 0; i < ARRAY_SIZE(c); i++)
 		c[i] = svcsock_rx_tcp_init(test, ssock[i]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 400U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 400U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[0]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 600U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 600U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, l);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 600U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 600U);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[1]);
 	kunit_release_action(test, svcsock_rx_tcp_detach, c[2]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 1200), 1200U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1200), 1200U);
 }
 
 /*
- * S3.  Largest and small READs on one connection (B = 16, 2R = 10): at most
- * two largest READs are in flight, smaller ones fill the connection to B,
- * a largest READ counts the smaller ones' pages against 2R, a small waiter
- * that fits is admitted while the largest waits, a waiter that does not
- * fit is not replayed, and every waiter is admitted once replies return.
+ * S3.  Largest and small READs on one connection (B = 16, R = 5): largest
+ * READs are held to B like any other, so three are in flight and a small
+ * one fills the connection; a waiter that fits once a reply returns is
+ * replayed, one that does not is not, and every waiter is admitted once
+ * replies return.
  */
 static void svcsock_rx_region_share_mixed_test(struct kunit *test)
 {
 	struct svcsock_region *r = svcsock_region_alloc(test, 16, 16);
 	struct svc_sock *svsk = r->fx->svsk;
-	struct ubuf_info *max1, *max2, *s4, *s2, *s1 = NULL, *max3 = NULL;
+	struct ubuf_info *max[4] = {}, *s1, *s2 = NULL;
 	struct svc_deferred_req *dr;
 
-	max1 = svcsock_region_admit_send(test, r, 5);
-	max2 = svcsock_region_admit_send(test, r, 5);
+	max[0] = svcsock_region_admit_send(test, r, 5);
+	max[1] = svcsock_region_admit_send(test, r, 5);
+	max[2] = svcsock_region_admit_send(test, r, 5);
+	s1 = svcsock_region_admit_send(test, r, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
 	KUNIT_EXPECT_TRUE(test, svsk->sk_rx_region_stalled);
 	svcsock_region_conn_waits(test, r, 5);
-	s4 = svcsock_region_admit_send(test, r, 4);
-	s2 = svcsock_region_admit_send(test, r, 2);
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
-	svcsock_region_conn_waits(test, r, 1);
+	svcsock_region_conn_waits(test, r, 2);
 	KUNIT_EXPECT_EQ(test,
 			list_count_nodes(&svsk->sk_rx_region_waiters), 2);
 
 	/*
-	 * Both largest replies return: 6 held.  6 + 5 > 2R: the largest
-	 * waits and is not replayed; 6 + 1 <= B: the small one is reserved
-	 * and replayed.
+	 * A largest reply returns: 11 held.  11 + 5 <= B: the largest waiter
+	 * is reserved and replayed; 16 + 2 > B: the small one is not.
 	 */
-	svcsock_region_complete(max1);
-	svcsock_region_complete(max2);
-	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
-	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
-		dr = svcsock_region_replay(test, r);
-		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 1U);
-		s1 = svcsock_region_admit_send(test, r, 1);
-		svcsock_region_free_dr(r, dr);
-	}
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 7);
-	KUNIT_EXPECT_EQ(test,
-			list_count_nodes(&svsk->sk_rx_region_waiters), 1);
-
-	/* The 4-page reply returns: 3 + 5 <= 2R, the largest is admitted. */
-	svcsock_region_complete(s4);
+	svcsock_region_complete(max[0]);
 	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
 	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
 		dr = svcsock_region_replay(test, r);
 		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 5U);
-		max3 = svcsock_region_admit_send(test, r, 5);
+		max[3] = svcsock_region_admit_send(test, r, 5);
 		svcsock_region_free_dr(r, dr);
 	}
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 8);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 16);
+	KUNIT_EXPECT_EQ(test,
+			list_count_nodes(&svsk->sk_rx_region_waiters), 1);
 
-	svcsock_region_complete(s2);
+	/* Another returns: 11 held, the 2-page waiter fits. */
+	svcsock_region_complete(max[1]);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&svsk->sk_xprt.xpt_deferred), 1);
+	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
+		dr = svcsock_region_replay(test, r);
+		KUNIT_EXPECT_EQ(test, dr->rx_region.count, 2U);
+		s2 = svcsock_region_admit_send(test, r, 2);
+		svcsock_region_free_dr(r, dr);
+	}
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 13);
+
+	svcsock_region_complete(max[2]);
+	svcsock_region_complete(max[3]);
 	svcsock_region_complete(s1);
-	svcsock_region_complete(max3);
+	svcsock_region_complete(s2);
 	KUNIT_EXPECT_FALSE(test, svsk->sk_rx_region_stalled);
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
@@ -9535,18 +11233,17 @@ static void svcsock_rx_region_share_many_conns_test(struct kunit *test)
 	struct svc_deferred_req *dr;
 	unsigned int i;
 
-	svcsock_rx_loopback_conns(test, ssock, ARRAY_SIZE(ssock));
+	svcsock_rx_loopback_conns(test, ssock, NULL, ARRAY_SIZE(ssock));
 	for (i = 0; i < ARRAY_SIZE(conn); i++)
 		conn[i] = svcsock_rx_tcp_init(test, ssock[i]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 12), 5U);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 5, 12), 5U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 5U);
 	a = svcsock_region_admit_send(test, r, 3);
 	svcsock_region_conn_waits(test, r, 3);
 
 	/* Two close: B is 6, and the waiter fits beside a new 3-page READ. */
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[0]);
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[1]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 1, 12), 6U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 6U);
 	svcsock_region_complete(a);
 	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
 		dr = svcsock_region_replay(test, r);
@@ -9662,8 +11359,9 @@ static void svcsock_rx_region_share_reserve_test(struct kunit *test)
 }
 
 /*
- * S8.  A reserved waiter whose replay cannot be confined (here a WRITE
- * payload in its pages, "arg-pages") is served unconfined and returns
+ * S8.  A reserved waiter whose replay cannot be confined (here a TLS
+ * session, "tls"; a WRITE payload is now copied at park, design §4) is
+ * served unconfined and returns
  * its reservation once.
  */
 static void svcsock_rx_region_share_reserve_unconfined_test(struct kunit *test)
@@ -9686,9 +11384,9 @@ static void svcsock_rx_region_share_reserve_unconfined_test(struct kunit *test)
 
 	/* B's replay is not confinable: it gives its 4 pages back. */
 	dr = svcsock_region_replay(test, r);
-	rqstp->rq_arg.page_len = PAGE_SIZE;
+	set_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 4), 0);
-	rqstp->rq_arg.page_len = 0;
+	clear_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags);
 	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(rqstp));
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
@@ -9697,6 +11395,458 @@ static void svcsock_rx_region_share_reserve_unconfined_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
 	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 11U);
+}
+
+/*
+ * Case 10 (design §4, review r2 P2).  A COMPOUND with WRITE data and a
+ * READ, credit short: it parks with a copy of its payload (head and tail
+ * in the deferral, the pages on its list), never waits for its share, and
+ * stalls its connection with a bias no put can undo: a reply admitted at
+ * a larger share does not unstall it.  At replay the bias returns.  RED:
+ * the base serves it unconfined ("arg-pages").
+ */
+/* Defined with the replay tests below. */
+static void svcsock_region_unswap(struct svc_rqst *rqstp,
+				  struct svc_deferred_req *dr);
+
+/* Release replayed @dr on @rqstp as svc_xprt_release() does. */
+static void svcsock_region_release(struct svcsock_region *r,
+				   struct svc_rqst *rqstp,
+				   struct svc_deferred_req *dr)
+{
+	svc_tcp_release_ctxt(&r->fx->svsk->sk_xprt, rqstp->rq_xprt_ctxt);
+	rqstp->rq_xprt_ctxt = NULL;
+	if (dr->arg_page_len)
+		svcsock_region_unswap(rqstp, dr);
+	rqstp->rq_arg.pages = NULL;
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.tail[0].iov_len = 0;
+	rqstp->rq_arg.head[0].iov_base = r->args;
+	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+	rqstp->rq_arg.len = sizeof(r->args);
+	rqstp->rq_deferred = NULL;
+	svcsock_region_free_dr(r, dr);
+}
+
+/*
+ * No WARNING in this case.  TAINT_WARN is sticky: when an earlier case set
+ * it, this one cannot tell, and says so (its state checks still gate it).
+ */
+static void svcsock_region_expect_no_warn(struct kunit *test, bool tainted)
+{
+	if (tainted)
+		kunit_info(test, "TAINT_WARN set before the case: not checked\n");
+	else
+		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+}
+
+static void svcsock_rx_region_arg_pages_test(struct kunit *test)
+{
+	enum { BODY_LEN = 7 * XDR_UNIT + 300, PAY = BODY_LEN - 7 * XDR_UNIT };
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svc_sock *svsk = r->fx->svsk;
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
+	struct svc_tcp_rx_budget *wb =
+		svc_tcp_rx_region_kunit_budget(svsk, SVC_TCP_RX_STATS_INIT);
+	struct svc_tcp_rx_budget *c;
+	struct svc_deferred_req *dr;
+	struct page *lpage;
+	struct socket *saved = svsk->sk_sock, *sock;
+	struct rx_loan_waiter ww;
+	struct ubuf_info *ubuf;
+	unsigned int refs, credit;
+	bool tainted = test_taint(TAINT_WARN);
+	long avail, wavail;
+	int held;
+
+	sock = kunit_kzalloc(test, sizeof(*sock), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sock);
+	/* A, admitted at share 100, takes 3 of the 4 credit. */
+	svcsock_rx_conn_share(test, "100");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 3);
+
+	/*
+	 * B: a received WRITE+READ call, its payload a published loan whose
+	 * record drew WRITE (transport) credit; wants 3 of the 1 READ credit
+	 * left.  Its park must copy the payload and give that credit back.
+	 * Share 5: 3 in flight + 3 does not fit it, and an arg-pages call
+	 * still never waits for its share (it parks for credit only).
+	 */
+	svcsock_rx_conn_share(test, "5");
+	/* Received as svc_tcp_recvfrom() does: the head is rq_pages[0]. */
+	rqstp->rq_arg.head[0].iov_base = page_address(rqstp->rq_pages[0]);
+	rqstp->rq_arg.head[0].iov_len = PAGE_SIZE;
+	lpage = svcsock_rx_publish_loan(test, r->fx, record, BODY_LEN, &refs);
+	c = svcsock_rx_bounce_admit(test, r->fx, sizeof(record));
+	credit = state->cr.credit;
+	KUNIT_ASSERT_GT(test, credit, 0U);
+	avail = svcsock_rx_budget_stat(c, "avail");
+	KUNIT_ASSERT_EQ(test, rqstp->rq_arg.page_len, (unsigned int)PAY);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_DROPME, &rqstp->rq_flags));
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	/*
+	 * The loan is gone at the park: refs put, credit back, unlinked, and
+	 * the thread's state finished (the deferral carries none of it).
+	 */
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_FALSE(test, state->terminal);
+	KUNIT_EXPECT_FALSE(test, state->cr.linked);
+	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_xprt_ctxt, NULL);
+	KUNIT_EXPECT_EQ(test, page_ref_count(lpage), refs - 1);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_budget_stat(c, "avail"),
+			avail + credit);
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.page_len, 0U);
+	rqstp->rq_arg.head[0].iov_base = r->args;
+	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+	rqstp->rq_arg.len = sizeof(r->args);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	held = atomic_read(&svsk->sk_rx_region_inflight);
+	KUNIT_EXPECT_EQ(test, held, 3 + 3 + (1 << 20));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(svsk->sk_rx_region_stalled));
+	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_xprt.xpt_deferred));
+	KUNIT_EXPECT_TRUE(test, list_empty(&svsk->sk_rx_region_waiters));
+	/* A second WRITE+READ is not received until B replays. */
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_has_wspace(svsk), 0);
+	/*
+	 * B's park holds no WRITE credit: another connection's WRITE
+	 * admission is granted the whole transport budget, the 4 pages
+	 * svcsock_region_alloc() configured.
+	 */
+	wavail = 4;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_budget_kunit_grant(wb, NULL, &ww,
+							    wavail), 0);
+	svc_tcp_rx_budget_kunit_grant_return(wb, &ww);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_budget_kunit_avail(), wavail);
+
+	/* A's reply (share 100 > B's 5) returns: still stalled; B granted. */
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(svsk->sk_rx_region_stalled));
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight),
+			held - 3);
+
+	/* B replays: the bias returns, its copy is byte-identical. */
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_EQ(test, dr->arg_page_len, (unsigned int)PAY);
+	KUNIT_EXPECT_EQ(test, dr->arg_head_len, 7U * XDR_UNIT);
+	KUNIT_EXPECT_EQ(test, dr->argslen << 2, 7 * XDR_UNIT);
+	KUNIT_EXPECT_MEMEQ(test, dr->args, record + sizeof(rpc_fraghdr),
+			   7 * XDR_UNIT);
+	KUNIT_EXPECT_PTR_EQ(test, dr->xprt_ctxt, NULL);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(&dr->arg_pages), 1);
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.page_len, (unsigned int)PAY);
+	KUNIT_EXPECT_MEMEQ(test, page_address(rqstp->rq_arg.pages[0]),
+			   record + sizeof(rpc_fraghdr) + 7 * XDR_UNIT, PAY);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 3);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(svsk->sk_rx_region_stalled));
+	/* Receiving again (a zeroed socket: no SOCK_NOSPACE). */
+	svsk->sk_sock = sock;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_has_wspace(svsk), 1);
+	svsk->sk_sock = saved;
+	svc_tcp_rx_region_unconfine(rqstp);
+	/* Released as svc_xprt_release() does: the context, then dr. */
+	svcsock_region_release(r, rqstp, dr);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+	svcsock_region_expect_no_warn(test, tainted);
+}
+
+/*
+ * B1 (review r4): A in flight with 3 of the 4 READ credit; B, a WRITE+READ
+ * whose payload is a published loan, parks for 3.  Returns A's reply.
+ */
+static struct ubuf_info *svcsock_region_park_loan(struct kunit *test,
+						  struct svcsock_region *r)
+{
+	enum { BODY_LEN = 7 * XDR_UNIT + 300 };
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	u32 reclen = sizeof(rpc_fraghdr) + BODY_LEN;
+	u8 *record = kunit_kzalloc(test, reclen, GFP_KERNEL);
+	struct ubuf_info *ubuf;
+	unsigned int refs;
+
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	svcsock_rx_conn_share(test, "100");
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+	svcsock_rx_conn_share(test, "5");
+	rqstp->rq_arg.head[0].iov_base = page_address(rqstp->rq_pages[0]);
+	rqstp->rq_arg.head[0].iov_len = PAGE_SIZE;
+	svcsock_rx_publish_loan(test, r->fx, record, BODY_LEN, &refs);
+	svcsock_rx_bounce_admit(test, r->fx, reclen);
+	KUNIT_ASSERT_PTR_EQ(test, rqstp->rq_xprt_ctxt, (void *)rqstp->rq_tcp_rx);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	rqstp->rq_arg.head[0].iov_base = r->args;
+	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+	rqstp->rq_arg.len = sizeof(r->args);
+	return ubuf;
+}
+
+/* A's reply returns: B is granted and queued for replay. */
+static void svcsock_region_unpark(struct kunit *test, struct svcsock_region *r,
+				  struct ubuf_info *ubuf)
+{
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	KUNIT_ASSERT_FALSE(test,
+			   list_empty(&r->fx->svsk->sk_xprt.xpt_deferred));
+}
+
+/* B1(a): the parking thread receives again before B replays. */
+static void svcsock_rx_region_park_receive_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svc_sock *svsk = r->fx->svsk;
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	bool tainted = test_taint(TAINT_WARN);
+	struct ubuf_info *ubuf = svcsock_region_park_loan(test, r);
+	struct svc_deferred_req *dr;
+
+	u32 datalen = svsk->sk_datalen;
+
+	/* The next receive starts a record (no partial one held). */
+	svsk->sk_datalen = 0;
+	KUNIT_EXPECT_EQ(test, svc_tcp_restore_pages(svsk, rqstp), 0);
+	svsk->sk_datalen = datalen;
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	svcsock_region_unpark(test, r, ubuf);
+	dr = svcsock_region_replay(test, r);
+	svcsock_region_release(r, rqstp, dr);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	svcsock_region_expect_no_warn(test, tainted);
+}
+
+/* B1(b): another thread replays B and releases it. */
+static void svcsock_rx_region_park_other_thread_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	struct svc_rqst *other = svcsock_rx_alloc_request(test, r->fx, 4);
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	bool tainted = test_taint(TAINT_WARN);
+	struct ubuf_info *ubuf = svcsock_region_park_loan(test, r);
+	struct svc_deferred_req *dr;
+
+	svcsock_region_unpark(test, r, ubuf);
+	dr = svcsock_region_replay_on(test, r, other);
+	svcsock_region_release(r, other, dr);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_FALSE(test, state->terminal);
+	KUNIT_EXPECT_EQ(test, other->rq_tcp_rx->mode, (u8)SVC_TCP_RX_EMPTY);
+	svcsock_region_expect_no_warn(test, tainted);
+}
+
+/* B1(c): B is dropped before its replay (free_deferred()). */
+static void svcsock_rx_region_park_free_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_xprt *xprt = &r->fx->svsk->sk_xprt;
+	struct svc_tcp_rx_state *state = r->fx->rqstp->rq_tcp_rx;
+	bool tainted = test_taint(TAINT_WARN);
+	struct ubuf_info *ubuf = svcsock_region_park_loan(test, r);
+	struct svc_deferred_req *dr;
+
+	svcsock_region_unpark(test, r, ubuf);
+	dr = list_last_entry(&xprt->xpt_deferred, struct svc_deferred_req,
+			     handle.recent);
+	list_del_init(&dr->handle.recent);
+	svcsock_region_free_dr(r, dr);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_FALSE(test, state->terminal);
+	svcsock_region_expect_no_warn(test, tainted);
+}
+
+/* Swap @dr's pages back out of rq_pages[1..], as a re-park does. */
+static void svcsock_region_unswap(struct svc_rqst *rqstp,
+				  struct svc_deferred_req *dr)
+{
+	struct page **pp = rqstp->rq_pages + 1;
+	struct page *page;
+	LIST_HEAD(swapped);
+
+	while (!list_empty(&dr->arg_pages)) {
+		page = list_first_entry(&dr->arg_pages, struct page, lru);
+		list_del(&page->lru);
+		list_add_tail(&(*pp)->lru, &swapped);
+		*pp++ = page;
+	}
+	list_splice(&swapped, &dr->arg_pages);
+}
+
+/*
+ * Case 10b (design §4, review r2b M2).  The replay of a parked WRITE+READ
+ * call rebuilds rq_arg from its deferral (svc_deferred_recv(): head cut
+ * back, payload pages swapped into rq_pages[1..], tail in the deferral):
+ * every byte, the 100-byte partial last page included, reads back as it
+ * was received, though the received buffers were overwritten meanwhile.
+ */
+static void svcsock_rx_region_replay_payload_test(struct kunit *test)
+{
+	enum { PAY = PAGE_SIZE + 100, TAIL = 8 };
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	unsigned int len = sizeof(r->args) + PAY + TAIL;
+	struct svc_deferred_req *dr;
+	struct page *pay[2];
+	struct ubuf_info *ubuf;
+	u8 tail[TAIL], *want, *got;
+	int i;
+
+	want = kunit_kmalloc(test, len, GFP_KERNEL);
+	got = kunit_kzalloc(test, len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, want);
+	KUNIT_ASSERT_NOT_NULL(test, got);
+	/* A takes 3 of the 4 credit. */
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+
+	/* B: random head, two payload pages (the last 100 bytes), tail. */
+	for (i = 0; i < 2; i++) {
+		pay[i] = svcsock_rx_alloc_page(test);
+		KUNIT_ASSERT_NOT_NULL(test, pay[i]);
+		get_random_bytes(page_address(pay[i]), PAGE_SIZE);
+	}
+	get_random_bytes(r->args, sizeof(r->args));
+	get_random_bytes(tail, sizeof(tail));
+	rqstp->rq_arg.pages = pay;
+	rqstp->rq_arg.page_base = 0;
+	rqstp->rq_arg.page_len = PAY;
+	rqstp->rq_arg.tail[0].iov_base = tail;
+	rqstp->rq_arg.tail[0].iov_len = sizeof(tail);
+	rqstp->rq_arg.len = len;
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(&rqstp->rq_arg, 0, want,
+						      len), 0);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	/* The received buffers are reused: the replay must not read them. */
+	memset(r->args, 0, sizeof(r->args));
+	memset(tail, 0, sizeof(tail));
+	for (i = 0; i < 2; i++)
+		memset(page_address(pay[i]), 0, PAGE_SIZE);
+	rqstp->rq_arg.pages = NULL;
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.tail[0].iov_base = NULL;
+	rqstp->rq_arg.tail[0].iov_len = 0;
+	rqstp->rq_arg.len = 0;
+
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.len, len);
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.head[0].iov_len,
+			sizeof(r->args));
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.page_len, (unsigned int)PAY);
+	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_arg.pages, rqstp->rq_pages + 1);
+	KUNIT_EXPECT_EQ(test, rqstp->rq_arg.tail[0].iov_len, sizeof(tail));
+	KUNIT_ASSERT_EQ(test, read_bytes_from_xdr_buf(&rqstp->rq_arg, 0, got,
+						      len), 0);
+	KUNIT_EXPECT_MEMEQ(test, got, want, len);
+	/* Its READ is then held (arg-pages, reply room not short). */
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
+	svcsock_region_unswap(rqstp, dr);
+	rqstp->rq_arg.pages = NULL;
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.tail[0].iov_len = 0;
+	rqstp->rq_arg.head[0].iov_base = r->args;
+	rqstp->rq_arg.len = sizeof(r->args);
+	svcsock_region_free_dr(r, dr);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+}
+
+/*
+ * Case 9b (design §2.5): an arg-pages call whose READ would fill the reply
+ * room is admitted with its pages clamped to the room less one; RED: the
+ * base sends it outside (unconfined "reply-pages").
+ */
+static void svcsock_rx_region_arg_clamp_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct page **next = rqstp->rq_next_page;
+	struct page *pay;
+
+	pay = svcsock_rx_alloc_page(test);
+	KUNIT_ASSERT_NOT_NULL(test, pay);
+	rqstp->rq_arg.pages = &pay;
+	rqstp->rq_arg.page_len = 100;
+	rqstp->rq_arg.len = sizeof(r->args) + 100;
+	rqstp->rq_next_page = rqstp->rq_page_end - 3;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	KUNIT_EXPECT_EQ(test, rqstp->rq_rx_region_count, 2U);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	svc_tcp_rx_region_unconfine(rqstp);
+	rqstp->rq_next_page = next;
+	rqstp->rq_arg.pages = NULL;
+	rqstp->rq_arg.page_len = 0;
+	rqstp->rq_arg.len = sizeof(r->args);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
+}
+
+/*
+ * No-defer (design §2.2).  A region park cannot fail: a call whose head
+ * fills its page parks (never the "no-defer" exit), in a deferral of order
+ * 1 at most (case 4 asserts a re-park reuses it).  A guard: the base parks
+ * with a GFP_KERNEL kmalloc of the same deferral, so the check is the exit
+ * and the green run's WARN-free order bound.
+ */
+static void svcsock_rx_region_no_defer_test(struct kunit *test)
+{
+	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
+	struct svc_rqst *rqstp = r->fx->rqstp;
+	long unconfined = svcsock_region_stat(test, r, "read_unconfined");
+	struct svc_deferred_req *dr;
+	struct ubuf_info *ubuf;
+	void *head = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, head);
+	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	svcsock_region_read(test, rqstp, 3);
+	ubuf = svcsock_region_send(r, 1);
+
+	rqstp->rq_arg.head[0].iov_base = head;
+	rqstp->rq_arg.head[0].iov_len = PAGE_SIZE;
+	rqstp->rq_arg.len = PAGE_SIZE;
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), -EAGAIN);
+	clear_bit(RQ_DROPME, &rqstp->rq_flags);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	ubuf->ops->complete(NULL, ubuf, true);
+	svc_tcp_rx_region_kunit_flush();
+	dr = svcsock_region_replay(test, r);
+	KUNIT_EXPECT_LE(test, ksize(dr), PAGE_SIZE << 1);
+	KUNIT_EXPECT_EQ(test, dr->argslen << 2, (int)PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
+	KUNIT_EXPECT_TRUE(test, svc_rqst_rx_region_held(rqstp));
+	svc_tcp_rx_region_unconfine(rqstp);
+	svcsock_region_free_dr(r, dr);
+	rqstp->rq_arg.head[0].iov_base = r->args;
+	rqstp->rq_arg.head[0].iov_len = sizeof(r->args);
+	rqstp->rq_arg.len = sizeof(r->args);
+	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
+			unconfined);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 }
 
 /*
@@ -9729,7 +11879,7 @@ static void svcsock_rx_region_share_reserve_dead_test(struct kunit *test)
 
 /*
  * S10.  A smaller waiter behind one that does not fit within B is admitted
- * on the return that makes room for it, as at base (B = 16, 2R = 10): the
+ * on the return that makes room for it, as at base (B = 16): the
  * 4-page head waits, the 2-page waiter behind it is reserved and replayed,
  * and the head is admitted on a later return.
  */
@@ -9824,7 +11974,507 @@ static void svcsock_rx_region_share_oversize_waiter_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 16U);
 }
 
+/*
+ * What the module loaded with, no svc_tcp_rx_region_reads given: a server
+ * booted that way serves NFSD READs unconfined, Y being the override that
+ * confines them to the rx region.  The suite's other cases were written
+ * for READs unconfined unless they switch confinement on, so the suite
+ * runs with it off and puts the boot value back when it ends.
+ */
+static bool svcsock_rx_boot_reads;
+
+static void svcsock_rx_region_reads_boot_default_test(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, svcsock_rx_boot_reads);
+}
+
+/*
+ * Whether a complete record leaves XPT_DATA set follows what the socket
+ * still holds: a later record's bytes keep it, an empty socket clears it
+ * and the next arrival's data_ready sets it again.
+ */
+enum { SVCSOCK_RX_EMPTY_BODY = 7 * XDR_UNIT + 12 };
+
+struct svcsock_rx_empty {
+	struct svcsock_rx_fixture *fx;
+	struct svc_sock *svsk;
+	struct svc_pool *pool;
+	struct socket *csock;
+};
+
+static struct svcsock_rx_empty *svcsock_rx_empty_alloc(struct kunit *test)
+{
+	struct svcsock_rx_empty *e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	struct socket *ssock[1], *csock[1];
+
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->fx = svcsock_rx_alloc_fixture(test, 8);
+	svcsock_rx_loopback_conns(test, ssock, csock, 1);
+	e->csock = csock[0];
+	e->pool = svcsock_rx_test_pool(test, e->fx);
+	e->svsk = svcsock_rx_tcp_attach(test, e->fx->svsk, ssock[0]);
+	return e;
+}
+
+static void svcsock_rx_empty_send(struct kunit *test,
+				  struct svcsock_rx_empty *e,
+				  const u8 *buf, unsigned int len)
+{
+	struct kvec vec = { .iov_base = (void *)buf, .iov_len = len };
+	struct msghdr msg = {};
+
+	KUNIT_ASSERT_EQ(test,
+			kernel_sendmsg(e->csock, &msg, &vec, 1, len), (int)len);
+}
+
+/* One recvfrom pass on a transport the way the pool hands it over. */
+static int svcsock_rx_empty_pass(struct svcsock_rx_empty *e,
+				 struct svc_rqst *rqstp)
+{
+	set_bit(XPT_BUSY, &e->svsk->sk_xprt.xpt_flags);
+	return svc_tcp_recvfrom(rqstp);
+}
+
+static void svcsock_rx_empty_drain_pool(struct svcsock_rx_empty *e)
+{
+	while (lwq_dequeue(&e->pool->sp_xprts, struct svc_xprt, xpt_ready))
+		percpu_counter_dec(&e->pool->sp_sockets_queued);
+}
+
+/* The arrival reached svc_xprt_enqueue(): the transport is on the pool's queue. */
+static void svcsock_rx_expect_enqueued(struct kunit *test,
+				       struct svcsock_rx_empty *e)
+{
+	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&e->pool->sp_sockets_queued), 1);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&e->pool->sp_xprts));
+}
+
+static void svcsock_rx_complete_empty_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_ASSERT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_FALSE(test,
+			   test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+}
+
+static void svcsock_rx_complete_queued_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[2 * REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_fill_record(rec + REC, SVCSOCK_RX_EMPTY_BODY, true,
+			       RPC_CALL, RPC_AUTH_NULL);
+	/* Record N whole, then only the first bytes of N+1's marker */
+	svcsock_rx_empty_send(test, e, rec, REC + 2);
+
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The rest of N+1 arrives: its data_ready sets XPT_DATA again. */
+	clear_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags);
+	/* the thread that took the queued transport is done with it */
+	clear_bit(XPT_BUSY, &e->svsk->sk_xprt.xpt_flags);
+	svcsock_rx_empty_send(test, e, rec + REC + 2, REC - 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+}
+
+static void svcsock_rx_complete_arrival_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_ASSERT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_ASSERT_FALSE(test,
+			   test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The next record arrives later: data_ready re-arms it to complete. */
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+	ret = svcsock_rx_empty_pass(e, svcsock_rx_alloc_request(test, e->fx, 4));
+	KUNIT_EXPECT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+}
+
+/*
+ * A transport left waiting for a place in a target's window whose record
+ * then completes without drawing one (the copy branch) no longer waits:
+ * a stale wait would hold off the next svc_data_ready().
+ */
+static void svcsock_rx_complete_forgets_target_wait_test(struct kunit *test)
+{
+	enum { REC = sizeof(rpc_fraghdr) + SVCSOCK_RX_EMPTY_BODY };
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	u8 rec[REC];
+	int ret;
+
+	svc_tcp_rx_target_kunit_park(e->svsk);
+	KUNIT_ASSERT_TRUE(test, svc_tcp_rx_target_kunit_waiting(e->svsk));
+
+	svcsock_rx_fill_record(rec, SVCSOCK_RX_EMPTY_BODY, true, RPC_CALL,
+			       RPC_AUTH_NULL);
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	ret = svcsock_rx_empty_pass(e, e->fx->rqstp);
+	KUNIT_ASSERT_EQ(test, ret, (int)SVCSOCK_RX_EMPTY_BODY);
+	KUNIT_EXPECT_FALSE(test, svc_tcp_rx_target_kunit_waiting(e->svsk));
+	svcsock_rx_empty_drain_pool(e);
+
+	/* The next arrival's data_ready reaches svc_xprt_enqueue(). */
+	svcsock_rx_empty_send(test, e, rec, sizeof(rec));
+	KUNIT_EXPECT_TRUE(test, test_bit(XPT_DATA, &e->svsk->sk_xprt.xpt_flags));
+	svcsock_rx_expect_enqueued(test, e);
+	svcsock_rx_empty_drain_pool(e);
+}
+
+/* The peek tells an empty socket from a short header. */
+static void svcsock_rx_peek_empty_partial_test(struct kunit *test)
+{
+	struct svcsock_rx_empty *e = svcsock_rx_empty_alloc(test);
+	struct svc_xprt *xprt = &e->svsk->sk_xprt;
+	struct svc_call_peek pk = {};
+	static const u8 two[2] = { 0x80, 0 };
+
+	set_bit(XPT_BUSY, &xprt->xpt_flags);
+	KUNIT_EXPECT_EQ(test, xprt->xpt_ops->xpo_peek_call(xprt, &pk), -ENODATA);
+	svcsock_rx_empty_send(test, e, two, sizeof(two));
+	KUNIT_EXPECT_EQ(test, xprt->xpt_ops->xpo_peek_call(xprt, &pk),
+			-EINPROGRESS);
+	svcsock_rx_empty_drain_pool(e);
+	clear_bit(XPT_BUSY, &xprt->xpt_flags);
+}
+
+/*
+ * The WRITE gate (svc_tcp_rx_loan_tiles()).  A 4K WRITE as ENA hands it in
+ * with 4K pages: the segment's TCP payload starts at page offset 130 of
+ * its first frag (NET_SKB_PAD headroom plus the headers) and each later
+ * frag starts at offset 64 and ends at 64 + 3712.  The payload spans two
+ * frags with a mid-page joint at a 2 mod 4 page offset, which no device
+ * takes direct, so a loan of it would bounce: it is copied instead, and
+ * draws no credit.  Each shape is a call header (4-byte aligned, as XDR
+ * lays it out), the 4K payload, and what follows it: nothing for an NFSv3
+ * WRITE; the GETATTR of an NFSv4.2 SEQUENCE, PUTFH, WRITE, GETATTR.
+ */
+#define SVCSOCK_RX_ENA_FIRST_OFF	130
+#define SVCSOCK_RX_ENA_OFF		64
+#define SVCSOCK_RX_ENA_LEN		3712
+
+struct svcsock_rx_gate_shape {
+	const char	*name;
+	unsigned int	header;		/* body bytes before the payload */
+	unsigned int	trailer;	/* body bytes after it */
+};
+
+static const struct svcsock_rx_gate_shape svcsock_rx_gate_shapes[] = {
+	{ "v3 WRITE", 32 * XDR_UNIT, 0 },
+	{ "v4.2 SEQUENCE PUTFH WRITE GETATTR", 59 * XDR_UNIT, 4 * XDR_UNIT },
+};
+
+static void svcsock_rx_gate_shape_desc(const struct svcsock_rx_gate_shape *s,
+				       char *desc)
+{
+	strscpy(desc, s->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(svcsock_rx_gate, svcsock_rx_gate_shapes,
+		  svcsock_rx_gate_shape_desc);
+
+static unsigned int svcsock_rx_gate_body(const struct svcsock_rx_gate_shape *s)
+{
+	return s->header + SZ_4K + s->trailer;
+}
+
+static u8 *svcsock_rx_gate_record(struct kunit *test,
+				  const struct svcsock_rx_gate_shape *s)
+{
+	unsigned int body = svcsock_rx_gate_body(s);
+	u8 *record = kunit_kzalloc(test, sizeof(rpc_fraghdr) + body,
+				   GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, record);
+	svcsock_rx_fill_record(record, body, true, RPC_CALL, RPC_AUTH_UNIX);
+	return record;
+}
+
+static long svcsock_rx_loan_skipped(struct kunit *test)
+{
+	return svcsock_budget_stat(test, svc_tcp_rx_budget_kunit_read(),
+				   "loan_skipped_unaligned");
+}
+
+/*
+ * Receive @skb, the whole of @shape's record over @pages, and expect the
+ * gate to have copied it from its first loaned skb: no loan taken, no
+ * credit drawn, the skip counted once.
+ */
+static void svcsock_rx_gate_expect_copied(struct kunit *test,
+					  struct svcsock_rx_fixture *fixture,
+					  const struct svcsock_rx_gate_shape *shape,
+					  struct sk_buff *skb,
+					  struct page *pages[2],
+					  const unsigned int refs[2])
+{
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = skb->len };
+	long skipped = svcsock_rx_loan_skipped(test);
+	int ret;
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skb, 0,
+				   skb->len);
+	KUNIT_ASSERT_EQ(test, ret, (int)skb->len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_UNALIGNED);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_acquired, 0U);
+	KUNIT_EXPECT_FALSE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, state->lt.body_bytes, svcsock_rx_gate_body(shape));
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped + 1);
+	kunit_kfree_skb(test, skb);
+}
+
+static void svcsock_rx_gate_ena_write_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int first_len = SVCSOCK_RX_ENA_OFF + SVCSOCK_RX_ENA_LEN -
+				       SVCSOCK_RX_ENA_FIRST_OFF;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	u8 *record;
+
+	KUNIT_ASSERT_GT(test, len, first_len);
+	KUNIT_ASSERT_LE(test, len - first_len, (unsigned int)SVCSOCK_RX_ENA_LEN);
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, 0);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record, first_len,
+				       SVCSOCK_RX_ENA_FIRST_OFF, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + first_len,
+				       len - first_len, SVCSOCK_RX_ENA_OFF,
+				       &refs[1]);
+
+	svcsock_rx_gate_expect_copied(test, fixture, shape, skb, pages, refs);
+}
+
+/*
+ * The same WRITEs with the body laid out at its own page offsets, joined
+ * only at a page end and a page start (as a page-aligned receive hands
+ * them in), split direct as a copy would: they are still loaned.
+ */
+static void svcsock_rx_gate_tiled_write_loaned_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int first_len = PAGE_SIZE - 7 * XDR_UNIT;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = len };
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	long skipped;
+	u8 *record;
+	int ret;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record + head, first_len,
+				       7 * XDR_UNIT, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + head + first_len,
+				       len - head - first_len, 0, &refs[1]);
+	skipped = svcsock_rx_loan_skipped(test);
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skb, 0, len);
+	KUNIT_ASSERT_EQ(test, ret, (int)len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_MIXED);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_NONE);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_acquired, 2U);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0] + 1);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1] + 1);
+	svcsock_rx_expect_bvec_bytes(test, state, record + head, len - head);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped);
+	KUNIT_ASSERT_EQ(test,
+			svc_tcp_rx_publish(fixture->svsk, fixture->rqstp), 0);
+	svc_tcp_release_ctxt(&fixture->svsk->sk_xprt, state);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	kunit_kfree_skb(test, skb);
+}
+
+/*
+ * The same WRITEs with every piece at an XDR_UNIT-congruent page offset,
+ * but the payload's first frag ending mid-page: the joint after it is a
+ * gap under the page mask, so the record is copied.
+ */
+static void svcsock_rx_gate_midpage_joint_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = test->param_value;
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int first_len = PAGE_SIZE / 2 - 7 * XDR_UNIT;
+	const unsigned int len = sizeof(rpc_fraghdr) +
+				 svcsock_rx_gate_body(shape);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct page *pages[2];
+	unsigned int refs[2];
+	struct sk_buff *skb;
+	u8 *record;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skb = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skb, 0, record + head, first_len,
+				       7 * XDR_UNIT, &refs[0]);
+	pages[1] = svcsock_rx_add_frag(test, skb, 1, record + head + first_len,
+				       len - head - first_len, 0, &refs[1]);
+	svcsock_rx_gate_expect_copied(test, fixture, shape, skb, pages, refs);
+}
+
+/*
+ * A v3 WRITE over three skbs.  The first two lay the payload's first page
+ * out in one page, split mid-page between them: the second runs on where
+ * the loan's last entry ends, so it is no joint and the record stays
+ * loaned.  The third starts mid-page after a page end: the record is
+ * copied at that skb, the loans taken so far return, and the credit drawn
+ * for it is kept until publish.
+ */
+static void svcsock_rx_gate_later_skb_copied_test(struct kunit *test)
+{
+	const struct svcsock_rx_gate_shape *shape = &svcsock_rx_gate_shapes[0];
+	const unsigned int head = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
+	const unsigned int split = PAGE_SIZE / 2;
+	const unsigned int body = svcsock_rx_gate_body(shape);
+	const unsigned int len = sizeof(rpc_fraghdr) + body;
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
+	struct svcsock_rx_actor_state actor = {};
+	read_descriptor_t desc = { .count = len };
+	struct sk_buff *skbs[3];
+	struct page *pages[2];
+	unsigned int refs[2], i;
+	long skipped, avail;
+	u32 credit;
+	u8 *record;
+	int ret;
+
+	if (PAGE_SIZE != SZ_4K)
+		kunit_skip(test, "lays the body out on 4K pages");
+	svc_tcp_rx_loan_tiled_only = true;
+	record = svcsock_rx_gate_record(test, shape);
+	skbs[0] = svcsock_rx_build_linear_skb(test, record, head);
+	pages[0] = svcsock_rx_add_frag(test, skbs[0], 0, record + head,
+				       split - 7 * XDR_UNIT, 7 * XDR_UNIT,
+				       &refs[0]);
+	skbs[1] = svcsock_rx_build_linear_skb(test, record, 0);
+	get_page(pages[0]);
+	svcsock_rx_write(pages[0], split, record + sizeof(rpc_fraghdr) + split,
+			 PAGE_SIZE - split);
+	skb_add_rx_frag(skbs[1], 0, pages[0], split, PAGE_SIZE - split,
+			PAGE_SIZE);
+	refs[0] = page_ref_count(pages[0]);
+	skbs[2] = svcsock_rx_build_linear_skb(test, record, 0);
+	pages[1] = svcsock_rx_add_frag(test, skbs[2], 0,
+				       record + sizeof(rpc_fraghdr) + PAGE_SIZE,
+				       body - PAGE_SIZE, SVCSOCK_RX_ENA_OFF,
+				       &refs[1]);
+	skipped = svcsock_rx_loan_skipped(test);
+
+	for (i = 0; i < 2; i++) {
+		ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc,
+					   skbs[i], 0, skbs[i]->len);
+		KUNIT_ASSERT_EQ(test, ret, (int)skbs[i]->len);
+	}
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_MIXED);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped);
+	KUNIT_EXPECT_GT(test, state->lt.refs_acquired, 0U);
+	/* Draw the record's region credit, as receive would. */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+			svcsock_rx_budget_off, NULL), 0);
+	svc_tcp_rx_budget_kunit_configure(40, 10, 100);
+	svcsock_rx_bounce_admit(test, fixture, len);
+	credit = state->cr.credit;
+	avail = svc_tcp_rx_budget_kunit_avail();
+
+	ret = svcsock_rx_run_actor(fixture->rqstp, &actor, &desc, skbs[2], 0,
+				   skbs[2]->len);
+	KUNIT_ASSERT_EQ(test, ret, (int)skbs[2]->len);
+	KUNIT_EXPECT_TRUE(test, actor.complete);
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_COPY);
+	KUNIT_EXPECT_EQ(test, state->reason, (u8)SVC_TCP_RX_REASON_UNALIGNED);
+	KUNIT_EXPECT_EQ(test, svcsock_rx_loan_skipped(test), skipped + 1);
+	KUNIT_EXPECT_EQ(test, state->lt.refs_released, state->lt.refs_acquired);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[0]), refs[0]);
+	KUNIT_EXPECT_EQ(test, page_ref_count(pages[1]), refs[1]);
+	KUNIT_EXPECT_TRUE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, state->cr.credit, credit);
+	KUNIT_EXPECT_MEMEQ(test, page_address(fixture->rqstp->rq_pages[0]),
+			   record + sizeof(rpc_fraghdr), PAGE_SIZE);
+	KUNIT_EXPECT_MEMEQ(test, page_address(fixture->rqstp->rq_pages[1]),
+			   record + sizeof(rpc_fraghdr) + PAGE_SIZE,
+			   body - PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test,
+			svc_tcp_rx_publish(fixture->svsk, fixture->rqstp), 0);
+	/* A copied record is done at publish, and returns its credit. */
+	KUNIT_EXPECT_EQ(test, state->mode, (u8)SVC_TCP_RX_EMPTY);
+	KUNIT_EXPECT_FALSE(test, state->cr.linked);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_budget_kunit_avail(), avail + credit);
+	for (i = 0; i < 3; i++)
+		kunit_kfree_skb(test, skbs[i]);
+}
+
 static struct kunit_case svcsock_rx_test_cases[] = {
+	KUNIT_CASE_PARAM(svcsock_rx_gate_ena_write_copied_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE_PARAM(svcsock_rx_gate_tiled_write_loaned_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE_PARAM(svcsock_rx_gate_midpage_joint_copied_test,
+			 svcsock_rx_gate_gen_params),
+	KUNIT_CASE(svcsock_rx_gate_later_skb_copied_test),
+	KUNIT_CASE(svcsock_rx_complete_empty_test),
+	KUNIT_CASE(svcsock_rx_complete_queued_test),
+	KUNIT_CASE(svcsock_rx_complete_arrival_test),
+	KUNIT_CASE(svcsock_rx_complete_forgets_target_wait_test),
+	KUNIT_CASE(svcsock_rx_peek_empty_partial_test),
 	KUNIT_CASE(svcsock_rx_param_auto_manual_test),
 	KUNIT_CASE_PARAM(svcsock_rx_actor_split_test,
 			 svcsock_rx_split_gen_params),
@@ -9841,6 +12491,8 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_back_to_back_locked_heads_test),
 	KUNIT_CASE(svcsock_rx_release_payload_test),
 	KUNIT_CASE(svcsock_rx_small_record_copied_test),
+	KUNIT_CASE_PARAM(svcsock_rx_write_placement_copy_test,
+			 svcsock_rx_place_gen_params),
 	KUNIT_CASE_PARAM(svcsock_rx_small_record_split_test,
 			 svcsock_rx_split_gen_params),
 	KUNIT_CASE(svcsock_rx_credit_fifo_test),
@@ -9855,6 +12507,9 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_hold_small_request_floor_test),
 	KUNIT_CASE(svcsock_rx_hold_floor_ratio_test),
 	KUNIT_CASE(svcsock_rx_hold_again_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_budget_none_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_budget_zero_test),
+	KUNIT_CASE(svcsock_rx_lazy_hold_late_budget_test),
 	KUNIT_CASE_PARAM(svcsock_rx_overrun_release_test,
 			 svcsock_rx_ovr_gen_params),
 	KUNIT_CASE(svcsock_rx_overrun_drain_control_test),
@@ -9929,6 +12584,9 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_wrong_partial_owner_test),
 	KUNIT_CASE(svcsock_rx_region_admit_send_test),
 	KUNIT_CASE(svcsock_rx_region_unconfine_test),
+	KUNIT_CASE(svcsock_rx_region_carve_failed_test),
+	KUNIT_CASE(svcsock_rx_region_bind_recovers_test),
+	KUNIT_CASE(svcsock_rx_region_read_unsplit_test),
 	KUNIT_CASE(svcsock_rx_region_busy_page_test),
 	KUNIT_CASE(svcsock_rx_region_park_grant_test),
 	KUNIT_CASE(svcsock_rx_region_park_drop_test),
@@ -9944,13 +12602,29 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_region_overrun_test),
 	KUNIT_CASE(svcsock_rx_region_live_change_test),
 	KUNIT_CASE(svcsock_rx_region_drop_kick_test),
-	KUNIT_CASE(svcsock_rx_region_recv_behind_read_test),
 	KUNIT_CASE(svcsock_rx_region_read_short_test),
+	KUNIT_CASE(svcsock_rx_region_short_replay_test),
+	KUNIT_CASE(svcsock_rx_region_arg_pages_test),
+	KUNIT_CASE(svcsock_rx_region_park_receive_test),
+	KUNIT_CASE(svcsock_rx_region_park_other_thread_test),
+	KUNIT_CASE(svcsock_rx_region_park_free_test),
+	KUNIT_CASE(svcsock_rx_region_replay_payload_test),
+	KUNIT_CASE(svcsock_rx_region_arg_clamp_test),
+	KUNIT_CASE(svcsock_rx_region_head_max_test),
+	KUNIT_CASE(svcsock_rx_region_no_defer_test),
+	KUNIT_CASE(svcsock_rx_region_short_order_test),
+	KUNIT_CASE(svcsock_rx_region_join_shrunk_test),
+	KUNIT_CASE(svcsock_rx_region_over_budget_test),
+	KUNIT_CASE(svcsock_rx_region_rtc_miss_pages_test),
+	KUNIT_CASE(svcsock_rx_region_kdl_test),
+	KUNIT_CASE(svcsock_rx_region_dead_served_test),
+	KUNIT_CASE(svcsock_rx_region_head_of_line_test),
 	KUNIT_CASE(svcsock_rx_region_share_park_test),
 	KUNIT_CASE(svcsock_rx_region_rtc_miss_share_test),
 	KUNIT_CASE(svcsock_rx_region_rtc_miss_grant_test),
 	KUNIT_CASE(svcsock_rx_region_rtc_miss_early_test),
 	KUNIT_CASE(svcsock_rx_region_escaped_capacity_test),
+	KUNIT_CASE(svcsock_rx_region_share_max_read_test),
 	KUNIT_CASE(svcsock_rx_region_share_rule_test),
 	KUNIT_CASE(svcsock_rx_region_share_conns_test),
 	KUNIT_CASE(svcsock_rx_region_share_mixed_test),
@@ -9971,8 +12645,14 @@ static struct kunit_case svcsock_rx_test_cases[] = {
 	KUNIT_CASE(svcsock_rx_second_consumer_test),
 	KUNIT_CASE(svcsock_rx_default_sizing_test),
 	KUNIT_CASE(svcsock_rx_floor_follows_threads_test),
+	KUNIT_CASE(svcsock_rx_carve_at_configured_threads_test),
+	KUNIT_CASE(svcsock_rx_dsr_per_pool_test),
+	KUNIT_CASE(svcsock_rx_dsr_raise_lower_test),
+	KUNIT_CASE(svcsock_rx_dsr_start_failure_test),
+	KUNIT_CASE(svcsock_rx_dsr_start_failure_min_test),
 	KUNIT_CASE(svcsock_rx_consumer_rebind_test),
 	KUNIT_CASE(svcsock_rx_region_default_off_test),
+	KUNIT_CASE(svcsock_rx_region_reads_boot_default_test),
 	KUNIT_CASE(svcsock_rx_computed_default_test),
 	KUNIT_CASE(svcsock_rx_netns_lend_test),
 	KUNIT_CASE(svcsock_rx_rcvbuf_default_test),
@@ -9991,30 +12671,38 @@ static struct kunit_case svcsock_rx_test_cases[] = {
  * the budgets it needs itself.
  */
 static unsigned int svcsock_rx_saved_copy_below;
+static bool svcsock_rx_saved_tiled_only;
 
 static int svcsock_rx_test_init(struct kunit *test)
 {
 	svcsock_rx_saved_copy_below = svc_tcp_rx_copy_below;
+	svcsock_rx_saved_tiled_only = svc_tcp_rx_loan_tiled_only;
 	/* a clamp the default budget lends under */
 	svc_tcp_rx_budget_kunit_rcvbuf(svc_tcp_rx_kunit_rcvbuf_min());
 	svc_tcp_rx_budget_kunit_default(SVCSOCK_RX_LOAN_BUDGET, 0);
 	svc_tcp_rx_copy_below = 0;	/* the loan tests use small records */
+	/* and lay frags out anywhere; the gate tests turn it back on */
+	svc_tcp_rx_loan_tiled_only = false;
 	return 0;
 }
 
 static void svcsock_rx_test_exit(struct kunit *test)
 {
 	svc_tcp_rx_copy_below = svcsock_rx_saved_copy_below;
+	svc_tcp_rx_loan_tiled_only = svcsock_rx_saved_tiled_only;
 }
 
 static int svcsock_rx_suite_init(struct kunit_suite *suite)
 {
 	svc_tcp_rx_kunit_save();
+	svcsock_rx_boot_reads = svc_tcp_rx_region_kunit_reads_on();
+	svc_tcp_rx_region_kunit_reads(false);
 	return 0;
 }
 
 static void svcsock_rx_suite_exit(struct kunit_suite *suite)
 {
+	svc_tcp_rx_region_kunit_reads(svcsock_rx_boot_reads);
 	svc_tcp_rx_kunit_restore();
 }
 
@@ -10170,6 +12858,562 @@ static struct kunit_suite svcauth_modref_test_suite = {
 };
 
 kunit_test_suite(svcauth_modref_test_suite);
+
+/*
+ * rpc_clnt task shards (clnt.c).  The client's one transport is a loopback
+ * TCP port nobody listens on, so a task takes a request slot, joins its
+ * shard's list and retries the refused connect every 3 s until it is killed
+ * or cancelled: the shape of a server that went away.  A parked task sleeps
+ * in its prepare step, bound to the client but on no shard's list.
+ * Shards follow the clnt's own count and CPU mapping (cl_task_nshards,
+ * cpu & (cl_task_nshards - 1)).
+ */
+#define CLNT_SHARD_TEST_PORT	9	/* discard */
+#define CLNT_SHARD_TEST_WAIT	(5 * HZ)
+
+struct clnt_shard_fixture {
+	struct rpc_clnt *clnt;
+	struct rpc_task **tasks;	/* nr_cpu_ids + 1 entries */
+	unsigned int ntasks;
+	struct rpc_wait_queue park;
+	bool unpark;
+	struct rpc_auth gss_auth;	/* clnt_shard_gss_release_test */
+};
+
+static void clnt_shard_encode(struct rpc_rqst *req, struct xdr_stream *xdr,
+			      const void *obj)
+{
+}
+
+static int clnt_shard_decode(struct rpc_rqst *req, struct xdr_stream *xdr,
+			     void *obj)
+{
+	return 0;
+}
+
+static const struct rpc_procinfo clnt_shard_procs[] = {
+	{
+		.p_proc = 0,
+		.p_encode = clnt_shard_encode,
+		.p_decode = clnt_shard_decode,
+		.p_name = "NULL",
+	},
+};
+
+static unsigned int clnt_shard_counts[ARRAY_SIZE(clnt_shard_procs)];
+
+static const struct rpc_version clnt_shard_version = {
+	.number = 1,
+	.nrprocs = ARRAY_SIZE(clnt_shard_procs),
+	.procs = clnt_shard_procs,
+	.counts = clnt_shard_counts,
+};
+
+static const struct rpc_version *clnt_shard_versions[] = {
+	NULL,
+	&clnt_shard_version,
+};
+
+static const struct rpc_program clnt_shard_program;
+static struct rpc_stat clnt_shard_stats = {
+	.program = &clnt_shard_program,
+};
+
+static const struct rpc_program clnt_shard_program = {
+	.name = "kunit-shard",
+	.number = 0x20000999,
+	.nrvers = ARRAY_SIZE(clnt_shard_versions),
+	.version = clnt_shard_versions,
+	.stats = &clnt_shard_stats,
+};
+
+static void clnt_shard_done(struct rpc_task *task, void *data)
+{
+}
+
+static const struct rpc_call_ops clnt_shard_run_ops = {
+	.rpc_call_done = clnt_shard_done,
+};
+
+static void clnt_shard_park_prepare(struct rpc_task *task, void *data)
+{
+	struct clnt_shard_fixture *f = data;
+
+	if (!READ_ONCE(f->unpark)) {
+		rpc_sleep_on(&f->park, task, NULL);
+		return;
+	}
+	rpc_exit(task, -ECANCELED);
+}
+
+static const struct rpc_call_ops clnt_shard_park_ops = {
+	.rpc_call_prepare = clnt_shard_park_prepare,
+	.rpc_call_done = clnt_shard_done,
+};
+
+static struct clnt_shard_fixture *clnt_shard_setup(struct kunit *test)
+{
+	struct sockaddr_in sin = {
+		.sin_family = AF_INET,
+		.sin_port = htons(CLNT_SHARD_TEST_PORT),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct rpc_create_args args = {
+		.net = &init_net,
+		.protocol = XPRT_TRANSPORT_TCP,
+		.address = (struct sockaddr *)&sin,
+		.addrsize = sizeof(sin),
+		.servername = "kunit-shard",
+		.program = &clnt_shard_program,
+		.version = 1,
+		.authflavor = RPC_AUTH_NULL,
+		.cred = current_cred(),
+		.flags = RPC_CLNT_CREATE_NOPING | RPC_CLNT_CREATE_NONPRIVPORT,
+	};
+	struct clnt_shard_fixture *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->tasks = kunit_kcalloc(test, nr_cpu_ids + 1, sizeof(*f->tasks),
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->tasks);
+	rpc_init_wait_queue(&f->park, "kunit-park");
+	f->clnt = rpc_create(&args);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(f->clnt));
+	return f;
+}
+
+static struct rpc_task *clnt_shard_start(struct clnt_shard_fixture *f,
+					 const struct rpc_call_ops *ops)
+{
+	struct rpc_message msg = { .rpc_proc = &clnt_shard_procs[0] };
+	struct rpc_task_setup setup = {
+		.rpc_client = f->clnt,
+		.rpc_message = &msg,
+		.callback_ops = ops,
+		.callback_data = f,
+		.flags = RPC_TASK_ASYNC,
+	};
+	struct rpc_task *task = rpc_run_task(&setup);
+
+	if (!IS_ERR(task))
+		f->tasks[f->ntasks++] = task;
+	return task;
+}
+
+/*
+ * One task from every online CPU, so every shard an online CPU maps to has
+ * a task, each on the shard of its CPU (cpu & (cl_task_nshards - 1)).  With
+ * at least cl_task_nshards consecutive online CPUs that is every shard; a
+ * smaller guest covers fewer, and the log says how many.
+ */
+static void clnt_shard_start_on_shards(struct kunit *test,
+				       struct clnt_shard_fixture *f)
+{
+	DECLARE_BITMAP(seen, RPC_CLNT_MAX_TASK_SHARDS) = { };
+	DECLARE_BITMAP(expect, RPC_CLNT_MAX_TASK_SHARDS) = { };
+	unsigned int cpu, bad = 0, n = f->clnt->cl_task_nshards;
+	cpumask_var_t saved;
+
+	KUNIT_ASSERT_GE(test, n, 1U);
+	KUNIT_ASSERT_LE(test, n, RPC_CLNT_MAX_TASK_SHARDS);
+	KUNIT_ASSERT_TRUE(test, alloc_cpumask_var(&saved, GFP_KERNEL));
+	cpumask_copy(saved, current->cpus_ptr);
+	for_each_online_cpu(cpu) {
+		struct rpc_task *task;
+
+		if (set_cpus_allowed_ptr(current, cpumask_of(cpu)))
+			continue;
+		__set_bit(cpu & (n - 1), expect);
+		task = clnt_shard_start(f, &clnt_shard_run_ops);
+		if (IS_ERR(task) || task->tk_shard >= n)
+			bad++;
+		else
+			__set_bit(task->tk_shard, seen);
+	}
+	set_cpus_allowed_ptr(current, saved);
+	free_cpumask_var(saved);
+	KUNIT_ASSERT_EQ(test, bad, 0);
+	KUNIT_ASSERT_GT(test, f->ntasks, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_equal(seen, expect, n));
+	/* A walker that visits one shard only must not pass */
+	if (bitmap_weight(expect, n) >= 2)
+		KUNIT_EXPECT_GE(test, bitmap_weight(seen, n), 2);
+	kunit_info(test, "%u tasks on %u of %u shards (%u online CPUs)\n",
+		   f->ntasks, bitmap_weight(seen, n), n, num_online_cpus());
+}
+
+/* Tasks on shard @i's list, or on every shard's list for CLNT_SHARD_ALL. */
+#define CLNT_SHARD_ALL	RPC_CLNT_MAX_TASK_SHARDS
+static unsigned int clnt_shard_listed(struct rpc_clnt *clnt, unsigned int i)
+{
+	unsigned int n = 0, nshards = clnt->cl_task_nshards;
+	unsigned int end = i < nshards ? i + 1 : nshards;
+	struct rpc_task *task;
+
+	for (i = i < nshards ? i : 0; i < end; i++) {
+		struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
+		spin_lock(&shard->lock);
+		list_for_each_entry(task, &shard->tasks, tk_task)
+			n++;
+		spin_unlock(&shard->lock);
+	}
+	return n;
+}
+
+/* Every task is listed, each on its own shard's list. */
+static void clnt_shard_wait_listed(struct kunit *test,
+				   struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	unsigned int i;
+
+	while (clnt_shard_listed(f->clnt, CLNT_SHARD_ALL) < f->ntasks &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_EQ(test, clnt_shard_listed(f->clnt, CLNT_SHARD_ALL),
+			f->ntasks);
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_ASSERT_GE(test,
+				clnt_shard_listed(f->clnt, f->tasks[i]->tk_shard),
+				1);
+}
+
+static bool clnt_shard_wait_done(struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	unsigned int i;
+
+	for (i = 0; i < f->ntasks; i++)
+		while (RPC_IS_ACTIVATED(f->tasks[i])) {
+			if (time_after(jiffies, end))
+				return false;
+			msleep(20);
+		}
+	return true;
+}
+
+static bool clnt_shard_registered(struct rpc_clnt *clnt)
+{
+	struct sunrpc_net *sn = net_generic(&init_net, sunrpc_net_id);
+	struct rpc_clnt *pos;
+	bool found = false;
+
+	/* Compares pointers only: @clnt may already be freed */
+	spin_lock(&sn->rpc_client_lock);
+	list_for_each_entry(pos, &sn->all_clients, cl_clients)
+		if (pos == clnt)
+			found = true;
+	spin_unlock(&sn->rpc_client_lock);
+	return found;
+}
+
+static bool clnt_shard_wait_freed(struct rpc_clnt *clnt)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+
+	while (clnt_shard_registered(clnt)) {
+		if (time_after(jiffies, end))
+			return false;
+		msleep(20);
+	}
+	return true;
+}
+
+/* Park one task: bound to the client, asleep before call_start. */
+static void clnt_shard_park_one(struct kunit *test,
+				struct clnt_shard_fixture *f)
+{
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_task *task = clnt_shard_start(f, &clnt_shard_park_ops);
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &f->park &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &f->park);
+}
+
+static void clnt_shard_unpark(struct clnt_shard_fixture *f)
+{
+	WRITE_ONCE(f->unpark, true);
+	rpc_wake_up(&f->park);
+}
+
+static void clnt_shard_teardown(struct clnt_shard_fixture *f)
+{
+	unsigned int i;
+
+	clnt_shard_unpark(f);
+	if (f->clnt)
+		rpc_shutdown_client(f->clnt);
+	for (i = 0; i < f->ntasks; i++)
+		rpc_put_task(f->tasks[i]);
+	rpc_destroy_wait_queue(&f->park);
+}
+
+/* rpc_killall_tasks() signals the listed tasks of every shard. */
+static void clnt_shard_kill_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	rpc_killall_tasks(f->clnt);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_EXPECT_EQ(test, READ_ONCE(f->tasks[i]->tk_rpc_status),
+				-ERESTARTSYS);
+	KUNIT_EXPECT_EQ(test, clnt_shard_listed(f->clnt, CLNT_SHARD_ALL), 0);
+	clnt_shard_teardown(f);
+}
+
+static bool clnt_shard_match_all(const struct rpc_task *task,
+				 const void *data)
+{
+	return true;
+}
+
+/* rpc_cancel_tasks() finds and cancels the listed tasks of every shard. */
+static void clnt_shard_cancel_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	KUNIT_EXPECT_EQ(test,
+			rpc_cancel_tasks(f->clnt, -EIO, clnt_shard_match_all,
+					 NULL),
+			f->ntasks);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	for (i = 0; i < f->ntasks; i++)
+		KUNIT_EXPECT_EQ(test, READ_ONCE(f->tasks[i]->tk_rpc_status),
+				-EIO);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * rpc_shutdown_client() kills the tasks of every shard and returns once the
+ * last is gone, woken by it: without the wake each of its waits runs out
+ * its full second.
+ */
+static void clnt_shard_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long start;
+	unsigned int i;
+
+	clnt_shard_start_on_shards(test, f);
+	clnt_shard_wait_listed(test, f);
+	start = jiffies;
+	rpc_shutdown_client(f->clnt);
+	f->clnt = NULL;
+	KUNIT_EXPECT_LT(test, jiffies - start, (unsigned long)HZ);
+	for (i = 0; i < f->ntasks; i++) {
+		KUNIT_EXPECT_FALSE(test, RPC_IS_ACTIVATED(f->tasks[i]));
+		KUNIT_EXPECT_NULL(test, f->tasks[i]->tk_client);
+	}
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The RPCSEC_GSS shape: rpc_free_auth() starts a call while it still holds
+ * the clnt's last own reference, after rpc_shutdown_client() has drained
+ * the tasks, and then drops that reference.  The clnt lives until the call
+ * ends, and the call's release frees it.
+ */
+static void clnt_shard_after_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	struct rpc_clnt *clnt = f->clnt;
+
+	refcount_inc(&clnt->cl_count);	/* rpc_free_auth()'s reference */
+	rpc_shutdown_client(clnt);
+	clnt_shard_park_one(test, f);
+	f->clnt = NULL;
+	rpc_release_client(clnt);	/* the final own reference */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	clnt_shard_teardown(f);
+}
+
+/*
+ * A task that passed call_start() before cl_shutdown was set and lists
+ * itself afterwards fails with -EIO at call_reserveresult(): the shutdown
+ * kill's walk may already have passed its shard.  The task is held on the
+ * transport's backlog (XPRT_CONGESTED) across the set; without the check
+ * it goes on to the refused connect and stays active.
+ */
+static void clnt_shard_listed_after_shutdown_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_xprt *xprt;
+	struct rpc_task *task;
+
+	rcu_read_lock();
+	xprt = xprt_get(rcu_dereference(f->clnt->cl_xprt));
+	rcu_read_unlock();
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	set_bit(XPRT_CONGESTED, &xprt->state);
+	task = clnt_shard_start(f, &clnt_shard_run_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &xprt->backlog &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &xprt->backlog);
+	f->clnt->cl_shutdown = 1;	/* as fs/nfs/sysfs.c sets it */
+	clear_bit(XPRT_CONGESTED, &xprt->state);
+	rpc_wake_up(&xprt->backlog);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(task->tk_status), -EIO);
+	xprt_put(xprt);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The rpcb_getport_async() shape: the creator starts an async task and
+ * drops its only reference at once, with no rpc_shutdown_client().  The
+ * task's release frees the clnt.
+ */
+static void clnt_shard_async_last_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	struct rpc_clnt *clnt = f->clnt;
+
+	clnt_shard_park_one(test, f);
+	f->clnt = NULL;
+	rpc_release_client(clnt);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The rpcb_getport_async() shape past call_start(): the creator drops its
+ * only reference while its async task waits for a request slot, and the
+ * task then binds its cred through cl_auth in call_refresh().  The auth
+ * lives until the last bound task is gone.  The task is held on the
+ * transport's backlog (XPRT_CONGESTED) across the final put.
+ */
+static void clnt_shard_refresh_after_final_put_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_clnt *clnt = f->clnt;
+	struct rpc_rqst *req = NULL;
+	struct rpc_xprt *xprt;
+	struct rpc_task *task;
+
+	rcu_read_lock();
+	xprt = xprt_get(rcu_dereference(clnt->cl_xprt));
+	rcu_read_unlock();
+	KUNIT_ASSERT_NOT_NULL(test, xprt);
+	set_bit(XPRT_CONGESTED, &xprt->state);
+	task = clnt_shard_start(f, &clnt_shard_run_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	while (READ_ONCE(task->tk_waitqueue) != &xprt->backlog &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_ASSERT_PTR_EQ(test, READ_ONCE(task->tk_waitqueue), &xprt->backlog);
+	f->clnt = NULL;
+	rpc_release_client(clnt);	/* the final own reference */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_registered(clnt));
+	/* The task is still bound: without the auth it would oops below */
+	KUNIT_ASSERT_NOT_NULL(test, READ_ONCE(clnt->cl_auth));
+	clear_bit(XPRT_CONGESTED, &xprt->state);
+	rpc_wake_up(&xprt->backlog);
+	/* call_refresh() bound the cred; the task retries the connect */
+	while (time_before(jiffies, end)) {
+		req = READ_ONCE(task->tk_rqstp);
+		if (req && READ_ONCE(req->rq_cred))
+			break;
+		msleep(20);
+	}
+	KUNIT_EXPECT_TRUE(test, req && READ_ONCE(req->rq_cred));
+	rpc_killall_tasks(clnt);	/* the bound task keeps @clnt */
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_done(f));
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	xprt_put(xprt);
+	clnt_shard_teardown(f);
+}
+
+/*
+ * The RPCSEC_GSS release shape (gss_send_destroy_context()): the auth's
+ * destroy, run by the final own put, starts an async call on the clnt being
+ * released.  The call binds on a dying shard and holds the clnt: it stays
+ * registered with cl_auth NULL, and keeps its reference on its parent, until
+ * the call ends.  The call's release then frees it and drops the parent
+ * reference, once.
+ */
+static void clnt_shard_gss_destroy(struct rpc_auth *auth)
+{
+	struct clnt_shard_fixture *f =
+		container_of(auth, struct clnt_shard_fixture, gss_auth);
+
+	clnt_shard_start(f, &clnt_shard_park_ops);
+}
+
+static const struct rpc_authops clnt_shard_gss_authops = {
+	.au_flavor = RPC_AUTH_NULL,
+	.au_name = "kunit-gss",
+	.destroy = clnt_shard_gss_destroy,
+};
+
+static void clnt_shard_gss_release_test(struct kunit *test)
+{
+	struct clnt_shard_fixture *f = clnt_shard_setup(test);
+	unsigned long end = jiffies + CLNT_SHARD_TEST_WAIT;
+	struct rpc_clnt *parent = f->clnt, *clnt;
+
+	clnt = rpc_clone_client(parent);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(clnt));
+	/* Put the clone's AUTH_NULL reference: a static auth, never the last */
+	refcount_dec(&clnt->cl_auth->au_count);
+	f->gss_auth.au_ops = &clnt_shard_gss_authops;
+	f->gss_auth.au_flavor = RPC_AUTH_NULL;
+	refcount_set(&f->gss_auth.au_count, 1);
+	clnt->cl_auth = &f->gss_auth;
+	f->clnt = clnt;			/* the destroy's call goes to @clnt */
+	rpc_shutdown_client(clnt);	/* the final own reference */
+	f->clnt = parent;
+	KUNIT_ASSERT_EQ(test, f->ntasks, 1);
+	/* The call is parked, so it has not ended: @clnt must be alive */
+	KUNIT_ASSERT_TRUE(test, clnt_shard_registered(clnt));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(clnt->cl_auth));
+	KUNIT_EXPECT_EQ(test, refcount_read(&parent->cl_count), 2);
+	clnt_shard_unpark(f);
+	KUNIT_EXPECT_TRUE(test, clnt_shard_wait_freed(clnt));
+	while (refcount_read(&parent->cl_count) != 1 &&
+	       time_before(jiffies, end))
+		msleep(20);
+	KUNIT_EXPECT_EQ(test, refcount_read(&parent->cl_count), 1);
+	clnt_shard_teardown(f);
+}
+
+static struct kunit_case clnt_shard_test_cases[] = {
+	KUNIT_CASE(clnt_shard_kill_test),
+	KUNIT_CASE(clnt_shard_cancel_test),
+	KUNIT_CASE(clnt_shard_shutdown_test),
+	KUNIT_CASE(clnt_shard_after_shutdown_test),
+	KUNIT_CASE(clnt_shard_listed_after_shutdown_test),
+	KUNIT_CASE(clnt_shard_async_last_test),
+	KUNIT_CASE(clnt_shard_refresh_after_final_put_test),
+	KUNIT_CASE(clnt_shard_gss_release_test),
+	{}
+};
+
+static struct kunit_suite clnt_shard_test_suite = {
+	.name = "sunrpc-clnt-shards",
+	.test_cases = clnt_shard_test_cases,
+};
+
+kunit_test_suite(clnt_shard_test_suite);
 
 MODULE_DESCRIPTION("KUnit tests for SUNRPC TCP receive ownership");
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

@@ -13,6 +13,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/jhash.h>
 #include <linux/namei.h>
 #include <linux/module.h>
 #include <linux/exportfs.h>
@@ -2213,11 +2214,12 @@ gss:
 /*
  * Per-thread export borrow.
  *
- * Every NFSv3 request otherwise looks up the one svc_expkey and the one
- * svc_export that serve it (exp_find_key() and exp_get_by_name()) and
- * drops the export reference again at fh_put(), so every nfsd thread
- * walks two hash chains and writes the same two refcounts of each export
- * it serves.  Instead each nfsd thread keeps up to export_borrow_slots
+ * Every NFSv3 request, and every NFSv4 PUTFH or other file handle verify
+ * while no other handle of the compound is lent, otherwise looks up the
+ * one svc_expkey and the one svc_export that serve it (exp_find_key() and
+ * exp_get_by_name()) and drops the export reference again at fh_put(), so
+ * every nfsd thread walks two hash chains and writes the same two
+ * refcounts of each export it serves.  Instead each nfsd thread keeps up to export_borrow_slots
  * (expkey, export) pairs in its nfsd_thread_local_info slot, with its own
  * reference on each, and a request whose (net, auth_domain, fsid type,
  * fsid) match an entry whose two cache entries are still fresh borrows
@@ -2288,7 +2290,7 @@ static const struct kernel_param_ops export_borrow_slots_ops = {
 module_param_cb(export_borrow_slots, &export_borrow_slots_ops,
 		&export_borrow_slots, 0644);
 MODULE_PARM_DESC(export_borrow_slots,
-		 "Exports each nfsd thread caches for NFSv3 (0 to 64, 0 disables; read as a thread starts)");
+		 "Exports each nfsd thread caches for NFSv3 and NFSv4 (0 to 64, 0 disables; read as a thread starts)");
 
 /*
  * The file handle borrow.  A slot also keeps the dentries of the file
@@ -2312,10 +2314,16 @@ MODULE_PARM_DESC(export_borrow_slots,
  * export pins, and a drain drops them all.  An unlinked file's entry would
  * pin its inode, so entries idle for fh_borrow_ttl seconds are dropped by
  * a sweep of the idle slots, as the open file cache lets go of idle files.
+ *
+ * A slot serves whichever connection its thread or rtc pool rqst is given
+ * next, so it must hold every hot file, not one connection's: a handle
+ * lives only in the NFSD_FH_SLOT_WAYS entries its file id and export hash
+ * to, and a lookup or a fill touches those alone, however many are kept.
  */
-#define NFSD_FH_SLOT_MAX	64
+#define NFSD_FH_SLOT_MAX	1024
+#define NFSD_FH_SLOT_WAYS	4U
 
-static unsigned int fh_borrow_slots = 16;
+static unsigned int fh_borrow_slots = NFSD_FH_SLOT_MAX;
 
 static int fh_borrow_slots_set(const char *val, const struct kernel_param *kp)
 {
@@ -2336,7 +2344,7 @@ static const struct kernel_param_ops fh_borrow_slots_ops = {
 };
 module_param_cb(fh_borrow_slots, &fh_borrow_slots_ops, &fh_borrow_slots, 0644);
 MODULE_PARM_DESC(fh_borrow_slots,
-		 "Decoded NFSv3 file handles each nfsd thread keeps (0 to 64, 0 disables; read as a thread starts)");
+		 "Decoded NFSv3 and NFSv4 file handles each nfsd thread keeps (0 to 1024, 0 disables; read as a thread starts)");
 
 static unsigned int fh_borrow_ttl = 2;
 module_param(fh_borrow_ttl, uint, 0644);
@@ -2563,7 +2571,7 @@ void nfsd_exp_slot_init(struct nfsd_exp_slot *s)
 	/* without them only the file handle borrow is off */
 	nr = READ_ONCE(fh_borrow_slots);
 	if (nr)
-		s->fh = kcalloc(nr, sizeof(*s->fh), GFP_KERNEL);
+		s->fh = kvcalloc(nr, sizeof(*s->fh), GFP_KERNEL);
 	if (s->fh)
 		s->nfh = nr;
 }
@@ -2614,7 +2622,7 @@ nfsd_exp_ent_match(const struct nfsd_exp_slot_ent *e, struct net *net,
  * @fsidv: file handle fsid
  * @slotp: set to the slot when an export is returned; NULL otherwise
  *
- * Only an NFSv3 request on an nfsd thread whose rq_client svcauth_unix set
+ * Only an NFSv3 or NFSv4 request on an nfsd thread whose rq_client svcauth_unix set
  * (AUTH_SYS or AUTH_NULL, no gss client) is eligible.  On a key match with
  * fresh entries that entry's export is lent without a lookup or a
  * reference; otherwise an entry is filled with rqst_exp_find()'s own
@@ -2645,8 +2653,9 @@ struct svc_export *nfsd_exp_borrow(struct svc_rqst *rqstp, struct net *net,
 	time64_t now;
 
 	*slotp = NULL;
-	/* not NFSv3: not counted, so skip measures NFSv3 engagement */
-	if (!rqstp || rqstp->rq_prog != NFS_PROGRAM || rqstp->rq_vers != 3)
+	/* not NFSv3 or NFSv4: not counted, so skip measures their engagement */
+	if (!rqstp || rqstp->rq_prog != NFS_PROGRAM ||
+	    (rqstp->rq_vers != 3 && rqstp->rq_vers != 4))
 		return NULL;
 	ntli = rqstp->rq_private;
 	if (!client || gssclient || !ntli || !ntli->ntli_exp_slot.enabled ||
@@ -2803,7 +2812,7 @@ void nfsd_exp_slot_exit(struct nfsd_exp_slot *s)
 	}
 	WARN_ON_ONCE(s->borrowed);
 	nfsd_exp_slot_put_all(s);
-	kfree(s->fh);
+	kvfree(s->fh);
 	s->fh = NULL;
 	s->nfh = 0;
 	kfree(s->ent);
@@ -2859,6 +2868,21 @@ nfsd_fh_ent_match(const struct nfsd_fh_slot_ent *f,
 	       !memcmp(f->fid, fid, len * sizeof(u32));
 }
 
+/*
+ * The only entries that may keep this file id under @exp: @ways of them,
+ * from the one returned.
+ */
+static __always_inline struct nfsd_fh_slot_ent *
+nfsd_fh_slot_set(const struct nfsd_exp_slot *s, const struct svc_export *exp,
+		 const u32 *fid, int len, unsigned int *ways)
+{
+	unsigned int w = min(s->nfh, NFSD_FH_SLOT_WAYS);
+	u32 h = jhash2(fid, len, (u32)((unsigned long)exp >> 6));
+
+	*ways = w;
+	return &s->fh[reciprocal_scale(h, s->nfh / w) * w];
+}
+
 /**
  * nfsd_fh_borrow - a kept dentry for a file handle under a lent export
  * @s: the slot that lent @exp, still held by the caller
@@ -2876,8 +2900,8 @@ struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *s,
 			      const struct svc_export *exp, int fileid_type,
 			      const u32 *fid, int len)
 {
-	struct nfsd_fh_slot_ent *f;
-	unsigned int i, idx;
+	struct nfsd_fh_slot_ent *f, *set;
+	unsigned int i, idx, ways;
 
 	if (!s->nfh || len <= 0 || len > NFSD_FH_SLOT_WORDS)
 		return NULL;
@@ -2885,11 +2909,11 @@ struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *s,
 	f = &s->fh[idx];
 	if (nfsd_fh_ent_match(f, exp, fileid_type, fid, len))
 		goto found;
-	for (i = 0; i < s->nfh; i++) {
-		f = &s->fh[i];
-		if (i != s->fh_mru &&
-		    nfsd_fh_ent_match(f, exp, fileid_type, fid, len)) {
-			idx = i;
+	set = nfsd_fh_slot_set(s, exp, fid, len, &ways);
+	for (i = 0; i < ways; i++) {
+		f = &set[i];
+		if (nfsd_fh_ent_match(f, exp, fileid_type, fid, len)) {
+			idx = f - s->fh;
 			goto found;
 		}
 	}
@@ -2920,21 +2944,23 @@ found:
  * @dentry: what exportfs_decode_fh_raw() returned for it; the caller keeps
  *	its reference, and the slot takes one of its own
  *
- * Only a regular file is kept, in an empty entry or the least recently
- * used.  May sleep, when the entry it replaces held the last reference.
+ * Only a regular file is kept, in an empty entry of its set or the set's
+ * least recently used.  May sleep, when the entry it replaces held the
+ * last reference.
  */
 void nfsd_fh_borrow_fill(struct nfsd_exp_slot *s, struct svc_export *exp,
 			 int fileid_type, const u32 *fid, int len,
 			 struct dentry *dentry)
 {
-	struct nfsd_fh_slot_ent *f, *victim = NULL;
-	unsigned int i;
+	struct nfsd_fh_slot_ent *f, *set, *victim = NULL;
+	unsigned int i, ways;
 
 	if (!s->nfh || len <= 0 || len > NFSD_FH_SLOT_WORDS ||
 	    !d_is_reg(dentry))
 		return;
-	for (i = 0; i < s->nfh; i++) {
-		f = &s->fh[i];
+	set = nfsd_fh_slot_set(s, exp, fid, len, &ways);
+	for (i = 0; i < ways; i++) {
+		f = &set[i];
 		if (!f->dentry) {
 			victim = f;
 			break;
@@ -3068,6 +3094,12 @@ static void nfsd_fh_slots_age(struct work_struct *work)
 unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl)
 {
 	return xchg(&fh_borrow_ttl, ttl);
+}
+
+/* Set fh_borrow_slots, read by the next nfsd_exp_slot_init(). */
+unsigned int nfsd_fh_borrow_kunit_slots(unsigned int nr)
+{
+	return xchg(&fh_borrow_slots, nr);
 }
 #endif
 

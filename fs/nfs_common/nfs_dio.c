@@ -34,7 +34,7 @@ nfs_dio_seg_init(struct nfs_dio_seg *seg, unsigned int direction,
 
 /*
  * @seg_mask is the device's segment boundary minus one, as
- * nfs_dio_seg_mask() derives it from the policy.  Its 0 means the device
+ * nfs_dio_joint_mask() derives it from the policy.  Its 0 means the device
  * has no boundary, the opposite of a policy seg_boundary of 0: an unknown
  * boundary has already been mapped to PAGE_SIZE - 1.
  *
@@ -92,12 +92,12 @@ nfs_dio_iter_aligned_and_splittable(const struct iov_iter *iter,
 		unsigned int off = bvec->bv_offset + skip;
 		size_t len = min_t(size_t, bvec->bv_len - skip, left);
 
-		if ((off | len) & (mem_align - 1))
+		if (!nfs_dio_frag_mem_aligned(off, len, mem_align))
 			return NFS_DIO_MEM_MISALIGNED;
 		pos += len;
 		left -= len;
 		if (left &&
-		    (((off + len) | (bvec + 1)->bv_offset) & seg_mask) &&
+		    nfs_dio_joint_gap(off + len, (bvec + 1)->bv_offset, seg_mask) &&
 		    (pos & (offset_align - 1)))
 			return NFS_DIO_GAP_MISALIGNED;
 		bvec++;
@@ -105,13 +105,6 @@ nfs_dio_iter_aligned_and_splittable(const struct iov_iter *iter,
 	}
 
 	return NFS_DIO_DIRECT;
-}
-
-static u32 nfs_dio_seg_mask(const struct nfs_dio_policy *policy)
-{
-	u32 boundary = nfs_dio_joint_boundary(policy->seg_boundary);
-
-	return boundary ? boundary - 1 : 0;
 }
 
 /**
@@ -260,7 +253,8 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 		     split->segs[nsegs].iter.iov_offset;
 	disposition = nfs_dio_iter_aligned_and_splittable(
 				&split->segs[nsegs].iter, mem_align,
-				offset_align, nfs_dio_seg_mask(policy));
+				offset_align,
+				nfs_dio_joint_mask(policy->seg_boundary));
 	if (disposition != NFS_DIO_DIRECT)
 		goto no_dio;
 	/*

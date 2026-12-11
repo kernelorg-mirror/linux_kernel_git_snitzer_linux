@@ -787,7 +787,29 @@ static void xdr_bvec_legacy_parity_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, legacy.bvec[1].bv_len, (unsigned int)PAGE_SIZE);
 	xdr_free_bvec(&legacy);
 	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec, NULL);
-	xdr_free_bvec(&legacy);
+	/*
+	 * xdr_alloc_bvec_head() puts the spare head slot in front of the page
+	 * slots, inside the allocation (KASAN checks the write), and
+	 * xdr_free_bvec_head() frees from it, so kfree() sees the start.
+	 */
+	KUNIT_ASSERT_EQ(test, xdr_alloc_bvec_head(&legacy, GFP_KERNEL), 0);
+	KUNIT_ASSERT_NOT_NULL(test, legacy.bvec);
+	KUNIT_EXPECT_PTR_EQ(test, xdr_buf_head_bvec(&legacy) + 1, legacy.bvec);
+	bvec_set_virt(xdr_buf_head_bvec(&legacy), head, XDR_UNIT);
+	KUNIT_EXPECT_PTR_EQ(test, xdr_buf_head_bvec(&legacy)->bv_page,
+			    virt_to_page(head));
+	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec[0].bv_page, pages[0]);
+	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec[1].bv_page, pages[1]);
+	xdr_free_bvec_head(&legacy);
+	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec, NULL);
+	xdr_free_bvec_head(&legacy);
+	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec, NULL);
+	/* Re-allocation after a free gets a fresh array with its spare slot */
+	KUNIT_ASSERT_EQ(test, xdr_alloc_bvec_head(&legacy, GFP_KERNEL), 0);
+	KUNIT_ASSERT_NOT_NULL(test, legacy.bvec);
+	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec[1].bv_page, pages[1]);
+	bvec_set_virt(xdr_buf_head_bvec(&legacy), head, XDR_UNIT);
+	xdr_free_bvec_head(&legacy);
 	KUNIT_EXPECT_PTR_EQ(test, legacy.bvec, NULL);
 
 	KUNIT_EXPECT_EQ(test, xdr_alloc_bvec(&authoritative, GFP_KERNEL),

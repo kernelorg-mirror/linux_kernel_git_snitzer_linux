@@ -69,7 +69,7 @@ nfs4_renew_state(struct work_struct *work)
 		goto out;
 
 	lease = clp->cl_lease_time;
-	last = clp->cl_last_renewal;
+	last = READ_ONCE(clp->cl_last_renewal);
 	now = jiffies;
 	/* Are we close to a lease timeout? */
 	if (time_after(now, last + lease/3))
@@ -116,7 +116,7 @@ nfs4_schedule_state_renewal(struct nfs_client *clp)
 	long timeout;
 
 	spin_lock(&clp->cl_lock);
-	timeout = (2 * clp->cl_lease_time) / 3 + (long)clp->cl_last_renewal
+	timeout = (2 * clp->cl_lease_time) / 3 + (long)READ_ONCE(clp->cl_last_renewal)
 		- (long)jiffies;
 	if (timeout < 5 * HZ)
 		timeout = 5 * HZ;

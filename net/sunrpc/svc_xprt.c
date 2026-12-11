@@ -8,6 +8,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/clock.h>
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/errno.h>
 #include <linux/freezer.h>
@@ -15,12 +16,12 @@
 #include <linux/hash.h>
 #include <linux/slab.h>
 #include <linux/prefetch.h>
+#include <linux/sizes.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <linux/sunrpc/addr.h>
 #include <linux/sunrpc/stats.h>
 #include <linux/sunrpc/svc_xprt.h>
-#include <linux/kernel_stat.h>
 #include <linux/sunrpc/svcsock.h>
 #include <linux/sunrpc/xprt.h>
 #include <linux/sunrpc/bc_xprt.h>
@@ -32,6 +33,12 @@
 #include <linux/seq_file.h>
 #include <linux/memcontrol.h>
 #include <linux/shrinker.h>
+#include <linux/irq.h>
+#include <linux/rtnetlink.h>
+#include <linux/topology.h>
+#include <net/net_namespace.h>
+#include <net/netdev_lock.h>
+#include <net/netdev_rx_queue.h>
 
 #include "sunrpc.h"
 #include "svc_reply_recycle.h"
@@ -603,8 +610,16 @@ static bool svc_xprt_ready(struct svc_xprt *xprt)
  * smp_mb__after_atomic().  The enqueue stores its transport with
  * lwq_enqueue() (a cmpxchg) before it loads the idle lists and the map.
  * So either the waker sees the thread, on its list or in the map, or the
- * thread's walk, which covers its whole node whenever the waker reads
- * the map, sees the transport, as before the map.  A thread that joins a
+ * transport waits on its pool: the waker reads the map only when that
+ * pool's own list is empty, so its threads are running and look at it
+ * before they sleep, and a pool without threads is in the block of a
+ * pool whose threads look at it.  The thread's look before it sleeps
+ * covers only those blocks and the SVC_POOL_STEAL_SPAN nearest pools,
+ * so in this race the transport waits for its own pool rather than for
+ * an idle sibling: never longer than that pool's current request, or
+ * the next enqueue on the node that finds no idle thread in its own
+ * pool (that claim walks the node).  Sleepers do not time out while the
+ * pool cannot shrink, so no timeout bounds it.  A thread that joins a
  * non-empty list relies on the bit its predecessor set.  The clearing
  * side is the delicate one: svc_pool_idle_del() clears the bit only when
  * its removal left the list empty, then, after smp_mb__after_atomic(),
@@ -882,7 +897,7 @@ static unsigned int svc_pool_idle_claim(struct svc_pool *pools,
 	for_each_set_bit_wrap(bit, map, count, start) {
 		if (first + bit == self)
 			continue;
-		if (svc_pool_wake_idle_thread(&pools[first + bit]))
+		if (svc_pool_claim_idle_thread(&pools[first + bit], true))
 			return first + bit;
 	}
 	return UINT_MAX;
@@ -921,7 +936,7 @@ svc_pool_wake_sibling(struct svc_pool *pools, struct svc_pool_ext *ext,
 		peer = READ_ONCE(ext[peer].next);
 		if (peer == self)
 			break;
-		if (svc_pool_wake_idle_thread(&pools[peer]))
+		if (svc_pool_claim_idle_thread(&pools[peer], true))
 			goto claimed;
 	}
 	if (READ_ONCE(ext[self].far) == self)
@@ -950,7 +965,7 @@ svc_pool_wake_sibling(struct svc_pool *pools, struct svc_pool_ext *ext,
 				last = peer;
 				if (fmap && !test_bit(peer - fbase, fmap))
 					continue;
-				if (svc_pool_wake_idle_thread(&pools[peer]))
+				if (svc_pool_claim_idle_thread(&pools[peer], true))
 					goto claimed;
 			}
 		}
@@ -1057,6 +1072,13 @@ svc_pool_steal_scan(struct svc_pool *pools, const struct svc_pool_ext *ext,
  * @ext: their per-pool state
  * @self: the pool of the looking thread
  *
+ * Looks only at the pools @self serves and the SVC_POOL_STEAL_SPAN
+ * nearest ring members of its own node: an enqueue after the thread went
+ * idle finds it through the idle maps, and work queued before that stays
+ * on a pool whose own threads look at it before they sleep.  A claim
+ * (RQ_WAKING) still sends the thread over the whole node and the others
+ * (svc_xprt_steal()).
+ *
  * Returns the nearest such pool with queued transports or rtc calls
  * handed to a thread, or NULL.
  */
@@ -1064,7 +1086,7 @@ VISIBLE_IF_KUNIT struct svc_pool *
 svc_pool_steal_source(struct svc_pool *pools, const struct svc_pool_ext *ext,
 		      unsigned int self)
 {
-	return svc_pool_steal_scan(pools, ext, self, NULL, SVC_STEAL_ANY, true);
+	return svc_pool_steal_scan(pools, ext, self, NULL, SVC_STEAL_ANY, false);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_steal_source);
 
@@ -1090,6 +1112,51 @@ svc_xprt_steal(struct svc_pool *pools, const struct svc_pool_ext *ext,
 	return xprt;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_xprt_steal);
+
+/*
+ * Claim a thread for work just queued on @pool: one of @pool's own, else,
+ * unless @pool's first idle thread is already claimed (RQ_WAKING), a
+ * sibling pool's.  An enqueuer's queueing is ordered before this call
+ * by the full barrier of lwq_enqueue()'s llist_add().  From
+ * svc_thread_wake_next(), which queues nothing, the call is an extra look
+ * for work whose enqueuer already made this call for it.
+ *
+ * A claimed first idle thread runs, or is running, and before it can
+ * sleep again it clears RQ_WAKING, re-adds itself to the idle list (a
+ * full barrier) and rechecks @pool's queues (svc_thread_should_sleep()).
+ * This side queued, then saw RQ_WAKING still set, so that recheck sees
+ * the work; a thread that idles in front of it in the meantime makes the
+ * same recheck after its own llist_add().  Once that thread dequeues,
+ * svc_thread_wake_next() claims the next thread for what is left.  So
+ * the sibling walk is skipped without leaving work queued with every
+ * thread asleep, and a burst on one pool costs one O(1) look per item
+ * instead of a walk of the window and the idle maps.
+ *
+ * A claim made for another pool's work (RQ_WAKING_SIB) does not count:
+ * the thread takes this pool's work first, and the sibling's would wait.
+ */
+static void svc_pool_wake_for_work(struct svc_serv *serv,
+				   struct svc_pool *pool)
+{
+	struct llist_node *ln;
+	struct svc_rqst *first;
+	bool claimed;
+
+	if (svc_pool_wake_idle_thread(pool) ||
+	    !svc_pool_has_siblings(serv, pool))
+		return;
+	rcu_read_lock();
+	ln = READ_ONCE(pool->sp_idle_threads.first);
+	/* a sibling's claim, once it takes work, takes this pool's first */
+	first = ln ? llist_entry(ln, struct svc_rqst, rq_idle) : NULL;
+	claimed = first &&
+		  (READ_ONCE(first->rq_flags) &
+		   (BIT(RQ_WAKING) | BIT(RQ_WAKING_SIB))) == BIT(RQ_WAKING);
+	rcu_read_unlock();
+	if (!claimed)
+		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
+				      pool->sp_id);
+}
 
 /*
  * svc_pool_siblings=N: the pool that takes work queued for @pool.  A pool
@@ -1124,11 +1191,7 @@ VISIBLE_IF_KUNIT void svc_pool_enqueue_xprt(struct svc_serv *serv,
 	if (svc_pool_hand_idle_thread(pool, xprt))
 		return;
 	lwq_enqueue(&xprt->xpt_ready, &pool->sp_xprts);
-
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_enqueue_xprt);
 
@@ -1267,6 +1330,78 @@ static void svc_rtc_drain_count(struct svc_rtc_conn *conn, unsigned int n)
  * when its transport is freed.
  */
 static DEFINE_PER_CPU(atomic_t, svc_rtc_placed);
+
+/*
+ * The CPUs the receive queues' interrupts are delivered to, and their SMT
+ * siblings: they run the NAPI polls, so no connection's work is placed
+ * there.  Read from each running device's queue-to-NAPI map, once at pool
+ * set-up and once a second from the rebalance pass, so it follows an
+ * interrupt that is moved.  A device that does not publish the map adds
+ * nothing.  Readers take no lock: a torn read is one less ideal pick,
+ * which the next pass corrects.
+ */
+static struct cpumask svc_rtc_napi_mask;
+
+static void svc_rtc_napi_scan(void)
+{
+	static struct cpumask scan;	/* under rtnl */
+	static unsigned long next;
+	static bool scanned;
+	struct net_device *dev;
+	struct net *net;
+	unsigned int i;
+	int cpu;
+
+	if (scanned && time_before(jiffies, READ_ONCE(next)))
+		return;
+	if (!rtnl_trylock())
+		return;
+	down_read(&net_rwsem);
+	cpumask_clear(&scan);
+	for_each_net(net) {
+		for_each_netdev(net, dev) {
+			if (!netif_running(dev))
+				continue;
+			netdev_lock_ops(dev);
+			for (i = 0; i < dev->real_num_rx_queues; i++) {
+				struct napi_struct *napi =
+					__netif_get_rx_queue(dev, i)->napi;
+				const struct cpumask *eff;
+				struct irq_data *d;
+
+				if (!napi || napi->irq <= 0)
+					continue;
+				/* the descriptor and its masks are freed by RCU */
+				rcu_read_lock();
+				d = irq_get_irq_data(napi->irq);
+				if (!d) {
+					rcu_read_unlock();
+					continue;
+				}
+				eff = irq_data_get_effective_affinity_mask(d);
+				if (cpumask_weight(eff) != 1) {
+					rcu_read_unlock();
+					continue;
+				}
+				cpu = cpumask_first(eff);
+				if (cpu >= nr_cpu_ids) {
+					rcu_read_unlock();
+					continue;
+				}
+				cpumask_or(&scan, &scan,
+					   topology_sibling_cpumask(cpu));
+				rcu_read_unlock();
+			}
+			netdev_unlock_ops(dev);
+		}
+	}
+	up_read(&net_rwsem);
+	cpumask_copy(&svc_rtc_napi_mask, &scan);
+	WRITE_ONCE(next, jiffies + HZ);
+	scanned = true;
+	rtnl_unlock();
+}
+
 /* connections svc_rtc_rebalance() moved */
 static atomic_long_t svc_rtc_rebalanced;
 /*
@@ -1280,6 +1415,102 @@ static atomic_long_t svc_rtc_pool_grown;
 static atomic_long_t svc_rtc_pool_shrunk;
 
 #define svc_rtc_stat_inc(field)	this_cpu_inc(svc_rtc_stats.field)
+
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+/*
+ * S-0 drain counters.  Counted only while sunrpc.svc_s0_stats=1 turns
+ * svc_s0_stats_key on; with it off each site is one patched-out jump.
+ * At quiesce (sendq and pending empty, SVC_RTC_SEND_WANT clear, no pass
+ * queued) every miss's WANT was cleared once, by a win or by a release:
+ * drain_miss == drain_self_clear + drain_recheck_hit.
+ */
+static DEFINE_PER_CPU(struct svc_s0_stats, svc_s0_stats_pc);
+static DEFINE_STATIC_KEY_FALSE(svc_s0_stats_key);
+
+#define svc_s0_stat_inc(field)						\
+	do {								\
+		if (static_branch_unlikely(&svc_s0_stats_key))		\
+			this_cpu_inc(svc_s0_stats_pc.field);		\
+	} while (0)
+
+static void svc_s0_stat_batch(unsigned int n)
+{
+	struct svc_s0_stats *st;
+
+	if (!static_branch_unlikely(&svc_s0_stats_key))
+		return;
+	st = get_cpu_ptr(&svc_s0_stats_pc);
+	if (n > st->drain_batch_max)
+		WRITE_ONCE(st->drain_batch_max, n);
+	put_cpu_ptr(&svc_s0_stats_pc);
+}
+
+VISIBLE_IF_KUNIT int svc_s0_stats_set(const char *val,
+				      const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (on)
+		static_branch_enable(&svc_s0_stats_key);
+	else
+		static_branch_disable(&svc_s0_stats_key);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_s0_stats_set);
+
+static int svc_s0_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", static_key_enabled(&svc_s0_stats_key));
+}
+
+static const struct kernel_param_ops svc_s0_stats_ops = {
+	.set	= svc_s0_stats_set,
+	.get	= svc_s0_stats_get,
+};
+module_param_cb(svc_s0_stats, &svc_s0_stats_ops, NULL, 0644);
+MODULE_PARM_DESC(svc_s0_stats,
+		 "1 = count S-0 reply drain counters (nfsd debugfs rtc_stats)");
+
+/* Sums, but drain_batch_max is the largest of the CPUs' */
+VISIBLE_IF_KUNIT void svc_s0_stats_sum(struct svc_s0_stats *sum)
+{
+	int cpu;
+
+	memset(sum, 0, sizeof(*sum));
+	for_each_possible_cpu(cpu) {
+		const struct svc_s0_stats *st = per_cpu_ptr(&svc_s0_stats_pc,
+							    cpu);
+
+		sum->drain_miss += READ_ONCE(st->drain_miss);
+		sum->drain_self_clear += READ_ONCE(st->drain_self_clear);
+		sum->drain_recheck_hit += READ_ONCE(st->drain_recheck_hit);
+		sum->drain_second_win += READ_ONCE(st->drain_second_win);
+		sum->drain_rx_hold += READ_ONCE(st->drain_rx_hold);
+		sum->drain_batch_max = max(sum->drain_batch_max,
+					   READ_ONCE(st->drain_batch_max));
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_s0_stats_sum);
+
+static void svc_s0_stats_show(struct seq_file *m)
+{
+	struct svc_s0_stats s;
+
+	svc_s0_stats_sum(&s);
+	seq_printf(m, "drain_miss %llu\ndrain_self_clear %llu\n"
+		   "drain_recheck_hit %llu\ndrain_second_win %llu\n"
+		   "drain_rx_hold %llu\ndrain_batch_max %llu\n",
+		   s.drain_miss, s.drain_self_clear, s.drain_recheck_hit,
+		   s.drain_second_win, s.drain_rx_hold, s.drain_batch_max);
+}
+#else
+#define svc_s0_stat_inc(field)	do { } while (0)
+static inline void svc_s0_stat_batch(unsigned int n) { }
+static inline void svc_s0_stats_show(struct seq_file *m) { }
+#endif
 #define svc_rtc_stat_add(field, n) this_cpu_add(svc_rtc_stats.field, (n))
 
 /**
@@ -1328,6 +1559,7 @@ void svc_rtc_stats_show(struct seq_file *m)
 		[SVC_RTC_FB_REGION_PARK] = "region_park",
 		[SVC_RTC_FB_WRITE_MODE] = "write_mode",
 		[SVC_RTC_FB_NOWAIT_ERR] = "nowait_err",
+		[SVC_RTC_FB_READ_MODE] = "read_mode",
 		[SVC_RTC_FB_SB_FROZEN] = "sb_frozen",
 		[SVC_RTC_FB_NO_DIO_WQ] = "no_dio_wq",
 		[SVC_RTC_FB_STABLE]	= "stable",
@@ -1335,6 +1567,11 @@ void svc_rtc_stats_show(struct seq_file *m)
 		[SVC_RTC_FB_SERV_FULL]	= "serv_full",
 		[SVC_RTC_FB_DIR_OFF]	= "dir_off",
 		[SVC_RTC_FB_PARTIAL]	= "partial",
+		[SVC_RTC_FB_V4_SHAPE]	= "v4_shape",
+		[SVC_RTC_FB_V4_STATEID]	= "v4_stateid",
+		[SVC_RTC_FB_V4_SEQ]	= "v4_seq",
+		[SVC_RTC_FB_EMPTY]	= "empty",
+		[SVC_RTC_FB_ALLOCATING]	= "allocating",
 	};
 	struct svc_rtc_stats s;
 	int i;
@@ -1383,6 +1620,7 @@ void svc_rtc_stats_show(struct seq_file *m)
 					   undiverted);
 			}
 		}
+		svc_s0_stats_show(m);
 		seq_printf(m, "rebalanced %ld\n",
 			   atomic_long_read(&svc_rtc_rebalanced));
 		seq_printf(m, "pool_rqsts %d\npool_peak %u\n"
@@ -1399,6 +1637,8 @@ void svc_rtc_stats_show(struct seq_file *m)
 				seq_printf(m, " %d:%d", cpu, n);
 		}
 		seq_putc(m, '\n');
+		seq_printf(m, "napi_cpus %*pbl\n",
+			   cpumask_pr_args(&svc_rtc_napi_mask));
 	}
 	{
 		struct svc_rtc_conn_counted *cc;
@@ -1417,53 +1657,63 @@ void svc_rtc_stats_show(struct seq_file *m)
 EXPORT_SYMBOL_GPL(svc_rtc_stats_show);
 
 /*
- * Runs and pool rqsts in use are counted per CPU instead of in
- * serv->sv_rtc_active, so no op writes a serv-wide line.  A get and its
- * put may run on different CPUs; only the sum is meaningful.  The sum is
- * global, not per serv: svc_rtc_unregister() polls it, so with more than
- * one service it waits for every service's in-flight work, not only its own.
+ * Runs and pool rqsts in use, per service, in the percpu_ref
+ * serv->sv_rtc_ref: a get or put writes only this CPU's counter, and no
+ * op writes a serv-wide line until svc_rtc_unregister() kills the ref.
+ * A get and its put may run on different CPUs.  The kill folds every
+ * CPU's count into one atomic after an RCU grace period, so the wait it
+ * starts is exact and covers this service's work only.  Builds with
+ * CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST also count in serv->sv_rtc_active,
+ * so the tests can read an exact per-service count
+ * (svc_rtc_active_read()); other builds never write it.
  */
-static DEFINE_PER_CPU(long, svc_rtc_active_pc);
-
-static inline void svc_rtc_active_get(void)
-{
-	this_cpu_inc(svc_rtc_active_pc);
-}
-
-static inline void svc_rtc_active_put(void)
-{
-	this_cpu_dec(svc_rtc_active_pc);
-}
-
-static long svc_rtc_active_sum(void)
-{
-	long sum = 0;
-	int cpu;
-
-	for_each_possible_cpu(cpu)
-		sum += per_cpu(svc_rtc_active_pc, cpu);
-	return sum;
-}
-
 #if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
-/* KUnit: the runs and pool rqsts in use, summed over every service. */
-long svc_rtc_kunit_active(void)
-{
-	return svc_rtc_active_sum();
-}
-EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_active);
+#define SVC_RTC_KUNIT_MIRROR	true
+#else
+#define SVC_RTC_KUNIT_MIRROR	false
 #endif
+
+/*
+ * Last put after svc_rtc_unregister()'s percpu_ref_kill().  The put called
+ * us after its only load of ref->data, so once the flag is set this putter
+ * no longer touches the ref's data; wake_up_var() uses only the address.
+ */
+static void svc_rtc_ref_release(struct percpu_ref *ref)
+{
+	struct svc_serv *serv = container_of(ref, struct svc_serv, sv_rtc_ref);
+
+	smp_store_mb(serv->sv_rtc_ref_released, true);
+	wake_up_var(ref);
+}
+
+/*
+ * Valid on a killed ref too, until svc_rtc_serv_destroy() exits it: work
+ * items of live connections still run after svc_rtc_unregister().
+ */
+static inline void svc_rtc_active_get(struct svc_serv *serv)
+{
+	percpu_ref_get(&serv->sv_rtc_ref);
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_inc(&serv->sv_rtc_active);
+}
+
+static inline void svc_rtc_active_put(struct svc_serv *serv)
+{
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_dec(&serv->sv_rtc_active);
+	percpu_ref_put(&serv->sv_rtc_ref);
+}
 
 static void svc_rtc_run_done(struct svc_xprt *xprt)
 {
-	svc_rtc_active_put();
+	svc_rtc_active_put(xprt->xpt_server);
 	svc_xprt_put(xprt);
 }
 
 /* Queue @conn's work item on its CPU.  Each queued run holds an xprt ref. */
 /*
- * Pin @conn for one work pass: an xprt reference and sv_rtc_active, which
- * svc_rtc_unregister() and svc_rtc_xprt_stop() wait on.  Callers that
+ * Pin @conn for one work pass: an xprt reference and the in-use count,
+ * which svc_rtc_unregister() waits on.  Callers that
  * publish to conn->done or conn->sendq pin first, so a pass that consumes
  * the entry and frees the rqst cannot let teardown free the conn under a
  * completer that has not yet queued the work.
@@ -1488,7 +1738,7 @@ static struct svc_xprt *svc_rtc_pin(struct svc_rtc_conn *conn)
 	struct svc_xprt *xprt = conn->xprt;
 
 	svc_xprt_get(xprt);
-	svc_rtc_active_get();
+	svc_rtc_active_get(xprt->xpt_server);
 	return xprt;
 }
 
@@ -1560,70 +1810,21 @@ VISIBLE_IF_KUNIT bool svc_rtc_should_divert(struct svc_xprt *xprt)
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_should_divert);
 
-/**
- * svc_rtc_pick_cpu - Choose the CPU a connection's work item runs on
- * @key: connection identity; the same key picks the same CPU
- * @rx_cpu: CPU that took the receive
- * @node: CPUs of @rx_cpu's node
- * @rxcpus: CPUs that have taken a run-to-completion receive
- * @online: online CPUs
- *
- * Two passes over @node, once per connection placement, with no
- * temporary mask.  @rxcpus may grow concurrently: a CPU it gains between
- * the passes can shift the choice, and a short second pass falls back.
- *
- * Return: a CPU of @node & @online & ~@rxcpus chosen by a hash of @key,
- * or @rx_cpu when that set is empty.
- */
-static bool svc_rtc_cpu_eligible(int cpu, const struct cpumask *rxcpus,
+/* @cpu is online, not in @ex, and in @allowed when that is not NULL. */
+static bool svc_rtc_cpu_eligible(int cpu, const struct cpumask *ex,
 				 const struct cpumask *online,
 				 const struct cpumask *allowed)
 {
-	return cpumask_test_cpu(cpu, online) && !cpumask_test_cpu(cpu, rxcpus) &&
+	return cpumask_test_cpu(cpu, online) && !cpumask_test_cpu(cpu, ex) &&
 	       (!allowed || cpumask_test_cpu(cpu, allowed));
 }
-
-/* svc_rtc_pick_cpu(), within @allowed when it is not NULL. */
-static int __svc_rtc_pick_cpu(const void *key, int rx_cpu,
-			      const struct cpumask *node,
-			      const struct cpumask *rxcpus,
-			      const struct cpumask *online,
-			      const struct cpumask *allowed)
-{
-	unsigned int n = 0, i;
-	int cpu;
-
-	/* rxcpus grows concurrently in svc_rtc_place(); a stale bit only gives a
-	 * less ideal pick, which is re-picked on a later receive, so it is benign.
-	 */
-	for_each_cpu(cpu, node)
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed))
-			n++;
-	if (!n)
-		return -1;
-	i = hash_ptr(key, 32) % n;
-	for_each_cpu(cpu, node)
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed) && !i--)
-			return cpu;
-	return -1;
-}
-
-VISIBLE_IF_KUNIT int svc_rtc_pick_cpu(const void *key, int rx_cpu,
-				      const struct cpumask *node,
-				      const struct cpumask *rxcpus,
-				      const struct cpumask *online)
-{
-	int cpu = __svc_rtc_pick_cpu(key, rx_cpu, node, rxcpus, online, NULL);
-
-	return cpu < 0 ? rx_cpu : cpu;
-}
-EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pick_cpu);
 
 /*
  * svc_rtc_cpus: the CPUs a connection's work item may be placed on, for
  * example the CPUs the service's threads are pinned to, so that the work
  * items stay off CPUs that run the network's interrupts and softirqs,
- * receive and transmit alike (the receive CPUs are left out in any case).
+ * receive and transmit alike (the NIC interrupt CPUs are left out in any
+ * case).
  * Empty, the default, places over every CPU of the receive's node.  A
  * placement that finds none of these CPUs eligible places as if it were
  * empty.  A connection already placed outside the set is placed again at
@@ -1664,24 +1865,12 @@ static const struct kernel_param_ops svc_rtc_cpus_ops = {
 };
 module_param_cb(svc_rtc_cpus, &svc_rtc_cpus_ops, NULL, 0644);
 MODULE_PARM_DESC(svc_rtc_cpus,
-		 "CPUs (a list) the run-to-completion work items may be placed on (empty: every CPU of the receive's node but those taking receives)");
+		 "CPUs (a list) the run-to-completion work items may be placed on (empty: every CPU of the receive's node but the NIC interrupt CPUs)");
 
 static const struct cpumask *svc_rtc_allowed(void)
 {
 	return READ_ONCE(svc_rtc_cpus_set) ? &svc_rtc_cpus_mask : NULL;
 }
-
-/*
- * svc_rtc_balance: place a connection on the eligible CPU that holds the
- * fewest connections' work items, rather than on one chosen by a hash of
- * the connection.  A hash puts two or three busy connections on one CPU
- * while others hold none; one connection that reads at full rate keeps
- * most of a CPU busy, so such a CPU saturates.
- */
-static bool svc_rtc_balance __read_mostly;
-module_param(svc_rtc_balance, bool, 0644);
-MODULE_PARM_DESC(svc_rtc_balance,
-		 "Place each run-to-completion work item on the eligible CPU holding the fewest (default: by a hash of the connection)");
 
 /*
  * svc_rtc_send_more: send a FIFO reply that has another after it with
@@ -1848,7 +2037,7 @@ static void svc_rtc_set_cpu(struct svc_rtc_conn *conn, int cpu)
  * raised only by svc_rtc_set_cpu(), so the next one sees it.
  */
 static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
-			      const struct cpumask *rxcpus,
+			      const struct cpumask *ex,
 			      const struct cpumask *online,
 			      const struct cpumask *allowed)
 {
@@ -1869,7 +2058,7 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
 
 		if (cpu >= nr_cpu_ids)
 			cpu = cpumask_first(node);
-		if (svc_rtc_cpu_eligible(cpu, rxcpus, online, allowed)) {
+		if (svc_rtc_cpu_eligible(cpu, ex, online, allowed)) {
 			placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, cpu));
 			if (placed < least) {
 				least = placed;
@@ -1884,93 +2073,62 @@ static int svc_rtc_pick_least(const void *key, const struct cpumask *node,
 }
 
 /**
- * svc_rtc_place - Record a receive CPU and place the connection's work
- * @serv: service of @conn; svc_rtc_serv_prepare() allocated its rx mask
+ * svc_rtc_place - Place the connection's work on its home CPU
+ * @serv: service of @conn
  * @conn: connection taking a receive kick
  * @rx_cpu: CPU of the receive
  * @softirq: the receive was taken in the RX softirq
  *
- * Only a receive taken in the RX softirq marks or places.  Enqueues
- * from process context (svc_xprt_received() after a recvfrom, socket
- * backlog processing, svc_reserve(), write space) run on the work CPUs
- * themselves; they leave the rx mask and the connection's CPU alone.
+ * Each connection has one home CPU, chosen by count: the CPU holding the
+ * fewest connections on the node of the connection's receives, outside
+ * svc_rtc_napi_mask.  Receives mark nothing, so receive steering (RPS,
+ * RFS) on or off makes no difference to it, and the softirq path writes
+ * no shared state while the home stands.
  *
- * Marks @rx_cpu in @serv's rx mask, testing first so that the steady
- * state stores nothing, unless svc_rtc_cpus names it: a receive on a work
- * CPU was steered there.  A connection keeps its CPU while that CPU is
- * online and takes no receives.  It is (re)picked by svc_rtc_pick_cpu(),
- * or with svc_rtc_balance by svc_rtc_pick_least(), on the first
- * receive, after its CPU went offline, and when its CPU has since taken
- * a receive itself and this receive came from another CPU.  That last
- * case covers a connection placed before every RX CPU had been seen.
- * A connection that fell back to its receive CPU keeps it until a
- * receive arrives on another CPU.  The rx mask never clears, so CPUs
- * that stop taking receives (IRQs moved) stay excluded.
+ * The connection keeps its CPU unless that CPU went offline, is not on
+ * the node of this softirq receive (it was first placed from process
+ * context, or its queue's interrupt or steering moved to another node),
+ * or is a CPU it may not use while the node has one it may.  The tiers:
+ * svc_rtc_cpus off the NAPI CPUs; any CPU off the NAPI CPUs; any CPU of
+ * the node; @rx_cpu.  A CPU that passes the first tier holding any CPU
+ * is kept, so a node with nothing better never re-picks.  Enqueues from
+ * process context (svc_xprt_received() after a recvfrom, socket backlog
+ * processing, svc_reserve(), write space) keep the connection's CPU,
+ * placing only a connection not yet placed, on the node of the CPU they
+ * run on; the first softirq receive corrects that node.
  *
- * Return: the connection's work CPU, or -1 when a process-context
- * enqueue comes before its first softirq receive.
+ * Return: the connection's work CPU.
  */
 VISIBLE_IF_KUNIT int svc_rtc_place(struct svc_serv *serv,
 				   struct svc_rtc_conn *conn, int rx_cpu,
 				   bool softirq)
 {
 	const struct cpumask *allowed = svc_rtc_allowed();
-	int cpu = READ_ONCE(conn->cpu);
+	const struct cpumask *node;
+	int cpu = READ_ONCE(conn->cpu), pick, tier;
+	bool have = cpu >= 0 && cpu_online(cpu);
 
-	/*
-	 * Segments that arrive while the work item holds the socket are
-	 * processed when it releases it, in process context, so a busy
-	 * connection can go without a softirq receive for as long as it stays
-	 * busy.  Never placed, it would run wherever its work item last ran,
-	 * out of the balance's sight.  Place it on such a receive too, without
-	 * marking this CPU as one that takes receives: it is the work item's.
-	 */
-	if (!softirq) {
-		if (cpu >= 0)
-			return cpu;
-		goto place;
-	}
-	/*
-	 * A CPU named in svc_rtc_cpus is one the work items are meant to run
-	 * on.  A receive there was steered to it (RPS or RFS hands a flow's
-	 * frames to the CPU that last sent on it, the work item's), so it is
-	 * not marked: marking it would take it out of the placement for good.
-	 */
-	if (!cpumask_test_cpu(rx_cpu, serv->sv_rtc_rxcpus) &&
-	    !(allowed && cpumask_test_cpu(rx_cpu, allowed)))
-		cpumask_set_cpu(rx_cpu, serv->sv_rtc_rxcpus);
-	if (cpu >= 0 && cpu_online(cpu) &&
-	    (cpu == rx_cpu || !cpumask_test_cpu(cpu, serv->sv_rtc_rxcpus)) &&
-	    (!allowed || cpumask_test_cpu(cpu, allowed)))
+	if (have && !softirq)
 		return cpu;
-place:
-	cpu = -1;
-	if (READ_ONCE(svc_rtc_balance)) {
-		const struct cpumask *node = cpumask_of_node(cpu_to_node(rx_cpu));
+	node = cpumask_of_node(cpu_to_node(rx_cpu));
+	if (have && !cpumask_test_cpu(cpu, node))
+		have = false;
+	for (tier = allowed ? 0 : 1; tier < 3; tier++) {
+		const struct cpumask *al = tier ? NULL : allowed;
+		const struct cpumask *ex = tier < 2 ? &svc_rtc_napi_mask :
+						      cpu_none_mask;
 
-		if (allowed)
-			cpu = svc_rtc_pick_least(conn->xprt, node,
-						 serv->sv_rtc_rxcpus,
-						 cpu_online_mask, allowed);
-		if (cpu < 0)
-			cpu = svc_rtc_pick_least(conn->xprt, node,
-						 serv->sv_rtc_rxcpus,
-						 cpu_online_mask, NULL);
-		if (cpu < 0)
-			cpu = rx_cpu;
-	} else {
-		if (allowed)
-			cpu = __svc_rtc_pick_cpu(conn->xprt, rx_cpu,
-					cpumask_of_node(cpu_to_node(rx_cpu)),
-					serv->sv_rtc_rxcpus, cpu_online_mask,
-					allowed);
-		if (cpu < 0)
-			cpu = svc_rtc_pick_cpu(conn->xprt, rx_cpu,
-					cpumask_of_node(cpu_to_node(rx_cpu)),
-					serv->sv_rtc_rxcpus, cpu_online_mask);
+		if (have && svc_rtc_cpu_eligible(cpu, ex, cpu_online_mask, al))
+			return cpu;
+		pick = svc_rtc_pick_least(conn->xprt, node, ex,
+					  cpu_online_mask, al);
+		if (pick >= 0)
+			goto set;
 	}
-	svc_rtc_set_cpu(conn, cpu);
-	return cpu;
+	pick = rx_cpu;
+set:
+	svc_rtc_set_cpu(conn, pick);
+	return pick;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_place);
 
@@ -1982,7 +2140,7 @@ static bool svc_rtc_divert(struct svc_xprt *xprt)
 		return false;
 	conn = xprt->xpt_rtc;
 	svc_rtc_stat_inc(diverted);
-	/* Run on this receive's node, off the CPUs that take receives. */
+	/* Run on the home CPU, on this receive's node, off the NAPI CPUs. */
 	svc_rtc_place(xprt->xpt_server, conn, raw_smp_processor_id(),
 		      in_serving_softirq());
 	set_bit(SVC_RTC_RECV, &conn->flags);
@@ -2009,7 +2167,7 @@ static bool svc_rtc_divert(struct svc_xprt *xprt)
  *
  * Return: %SVC_RTC_THREAD to queue @xprt on a thread (XPT_BUSY passes to
  * it), %SVC_RTC_WAIT to release @xprt until the rest of a partly received
- * call header arrives, or %SVC_RTC_IDLE when @xprt is dead (XPT_BUSY
+ * call header (or the first bytes of a call, on an empty socket) arrives, or %SVC_RTC_IDLE when @xprt is dead (XPT_BUSY
  * stays set, as on any dead transport).
  */
 VISIBLE_IF_KUNIT enum svc_rtc_verdict
@@ -2017,7 +2175,7 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 		  const struct svc_rtc_ops **opsp)
 {
 	const struct svc_rtc_ops *ops;
-	u32 prog, vers, proc, flavor;
+	struct svc_call_peek pk;
 	bool want = false;
 
 	if (test_bit(SVC_RTC_STOPPING, &xprt->xpt_rtc->flags) ||
@@ -2051,31 +2209,33 @@ svc_rtc_recv_step(struct svc_xprt *xprt, enum svc_rtc_reason *reason,
 	 * consuming it: a call the hook does not serve goes to a thread
 	 * with nothing received, so the thread's receive is the only one.
 	 * @ops stays valid after rcu_read_unlock(): this run holds
-	 * sv_rtc_active, which svc_rtc_unregister() waits for.
+	 * sv_rtc_ref, which svc_rtc_unregister() waits for.
 	 */
 	if (!xprt->xpt_ops || !xprt->xpt_ops->xpo_peek_call) {
 		*reason = SVC_RTC_FB_NO_PEEK;
 		return SVC_RTC_THREAD;
 	}
-	switch (xprt->xpt_ops->xpo_peek_call(xprt, &prog, &vers, &proc,
-					     &flavor)) {
+	switch (xprt->xpt_ops->xpo_peek_call(xprt, &pk)) {
 	case 0:
 		break;
 	case -ENODATA:
+		*reason = SVC_RTC_FB_EMPTY;
+		return SVC_RTC_WAIT;
+	case -EINPROGRESS:
 		*reason = SVC_RTC_FB_PARTIAL;
 		return SVC_RTC_WAIT;
 	default:
 		*reason = SVC_RTC_FB_NO_PEEK;
 		return SVC_RTC_THREAD;
 	}
-	if (!ops->want_call || !ops->want_call(xprt, prog, vers, proc)) {
+	if (!ops->want_call || !ops->want_call(xprt, &pk)) {
 		set_bit(SVC_RTC_THREAD_CALLS, &xprt->xpt_rtc->flags);
 		*reason = SVC_RTC_FB_NOT_FAST;
 		return SVC_RTC_THREAD;
 	}
 	svc_rtc_stat_inc(read_offered);
 	/* Other flavors (GSS: upcalls, sequence windows) stay on threads. */
-	if (flavor != ops->flavor) {
+	if (pk.flavor != ops->flavor) {
 		set_bit(SVC_RTC_THREAD_CALLS, &xprt->xpt_rtc->flags);
 		*reason = SVC_RTC_FB_AUTH;
 		return SVC_RTC_THREAD;
@@ -2107,6 +2267,77 @@ static void svc_rtc_send_unlock(struct svc_xprt *xprt)
 	else
 		mutex_unlock(&xprt->xpt_mutex);
 }
+
+/*
+ * S-0: the drain does not wait on xpt_mutex.  TCP holders (thread
+ * senders, backchannel Calls, the rtc FIFO itself) release it through
+ * svc_rtc_send_released(); a missing drain sets SVC_RTC_SEND_WANT, and
+ * the next release clears it and kicks the work item.  Invariant: rtc
+ * replies queued implies the work item is running or queued, or WANT is
+ * set and a holder tests it after its unlock.  Store-then-check on both
+ * sides: the drain sets WANT, then trylocks; a holder unlocks, then
+ * tests WANT (both with a full barrier between), so at least one of the
+ * two sees the other.  Only the work item sets WANT.
+ *
+ * A win, the blocking lock or a dead drain clears the miss: the calls
+ * counted since it are zeroed and WANT is cleared if set.
+ */
+static void svc_rtc_drain_won(struct svc_rtc_conn *conn)
+{
+	/* A plain test of our own earlier set; a stale 1 is harmless. */
+	if (test_bit(SVC_RTC_SEND_WANT, &conn->flags) &&
+	    test_and_clear_bit(SVC_RTC_SEND_WANT, &conn->flags))
+		svc_s0_stat_inc(drain_self_clear);
+	conn->drain_missed = false;
+	conn->calls_since_miss = 0;
+}
+
+/* Take xpt_mutex for a live drain; false: missed, replies stay queued. */
+static bool svc_rtc_drain_lock(struct svc_rtc_conn *conn)
+{
+	struct svc_xprt *xprt = conn->xprt;
+	struct mutex *mutex = &xprt->xpt_mutex;
+
+	/* Only TCP holders release through svc_rtc_send_released(). */
+	if (!xprt->xpt_ops->xpo_send_unlock) {
+		mutex_lock(mutex);
+		goto won;
+	}
+	if (mutex_trylock(mutex))
+		goto won;
+	if (!test_and_set_bit(SVC_RTC_SEND_WANT, &conn->flags))
+		svc_s0_stat_inc(drain_miss);
+	/* Order the set before the trylock; pairs with the holder's unlock+mb. */
+	smp_mb__after_atomic();
+	if (!mutex_trylock(mutex)) {
+		conn->drain_missed = true;
+		return false;
+	}
+	svc_s0_stat_inc(drain_second_win);
+won:
+	svc_rtc_drain_won(conn);
+	return true;
+}
+
+/**
+ * svc_rtc_send_released - A TCP xpt_mutex holder has released it
+ * @xprt: the transport
+ *
+ * The caller has a full barrier between its mutex_unlock() and this
+ * call.  If a drain missed the mutex meanwhile, kick the work item to
+ * drain again.
+ */
+void svc_rtc_send_released(struct svc_xprt *xprt)
+{
+	struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+
+	if (conn && test_bit(SVC_RTC_SEND_WANT, &conn->flags) &&
+	    test_and_clear_bit(SVC_RTC_SEND_WANT, &conn->flags)) {
+		svc_s0_stat_inc(drain_recheck_hit);
+		svc_rtc_kick(conn);
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_send_released);
 
 /* The connection is being torn down: its replies are released unsent. */
 static bool svc_rtc_conn_dead(struct svc_rtc_conn *conn)
@@ -2179,6 +2410,9 @@ static unsigned int svc_rtc_send_batch(struct svc_rtc_conn *conn,
  * A live drain that finds the connection stopping between two replies
  * releases the rest as a dead one would: each send may wait out the
  * socket's send timeout, and svc_rtc_xprt_stop() waits for the drain.
+ * On TCP a live drain never waits on xpt_mutex: if it misses it (twice,
+ * svc_rtc_drain_lock()) it sends nothing and sets @conn->drain_missed;
+ * the holder's release kicks the work item.
  *
  * Return: the number of replies handled.
  */
@@ -2194,8 +2428,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		svc_rtc_drain_count(conn, 0);
 		return 0;
 	}
-	if (!dead)
-		mutex_lock(&xprt->xpt_mutex);
+	if (dead)
+		svc_rtc_drain_won(conn);
+	else if (!svc_rtc_drain_lock(conn))
+		return 0;
 	if (!dead && xprt->xpt_ops->xpo_sendto_batch &&
 	    !svc_rtc_conn_dead(conn))
 		n = svc_rtc_send_batch(conn, budget, more);
@@ -2205,6 +2441,7 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		struct svc_rtc_send *send;
 
 		if (!dead && svc_rtc_conn_dead(conn)) {
+			svc_s0_stat_batch(n);
 			svc_rtc_send_unlock(xprt);
 			dead = true;
 			budget = UINT_MAX;
@@ -2222,8 +2459,10 @@ VISIBLE_IF_KUNIT unsigned int svc_rtc_drain_sends(struct svc_rtc_conn *conn,
 		n++;
 	}
 	clear_bit(SVC_RTC_SEND_MORE, &conn->flags);
-	if (!dead)
+	if (!dead) {
+		svc_s0_stat_batch(n);
 		svc_rtc_send_unlock(xprt);
+	}
 
 	svc_rtc_stat_add(sends, n);
 	svc_rtc_stat_inc(send_batches);
@@ -2295,6 +2534,7 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 	struct svc_xprt *xprt = conn->xprt;
 	unsigned int recvs = SVC_RTC_RECV_BUDGET;
 	enum svc_rtc_reason reason;
+	bool capped = false;
 	bool hold = false;
 	bool dead;
 
@@ -2304,6 +2544,20 @@ static void svc_rtc_pass(struct svc_rtc_conn *conn, struct work_struct *work)
 again:
 	svc_rtc_run_completions(conn);
 
+	/*
+	 * S-0 cap: after a drain miss take at most SVC_RTC_MISS_CALLS calls,
+	 * so rqsts held stay within those in flight at the miss plus the
+	 * cap.  Tested before RECV is cleared: XPT_BUSY stays ours and RECV
+	 * set, so nothing requeues; the holder's release kicks the pass that
+	 * drains, zeroes the count and receives.
+	 */
+	if (conn->drain_missed &&
+	    conn->calls_since_miss >= SVC_RTC_MISS_CALLS) {
+		if (test_bit(SVC_RTC_RECV, &conn->flags))
+			svc_s0_stat_inc(drain_rx_hold);
+		capped = true;
+		goto sends;
+	}
 	if (test_and_clear_bit(SVC_RTC_RECV, &conn->flags)) {
 		if (svc_rtc_send_full(conn)) {
 			hold = true;
@@ -2311,10 +2565,12 @@ again:
 		}
 		switch (svc_rtc_recv_step(xprt, &reason, NULL)) {
 		case SVC_RTC_THREAD:
+			conn->calls_since_miss += conn->drain_missed;
 			svc_rtc_stat_inc(fallback[reason]);
 			svc_xprt_enqueue_thread(xprt);
 			break;
 		case SVC_RTC_FAST:
+			conn->calls_since_miss += conn->drain_missed;
 			svc_rtc_fast(conn);
 			break;
 		case SVC_RTC_WAIT:
@@ -2334,6 +2590,11 @@ again:
 sends:
 	dead = svc_rtc_conn_dead(conn);
 	svc_rtc_drain_sends(conn, dead);
+	/* Capped and now won (a dead drain counts): receive on the kept RECV. */
+	if (capped && !conn->drain_missed) {
+		capped = false;
+		goto again;
+	}
 
 	/*
 	 * Replies left over the send budget go out on the next pass.  That
@@ -2342,8 +2603,11 @@ sends:
 	 * svc_rtc_queue_send() kick that queued them may have been absorbed
 	 * by this pass, so nothing else runs the work for them.  A dead
 	 * drain left nothing; a reply queued since was queued with a kick.
+	 * A drain that missed xpt_mutex is kicked by the holder's release:
+	 * kicking here would requeue the pass for the whole hold.
 	 */
-	if (!dead && (conn->pending || !llist_empty(&conn->sendq))) {
+	if (!dead && !conn->drain_missed &&
+	    (conn->pending || !llist_empty(&conn->sendq))) {
 		svc_rtc_stat_inc(budget_exhausted);
 		svc_rtc_kick(conn);
 	}
@@ -2475,24 +2739,36 @@ EXPORT_SYMBOL_GPL(svc_rtc_queue_send);
 /*
  * Give @serv its work-item queue: per-CPU, so a connection's work stays on
  * the one CPU svc_rtc_place() chose for it, and WQ_MEM_RECLAIM, because
- * sending NFS replies can be what frees memory.  It and the rx mask that
- * svc_rtc_place() reads outlive svc_rtc_unregister() (work items of live
- * connections may still send) and are freed with the service, after
- * every transport is gone.
+ * sending NFS replies can be what frees memory.  It outlives
+ * svc_rtc_unregister() (work items of live connections may still send)
+ * and is freed with the service, after every transport is gone.  So does
+ * the in-use count sv_rtc_ref, which every work pass of a connection
+ * takes: svc_rtc_unregister() kills it and a later svc_rtc_register()
+ * revives it.
+ *
+ * PERCPU_REF_ALLOW_REINIT: without it the kill's RCU callback frees the
+ * per-CPU counters (__percpu_ref_exit()), and percpu_ref_resurrect() in a
+ * later svc_rtc_register() would hit BUG_ON(!percpu_count) in
+ * __percpu_ref_switch_to_percpu().  With it the counters live until
+ * percpu_ref_exit() in svc_rtc_serv_destroy().
  */
 VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 {
 	if (serv->sv_rtc_wq)
 		return 0;
-	if (!zalloc_cpumask_var(&serv->sv_rtc_rxcpus, GFP_KERNEL))
+	if (percpu_ref_init(&serv->sv_rtc_ref, svc_rtc_ref_release,
+			    PERCPU_REF_ALLOW_REINIT, GFP_KERNEL))
 		return -ENOMEM;
+	serv->sv_rtc_ref_released = false;
 	serv->sv_rtc_wq = alloc_workqueue("svc_rtc", WQ_MEM_RECLAIM | WQ_PERCPU,
 					  0);
-	if (!serv->sv_rtc_wq) {
-		free_cpumask_var(serv->sv_rtc_rxcpus);
-		return -ENOMEM;
-	}
+	if (!serv->sv_rtc_wq)
+		goto out_ref;
 	return 0;
+
+out_ref:
+	percpu_ref_exit(&serv->sv_rtc_ref);
+	return -ENOMEM;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_serv_prepare);
 
@@ -2508,7 +2784,16 @@ void svc_rtc_serv_destroy(struct svc_serv *serv)
 	if (serv->sv_rtc_wq) {
 		destroy_workqueue(serv->sv_rtc_wq);
 		serv->sv_rtc_wq = NULL;
-		free_cpumask_var(serv->sv_rtc_rxcpus);
+		/*
+		 * No transport is left, so no run or rqst holds a count, and
+		 * no putter may still be inside percpu_ref_put().  The kill's
+		 * own put ran before the release that svc_rtc_unregister()
+		 * waited for.  A later put, from a run of a connection that
+		 * outlived the kill, came from a work item (flushed by
+		 * destroy_workqueue() above) or an nfsd thread (stopped
+		 * before svc_destroy()).
+		 */
+		percpu_ref_exit(&serv->sv_rtc_ref);
 	}
 }
 EXPORT_SYMBOL_GPL(svc_rtc_serv_destroy);
@@ -2519,7 +2804,8 @@ EXPORT_SYMBOL_GPL(svc_rtc_serv_destroy);
  * @ops: hook; must stay valid until svc_rtc_unregister() returns
  *
  * Transports accepted from now on get a work item.  Register before
- * listeners are opened so every connection has one.
+ * listeners are opened so every connection has one.  A registration
+ * after svc_rtc_unregister() revives the in-use count that it killed.
  *
  * Return: 0, or -EBUSY if a hook is already registered.
  */
@@ -2547,24 +2833,26 @@ int svc_rtc_register(struct svc_serv *serv, const struct svc_rtc_ops *ops)
 	INIT_WORK(&pool->fill, svc_rtc_pool_fill);
 	INIT_DELAYED_WORK(&pool->decay, svc_rtc_pool_decay);
 	INIT_DELAYED_WORK(&pool->rebalance, svc_rtc_rebalance);
-	pool->rb_busy = kcalloc(nr_cpu_ids, sizeof(*pool->rb_busy), GFP_KERNEL);
-	if (!pool->rb_busy) {
-		kfree(pool->shard);
-		kfree(pool);
-		return -ENOMEM;
-	}
+	svc_rtc_napi_scan();
 
 	mutex_lock(&svc_rtc_mutex);
 	ret = svc_rtc_serv_prepare(serv);
 	if (!ret && (rcu_access_pointer(serv->sv_rtc) || serv->sv_rtc_pool))
 		ret = -EBUSY;
+	/*
+	 * The previous svc_rtc_unregister() returned after the release: the
+	 * killed ref is in atomic mode, as percpu_ref_resurrect() needs.
+	 */
+	if (!ret && percpu_ref_is_dying(&serv->sv_rtc_ref)) {
+		WRITE_ONCE(serv->sv_rtc_ref_released, false);
+		percpu_ref_resurrect(&serv->sv_rtc_ref);
+	}
 	if (!ret) {
 		serv->sv_rtc_pool = pool;
 		rcu_assign_pointer(serv->sv_rtc, ops);
 	}
 	mutex_unlock(&svc_rtc_mutex);
 	if (ret) {
-		kfree(pool->rb_busy);
 		kfree(pool->shard);
 		kfree(pool);
 	} else {
@@ -2582,37 +2870,61 @@ EXPORT_SYMBOL_GPL(svc_rtc_register);
  * svc_rtc_unregister - Remove the offer hook and wait for its users
  * @serv: service
  *
- * On return no work item runs the hook or holds a run for @serv; later
- * svc_xprt_enqueue() calls go straight to threads.
+ * On return no work item runs the hook or holds a run or pool rqst of
+ * @serv; later svc_xprt_enqueue() calls go straight to threads.  A run
+ * pinned on the dead ref after that is joined by svc_rtc_serv_destroy().
+ * It may be called again after it returned: the ref is already killed
+ * and released, so the second call returns at once.
  */
 void svc_rtc_unregister(struct svc_serv *serv)
 {
 	unsigned long start = jiffies, next = start + SVC_RTC_WAIT_REPORT;
 	struct svc_rtc_pool *pool;
-	long active;
 
 	mutex_lock(&svc_rtc_mutex);
 	RCU_INIT_POINTER(serv->sv_rtc, NULL);
 	mutex_unlock(&svc_rtc_mutex);
 	synchronize_rcu();
 	/*
-	 * Every pool rqst in use holds sv_rtc_active.  One handed to a
+	 * Every run and pool rqst in use holds sv_rtc_ref.  One handed to a
 	 * thread may find no thread left to run it: release it here (the
-	 * client retransmits, as for any call dropped at shutdown).  A
-	 * wait that does not end is reported, so that a shutdown that
-	 * hangs here says so.
+	 * client retransmits, as for any call dropped at shutdown).  The
+	 * timeout only reruns that release.  A wait that does not end is
+	 * reported, so that a shutdown that hangs here says so.
+	 *
+	 * Exact, unlike a sum over per-CPU counters read one CPU at a time:
+	 * percpu_ref_kill() drops the base reference and switches the ref
+	 * to atomic mode only after an RCU grace period, folding every
+	 * CPU's count into one atomic.  A get on one CPU and its put on
+	 * another (a pass pinned on one CPU, its rqst released on another)
+	 * therefore cannot hide a held count.  The put that takes that
+	 * atomic to zero calls svc_rtc_ref_release(), which sets the flag
+	 * we wait on and wakes us.  Waiting on the flag and not on
+	 * percpu_ref_is_zero(): the count reads zero before that put has
+	 * finished with the ref's data, and the caller may go on to
+	 * percpu_ref_exit().  New pool rqsts fail percpu_ref_tryget_live()
+	 * from the kill.  Clear the flag before the kill: a run pinned and
+	 * done on the dead ref after the previous unregister calls the
+	 * release again and may have set it after the clear in
+	 * svc_rtc_register().
 	 */
-	for (;;) {
-		svc_rtc_handoff_drain(serv);
-		active = svc_rtc_active_sum();
-		if (!active)
-			break;
-		if (time_after(jiffies, next)) {
-			pr_warn("svc_rtc: %s: %ld work passes and calls still in flight after %lus\n",
-				serv->sv_name, active, (jiffies - start) / HZ);
-			next = jiffies + SVC_RTC_WAIT_REPORT;
+	if (serv->sv_rtc_wq) {
+		if (!percpu_ref_is_dying(&serv->sv_rtc_ref)) {
+			WRITE_ONCE(serv->sv_rtc_ref_released, false);
+			percpu_ref_kill(&serv->sv_rtc_ref);
 		}
-		schedule_timeout_uninterruptible(HZ / 100);
+		for (;;) {
+			svc_rtc_handoff_drain(serv);
+			if (wait_var_event_timeout(&serv->sv_rtc_ref,
+					READ_ONCE(serv->sv_rtc_ref_released),
+					HZ / 10))
+				break;
+			if (time_after(jiffies, next)) {
+				pr_warn("svc_rtc: %s: work passes and calls still in flight after %lus\n",
+					serv->sv_name, (jiffies - start) / HZ);
+				next = jiffies + SVC_RTC_WAIT_REPORT;
+			}
+		}
 	}
 	mutex_lock(&svc_rtc_mutex);
 	pool = serv->sv_rtc_pool;
@@ -2676,7 +2988,8 @@ EXPORT_SYMBOL_GPL(svc_reserve);
 
 /*
  * svc_reply_recycle: the reply pages each CPU keeps for its next calls
- * (0, the default, keeps none; at most SVC_REPLY_RECYCLE_MAX).
+ * (default 4 MiB of pages, 1024 with 4 KiB pages; 0 keeps none; at most
+ * SVC_REPLY_RECYCLE_MAX).
  *
  * A reply's pages are spliced into TCP, which holds them until the
  * client acknowledges them.  Released as usual, a page's last reference
@@ -2694,7 +3007,7 @@ EXPORT_SYMBOL_GPL(svc_reserve);
  * limit lets its oldest page go.  Under memory pressure a shrinker lets
  * the FIFOs' oldest pages go, and lowering the limit trims every FIFO.
  */
-static unsigned int svc_reply_recycle __read_mostly;
+static unsigned int svc_reply_recycle __read_mostly = SZ_4M >> PAGE_SHIFT;
 static struct svc_reply_recycle __percpu *svc_reply_recycle_pcp;
 
 /*
@@ -3016,7 +3329,7 @@ static const struct kernel_param_ops svc_reply_recycle_ops = {
 module_param_cb(svc_reply_recycle, &svc_reply_recycle_ops,
 		&svc_reply_recycle, 0644);
 MODULE_PARM_DESC(svc_reply_recycle,
-		 "Reply pages each CPU keeps for its next calls once TCP lets them go (0: none, the default)");
+		 "Reply pages each CPU keeps for its next calls once TCP lets them go (default 4 MiB of pages; 0: none)");
 
 static int svc_reply_recycle_stats_get(char *buf,
 				       const struct kernel_param *kp)
@@ -3385,6 +3698,19 @@ static bool svc_reply_recycle_fill(struct page **pages, unsigned long npages,
 	return all;
 }
 
+/*
+ * At module init: the FIFOs for the default limit, unless a parameter set
+ * them up already.  Without memory for them nothing is kept.
+ */
+void __init svc_reply_recycle_init(void)
+{
+	mutex_lock(&svc_reply_recycle_mutex);
+	if (READ_ONCE(svc_reply_recycle) && !svc_reply_recycle_pcp &&
+	    svc_reply_recycle_alloc())
+		WRITE_ONCE(svc_reply_recycle, 0);
+	mutex_unlock(&svc_reply_recycle_mutex);
+}
+
 /* At module exit: no rqst is left to release or fill. */
 void svc_reply_recycle_exit(void)
 {
@@ -3395,6 +3721,16 @@ void svc_reply_recycle_exit(void)
 	svc_reply_recycle_free(svc_reply_recycle_pcp);
 }
 
+static void svc_deferred_free_pages(struct list_head *pages)
+{
+	struct page *page, *next;
+
+	list_for_each_entry_safe(page, next, pages, lru) {
+		list_del(&page->lru);
+		put_page(page);
+	}
+}
+
 static void free_deferred(struct svc_xprt *xprt, struct svc_deferred_req *dr)
 {
 	if (!dr)
@@ -3403,6 +3739,7 @@ static void free_deferred(struct svc_xprt *xprt, struct svc_deferred_req *dr)
 	xprt->xpt_ops->xpo_release_ctxt(xprt, dr->xprt_ctxt);
 	if (dr->rx_region.parked && xprt->xpt_ops->xpo_rx_region_park_free)
 		xprt->xpt_ops->xpo_rx_region_park_free(&dr->rx_region);
+	svc_deferred_free_pages(&dr->arg_pages);
 	kfree(dr);
 }
 
@@ -3698,23 +4035,25 @@ static bool svc_alloc_arg(struct svc_rqst *rqstp)
 }
 
 /*
- * One idle period's steal walks.  The walk over the whole node runs at
- * most once per period: before the thread sleeps (svc_thread_sibling_work()),
- * or after it was claimed or slept, when the work may have come anywhere
- * on the node; the walks after it in the same period try the pool it
- * found, then only the SVC_POOL_STEAL_SPAN nearest ring members.
+ * One idle period's steal walks.  The walk over the whole node (and the
+ * other nodes) runs at most once per period, after the thread was claimed
+ * or slept, when the work may have come anywhere; the look before the
+ * thread sleeps (svc_thread_sibling_work()) and the walks after either in
+ * the same period try the pool found, then only the SVC_POOL_STEAL_SPAN
+ * nearest ring members.
  */
 struct svc_steal_cycle {
-	struct svc_pool		*found;		/* where the full walk saw work */
-	bool			walked;		/* the full walk has run */
+	struct svc_pool		*found;		/* where a walk saw work */
+	bool			walked;		/* no full walk is due */
 };
 
 /* Is there work this thread may take from a sibling pool? */
-static bool svc_thread_sibling_work(struct svc_rqst *rqstp,
-				    struct svc_steal_cycle *cyc)
+VISIBLE_IF_KUNIT bool svc_thread_sibling_work(struct svc_rqst *rqstp,
+					      struct svc_steal_cycle *cyc)
 {
 	struct svc_serv *serv = rqstp->rq_server;
 
+	KUNIT_STATIC_STUB_REDIRECT(svc_thread_sibling_work, rqstp, cyc);
 	if (!svc_pool_may_steal(serv, rqstp->rq_pool))
 		return false;
 	/* transports and rtc calls, in one pass */
@@ -3723,6 +4062,7 @@ static bool svc_thread_sibling_work(struct svc_rqst *rqstp,
 					   rqstp->rq_pool->sp_id);
 	return cyc->found;
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_thread_sibling_work);
 
 static struct svc_xprt *svc_thread_steal(struct svc_rqst *rqstp,
 					 struct svc_pool **from,
@@ -3873,13 +4213,18 @@ VISIBLE_IF_KUNIT bool svc_thread_idle_spin(struct svc_rqst *rqstp,
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_thread_idle_spin);
 
-/* Claim another thread for the work a claim on this one stood for */
-VISIBLE_IF_KUNIT void svc_thread_pass_claim(struct svc_rqst *rqstp)
+/*
+ * Claim another thread for the work a claim on this one stood for.  A
+ * claim made for a sibling pool's work (@sib) stays one, so that a wake
+ * for this pool's own work does not take it (svc_pool_wake_for_work()).
+ */
+VISIBLE_IF_KUNIT void svc_thread_pass_claim(struct svc_rqst *rqstp,
+					    bool sib)
 {
 	struct svc_serv *serv = rqstp->rq_server;
 	struct svc_pool *pool = rqstp->rq_pool;
 
-	if (!svc_pool_wake_idle_thread(pool) &&
+	if (!svc_pool_claim_idle_thread(pool, sib) &&
 	    svc_pool_has_siblings(serv, pool))
 		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
 				      pool->sp_id);
@@ -3897,6 +4242,8 @@ static bool svc_thread_wait_for_work(struct svc_rqst *rqstp, long timeo,
 	struct svc_pool *pool = rqstp->rq_pool;
 	struct svc_pool_ext *ext = &rqstp->rq_server->sv_pool_ext[pool->sp_id];
 	bool did_timeout = false;
+	unsigned long wf;
+	bool sib;
 
 	if (svc_thread_should_sleep(rqstp)) {
 		const unsigned int spin_us = SVC_IDLE_SPIN_US;
@@ -3910,12 +4257,14 @@ static bool svc_thread_wait_for_work(struct svc_rqst *rqstp, long timeo,
 		/* Ordered before the llist_add() that makes this thread
 		 * visible to svc_pool_wake_idle_thread(), the only setter.
 		 */
+		clear_bit(RQ_WAKING_SIB, &rqstp->rq_flags);
 		clear_bit(RQ_WAKING, &rqstp->rq_flags);
 		svc_pool_idle_add(ext, pool, rqstp);
 		/* Once per idle period, after svc_pool_idle_add(): an
 		 * enqueue on a sibling pool either sees this thread on the
 		 * idle list or in the idle map and claims it, or its work
-		 * is seen here (see svc_pool_idle_add()).
+		 * is seen here or by its own pool's running threads (see
+		 * svc_pool_idle_add()).
 		 */
 		if (svc_thread_sibling_work(rqstp, cyc))
 			goto dequeue_self;
@@ -3969,14 +4318,40 @@ dequeue_self:
 			 * that brought a transport (RQ_HANDOFF) passes the
 			 * transport on, queued again as an enqueue would.
 			 */
-			if (test_and_clear_bit(RQ_WAKING, &rqstp->rq_flags)) {
+			if (test_and_clear_bit(RQ_VICTIM, &rqstp->rq_flags)) {
+				/* The stop token (SP_NEED_VICTIM) was taken
+				 * by the recheck before the sleep, but a
+				 * thread not first cannot leave the list to
+				 * exit, and the stopper's wake went to the
+				 * first, which then finds no token and lies
+				 * down again in front of this thread: the
+				 * stopper would wait forever.  Hand the token
+				 * back to the first thread.  The barrier
+				 * orders the token before the load of the
+				 * first thread (svc_stop_kthreads() pairs).
+				 */
+				set_bit(SP_NEED_VICTIM, &pool->sp_flags);
+				smp_mb__after_atomic();
+				svc_pool_wake_idle_thread(pool);
+				continue;
+			}
+			/* both bits in one step: a sibling claim landing
+			 * between two clears would be passed on as local
+			 */
+			wf = READ_ONCE(rqstp->rq_flags);
+			while (!try_cmpxchg(&rqstp->rq_flags, &wf,
+					    wf & ~(BIT(RQ_WAKING) |
+						   BIT(RQ_WAKING_SIB))))
+				;
+			sib = wf & BIT(RQ_WAKING_SIB);
+			if (wf & BIT(RQ_WAKING)) {
 				struct svc_xprt *xprt;
 
 				xprt = svc_thread_take_handoff(rqstp);
 				if (xprt)
 					svc_xprt_enqueue_thread(xprt);
 				else
-					svc_thread_pass_claim(rqstp);
+					svc_thread_pass_claim(rqstp, sib);
 			} else
 				did_timeout = svc_schedule_timeout(timeo);
 			cyc->walked = false;
@@ -4016,34 +4391,39 @@ static void svc_add_new_temp_xprt(struct svc_serv *serv, struct svc_xprt *newxpt
  * A thread received @rqstp's call on a connection whose calls go to
  * threads (SVC_RTC_THREAD_CALLS): if the hook would serve this one, as a
  * READ with only READs served, let the connection's next receive take the
- * work item again.  The flavor is not checked: a connection that sends
- * another flavor is marked again by the next peek.
+ * work item again.  The call is classified as the peek classifies it
+ * (svc_tcp_peek_parse()), so an NFSv4 COMPOUND is judged by its opnums
+ * as an NFSv3 call is by its procedure.  The flavor is not checked: a
+ * connection that sends another flavor is marked again by the next peek.
  */
-static void svc_rtc_note_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
+VISIBLE_IF_KUNIT void svc_rtc_note_call(struct svc_rqst *rqstp,
+					struct svc_xprt *xprt)
 {
 	struct svc_rtc_conn *conn = smp_load_acquire(&xprt->xpt_rtc);
 	const struct svc_rtc_ops *ops;
-	const __be32 *p;
+	struct svc_call_peek pk;
+	__be32 w[SVC_TCP_PEEK_WORDS];
+	unsigned int n;
 	bool want;
 
 	if (likely(!conn) || !test_bit(SVC_RTC_THREAD_CALLS, &conn->flags) ||
 	    rqstp->rq_deferred || test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
 		return;
-	/* xid, type, rpcvers, prog, vers, proc */
-	if (rqstp->rq_arg.head[0].iov_len < 6 * sizeof(__be32))
-		return;
-	p = rqstp->rq_arg.head[0].iov_base;
-	if (p[1] != rpc_call || be32_to_cpu(p[2]) != RPC_VERSION)
+	/* The head's first words from the xid on, behind their record marker */
+	n = min_t(unsigned int, rqstp->rq_arg.head[0].iov_len / sizeof(*w),
+		  ARRAY_SIZE(w) - 1);
+	w[0] = cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | (n * sizeof(*w)));
+	memcpy(&w[1], rqstp->rq_arg.head[0].iov_base, n * sizeof(*w));
+	if (svc_tcp_peek_parse(w, (n + 1) * sizeof(*w), &pk) < 0)
 		return;
 	rcu_read_lock();
 	ops = rcu_dereference(xprt->xpt_server->sv_rtc);
-	want = ops && ops->want_call &&
-	       ops->want_call(xprt, be32_to_cpu(p[3]), be32_to_cpu(p[4]),
-			      be32_to_cpu(p[5]));
+	want = ops && ops->want_call && ops->want_call(xprt, &pk);
 	rcu_read_unlock();
 	if (want)
 		clear_bit(SVC_RTC_THREAD_CALLS, &conn->flags);
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_note_call);
 
 static int svc_xprt_recv_call(struct svc_rqst *rqstp, struct svc_xprt *xprt)
 {
@@ -4172,6 +4552,29 @@ static unsigned int svc_rtc_pool_parked(struct svc_rtc_pool *pool)
 	return max(n, 0);
 }
 
+/*
+ * The calls handed to threads whose rqsts are still held: queued on
+ * sp_rtc_rqsts or running.  They hold a pool rqst as a parked call does,
+ * so they count toward growth and decay.  Kept as @parked is: a call is
+ * counted on the CPU that hands it off and uncounted on the one whose
+ * thread releases it, so one shard's value can go below 0 and only the
+ * sum over the shards is meaningful.
+ */
+static atomic_t *svc_rtc_shard_handed(struct svc_rtc_pool *pool)
+{
+	return &pool->shard[raw_smp_processor_id() % pool->nshard].handed;
+}
+
+static unsigned int svc_rtc_pool_handed(struct svc_rtc_pool *pool)
+{
+	unsigned int i;
+	int n = 0;
+
+	for (i = 0; i < pool->nshard; i++)
+		n += atomic_read(&pool->shard[i].handed);
+	return max(n, 0);
+}
+
 static void svc_rtc_park(struct svc_rtc_rqst *r)
 {
 	if (r->parked)
@@ -4218,23 +4621,31 @@ static void svc_rtc_unpark(struct svc_rtc_rqst *r)
 
 /*
  * The service-wide ceiling on parked calls, derived from the thread
- * count only: SVC_RTC_CONN_PARKED per nfsd thread (one connection's
- * worth while no thread is counted).  The pool's target is capped at it
- * too (svc_rtc_pool_size()), so the pool size does not depend on the
- * number of connections.
+ * ceiling only: SVC_RTC_CONN_PARKED per thread the service may run
+ * (svc_serv_maxthreads(); one connection's worth while it is 0).  Not
+ * the running count: READs served here wake no thread, so a dynamic
+ * service's running count stays at its floor under READ load.  The
+ * pool's target is capped at it too (svc_rtc_pool_size()), so the pool
+ * size does not depend on the number of connections.
  */
 static unsigned int svc_rtc_parked_max(const struct svc_serv *serv)
 {
 	return SVC_RTC_CONN_PARKED *
-	       max_t(unsigned int, READ_ONCE(serv->sv_nrthreads), 1);
+	       max_t(unsigned int, svc_serv_maxthreads(serv), 1);
 }
 
-/* Free rqsts go back to the releasing CPU's own list. */
+/*
+ * A free rqst goes back to the list it was taken from (r->home, set by
+ * svc_rtc_pool_get_live()), not to the releasing CPU's.  A call takes its
+ * rqst on its connection's CPU, but a call handed to a thread is released
+ * on the thread's CPU: releasing there moved the free rqsts onto the few
+ * thread CPUs' lists, and every receiving CPU then took them from those
+ * lists' locks.  Going home keeps each list to its own CPU.
+ */
 static void svc_rtc_pool_free_local(struct svc_rtc_pool *pool,
 				    struct svc_rtc_rqst *r)
 {
-	lwq_enqueue(&r->qnode,
-		    &pool->shard[raw_smp_processor_id() % pool->nshard].free);
+	lwq_enqueue(&r->qnode, &pool->shard[r->home].free);
 }
 
 /*
@@ -4276,16 +4687,33 @@ static void svc_rtc_pool_gather(struct svc_rtc_pool *pool)
 			lwq_enqueue(&r->qnode, &pool->free);
 }
 
-static bool svc_rtc_pool_empty(struct svc_rtc_pool *pool)
+/*
+ * svc_rtc_fast()'s get: a free rqst and its count.  A new pool rqst fails
+ * once svc_rtc_unregister() has killed the count: it goes back on this
+ * CPU's list and *@stopping is set (the STOPPING fallback).  Runs
+ * (svc_rtc_pin()) always get: live connections still send after
+ * unregister, and percpu_ref_get() is valid on a killed ref until
+ * svc_rtc_serv_destroy() exits it.
+ */
+static struct svc_rtc_rqst *svc_rtc_pool_get_live(struct svc_serv *serv,
+						  struct svc_rtc_pool *pool,
+						  bool *stopping)
 {
-	unsigned int i;
+	struct svc_rtc_rqst *r = svc_rtc_pool_get(pool);
 
-	if (!lwq_empty(&pool->free))
-		return false;
-	for (i = 0; i < pool->nshard; i++)
-		if (!lwq_empty(&pool->shard[i].free))
-			return false;
-	return true;
+	*stopping = false;
+	if (!r)
+		return NULL;
+	/* Taken here, so back here: a rqst taken from another list moves. */
+	r->home = raw_smp_processor_id() % pool->nshard;
+	if (!percpu_ref_tryget_live(&serv->sv_rtc_ref)) {
+		svc_rtc_pool_free_local(pool, r);
+		*stopping = true;
+		return NULL;
+	}
+	if (SVC_RTC_KUNIT_MIRROR)
+		atomic_inc(&serv->sv_rtc_active);
+	return r;
 }
 
 static void svc_rtc_pool_put(struct svc_rtc_rqst *r)
@@ -4295,7 +4723,7 @@ static void svc_rtc_pool_put(struct svc_rtc_rqst *r)
 	svc_rtc_unpark(r);
 	r->conn = NULL;
 	svc_rtc_pool_free_local(serv->sv_rtc_pool, r);
-	svc_rtc_active_put();
+	svc_rtc_active_put(serv);
 }
 
 static void svc_rtc_rqst_release(struct svc_rtc_rqst *r)
@@ -4317,8 +4745,9 @@ static void svc_rtc_handoff(struct svc_rtc_rqst *r)
 	struct svc_serv *serv = rqstp->rq_server;
 	struct svc_pool *pool = svc_pool_for_cpu(serv);
 
-	/* A call on a thread never counts toward pool growth. */
+	/* Off the parked count, onto the handed one: both drive growth. */
 	svc_rtc_unpark(r);
+	atomic_inc(svc_rtc_shard_handed(serv->sv_rtc_pool));
 	svc_rtc_stat_inc(fallback[rqstp->rq_rtc_reason]);
 	/*
 	 * The rerun admits its READ payload pages afresh: return the region
@@ -4330,10 +4759,7 @@ static void svc_rtc_handoff(struct svc_rtc_rqst *r)
 	clear_bit(RQ_RTC_COUNT, &rqstp->rq_flags);
 	lwq_enqueue(&r->qnode, &pool->sp_rtc_rqsts);
 	/* as svc_pool_enqueue_xprt(): a sibling's thread steals the call */
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 
 /* Release rqsts handed to threads that never ran them (unregister). */
@@ -4354,6 +4780,7 @@ static void svc_rtc_handoff_drain(struct svc_serv *serv)
 			clear_bit(RQ_RTC_MISS, &r->rqstp->rq_flags);
 			if (serv->sv_rtc_pool && serv->sv_rtc_pool->ops->rqst_done)
 				serv->sv_rtc_pool->ops->rqst_done(r->rqstp);
+			atomic_dec(svc_rtc_shard_handed(serv->sv_rtc_pool));
 			svc_rtc_rqst_release(r);
 		}
 }
@@ -4452,7 +4879,7 @@ static void svc_rtc_run_completions(struct svc_rtc_conn *conn)
 	list = llist_reverse_order(llist_del_all(&conn->done));
 	llist_for_each_entry_safe(r, t, list, node) {
 		struct svc_rqst *rqstp = r->rqstp;
-		/* An rqst in use holds sv_rtc_active: the pool stays. */
+		/* An rqst in use holds sv_rtc_ref: the pool stays. */
 		const struct svc_rtc_ops *ops = serv->sv_rtc_pool->ops;
 		int rc = ops->complete ? ops->complete(rqstp) : -EAGAIN;
 
@@ -4490,9 +4917,9 @@ EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_no_grow_hits);
  * fills.  Once armed the pool holds svc_rtc_pool_floor() rqsts until
  * unregistered.  A later call that finds no free rqst goes to a thread
  * too and asks the fill (SVC_RTC_POOL_GROW) to grow the pool if most of
- * it is parked on async I/O (see %SVC_RTC_POOL_STEP).  After a failed
- * growth (SVC_RTC_POOL_NOGROW) no call queues the fill until the decay
- * pass clears it.
+ * it is parked on async I/O or handed to threads (see
+ * %SVC_RTC_POOL_STEP).  After a failed growth (SVC_RTC_POOL_NOGROW) no
+ * call queues the fill until the decay pass clears it.
  */
 static void svc_rtc_pool_arm(struct svc_rtc_pool *pool)
 {
@@ -4516,6 +4943,7 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	enum svc_rtc_reason reason;
 	struct svc_rtc_rqst *r = NULL;
 	struct svc_rqst *rqstp;
+	bool stopping = false;
 
 	/* Only this work item parks calls: the count is exact here. */
 	if (atomic_read(&conn->parked) >= SVC_RTC_CONN_PARKED) {
@@ -4525,8 +4953,12 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 	/*
 	 * Other connections park concurrently: a ceiling, not a count.
 	 * Every parked call holds a pool rqst, so the ceiling can be
-	 * reached only while the pool holds at least that many, and only
-	 * then are the CPUs' counts summed.
+	 * reached only while the pool holds at least that many; the
+	 * CPUs' counts are summed only then.  That test does not bound the
+	 * cost: calls handed to threads also grow the pool to the cap with
+	 * few calls parked, and for as long as the pool sits at the cap
+	 * with parked below it every call here sums every CPU's shard
+	 * (one cache line per CPU, lines other CPUs write) and goes on.
 	 */
 	if (pool && READ_ONCE(pool->nr) >= svc_rtc_parked_max(serv) &&
 	    svc_rtc_pool_parked(pool) >= svc_rtc_parked_max(serv)) {
@@ -4534,15 +4966,20 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 		goto thread;
 	}
 	if (pool)
-		r = svc_rtc_pool_get(pool);
+		r = svc_rtc_pool_get_live(serv, pool, &stopping);
 	/*
 	 * A pass that took calls before this one holds their rqsts until it
 	 * sends their replies: send them, as the pass between would have,
 	 * before finding the pool empty.
 	 */
-	if (!r && pool && (conn->pending || !llist_empty(&conn->sendq))) {
+	if (!r && !stopping && pool &&
+	    (conn->pending || !llist_empty(&conn->sendq))) {
 		svc_rtc_drain_sends(conn, svc_rtc_conn_dead(conn));
-		r = svc_rtc_pool_get(pool);
+		r = svc_rtc_pool_get_live(serv, pool, &stopping);
+	}
+	if (stopping) {
+		reason = SVC_RTC_FB_STOPPING;
+		goto thread;
 	}
 	if (!r) {
 		if (pool)
@@ -4550,7 +4987,6 @@ static void svc_rtc_fast(struct svc_rtc_conn *conn)
 		reason = SVC_RTC_FB_POOL_EMPTY;
 		goto thread;
 	}
-	svc_rtc_active_get();
 	r->conn = conn;
 	r->queued = false;
 	rqstp = r->rqstp;
@@ -4632,7 +5068,6 @@ static void svc_rtc_pool_free(struct svc_rtc_pool *pool)
 		list_del(&r->all);
 		svc_rtc_rqst_destroy(pool->ops, r);
 	}
-	kfree(pool->rb_busy);
 	kfree(pool->shard);
 	kfree(pool);
 }
@@ -4705,6 +5140,63 @@ VISIBLE_IF_KUNIT int svc_rtc_pool_set(struct svc_serv *serv, unsigned int nr)
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_set);
+
+/*
+ * KUnit: take a free rqst on this CPU through svc_rtc_fast()'s get.  After
+ * the kill it fails, re-enqueues the rqst and sets *@stopping, as
+ * svc_rtc_fast() falls back with SVC_RTC_FB_STOPPING.
+ */
+VISIBLE_IF_KUNIT struct svc_rtc_rqst *svc_rtc_pool_take(struct svc_serv *serv,
+							bool *stopping)
+{
+	struct svc_rtc_pool *pool = serv->sv_rtc_pool;
+
+	*stopping = false;
+	if (!pool)
+		return NULL;
+	return svc_rtc_pool_get_live(serv, pool, stopping);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_take);
+
+/* KUnit: release @r on this CPU as a finished call does. */
+VISIBLE_IF_KUNIT void svc_rtc_pool_give(struct svc_rtc_rqst *r)
+{
+	svc_rtc_pool_put(r);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_pool_give);
+
+/* KUnit: pin @xprt's connection as a run pass does (svc_rtc_pin()). */
+VISIBLE_IF_KUNIT void svc_rtc_kunit_pin(struct svc_xprt *xprt)
+{
+	svc_rtc_pin(xprt->xpt_rtc);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_pin);
+
+/* KUnit: drop that pin as the pass's end does (svc_rtc_run_done()). */
+VISIBLE_IF_KUNIT void svc_rtc_kunit_unpin(struct svc_xprt *xprt)
+{
+	svc_rtc_run_done(xprt);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_unpin);
+#endif
+
+#if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
+/*
+ * KUnit: runs and rqsts of @serv in use, exact.  Same gate as
+ * SVC_RTC_KUNIT_MIRROR: other builds do not keep the count.
+ */
+long svc_rtc_active_read(struct svc_serv *serv)
+{
+	return atomic_read(&serv->sv_rtc_active);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_active_read);
+
+/* KUnit: the calls handed to threads whose rqsts @serv's pool still holds. */
+unsigned int svc_rtc_kunit_handed(struct svc_serv *serv)
+{
+	return svc_rtc_pool_handed(serv->sv_rtc_pool);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_handed);
 #endif
 
 /* The target for @parked calls in flight: half again, at least a step. */
@@ -4715,7 +5207,8 @@ static unsigned int svc_rtc_pool_headroom(unsigned int parked)
 }
 
 /*
- * The pool's floor: the headroom of one call per nfsd thread.  A free
+ * The pool's floor: the headroom of one call per thread of the service's
+ * ceiling (svc_serv_maxthreads()), not per running thread.  A free
  * rqst goes back to the list of the CPU that released it, and a CPU
  * whose list is empty takes one another CPU released, whose svc_rqst is
  * then cold in its cache.  With only one rqst per thread most of the
@@ -4725,7 +5218,7 @@ static unsigned int svc_rtc_pool_headroom(unsigned int parked)
  */
 static unsigned int svc_rtc_pool_floor(const struct svc_serv *serv)
 {
-	return svc_rtc_pool_headroom(READ_ONCE(serv->sv_nrthreads));
+	return svc_rtc_pool_headroom(svc_serv_maxthreads(serv));
 }
 
 static void svc_rtc_pool_decay_arm(struct svc_rtc_pool *pool)
@@ -4777,7 +5270,7 @@ static void svc_rtc_pool_size(struct svc_serv *serv)
 }
 
 /**
- * svc_rtc_pool_resize - Follow the service's thread count
+ * svc_rtc_pool_resize - Follow the service's thread ceiling
  * @serv: service
  *
  * An armed pool holds svc_rtc_pool_floor(), half again as many rqsts as
@@ -4795,11 +5288,14 @@ void svc_rtc_pool_resize(struct svc_serv *serv)
 EXPORT_SYMBOL_GPL(svc_rtc_pool_resize);
 
 /*
- * A call found no free rqst (SVC_RTC_POOL_GROW): if there is still none,
- * the pool holds its floor and at least 3/4 of it is parked
- * on async I/O, raise the target to the parked calls' headroom, capped
- * at svc_rtc_parked_max().  Calls handed to threads are not parked, so
- * they never grow the pool.
+ * A call found no free rqst (SVC_RTC_POOL_GROW): if the pool holds its
+ * floor (svc_rtc_pool_floor()) and at least 3/4 of it is held by calls in
+ * flight, parked on async I/O or handed to threads (stable WRITEs),
+ * raise the target to those calls' headroom, capped at
+ * svc_rtc_parked_max().  A handed call stays in the count until its
+ * thread releases the rqst.  The free lists are not consulted: a release on
+ * any CPU can refill one between the miss and this fill, which must
+ * still grow the pool for the parked calls.
  */
 static void svc_rtc_pool_fill(struct work_struct *work)
 {
@@ -4812,9 +5308,8 @@ static void svc_rtc_pool_fill(struct work_struct *work)
 	if (serv->sv_rtc_pool == pool &&
 	    test_and_clear_bit(SVC_RTC_POOL_GROW, &pool->flags) &&
 	    !test_bit(SVC_RTC_POOL_NOGROW, &pool->flags) &&
-	    svc_rtc_pool_empty(pool) &&
 	    pool->nr >= svc_rtc_pool_floor(serv)) {
-		parked = svc_rtc_pool_parked(pool);
+		parked = svc_rtc_pool_parked(pool) + svc_rtc_pool_handed(pool);
 		/* The high water is taken here and at decay only. */
 		if (parked > READ_ONCE(pool->hw))
 			WRITE_ONCE(pool->hw, parked);
@@ -4847,7 +5342,7 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 		mutex_unlock(&svc_rtc_mutex);
 		return;
 	}
-	now = svc_rtc_pool_parked(pool);
+	now = svc_rtc_pool_parked(pool) + svc_rtc_pool_handed(pool);
 	recent = max(READ_ONCE(pool->hw), now);
 	WRITE_ONCE(pool->hw, now);
 	pool->want = min(pool->want, svc_rtc_pool_headroom(recent));
@@ -4860,50 +5355,20 @@ static void svc_rtc_pool_decay(struct work_struct *work)
 }
 
 /*
- * svc_rtc_rebalance_ms and svc_rtc_rebalance_gap: placement counts work
- * items, and a work item is a whole connection, so the CPUs it spreads
- * them over end up unevenly busy (one connection on one CPU, two on the
- * next).  Every svc_rtc_rebalance_ms (0, the default, is off) the pool
- * compares the CPUs the work items may run on (svc_rtc_cpus; every online
- * CPU when it is empty) by how busy each was since the last pass, and
- * moves one connection from the busiest that holds any to the least busy,
- * when the gap is more than a connection's share of the busiest (its busy
- * over its connections) plus svc_rtc_rebalance_gap points: a move that
- * would only trade which CPU is the busiest is not made.  The work item
+ * svc_rtc_rebalance_ms: placement counts work items, and connections that
+ * connect at once can race to one CPU.  Every svc_rtc_rebalance_ms
+ * (default 100; 0 is every second) the pool rereads the NAPI CPUs and, in
+ * each node, moves one connection off a CPU it may not use, else from
+ * the CPU holding the most to the CPU holding the fewest when they
+ * differ by two or more.  Counts only, never across nodes, never onto a
+ * NAPI CPU.  The counts cover every service; a CPU whose connections are
+ * all another service's is left to that service's pass.  The work item
  * runs where the connection's CPU says at its next queue.
  */
-static unsigned int svc_rtc_rebalance_ms __read_mostly;
+static unsigned int svc_rtc_rebalance_ms __read_mostly = 100;
 module_param(svc_rtc_rebalance_ms, uint, 0644);
 MODULE_PARM_DESC(svc_rtc_rebalance_ms,
-		 "Milliseconds between moves of a run-to-completion connection off the busiest CPU (0: off)");
-static unsigned int svc_rtc_rebalance_gap __read_mostly = 10;
-module_param(svc_rtc_rebalance_gap, uint, 0644);
-MODULE_PARM_DESC(svc_rtc_rebalance_gap,
-		 "Points of busy past a connection's share before a connection is moved (default 10)");
-/*
- * svc_rtc_rebalance_count: when every CPU holding two or more connections
- * reads fully busy, busy cannot tell a CPU with five from one with two.
- * With it set, each pass first compares the eligible CPUs by how many
- * connections they hold, and moves one from the CPU holding the most
- * (the busiest of those) to the CPU holding the fewest (the least busy of
- * those) when the two differ by two or more, so that the counts settle
- * within one of each other.  Only when they already do is the busy rule
- * above applied.
- */
-static bool svc_rtc_rebalance_count __read_mostly;
-module_param(svc_rtc_rebalance_count, bool, 0644);
-MODULE_PARM_DESC(svc_rtc_rebalance_count,
-		 "Rebalance run-to-completion connections by count first, to within one a CPU (default N)");
-
-static u64 svc_rtc_cpu_busy_ns(int cpu)
-{
-	struct kernel_cpustat kcs;
-
-	kcpustat_cpu_fetch(&kcs, cpu);
-	return kcs.cpustat[CPUTIME_USER] + kcs.cpustat[CPUTIME_NICE] +
-	       kcs.cpustat[CPUTIME_SYSTEM] + kcs.cpustat[CPUTIME_IRQ] +
-	       kcs.cpustat[CPUTIME_SOFTIRQ] + kcs.cpustat[CPUTIME_STEAL];
-}
+		 "Milliseconds between run-to-completion connection count rebalance passes (default 100; 0: every second)");
 
 static void svc_rtc_rebalance(struct work_struct *work)
 {
@@ -4913,78 +5378,57 @@ static void svc_rtc_rebalance(struct work_struct *work)
 	unsigned int ms = READ_ONCE(svc_rtc_rebalance_ms);
 	const struct cpumask *allowed = svc_rtc_allowed();
 	struct svc_serv *serv = pool->serv;
-	unsigned int hi_pct = 0, lo_pct = UINT_MAX, share;
-	unsigned int most_pct = 0, fewest_pct = UINT_MAX;
-	int cpu, hi = -1, lo = -1, placed;
-	int most = -1, fewest = -1, most_n = -1, fewest_n = INT_MAX;
-	bool by_count = READ_ONCE(svc_rtc_rebalance_count);
-	u64 now = ktime_get_ns(), wall = now - pool->rb_when;
 	struct svc_xprt *xprt;
-	bool first = !pool->rb_when;
+	int nid;
 
-	pool->rb_when = now;
-	for_each_online_cpu(cpu) {
-		u64 busy = svc_rtc_cpu_busy_ns(cpu);
-		u64 delta = busy - pool->rb_busy[cpu];
-		unsigned int pct;
+	svc_rtc_napi_scan();
+	for_each_online_node(nid) {
+		const struct cpumask *node = cpumask_of_node(nid);
+		int cpu, hi = -1, lo = -1, bad = -1, tier;
+		int hi_n = 0, lo_n = INT_MAX;
 
-		pool->rb_busy[cpu] = busy;
-		if (first || !ms || !wall)
-			continue;
-		if (allowed && !cpumask_test_cpu(cpu, allowed))
-			continue;
-		pct = min_t(u64, div64_u64(delta * 100, wall), 100);
-		placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, cpu));
-		if (placed > 0 && pct > hi_pct) {
-			hi_pct = pct;
-			hi = cpu;
-		}
-		if (pct < lo_pct) {
-			lo_pct = pct;
-			lo = cpu;
-		}
-		if (!by_count)
-			continue;
-		if (!svc_rtc_cpu_eligible(cpu, serv->sv_rtc_rxcpus,
-					  cpu_online_mask, allowed))
-			continue;
-		if (placed > most_n || (placed == most_n && pct > most_pct)) {
-			most_n = placed;
-			most_pct = pct;
-			most = cpu;
-		}
-		if (placed < fewest_n ||
-		    (placed == fewest_n && pct < fewest_pct)) {
-			fewest_n = placed;
-			fewest_pct = pct;
-			fewest = cpu;
-		}
-	}
-	if (most >= 0 && fewest >= 0 && most_n - fewest_n >= 2) {
-		hi = most;
-		lo = fewest;
-		goto move;
-	}
-	if (hi < 0 || lo < 0 || hi == lo)
-		goto out;
-	placed = atomic_read(per_cpu_ptr(&svc_rtc_placed, hi));
-	share = hi_pct / max(placed, 1);
-	if (hi_pct - lo_pct <= share + READ_ONCE(svc_rtc_rebalance_gap))
-		goto out;
-move:
-	spin_lock_bh(&serv->sv_lock);
-	list_for_each_entry(xprt, &serv->sv_tempsocks, xpt_list) {
-		struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+		for (tier = allowed ? 0 : 1; tier < 2 && lo < 0; tier++) {
+			bad = -1;
+			for_each_cpu_and(cpu, node, cpu_online_mask) {
+				int n = atomic_read(per_cpu_ptr(&svc_rtc_placed,
+								cpu));
 
-		if (conn && READ_ONCE(conn->cpu) == hi &&
-		    !test_bit(XPT_DEAD, &xprt->xpt_flags)) {
-			svc_rtc_set_cpu(conn, lo);
-			atomic_long_inc(&svc_rtc_rebalanced);
-			break;
+				if (!svc_rtc_cpu_eligible(cpu, &svc_rtc_napi_mask,
+							  cpu_online_mask,
+							  tier ? NULL : allowed)) {
+					if (n > 0)
+						bad = cpu;
+					continue;
+				}
+				if (n > hi_n) {
+					hi_n = n;
+					hi = cpu;
+				}
+				if (n < lo_n) {
+					lo_n = n;
+					lo = cpu;
+				}
+			}
 		}
+		if (lo < 0)
+			continue;
+		if (bad >= 0)
+			hi = bad;
+		else if (hi_n - lo_n < 2)
+			continue;
+		spin_lock_bh(&serv->sv_lock);
+		list_for_each_entry(xprt, &serv->sv_tempsocks, xpt_list) {
+			struct svc_rtc_conn *conn = READ_ONCE(xprt->xpt_rtc);
+
+			if (conn && READ_ONCE(conn->cpu) == hi &&
+			    !test_bit(XPT_DEAD, &xprt->xpt_flags)) {
+				svc_rtc_set_cpu(conn, lo);
+				atomic_long_inc(&svc_rtc_rebalanced);
+				break;
+			}
+		}
+		spin_unlock_bh(&serv->sv_lock);
 	}
-	spin_unlock_bh(&serv->sv_lock);
-out:
 	queue_delayed_work(system_dfl_wq, &pool->rebalance,
 			   ms ? msecs_to_jiffies(ms) : HZ);
 }
@@ -5018,10 +5462,7 @@ static void svc_thread_wake_next(struct svc_rqst *rqstp,
 				     lwq_empty(&pool->sp_xprts) &&
 				     lwq_empty(&pool->sp_rtc_rqsts))
 		return;
-	if (!svc_pool_wake_idle_thread(pool) &&
-	    svc_pool_has_siblings(serv, pool))
-		svc_pool_wake_sibling(serv->sv_pools, serv->sv_pool_ext,
-				      pool->sp_id);
+	svc_pool_wake_for_work(serv, pool);
 }
 
 /* Run an rtc call handed to @pool on @thr; see svc_rtc_thread_run(). */
@@ -5048,10 +5489,12 @@ static bool svc_rtc_thread_run_from(struct svc_rqst *thr,
 	clear_bit(RQ_RTC_TRY, &rqstp->rq_flags);
 	clear_bit(RQ_RTC_MISS, &rqstp->rq_flags);
 	svc_process(rqstp);
-	/* An rqst in use holds sv_rtc_active: the pool stays. */
+	/* An rqst in use holds sv_rtc_ref: the pool stays. */
 	ops = rqstp->rq_server->sv_rtc_pool->ops;
 	if (ops->rqst_done)
 		ops->rqst_done(rqstp);
+	/* Before the release: the rqst's sv_rtc_ref keeps the pool alive. */
+	atomic_dec(svc_rtc_shard_handed(rqstp->rq_server->sv_rtc_pool));
 	svc_rtc_rqst_release(r);
 	return true;
 }
@@ -5573,7 +6016,40 @@ static void svc_revisit(struct cache_deferred_req *dreq, int too_many)
  * Save the request off for later processing. Only a Call that fits
  * entirely in rq_arg.head[0] can be deferred.
  */
-static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp);
+static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp, gfp_t gfp,
+					    struct list_head *arg_pages,
+					    unsigned int arg_page_len);
+
+/*
+ * Whether __svc_defer() can make a new deferral for @rqstp: on TCP the
+ * call is head, payload and tail, and a __GFP_NOFAIL one fits order 1.
+ */
+static bool __svc_defer_fits(struct svc_rqst *rqstp, gfp_t gfp,
+			     unsigned int arg_page_len)
+{
+	size_t head = rqstp->rq_arg.head[0].iov_len;
+	size_t tail = arg_page_len ? rqstp->rq_arg.tail[0].iov_len : 0;
+
+	return rqstp->rq_arg.len <= head + arg_page_len + tail &&
+	       !WARN_ON_ONCE((gfp & __GFP_NOFAIL) &&
+			     sizeof(struct svc_deferred_req) + head + tail >
+			     (PAGE_SIZE << 1));
+}
+
+/**
+ * svc_defer_rx_region_fits - Whether a first park of @rqstp can be made
+ * @rqstp: RPC transaction context
+ * @arg_page_len: its payload's length in bytes, 0 if none
+ *
+ * A caller that releases the payload before svc_defer_rx_region() asks
+ * first, so a refusal leaves the call untouched.
+ */
+bool svc_defer_rx_region_fits(struct svc_rqst *rqstp,
+			      unsigned int arg_page_len)
+{
+	return __svc_defer_fits(rqstp, GFP_KERNEL | __GFP_NOFAIL, arg_page_len);
+}
+EXPORT_SYMBOL_GPL(svc_defer_rx_region_fits);
 
 static struct cache_deferred_req *svc_defer(struct cache_req *req)
 {
@@ -5587,13 +6063,17 @@ static struct cache_deferred_req *svc_defer(struct cache_req *req)
 	}
 	if (!test_bit(RQ_USEDEFERRAL, &rqstp->rq_flags))
 		return NULL;
-	dr = __svc_defer(rqstp);
+	if (rqstp->rq_arg.page_len)
+		return NULL; /* if more than a page, give up FIXME */
+	dr = __svc_defer(rqstp, GFP_KERNEL, NULL, 0);
 	return dr ? &dr->handle : NULL;
 }
 
 /**
  * svc_defer_rx_region - Park a request until region pages are free
  * @rqstp: RPC transaction context, its call decoded and nothing run yet
+ * @arg_pages: at its first park, the copy of its WRITE payload, or NULL
+ * @arg_page_len: the payload's length in bytes, 0 if none
  *
  * Unlike cache deferral this ignores RQ_USEDEFERRAL, which NFSv4 decoding
  * clears: no operation has run, so replaying the call is safe.  The parked
@@ -5602,16 +6082,24 @@ static struct cache_deferred_req *svc_defer(struct cache_req *req)
  * marked RQ_DROPME and the caller sends no reply; svc_revisit_rx_region()
  * replays it.
  *
- * Return: the parked request, or NULL if it cannot be parked.
+ * The deferral cannot fail: the call (head and tail) is in one head page,
+ * so it is allocated __GFP_NOFAIL at order 1 at most, and a replay reuses
+ * it.  The payload pages, if any, are owned by the deferral from here on.
+ *
+ * Return: the parked request, or NULL for a work item (RQ_RTC_TRY), which
+ * cannot sleep and is marked RQ_RTC_MISS.
  */
-struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp)
+struct svc_deferred_req *svc_defer_rx_region(struct svc_rqst *rqstp,
+					     struct list_head *arg_pages,
+					     unsigned int arg_page_len)
 {
-	/* A work item does not park (__svc_defer() allocates GFP_KERNEL). */
+	/* A work item does not park (__svc_defer() may sleep). */
 	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) {
 		svc_rtc_miss(rqstp, SVC_RTC_FB_REGION_PARK);
 		return NULL;
 	}
-	return __svc_defer(rqstp);
+	return __svc_defer(rqstp, GFP_KERNEL | __GFP_NOFAIL, arg_pages,
+			   arg_page_len);
 }
 EXPORT_SYMBOL_GPL(svc_defer_rx_region);
 
@@ -5625,26 +6113,53 @@ void svc_revisit_rx_region(struct svc_deferred_req *dr)
 }
 EXPORT_SYMBOL_GPL(svc_revisit_rx_region);
 
-static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp)
+/* Swap @dr's payload pages with the thread's rq_pages[1..k]. */
+static void svc_deferred_swap_pages(struct svc_rqst *rqstp,
+				    struct svc_deferred_req *dr)
+{
+	struct page **pp = rqstp->rq_pages + 1;
+	struct page *page;
+	LIST_HEAD(swapped);
+
+	while (!list_empty(&dr->arg_pages)) {
+		page = list_first_entry(&dr->arg_pages, struct page, lru);
+		list_del(&page->lru);
+		list_add_tail(&(*pp)->lru, &swapped);
+		*pp++ = page;
+	}
+	list_splice(&swapped, &dr->arg_pages);
+}
+
+static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp, gfp_t gfp,
+					    struct list_head *arg_pages,
+					    unsigned int arg_page_len)
 {
 	struct svc_deferred_req *dr;
 
-	if (rqstp->rq_arg.page_len)
-		return NULL; /* if more than a page, give up FIXME */
 	if (rqstp->rq_deferred) {
 		dr = rqstp->rq_deferred;
 		rqstp->rq_deferred = NULL;
+		/* A re-park: the payload goes back to the deferral. */
+		if (dr->arg_page_len)
+			svc_deferred_swap_pages(rqstp, dr);
 	} else {
-		size_t size;
+		size_t head = rqstp->rq_arg.head[0].iov_len;
+		size_t tail = arg_page_len ? rqstp->rq_arg.tail[0].iov_len : 0;
+		size_t size = sizeof(struct svc_deferred_req) + head + tail;
 
-		if (rqstp->rq_arg.len > rqstp->rq_arg.head[0].iov_len)
+		if (!__svc_defer_fits(rqstp, gfp, arg_page_len)) {
+			if (arg_pages)
+				svc_deferred_free_pages(arg_pages);
 			return NULL;
-
-		/* FIXME maybe discard if size too large */
-		size = sizeof(struct svc_deferred_req) + rqstp->rq_arg.len;
-		dr = kmalloc(size, GFP_KERNEL);
+		}
+		dr = kmalloc(size, gfp);
 		if (dr == NULL)
 			return NULL;
+		INIT_LIST_HEAD(&dr->arg_pages);
+		if (arg_pages)
+			list_splice_init(arg_pages, &dr->arg_pages);
+		dr->arg_page_len = arg_page_len;
+		dr->arg_head_len = head;
 
 		dr->rx_region.parked = false;
 		dr->handle.owner = rqstp->rq_server;
@@ -5654,10 +6169,12 @@ static struct svc_deferred_req *__svc_defer(struct svc_rqst *rqstp)
 		dr->daddr = rqstp->rq_daddr;
 		dr->daddrlen = rqstp->rq_daddrlen;
 		dr->secure = test_bit(RQ_SECURE, &rqstp->rq_flags);
-		dr->argslen = rqstp->rq_arg.len >> 2;
+		dr->argslen = (head + tail) >> 2;
 
-		memcpy(dr->args, rqstp->rq_arg.head[0].iov_base,
-		       dr->argslen << 2);
+		memcpy(dr->args, rqstp->rq_arg.head[0].iov_base, head);
+		if (tail)
+			memcpy((char *)dr->args + head,
+			       rqstp->rq_arg.tail[0].iov_base, tail);
 	}
 	dr->xprt_ctxt = rqstp->rq_xprt_ctxt;
 	rqstp->rq_xprt_ctxt = NULL;
@@ -5683,6 +6200,19 @@ static noinline int svc_deferred_recv(struct svc_rqst *rqstp)
 	rqstp->rq_arg.head[0].iov_len = dr->argslen << 2;
 	rqstp->rq_arg.page_len = 0;
 	rqstp->rq_arg.len     = dr->argslen << 2;
+	if (dr->arg_page_len) {
+		/* A region park's copied payload: head, pages, tail (§4). */
+		struct xdr_buf *arg = &rqstp->rq_arg;
+
+		svc_deferred_swap_pages(rqstp, dr);
+		arg->head[0].iov_len = dr->arg_head_len;
+		arg->pages = rqstp->rq_pages + 1;
+		arg->page_base = 0;
+		arg->page_len = dr->arg_page_len;
+		arg->tail[0].iov_base = (char *)dr->args + dr->arg_head_len;
+		arg->tail[0].iov_len = (dr->argslen << 2) - dr->arg_head_len;
+		arg->len = (dr->argslen << 2) + dr->arg_page_len;
+	}
 	rqstp->rq_prot        = dr->prot;
 	memcpy(&rqstp->rq_addr, &dr->addr, dr->addrlen);
 	rqstp->rq_addrlen     = dr->addrlen;
@@ -5698,8 +6228,17 @@ static noinline int svc_deferred_recv(struct svc_rqst *rqstp)
 
 	dr->xprt_ctxt = NULL;
 	svc_xprt_received(rqstp->rq_xprt);
-	return dr->argslen << 2;
+	return rqstp->rq_arg.len;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* KUnit: receive the deferral in rqstp->rq_deferred, as a replay does. */
+int svc_deferred_kunit_recv(struct svc_rqst *rqstp)
+{
+	return svc_deferred_recv(rqstp);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_deferred_kunit_recv);
+#endif
 
 
 static struct svc_deferred_req *svc_deferred_dequeue(struct svc_xprt *xprt)

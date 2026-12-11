@@ -1,3 +1,37 @@
+* Thu Dec 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.1]
+- Add 10M-IOPS-canary, built on NFS-NFSD-XFS-IO500-ior-hard-canary: the
+  SUNRPC, NFS and NFSD patches of David Flynn's
+  mike-canary-overlays-20261209 overlay and what they depend on, each
+  cherry-picked and adapted to this canary where it changed under them,
+  each such commit saying so; the overlay's other patches are left out
+  (from David Flynn).  NFSD keeps READ and WRITE off the page cache LRU
+  by default (io_cache_read and io_cache_write default to 2, direct),
+  runs NFSv3 WRITE to completion by default, and serves NFSv4.1
+  SEQUENCE, PUTFH and READ or WRITE, stable WRITEs and NFSv4.2 READ_PLUS
+  on the run-to-completion work item.  SEQUENCE, the session slots and
+  the READ and WRITE stateid lookups take no nn->client_lock, cl_lock or
+  fi_lock, a session may grow to 65536 slots, each thread keeps the file
+  handles it decoded last in a 4-way set-associative cache
+  (fh_borrow_slots, default 1024), fs_locations lists the server's own
+  addresses when none are configured, and a WRITE's c/mtime stay in core
+  where XFS honours the new IOCB_LAZYTIME.  The NFS client's NFSv4.1
+  slot table claims slots lock-free from a table-wide bitmap and asks
+  for 16384 of them (nfs.max_session_slots); v4.1+ trunk discovery runs
+  under SP4_MACH_CRED, and an NFSv3 mount can name a set of server
+  addresses (trunkaddr=).  An O_DSYNC direct write asks for
+  NFS_DATA_SYNC and returns its sync error, fsync sends the delegated
+  mtime and no COMMIT it does not need, and nfs.nowait_writable defaults
+  to auto.  SUNRPC splits a client's per-task state into per-CPU shards,
+  runs the first RPC leg inline with MSG_MORE batched sends and the
+  reply leg in the receive worker, reuses request slots and per-CPU
+  AUTH_UNIX creds, and allocates rpciod unbound by default
+  (rpciod_per_cpu=N); the server places run-to-completion connections on
+  the least-loaded CPU and keeps 4 MiB of reply pages per CPU for
+  recycling (svc_reply_recycle) by default.  XFS serves NOWAIT direct
+  overwrites of a written extent without the ILOCK and skips the IOLOCK
+  for async single-block kernel direct reads.  The topic's 13 KUnit
+  suites are enabled as modules
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct

@@ -9,7 +9,9 @@
 
 #include <linux/namei.h>
 #include <linux/jhash.h>
+#include <linux/blk_types.h>
 #include <linux/sunrpc/svc_xprt.h>
+#include <linux/sunrpc/svcsock.h>
 #include <kunit/visibility.h>
 
 #include "nfsd.h"
@@ -30,18 +32,22 @@ EXPORT_SYMBOL_IF_KUNIT(nfs_svc_decode_WRITE3args);
  * @proc: the call's procedure
  * @head: the record's first bytes, from the xid
  * @len: how many of them, a multiple of XDR_UNIT
+ * @place: if not NULL, where a sector-aligned WRITE's data lies (else
+ *          left zero)
  *
  * The transport asks before it loans a record's pages, so the WRITEs
  * bound for one filesystem can be counted and the rest held back
  * (svc_rx_target_register()).  The credential and the verifier are skipped
- * by their lengths; the file handle's fsid is the filesystem.
+ * by their lengths; the file handle's fsid is the filesystem.  A copied
+ * WRITE is placed by @place: its data at the in-page offset of offset3, so
+ * the direct-I/O split sees file-page-aligned memory.
  *
  * Return values:
  *   %0: not an NFSv3 WRITE, or the handle is not within @head
  *   nonzero: a key for the handle's fsid
  */
 u32 nfs3svc_rx_target(u32 vers, u32 proc, const __be32 *head,
-		      unsigned int len)
+		      unsigned int len, struct svc_rx_place *place)
 {
 	unsigned int n = len / XDR_UNIT, i = 7, fh_len, kl;
 	u32 cred_len, verf_len;
@@ -68,6 +74,24 @@ u32 nfs3svc_rx_target(u32 vers, u32 proc, const __be32 *head,
 	if (fh_len < 8 || fh_len > NFS3_FHSIZE || i + XDR_QUADLEN(fh_len) > n)
 		return 0;
 	fh = (const u8 *)&head[i];
+	/*
+	 * offset3 (two words), count3, stable_how, then the data's length.
+	 * Placed only when offset3 and count3 are whole sectors: the data
+	 * then starts 512-aligned in memory, the transport's pad is a whole
+	 * number of XDR words, and the header ahead of the data stays within
+	 * the published head.  Any other WRITE keeps the baseline layout.
+	 */
+	if (place && i + XDR_QUADLEN(fh_len) + 5 <= n) {
+		unsigned int o = i + XDR_QUADLEN(fh_len);
+		u32 offset = be32_to_cpu(head[o + 1]);	/* the low word */
+		u32 count = be32_to_cpu(head[o + 2]);
+
+		if (IS_ALIGNED(offset, SECTOR_SIZE) && count >= SECTOR_SIZE &&
+		    IS_ALIGNED(count, SECTOR_SIZE)) {
+			place->payload = (o + 5) * XDR_UNIT;
+			place->align = offset_in_page(offset);
+		}
+	}
 	if (fh[0] != 1)		/* fh_version: fsid type at 2, fsid at 4 */
 		return 0;
 	kl = key_len(fh[2]);
@@ -75,6 +99,7 @@ u32 nfs3svc_rx_target(u32 vers, u32 proc, const __be32 *head,
 		return 0;
 	return jhash(fh + 4, kl, fh[2]) ?: 1;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs3svc_rx_target);
 
 /*
  * XDR encode functions

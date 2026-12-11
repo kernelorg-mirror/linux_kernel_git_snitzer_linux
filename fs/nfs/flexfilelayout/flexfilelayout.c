@@ -1589,7 +1589,7 @@ static int ff_layout_async_handle_error_v4(struct rpc_task *task,
 		 * layout is destroyed and a new valid layout is obtained.
 		 */
 		pnfs_destroy_layout(NFS_I(inode));
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		goto reset;
 	default:
 		break;
@@ -1615,7 +1615,7 @@ static int ff_layout_async_handle_error_v4(struct rpc_task *task,
 		if (devid)
 			nfs4_delete_deviceid(devid->ld, devid->nfs_client,
 					&devid->deviceid);
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		break;
 	default:
 		break;
@@ -2088,8 +2088,8 @@ static void ff_layout_read_count_stats(struct rpc_task *task, void *data)
 	struct nfs_pgio_header *hdr = data;
 
 	ff_layout_read_record_layoutstats_done(task, hdr);
-	rpc_count_iostats_metrics(task,
-	    &NFS_CLIENT(hdr->inode)->cl_metrics[NFSPROC4_CLNT_READ]);
+	rpc_count_iostats_metrics(task, NFS_CLIENT(hdr->inode),
+				  NFSPROC4_CLNT_READ);
 }
 
 static void ff_layout_read_release_work(struct work_struct *work)
@@ -2370,8 +2370,8 @@ static void ff_layout_write_count_stats(struct rpc_task *task, void *data)
 	struct nfs_pgio_header *hdr = data;
 
 	ff_layout_write_record_layoutstats_done(task, hdr);
-	rpc_count_iostats_metrics(task,
-	    &NFS_CLIENT(hdr->inode)->cl_metrics[NFSPROC4_CLNT_WRITE]);
+	rpc_count_iostats_metrics(task, NFS_CLIENT(hdr->inode),
+				  NFSPROC4_CLNT_WRITE);
 }
 
 static void ff_layout_write_release(void *data)
@@ -2468,8 +2468,8 @@ static void ff_layout_commit_count_stats(struct rpc_task *task, void *data)
 	struct nfs_commit_data *cdata = data;
 
 	ff_layout_commit_record_layoutstats_done(task, cdata);
-	rpc_count_iostats_metrics(task,
-	    &NFS_CLIENT(cdata->inode)->cl_metrics[NFSPROC4_CLNT_COMMIT]);
+	rpc_count_iostats_metrics(task, NFS_CLIENT(cdata->inode),
+				  NFSPROC4_CLNT_COMMIT);
 }
 
 static void ff_layout_commit_release(void *data)
@@ -3566,7 +3566,8 @@ static struct pnfs_layoutdriver_type flexfilelayout_type = {
 	.name			= "LAYOUT_FLEX_FILES",
 	.owner			= THIS_MODULE,
 	.flags			= PNFS_LAYOUTGET_ON_OPEN |
-				  PNFS_LAYOUTCOMMIT_IN_CLOSE,
+				  PNFS_LAYOUTCOMMIT_IN_CLOSE |
+				  PNFS_LAYOUTCOMMIT_ON_DATASYNC,
 	.max_layoutget_response	= 4096, /* 1 page or so... */
 	.set_layoutdriver	= ff_layout_set_layoutdriver,
 	.alloc_layout_hdr	= ff_layout_alloc_layout_hdr,

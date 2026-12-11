@@ -957,12 +957,6 @@ out:
 	hdr->release(hdr);
 }
 
-unsigned long
-nfs_reqs_to_commit(struct nfs_commit_info *cinfo)
-{
-	return atomic_long_read(&cinfo->mds->ncommit);
-}
-
 /* NFS_I(cinfo->inode)->commit_mutex held by caller */
 int
 nfs_scan_commit_list(struct list_head *src, struct list_head *dst,
@@ -1542,6 +1536,17 @@ void nfs_writeback_update_inode(struct nfs_pgio_header *hdr)
 		return;
 	}
 
+	/*
+	 * NFSv4 asks for no attributes with an O_DIRECT WRITE
+	 * (nfs4_write_need_cache_consistency_data()); NFSv3 always gets
+	 * wcc_data, so do the same by ignoring it.  The change attribute,
+	 * times and block count are only marked stale, to be revalidated when
+	 * next needed; growth of the file is applied by the direct I/O
+	 * completion (nfs_direct_file_adjust_size_locked()).
+	 */
+	if (hdr->dreq)
+		fattr->valid = 0;
+
 	if (nfs_writeback_update_is_noop(hdr)) {
 		/* As nfs_post_op_update_inode_force_wcc_locked() would */
 		fattr->valid &= ~(NFS_ATTR_FATTR_PRECHANGE
@@ -1584,6 +1589,11 @@ static int nfs_writeback_done(struct rpc_task *task,
 	if (task->tk_status >= 0) {
 		enum nfs3_stable_how committed = hdr->res.verf->committed;
 
+		/*
+		 * Buffered, direct and LOCALIO WRITEs all complete here,
+		 * before ->rpc_release completes the write to its caller.
+		 */
+		nfs_write_note_reply(hdr);
 		if (committed == NFS_UNSTABLE) {
 			/*
 			 * We have some uncommitted data on the server at
@@ -1703,7 +1713,7 @@ bool nfs_commit_end(struct nfs_mds_commit_info *cinfo)
 
 void nfs_commitdata_release(struct nfs_commit_data *data)
 {
-	put_nfs_open_context(data->context);
+	put_nfs_open_context_async(data->context);
 	nfs_commit_free(data);
 }
 EXPORT_SYMBOL_GPL(nfs_commitdata_release);
@@ -1734,9 +1744,6 @@ int nfs_initiate_commit(struct rpc_clnt *clnt, struct nfs_commit_data *data,
 
 	if (nfs_server_capable(data->inode, NFS_CAP_MOVEABLE))
 		task_setup_data.flags |= RPC_TASK_MOVEABLE;
-	/* O_DIRECT commits only, as in nfs_initiate_pgio() */
-	if (data->dreq)
-		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 
 	/* Set up the initial task struct.  */
 	nfs_ops->commit_setup(data, &msg, &task_setup_data.rpc_client);
@@ -1747,6 +1754,15 @@ int nfs_initiate_commit(struct rpc_clnt *clnt, struct nfs_commit_data *data,
 	if (localio)
 		return nfs_local_commit(localio, data, call_ops);
 
+	/* As in nfs_initiate_pgio(): never on a pNFS server */
+	if (
+#if IS_ENABLED(CONFIG_NFS_V4)
+	    !pnfs_enabled_sb(NFS_SERVER(data->inode)) &&
+#endif
+	    rpc_inline_ok(&task_setup_data,
+			  data->dreq ? RPC_INLINE_DIRECT : RPC_INLINE_PAGECACHE,
+			  &data->inode->i_mapping->invalidate_lock))
+		task_setup_data.flags |= RPC_TASK_INLINE_OK;
 	task = rpc_run_task(&task_setup_data);
 	if (IS_ERR(task))
 		return PTR_ERR(task);
@@ -1850,6 +1866,10 @@ static int nfs_submit_commit(struct nfs_commit_data *data, int how)
 				    NFS_SERVER(inode)->nfs_client, data->cred,
 				    data->args.fh, &data->context->nfl,
 				    data->context->mode);
+	/* Before the COMMIT is sent: nfs_file_fsync() never counts an older one. */
+	nfs_commit_note_sent(data);
+	/* Every reply in the count it reads was answered before it is sent. */
+	nfs_commit_note_unstable_seq(data);
 	return nfs_initiate_commit(NFS_CLIENT(inode), data, NFS_PROTO(inode),
 				   data->mds_ops, how,
 				   RPC_TASK_CRED_NOREF | task_flags, localio);
@@ -1920,6 +1940,7 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 	int status = data->task.tk_status;
 	struct nfs_commit_info cinfo;
 	struct folio *folio;
+	bool mismatch = false;
 
 	if (status < 0 && list_empty(&data->pages))
 		mapping_set_error(data->inode->i_mapping, status);
@@ -1956,6 +1977,7 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 		}
 		/* We have a mismatch. Write the page again */
 		dprintk(" mismatch\n");
+		mismatch = true;
 		nfs_mark_request_dirty(req);
 		set_bit(NFS_CONTEXT_WRITE_SYNC,
 			&req->wb_lock_context->open_context->flags);
@@ -1966,6 +1988,11 @@ static void nfs_commit_release_pages(struct nfs_commit_data *data)
 		cond_resched();
 	}
 
+	/*
+	 * Before nfs_commit_end()'s fully ordered atomic_dec_and_test() drops
+	 * rpcs_out and wakes wait_on_commit(): the waiter reads the coverage.
+	 */
+	nfs_commit_note_done(data, mismatch);
 	nfs_init_cinfo(&cinfo, data->inode, data->dreq);
 	nfs_commit_end(cinfo.mds);
 }
@@ -1982,6 +2009,7 @@ static const struct rpc_call_ops nfs_commit_ops = {
 	.rpc_call_prepare = nfs_commit_prepare,
 	.rpc_call_done = nfs_commit_done,
 	.rpc_release = nfs_commit_release,
+	.rpc_leg_nosleep = true,	/* may allocate, never blocks on a slot waiter; the release runs after the pass */
 };
 
 static const struct nfs_commit_completion_ops nfs_commit_completion_ops = {
@@ -2234,8 +2262,13 @@ int nfs_migrate_folio(struct address_space *mapping, struct folio *dst,
 	 *        the folio lock.
 	 */
 	if (folio_test_private(src)) {
-		if (mode == MIGRATE_SYNC)
+		if (mode == MIGRATE_SYNC) {
+			/* Folio locked: keep the flush's RPC legs on rpciod */
+			unsigned int nofs = memalloc_nofs_save();
+
 			nfs_wb_folio(src->mapping->host, src);
+			memalloc_nofs_restore(nofs);
+		}
 		if (folio_test_private(src))
 			return -EBUSY;
 	}

@@ -37,6 +37,7 @@
 #include <linux/sunrpc/metrics.h>
 #include <linux/sunrpc/xprtsock.h>
 #include <linux/sunrpc/xprtrdma.h>
+#include <kunit/visibility.h>
 #include <linux/nfs_fs.h>
 #include <linux/nfs_mount.h>
 #include <linux/nfs4_mount.h>
@@ -178,12 +179,44 @@ bool nfs_sb_active(struct super_block *sb)
 }
 EXPORT_SYMBOL_GPL(nfs_sb_active);
 
+void nfs_sb_deactive_workfn(struct work_struct *work)
+{
+	struct nfs_server *server = container_of(work, struct nfs_server,
+						 deactivate_work);
+
+	/* May free @server; do not touch it after this call. */
+	deactivate_super(server->super);
+}
+
+/*
+ * Drop the superblock reference held on behalf of server->active.
+ *
+ * The final s_active reference must not be dropped by a task that holds
+ * sb->s_umount: writeback holds it shared in __writeback_inodes_wb(), so the
+ * down_write() in deactivate_super() would self-deadlock.  Releases that are
+ * already handed to nfsiod (put_nfs_open_context_async(), the async RPC
+ * release) run without it and drop the final reference inline.  A final
+ * reference dropped while s_umount is held by anyone, which includes every
+ * case where the current task holds it, is handed to nfsiod instead.  A
+ * task that sees s_umount unlocked cannot hold it, so dropping inline then
+ * at worst waits for another holder.
+ *
+ * The queued work owns an s_active reference until it runs, so no other
+ * caller can see s_active == 1 and try to queue it again while pending.
+ */
 void nfs_sb_deactive(struct super_block *sb)
 {
 	struct nfs_server *server = NFS_SB(sb);
 
-	if (atomic_dec_and_test(&server->active))
+	if (!atomic_dec_and_test(&server->active))
+		return;
+	if (atomic_add_unless(&sb->s_active, -1, 1))
+		return;
+	if (!rwsem_is_locked(&sb->s_umount)) {
 		deactivate_super(sb);
+		return;
+	}
+	queue_work(nfsiod_workqueue, &server->deactivate_work);
 }
 EXPORT_SYMBOL_GPL(nfs_sb_deactive);
 
@@ -433,6 +466,7 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 	struct nfs_client *clp = nfss->nfs_client;
 	u32 version = clp->rpc_ops->version;
 	int local_flock, local_fcntl;
+	unsigned int i;
 
 	nfs_show_nfs_version(m, version, clp->cl_minorversion);
 	seq_printf(m, ",rsize=%u", nfss->rsize);
@@ -465,6 +499,8 @@ static void nfs_show_mount_options(struct seq_file *m, struct nfs_server *nfss,
 	rcu_read_unlock();
 	if (clp->cl_nconnect > 0)
 		seq_printf(m, ",nconnect=%u", clp->cl_nconnect);
+	for (i = 0; i < clp->cl_ntrunk; i++)
+		seq_printf(m, ",trunkaddr=%pISc", &clp->cl_trunk[i]);
 	if (version == 4) {
 		if (clp->cl_max_connect > 1)
 			seq_printf(m, ",max_connect=%u", clp->cl_max_connect);
@@ -567,7 +603,7 @@ static void show_lease(struct seq_file *m, struct nfs_server *server)
 	unsigned long expire;
 
 	seq_printf(m, ",lease_time=%ld", clp->cl_lease_time / HZ);
-	expire = clp->cl_last_renewal + clp->cl_lease_time;
+	expire = READ_ONCE(clp->cl_last_renewal) + clp->cl_lease_time;
 	seq_printf(m, ",lease_expired=%ld",
 		   time_after(expire, jiffies) ?  0 : (jiffies - expire) / HZ);
 }
@@ -805,10 +841,10 @@ out:
  * Use the remote server's MOUNT service to request the NFS file handle
  * corresponding to the provided path.
  */
-static int nfs_request_mount(struct fs_context *fc,
-			     struct nfs_fh *root_fh,
-			     rpc_authflavor_t *server_authlist,
-			     unsigned int *server_authlist_len)
+VISIBLE_IF_KUNIT int nfs_request_mount(struct fs_context *fc,
+				       struct nfs_fh *root_fh,
+				       rpc_authflavor_t *server_authlist,
+				       unsigned int *server_authlist_len)
 {
 	struct nfs_fs_context *ctx = nfs_fc2context(fc);
 	struct nfs_mount_request request = {
@@ -822,6 +858,8 @@ static int nfs_request_mount(struct fs_context *fc,
 		.net		= fc->net_ns,
 	};
 	int status;
+	unsigned int k;
+	bool pinned, more;
 
 	if (ctx->mount_server.version == 0) {
 		switch (ctx->version) {
@@ -840,29 +878,49 @@ static int nfs_request_mount(struct fs_context *fc,
 		request.hostname = ctx->nfs_server.hostname;
 
 	/*
-	 * Construct the mount server's address.
+	 * Construct the mount server's address.  A trunkaddr= mount without an
+	 * explicit mountaddr= asks each address of its set in written order and
+	 * steps to the next only on a connect-class error; a MOUNT status is
+	 * final.  The address that answers becomes address 0 (the set keeps its
+	 * members).  Each try but the last is bounded to 5 s.
 	 */
-	if (ctx->mount_server.address.sa_family == AF_UNSPEC) {
-		memcpy(request.sap, &ctx->nfs_server._address,
-		       ctx->nfs_server.addrlen);
-		ctx->mount_server.addrlen = ctx->nfs_server.addrlen;
-	}
-	request.salen = ctx->mount_server.addrlen;
-	nfs_set_port(request.sap, &ctx->mount_server.port, 0);
+	pinned = ctx->mount_server.address.sa_family != AF_UNSPEC;
+	for (k = 0; ; k++) {
+		if (!pinned) {
+			memcpy(request.sap, k ? (void *)&ctx->nfs_server.trunk[k - 1] :
+			       (void *)&ctx->nfs_server._address,
+			       ctx->nfs_server.addrlen);
+			ctx->mount_server.addrlen = ctx->nfs_server.addrlen;
+		}
+		request.salen = ctx->mount_server.addrlen;
+		nfs_set_port(request.sap, &ctx->mount_server.port, 0);
+		more = !pinned && k < ctx->nfs_server.ntrunk;
 
-	/*
-	 * Now ask the mount server to map our export path
-	 * to a file handle.
-	 */
-	if ((request.protocol == XPRT_TRANSPORT_UDP) ==
-	    !(ctx->flags & NFS_MOUNT_TCP))
-		/*
-		 * NFS protocol and mount protocol are both UDP or neither UDP
-		 * so timeouts are compatible.  Use NFS timeouts for MOUNT
-		 */
-		status = nfs_mount(&request, ctx->timeo, ctx->retrans);
-	else
-		status = nfs_mount(&request, NFS_UNSPEC_TIMEO, NFS_UNSPEC_RETRANS);
+		if (more)
+			status = nfs_mount(&request, 50, 0);
+		else if ((request.protocol == XPRT_TRANSPORT_UDP) ==
+			 !(ctx->flags & NFS_MOUNT_TCP))
+			/*
+			 * NFS protocol and mount protocol are both UDP or
+			 * neither UDP so timeouts are compatible.  Use NFS
+			 * timeouts for MOUNT
+			 */
+			status = nfs_mount(&request, ctx->timeo, ctx->retrans);
+		else
+			status = nfs_mount(&request, NFS_UNSPEC_TIMEO,
+					   NFS_UNSPEC_RETRANS);
+		if (!more || (status != -ETIMEDOUT && status != -ECONNREFUSED &&
+			      status != -EHOSTUNREACH && status != -ENETUNREACH))
+			break;
+		dfprintk(MOUNT, "NFS: MOUNT via address %u failed, error %d\n",
+			 k, status);
+	}
+	if (status == 0 && k) {
+		struct sockaddr_storage tmp = ctx->nfs_server._address;
+
+		ctx->nfs_server._address = ctx->nfs_server.trunk[k - 1];
+		ctx->nfs_server.trunk[k - 1] = tmp;
+	}
 	if (status != 0) {
 		dfprintk(MOUNT, "NFS: unable to mount server %s, error %d\n",
 				request.hostname, status);
@@ -871,6 +929,7 @@ static int nfs_request_mount(struct fs_context *fc,
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_request_mount);
 
 static struct nfs_server *nfs_try_mount_request(struct fs_context *fc)
 {
@@ -980,7 +1039,35 @@ EXPORT_SYMBOL_GPL(nfs_try_get_tree);
 #define NFS_MOUNT_CMP_FLAGMASK (NFS_REMOUNT_CMP_FLAGMASK & \
 		~(NFS_MOUNT_UNSHARED | NFS_MOUNT_NORESVPORT))
 
-static int
+/*
+ * A remount may not change the trunkaddr= set.  The MOUNT loop may have made
+ * a trunk member address 0, so the comparison is of the whole set, unordered.
+ * A remount without trunkaddr= keeps the set: its address must be a member.
+ */
+static bool nfs_trunk_differs(const struct nfs_client *clp,
+			      const struct nfs_fs_context *ctx)
+{
+	unsigned int i, j;
+
+	if (ctx->nfs_server.ntrunk && ctx->nfs_server.ntrunk != clp->cl_ntrunk)
+		return true;
+	for (i = 0; i <= ctx->nfs_server.ntrunk; i++) {
+		const struct sockaddr *sap = i ?
+			(const struct sockaddr *)&ctx->nfs_server.trunk[i - 1] :
+			&ctx->nfs_server.address;
+
+		if (rpc_cmp_addr(sap, (struct sockaddr *)&clp->cl_addr))
+			continue;
+		for (j = 0; j < clp->cl_ntrunk; j++)
+			if (rpc_cmp_addr(sap, (struct sockaddr *)&clp->cl_trunk[j]))
+				break;
+		if (j == clp->cl_ntrunk)
+			return true;
+	}
+	return false;
+}
+
+VISIBLE_IF_KUNIT int
 nfs_compare_remount_data(struct nfs_server *nfss,
 			 struct nfs_fs_context *ctx)
 {
@@ -998,13 +1085,16 @@ nfs_compare_remount_data(struct nfs_server *nfss,
 	    ctx->timeo != (10U * nfss->client->cl_timeout->to_initval / HZ) ||
 	    (ctx->options & NFS_OPTION_FSCACHE) != (nfss->options & NFS_OPTION_FSCACHE) ||
 	    ctx->nfs_server.port != nfss->port ||
+	    nfs_trunk_differs(nfss->nfs_client, ctx) ||
 	    ctx->nfs_server.addrlen != nfss->nfs_client->cl_addrlen ||
-	    !rpc_cmp_addr((struct sockaddr *)&ctx->nfs_server.address,
-			  (struct sockaddr *)&nfss->nfs_client->cl_addr))
+	    (!nfss->nfs_client->cl_ntrunk &&
+	     !rpc_cmp_addr((struct sockaddr *)&ctx->nfs_server.address,
+			   (struct sockaddr *)&nfss->nfs_client->cl_addr)))
 		return -EINVAL;
 
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_compare_remount_data);
 
 int nfs_reconfigure(struct fs_context *fc)
 {

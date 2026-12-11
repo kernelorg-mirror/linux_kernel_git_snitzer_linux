@@ -86,6 +86,23 @@ config NFSD4_BVEC_KUNIT_TEST
 	  The suite also checks whole-procedure AUTH_NULL/AUTH_SYS capability and
 	  the copied RPCSEC_GSS fallback.
 
+config NFSD4_FSLOCS_KUNIT_TEST
+	tristate "KUnit tests for the NFSv4 fs_locations server list" if !KUNIT_ALL_TESTS
+	depends on KUNIT && NFSD && NFSD_V4 && IPV6
+	default KUNIT_ALL_TESTS
+	help
+	  Test that an export with no refer= or replicas= answers
+	  fs_locations with one location naming this server: its TCP
+	  listeners' addresses of the request's family, or for a wildcard
+	  listener its net's up, non-loopback, non-virtual interface
+	  addresses, without loopback or link-local addresses or
+	  duplicates, at a rootpath equal to fs_root; and that a refer=
+	  export encodes as before.  It also checks that the list is for v4.1+
+	  only, a v4.0 reply and one with no address to name being unchanged,
+	  that it stops at its cap, and that it encodes the same into a reply's
+	  pages.  The tests are linked into nfsd itself, so a modular build runs
+	  them when nfsd loads.
+
 config NFSD_V2
 	bool "NFS server support for NFS version 2 (DEPRECATED)"
 	depends on NFSD
