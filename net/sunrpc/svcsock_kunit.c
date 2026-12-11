@@ -6550,7 +6550,7 @@ static void svcsock_rx_credit_collapsed_unwaits_test(struct kunit *test)
 		TAIL_LEN = 64,
 		BODY_LEN = 7 * XDR_UNIT + TAIL_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	struct svc_tcp_rx_state *a = svcsock_rx_alloc_state(test, 64);
 	struct svc_tcp_rx_state *c = svcsock_rx_alloc_state(test, 64);
