@@ -170,95 +170,8 @@ static long svcsock_rx_pp_refs(struct page *page)
 	return atomic_long_read(netmem_get_pp_ref_count_ref(page_to_netmem(page)));
 }
 
-static struct svc_rqst *
-svcsock_rx_alloc_request_sized(struct kunit *test,
-			       struct svcsock_rx_fixture *fixture,
-			       unsigned int entries, unsigned int capacity)
-{
-	struct svc_rqst *rqstp;
-	unsigned int i;
-
-	rqstp = kunit_kzalloc(test, sizeof(*rqstp), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp);
-	rqstp->rq_pages = kunit_kcalloc(test, capacity,
-					sizeof(*rqstp->rq_pages), GFP_KERNEL);
-	rqstp->rq_bvec = kunit_kcalloc(test, entries,
-				       sizeof(*rqstp->rq_bvec), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_pages);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_bvec);
-	for (i = 0; i < capacity; i++) {
-		rqstp->rq_pages[i] = svcsock_rx_alloc_page(test);
-		KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_pages[i]);
-	}
-
-	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(entries, capacity,
-							  GFP_KERNEL,
-							  NUMA_NO_NODE);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_tcp_rx);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							svcsock_rx_free_state,
-						      rqstp->rq_tcp_rx), 0);
-	rqstp->rq_xprt = &fixture->svsk->sk_xprt;
-	rqstp->rq_server = fixture->svsk->sk_xprt.xpt_server;
-	rqstp->rq_maxpages = capacity;
-	rqstp->rq_maxbvecs = entries;
-	rqstp->rq_arg.head[0].iov_base = page_address(rqstp->rq_pages[0]);
-	rqstp->rq_arg.head[0].iov_len = PAGE_SIZE;
-	rqstp->rq_arg.pages = rqstp->rq_pages;
-	return rqstp;
-}
-
 /* Defined with the credit tests below. */
 static void svcsock_rx_credit_forget_action(void *svsk);
-
-static struct svcsock_rx_fixture *
-svcsock_rx_alloc_fixture_sized(struct kunit *test, unsigned int entries,
-			       unsigned int capacity)
-{
-	struct svcsock_rx_fixture *fixture;
-	struct svc_serv *serv;
-
-	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, fixture);
-	fixture->svsk = kunit_kzalloc(test,
-				      struct_size(fixture->svsk, sk_pages, capacity),
-			GFP_KERNEL);
-	if (fixture->svsk)
-		svc_tcp_rx_wait_init(fixture->svsk);
-	serv = kunit_kzalloc(test, sizeof(*serv), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, fixture->svsk);
-	KUNIT_ASSERT_NOT_NULL(test, serv);
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test,
-						  svcsock_rx_credit_forget_action,
-						  fixture->svsk), 0);
-
-	fixture->svsk->sk_rx = svc_tcp_rx_state_alloc_entries(entries, capacity,
-							      GFP_KERNEL,
-							      NUMA_NO_NODE);
-	KUNIT_ASSERT_NOT_NULL(test, fixture->svsk->sk_rx);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							svcsock_rx_free_state,
-						      fixture->svsk->sk_rx), 0);
-
-	serv->sv_max_mesg = capacity * PAGE_SIZE;
-	serv->sv_nprogs = 1;
-	serv->sv_programs = &svcsock_rx_test_program;
-	fixture->svsk->sk_maxpages = capacity;
-	fixture->svsk->sk_xprt.xpt_server = serv;
-	/* Classification looks up the budget of the transport's namespace. */
-	fixture->svsk->sk_xprt.xpt_net = &init_net;
-	fixture->rqstp = svcsock_rx_alloc_request_sized(test, fixture, entries,
-							capacity);
-	return fixture;
-}
-
-static struct svcsock_rx_fixture *
-svcsock_rx_alloc_fixture(struct kunit *test, unsigned int capacity)
-{
-	return svcsock_rx_alloc_fixture_sized(test, svc_pages_to_bvecs(capacity),
-					      capacity);
-}
 
 static int svcsock_rx_real_thread(void *data)
 {
@@ -3851,7 +3764,7 @@ svcsock_rx_bounce_env(struct kunit *test, long budget, long reserve, long factor
 							  GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, env);
-	env->fixture = svcsock_rx_alloc_fixture(test, 4);
+	env->fixture = svcsock_rx_real_fixture_pages(test, 5);
 	env->state = env->fixture->rqstp->rq_tcp_rx;
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 			svcsock_rx_budget_off, NULL), 0);
@@ -6375,7 +6288,7 @@ svcsock_rx_lazy_hold_setup(struct kunit *test,
 			   struct svcsock_rx_fixture **out)
 {
 	static const u8 bytes[64];
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_sock *svsk = fixture->svsk;
 	struct svcsock_rx_pp *pp;
 	struct sk_buff *skb;
