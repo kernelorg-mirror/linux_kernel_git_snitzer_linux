@@ -545,10 +545,12 @@ struct rx_loan_consumer {
 	atomic_long_t __percpu	*read_cached;
 	/*
 	 * Its own copies (rx_loan_table_reset_consumer(), rx_loan_tile()),
-	 * also counted in the host-wide total: allocated at its first
-	 * registration, kept until rx_loan_consumer_destroy().
+	 * which the host-wide total sums: allocated at its first
+	 * registration, kept until rx_loan_consumer_destroy(), and on
+	 * @copies_node while allocated.
 	 */
 	struct rx_loan_copies __percpu *copies;
+	struct list_head	copies_node;
 };
 
 /*

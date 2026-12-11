@@ -18,6 +18,7 @@
 #include <linux/exportfs.h>
 #include <linux/sunrpc/svc_xprt.h>
 #include <net/genetlink.h>
+#include <kunit/visibility.h>
 #include <uapi/linux/nfsd_netlink.h>
 
 #include "nfsd.h"
@@ -76,9 +77,11 @@ static void expkey_request(struct cache_detail *cd,
 	(*bpp)[-1] = '\n';
 }
 
+#if !IS_ENABLED(CONFIG_KUNIT)
 static struct svc_expkey *svc_expkey_update(struct cache_detail *cd, struct svc_expkey *new,
 					    struct svc_expkey *old);
 static struct svc_expkey *svc_expkey_lookup(struct cache_detail *cd, struct svc_expkey *);
+#endif
 
 static int expkey_parse(struct cache_detail *cd, char *mesg, int mlen)
 {
@@ -249,6 +252,12 @@ static struct cache_head *expkey_alloc(void)
 static void expkey_flush(void)
 {
 	nfsd_file_cache_purge(current->nsproxy->net_ns);
+	nfsd_exp_slots_drain();
+}
+
+static void svc_export_flush(void)
+{
+	nfsd_exp_slots_drain();
 }
 
 static int expkey_notify(struct cache_detail *cd, struct cache_head *h)
@@ -256,7 +265,7 @@ static int expkey_notify(struct cache_detail *cd, struct cache_head *h)
 	return nfsd_cache_notify(cd, h, NFSD_CACHE_TYPE_EXPKEY);
 }
 
-static const struct cache_detail svc_expkey_cache_template = {
+VISIBLE_IF_KUNIT const struct cache_detail svc_expkey_cache_template = {
 	.owner		= THIS_MODULE,
 	.hash_size	= EXPKEY_HASHMAX,
 	.name		= "nfsd.fh",
@@ -286,7 +295,7 @@ svc_expkey_hash(struct svc_expkey *item)
 	return hash;
 }
 
-static struct svc_expkey *
+VISIBLE_IF_KUNIT struct svc_expkey *
 svc_expkey_lookup(struct cache_detail *cd, struct svc_expkey *item)
 {
 	struct cache_head *ch;
@@ -299,7 +308,7 @@ svc_expkey_lookup(struct cache_detail *cd, struct svc_expkey *item)
 		return NULL;
 }
 
-static struct svc_expkey *
+VISIBLE_IF_KUNIT struct svc_expkey *
 svc_expkey_update(struct cache_detail *cd, struct svc_expkey *new,
 		  struct svc_expkey *old)
 {
@@ -770,7 +779,7 @@ static s64 export_stats_sum(struct export_stats *stats, int counter)
 	return stats ? percpu_counter_sum_positive(&stats->counter[counter]) : 0;
 }
 
-static void export_stats_shutdown(struct nfsd_net *nn)
+VISIBLE_IF_KUNIT void export_stats_shutdown(struct nfsd_net *nn)
 {
 	struct export_stats *stats;
 	struct hlist_node *tmp;
@@ -787,6 +796,16 @@ static void export_stats_shutdown(struct nfsd_net *nn)
 		export_stats_free(stats);
 	}
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* What nfsd_export_init() sets up of an nfsd_net's export statistics. */
+void export_stats_init(struct nfsd_net *nn)
+{
+	spin_lock_init(&nn->export_stats_lock);
+	hash_init(nn->export_stats_hash);
+	INIT_DELAYED_WORK(&nn->export_stats_reaper, export_stats_reap);
+}
+#endif
 
 static void svc_export_release(struct rcu_head *rcu_head)
 {
@@ -988,9 +1007,11 @@ out_free:
 	return err;
 }
 
+#if !IS_ENABLED(CONFIG_KUNIT)
 static struct svc_export *svc_export_update(struct svc_export *new,
 					    struct svc_export *old);
 static struct svc_export *svc_export_lookup(struct svc_export *);
+#endif
 static int check_export(const struct path *path, int *flags,
 			unsigned char *uuid);
 
@@ -1774,7 +1795,7 @@ static struct cache_head *svc_export_alloc(void)
 	return &i->h;
 }
 
-static const struct cache_detail svc_export_cache_template = {
+VISIBLE_IF_KUNIT const struct cache_detail svc_export_cache_template = {
 	.owner		= THIS_MODULE,
 	.hash_size	= EXPORT_HASHMAX,
 	.name		= "nfsd.export",
@@ -1788,6 +1809,7 @@ static const struct cache_detail svc_export_cache_template = {
 	.init		= svc_export_init,
 	.update		= export_update,
 	.alloc		= svc_export_alloc,
+	.flush		= svc_export_flush,
 };
 
 static int
@@ -1801,7 +1823,7 @@ svc_export_hash(struct svc_export *exp)
 	return hash;
 }
 
-static struct svc_export *
+VISIBLE_IF_KUNIT struct svc_export *
 svc_export_lookup(struct svc_export *exp)
 {
 	struct cache_head *ch;
@@ -1814,7 +1836,7 @@ svc_export_lookup(struct svc_export *exp)
 		return NULL;
 }
 
-static struct svc_export *
+VISIBLE_IF_KUNIT struct svc_export *
 svc_export_update(struct svc_export *new, struct svc_export *old)
 {
 	struct cache_head *ch;
@@ -2188,6 +2210,877 @@ gss:
 	return gssexp;
 }
 
+/*
+ * Per-thread export borrow.
+ *
+ * Every NFSv3 request otherwise looks up the one svc_expkey and the one
+ * svc_export that serve it (exp_find_key() and exp_get_by_name()) and
+ * drops the export reference again at fh_put(), so every nfsd thread
+ * walks two hash chains and writes the same two refcounts of each export
+ * it serves.  Instead each nfsd thread keeps up to export_borrow_slots
+ * (expkey, export) pairs in its nfsd_thread_local_info slot, with its own
+ * reference on each, and a request whose (net, auth_domain, fsid type,
+ * fsid) match an entry whose two cache entries are still fresh borrows
+ * that export: no lookup and no refcount write.  A miss fills an empty
+ * entry, or replaces a stale one with the same key, or else the least
+ * recently used, so a server with several exports keeps a hit on each
+ * as long as a thread serves no more of them than it has entries.
+ * fh_put() returns the borrow.  Each rtc pool rqst has a slot too, in its
+ * kzalloc'ed nfsd_thread_local_info; one call at a time owns it, so
+ * "owner" below is that call's work items.
+ *
+ * Slot protocol.  slot->lock guards ->borrowed and ->dead; nothing sleeps
+ * or puts an entry under it.
+ *  - Claim (owner): lock; if ->borrowed, unlock and use rqst_exp_find()
+ *    (a nested fh_verify(), or a drain emptying the slot); else set
+ *    ->borrowed and unlock.
+ *  - While ->borrowed is set only its holder reads or writes the entries,
+ *    so the key match, freshness check, dropping an entry and filling it
+ *    take no lock.  An empty entry never matches.
+ *  - Return, nfsd_exp_slot_return(), the only one: lock; if ->borrowed is
+ *    clear, unlock and warn; if ->dead is set, clear it, unlock, and put
+ *    every entry, then lock again; clear ->borrowed; unlock.
+ *  - Drain, under nfsd_exp_slots_mutex for the whole walk: per slot, lock;
+ *    if ->borrowed, set ->dead and unlock; else set ->borrowed itself,
+ *    unlock, put every entry, lock, clear ->borrowed, unlock.  A drain
+ *    never touches the entries of a slot whose owner holds it.
+ *  - An nfsd thread's first borrow registers its slot on the drain list;
+ *    rtc pool rqst_init registers it before the rqst serves a call.
+ *  - Thread exit or pool rqst_free unlinks the slot under
+ *    nfsd_exp_slots_mutex, then puts every entry and frees them.
+ * Lock order: nn->nfsd_mutex or svc_rtc_mutex, nfsd_exp_slots_mutex,
+ * slot->lock.  Neither outer mutex is taken under nfsd_exp_slots_mutex.
+ *
+ * Freshness, checked on every borrow for both entries: CACHE_VALID set,
+ * CACHE_NEGATIVE and CACHE_CLEANED clear (CACHE_CLEANED is set on every
+ * removal from the hash), not cache_is_expired(), and not past half the
+ * refresh age, where cache_check() would start a refresh upcall.  A miss
+ * fills an entry with the request's own cache_req, which is exactly
+ * rqst_exp_find()'s lookup: it upcalls and defers as that does.
+ *
+ * Drains: the export and expkey caches' ->flush callbacks, which every
+ * write to a flush file (exportfs -r/-u/-f) runs, nfsd_export_flush() and
+ * the netlink cache flush.  So idle threads never pin an unexported
+ * export, its path or its mount.
+ */
+#define NFSD_EXP_SLOT_MAX	64
+
+static unsigned int export_borrow_slots = 16;
+
+static int export_borrow_slots_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	unsigned int n;
+	int ret = kstrtouint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (n > NFSD_EXP_SLOT_MAX)
+		return -EINVAL;
+	WRITE_ONCE(export_borrow_slots, n);
+	return 0;
+}
+
+static const struct kernel_param_ops export_borrow_slots_ops = {
+	.set	= export_borrow_slots_set,
+	.get	= param_get_uint,
+};
+module_param_cb(export_borrow_slots, &export_borrow_slots_ops,
+		&export_borrow_slots, 0644);
+MODULE_PARM_DESC(export_borrow_slots,
+		 "Exports each nfsd thread caches for NFSv3 (0 to 64, 0 disables; read as a thread starts)");
+
+/*
+ * The file handle borrow.  A slot also keeps the dentries of the file
+ * handles it decoded last under its exports: nfsd_set_fh_dentry(), with an
+ * export lent, looks there before exportfs_decode_fh_raw() and on a hit
+ * lends the svc_fh the kept dentry without a reference of its own, as the
+ * export is lent: fh_dentry_lent is set, and fh_put() drops no reference
+ * before it returns the slot.  It saves the decode (the file system's
+ * inode lookup, igrab() and d_obtain_alias(), each taking the inode's
+ * locks) and the puts of what it made, and on a hit the dentry's shared
+ * reference count is not written at all.
+ *
+ * Only a regular file under a no_subtree_check export that does not sign
+ * its handles is kept: there the decode checks nothing but the handle and
+ * the inode, so the same file id under the same export resolves to the
+ * same dentry while its inode lives.  A hit is the whole file id and the
+ * lent export; it misses, and drops the entry, once the file is unlinked,
+ * which a decode would refuse as stale.  The entries are the slot's, under
+ * its protocol above: an export's entries are dropped before the slot's
+ * reference on that export, so a kept dentry never outlives the mount the
+ * export pins, and a drain drops them all.  An unlinked file's entry would
+ * pin its inode, so entries idle for fh_borrow_ttl seconds are dropped by
+ * a sweep of the idle slots, as the open file cache lets go of idle files.
+ */
+#define NFSD_FH_SLOT_MAX	64
+
+static unsigned int fh_borrow_slots = 16;
+
+static int fh_borrow_slots_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+	int ret = kstrtouint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (n > NFSD_FH_SLOT_MAX)
+		return -EINVAL;
+	WRITE_ONCE(fh_borrow_slots, n);
+	return 0;
+}
+
+static const struct kernel_param_ops fh_borrow_slots_ops = {
+	.set	= fh_borrow_slots_set,
+	.get	= param_get_uint,
+};
+module_param_cb(fh_borrow_slots, &fh_borrow_slots_ops, &fh_borrow_slots, 0644);
+MODULE_PARM_DESC(fh_borrow_slots,
+		 "Decoded NFSv3 file handles each nfsd thread keeps (0 to 64, 0 disables; read as a thread starts)");
+
+static unsigned int fh_borrow_ttl = 2;
+module_param(fh_borrow_ttl, uint, 0644);
+MODULE_PARM_DESC(fh_borrow_ttl,
+		 "Seconds a kept file handle may go unused before it is dropped (at least 1)");
+
+static LIST_HEAD(nfsd_exp_slots);
+static DEFINE_MUTEX(nfsd_exp_slots_mutex);
+static DEFINE_PER_CPU(struct nfsd_exp_borrow_counts, nfsd_exp_borrow_pcpu);
+
+static void nfsd_fh_slots_age(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nfsd_fh_age_work, nfsd_fh_slots_age);
+
+/*
+ * An unlinked file's kept dentry that the sweep finds is handed to the
+ * nfsd threads to drop, as the open file cache hands them its closes
+ * (nfsd_file_dispose_list_delayed()): its last reference starts the
+ * file system's freeing of the file (XFS queues the inode's inactivation
+ * on the CPU that drops it), which belongs on nfsd's CPUs, spread over
+ * its threads, and not in one worker that may run anywhere.  Each holds
+ * the export's mount, which the slot no longer pins once the entry is
+ * gone.  A drain drops what is left.
+ */
+struct nfsd_fh_dispose {
+	struct list_head	list;
+	struct path		path;
+};
+
+static LIST_HEAD(nfsd_fh_dispose_list);
+static DEFINE_SPINLOCK(nfsd_fh_dispose_lock);
+
+static unsigned int nfsd_fh_ttl(void)
+{
+	return max(READ_ONCE(fh_borrow_ttl), 1U);
+}
+
+/**
+ * nfsd_exp_borrow_read_counts - sum the per-CPU export borrow counters
+ * @c: filled with the sums
+ */
+void nfsd_exp_borrow_read_counts(struct nfsd_exp_borrow_counts *c)
+{
+	int cpu;
+
+	memset(c, 0, sizeof(*c));
+	for_each_possible_cpu(cpu) {
+		const struct nfsd_exp_borrow_counts *p =
+			per_cpu_ptr(&nfsd_exp_borrow_pcpu, cpu);
+
+		c->hit += READ_ONCE(p->hit);
+		c->mru += READ_ONCE(p->mru);
+		c->fill += READ_ONCE(p->fill);
+		c->evict += READ_ONCE(p->evict);
+		c->skip += READ_ONCE(p->skip);
+		c->drain += READ_ONCE(p->drain);
+		c->bad_return += READ_ONCE(p->bad_return);
+		c->fh_hit += READ_ONCE(p->fh_hit);
+		c->fh_miss += READ_ONCE(p->fh_miss);
+		c->fh_fill += READ_ONCE(p->fh_fill);
+		c->fh_evict += READ_ONCE(p->fh_evict);
+		c->fh_stale += READ_ONCE(p->fh_stale);
+		c->fh_aged += READ_ONCE(p->fh_aged);
+		c->fh_handed += READ_ONCE(p->fh_handed);
+	}
+}
+
+/* One read of each field, so the decision is internally consistent. */
+static bool nfsd_exp_entry_fresh(const struct cache_detail *cd,
+				 const struct cache_head *h, time64_t now)
+{
+	unsigned long flags = READ_ONCE(h->flags);
+	time64_t expiry = READ_ONCE(h->expiry_time);
+	time64_t refreshed = READ_ONCE(h->last_refresh);
+
+	if (!(flags & BIT(CACHE_VALID)) ||
+	    (flags & (BIT(CACHE_NEGATIVE) | BIT(CACHE_CLEANED))))
+		return false;
+	/*
+	 * cache_is_expired(), one second stricter: an entry that
+	 * sunrpc_cache_update() replaced has expiry_time 0, which must miss
+	 * even within the first second after boot.
+	 */
+	if (expiry <= now || READ_ONCE(cd->flush_time) >= refreshed)
+		return false;
+	/*
+	 * cache_check() starts a refresh upcall past half the refresh age;
+	 * once one is pending it returns the entry as it stands until the
+	 * entry expires, so a borrow may too, rather than miss on every
+	 * call until mountd answers.
+	 */
+	return now - refreshed <= (expiry - refreshed) / 2 ||
+	       (flags & BIT(CACHE_PENDING));
+}
+
+/* Drop one kept file handle and its file.  May sleep; the slot is held. */
+static void nfsd_fh_ent_put(struct nfsd_fh_slot_ent *f)
+{
+	if (f->nf)
+		nfsd_file_put(f->nf);
+	if (f->dentry)
+		dput(f->dentry);
+	memset(f, 0, sizeof(*f));
+}
+
+/*
+ * Hand one kept file handle's dentry to the nfsd threads, with a
+ * reference on its export's mount, and empty the entry.  Returns false,
+ * leaving the entry as it was, if no memory is to be had.  The slot is
+ * held, so its export, and the service of a thread that owns the slot,
+ * are alive.
+ */
+static bool nfsd_fh_ent_dispose(struct nfsd_fh_slot_ent *f)
+{
+	struct nfsd_net *nn = net_generic(f->exp->cd->net, nfsd_net_id);
+	struct nfsd_fh_dispose *d;
+
+	d = kmalloc(sizeof(*d), GFP_KERNEL | __GFP_NOWARN);
+	if (!d)
+		return false;
+	/* the file holds its own path: put it here, the sweep may sleep */
+	if (f->nf)
+		nfsd_file_put(f->nf);
+	d->path.mnt = mntget(f->exp->ex_path.mnt);
+	d->path.dentry = f->dentry;
+	memset(f, 0, sizeof(*f));
+	INIT_LIST_HEAD(&d->list);
+	nfsd_dispose_queue(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list,
+			   &d->list, READ_ONCE(nn->nfsd_serv));
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_handed);
+	return true;
+}
+
+/* Drop the dentries and mounts on @batch.  May sleep. */
+static void nfsd_fh_dispose_put(struct list_head *batch)
+{
+	struct nfsd_fh_dispose *d, *n;
+
+	list_for_each_entry_safe(d, n, batch, list) {
+		list_del(&d->list);
+		path_put(&d->path);
+		kfree(d);
+	}
+}
+
+/**
+ * nfsd_fh_dispose - drop unlinked files' dentries the sweep handed over
+ * @nn: the calling nfsd thread's nfsd_net
+ *
+ * Called by an nfsd thread between requests, as nfsd_file_net_dispose()
+ * is.  Takes eight at a time, waking another thread first when more are
+ * left, so that a sweep's batch is shared out.
+ */
+void nfsd_fh_dispose(struct nfsd_net *nn)
+{
+	LIST_HEAD(batch);
+
+	if (list_empty(&nfsd_fh_dispose_list))
+		return;
+	if (nfsd_dispose_take(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list,
+			      &batch, 8) && nn->nfsd_serv)
+		svc_wake_up(nn->nfsd_serv);
+	nfsd_fh_dispose_put(&batch);
+}
+
+/* Drop the kept file handles under @exp, or every one for NULL. */
+static void nfsd_fh_slot_put(struct nfsd_exp_slot *s,
+			     const struct svc_export *exp)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->nfh; i++)
+		if (s->fh[i].dentry && (!exp || s->fh[i].exp == exp))
+			nfsd_fh_ent_put(&s->fh[i]);
+}
+
+/*
+ * Drop one entry's references and empty it, the file handles kept under
+ * its export first: the export pins their mount.  May sleep; the slot is
+ * held.
+ */
+static void nfsd_exp_ent_put(struct nfsd_exp_slot *s,
+			     struct nfsd_exp_slot_ent *e)
+{
+	if (e->exp) {
+		nfsd_fh_slot_put(s, e->exp);
+		exp_put(e->exp);
+	}
+	if (e->ek)
+		cache_put(&e->ek->h, e->ekcd);
+	memset(e, 0, sizeof(*e));
+}
+
+/* Drop every entry.  May sleep; the holder of ->borrowed, or after exit. */
+static void nfsd_exp_slot_put_all(struct nfsd_exp_slot *s)
+{
+	unsigned int i;
+
+	nfsd_fh_slot_put(s, NULL);
+	for (i = 0; i < s->nr; i++)
+		nfsd_exp_ent_put(s, &s->ent[i]);
+}
+
+/**
+ * nfsd_exp_slot_init - make an nfsd thread's slot able to borrow
+ * @s: the slot, zeroed, in the thread's nfsd_thread_local_info
+ *
+ * Allocates export_borrow_slots entries.  With none configured, or if
+ * the allocation fails, the slot stays disabled and every request takes
+ * rqst_exp_find(), as before.  May sleep.
+ */
+void nfsd_exp_slot_init(struct nfsd_exp_slot *s)
+{
+	unsigned int nr = READ_ONCE(export_borrow_slots);
+
+	spin_lock_init(&s->lock);
+	INIT_LIST_HEAD(&s->link);
+	if (!nr)
+		return;
+	s->ent = kcalloc(nr, sizeof(*s->ent), GFP_KERNEL);
+	if (!s->ent)
+		return;
+	s->nr = nr;
+	s->enabled = true;
+	/* without them only the file handle borrow is off */
+	nr = READ_ONCE(fh_borrow_slots);
+	if (nr)
+		s->fh = kcalloc(nr, sizeof(*s->fh), GFP_KERNEL);
+	if (s->fh)
+		s->nfh = nr;
+}
+
+/**
+ * nfsd_exp_slot_register - put an initialized slot on the drain list
+ * @s: the slot; its owner, which may sleep, is the only caller
+ *
+ * An nfsd thread's first borrow registers its slot; an rtc pool rqst's
+ * slot is registered when the rqst is made, so that no pool work item
+ * takes nfsd_exp_slots_mutex.  A disabled slot is not registered.
+ */
+void nfsd_exp_slot_register(struct nfsd_exp_slot *s)
+{
+	if (!s->enabled)
+		return;
+	mutex_lock(&nfsd_exp_slots_mutex);
+	list_add(&s->link, &nfsd_exp_slots);
+	/* the sweep runs while any slot is registered; a no-op if queued */
+	if (s->nfh)
+		queue_delayed_work(system_dfl_wq, &nfsd_fh_age_work,
+				   nfsd_fh_ttl() * HZ);
+	mutex_unlock(&nfsd_exp_slots_mutex);
+	s->registered = true;
+}
+
+/*
+ * The fsid type and its first word tell most entries apart, so they are
+ * compared first; the memcmp() of the rest runs only on a likely match.
+ */
+static __always_inline bool
+nfsd_exp_ent_match(const struct nfsd_exp_slot_ent *e, struct net *net,
+		   struct auth_domain *client, int fsid_type,
+		   const u32 *fsidv, int klen)
+{
+	return e->fsid_type == fsid_type && e->fsid[0] == fsidv[0] &&
+	       e->exp && e->client == client && e->net == net &&
+	       !memcmp(e->fsid, fsidv, klen);
+}
+
+/**
+ * nfsd_exp_borrow - lend one of this nfsd thread's cached exports
+ * @rqstp: the request
+ * @net: network namespace of the request
+ * @client: the request's auth_domain (rqstp->rq_client)
+ * @gssclient: the request's gss auth_domain; a borrow needs NULL
+ * @fsid_type: file handle fsid type
+ * @fsidv: file handle fsid
+ * @slotp: set to the slot when an export is returned; NULL otherwise
+ *
+ * Only an NFSv3 request on an nfsd thread whose rq_client svcauth_unix set
+ * (AUTH_SYS or AUTH_NULL, no gss client) is eligible.  On a key match with
+ * fresh entries that entry's export is lent without a lookup or a
+ * reference; otherwise an entry is filled with rqst_exp_find()'s own
+ * lookup, using @rqstp's cache_req: the matching one if it went stale,
+ * else an empty one, else the least recently used.  Either way the export
+ * stays the slot's: return it with nfsd_exp_slot_return(@*slotp), never
+ * exp_put().
+ *
+ * Return: the export; NULL for an ineligible request or a slot already
+ * held, in which case the caller uses rqst_exp_find(); or the fill's
+ * error pointer, which the caller reports as it would rqst_exp_find()'s,
+ * without looking up again.
+ */
+struct svc_export *nfsd_exp_borrow(struct svc_rqst *rqstp, struct net *net,
+				   struct auth_domain *client,
+				   struct auth_domain *gssclient,
+				   int fsid_type, u32 *fsidv,
+				   struct nfsd_exp_slot **slotp)
+{
+	struct nfsd_thread_local_info *ntli;
+	struct nfsd_exp_slot_ent *e, *victim;
+	struct nfsd_exp_slot *s;
+	struct svc_expkey *ek;
+	struct svc_export *exp;
+	struct nfsd_net *nn;
+	int klen = key_len(fsid_type);
+	unsigned int i, idx;
+	time64_t now;
+
+	*slotp = NULL;
+	/* not NFSv3: not counted, so skip measures NFSv3 engagement */
+	if (!rqstp || rqstp->rq_prog != NFS_PROGRAM || rqstp->rq_vers != 3)
+		return NULL;
+	ntli = rqstp->rq_private;
+	if (!client || gssclient || !ntli || !ntli->ntli_exp_slot.enabled ||
+	    client != rqstp->rq_client || rqstp->rq_gssclient ||
+	    (rqstp->rq_cred.cr_flavor != RPC_AUTH_UNIX &&
+	     rqstp->rq_cred.cr_flavor != RPC_AUTH_NULL) ||
+	    klen <= 0 || klen > sizeof(ntli->ntli_exp_slot.ent[0].fsid))
+		goto skip;
+	s = &ntli->ntli_exp_slot;
+	if (unlikely(!s->registered))
+		nfsd_exp_slot_register(s);
+
+	spin_lock(&s->lock);
+	if (s->borrowed) {
+		/* a nested fh_verify() on this thread, or a drain */
+		spin_unlock(&s->lock);
+		goto skip;
+	}
+	s->borrowed = true;
+	spin_unlock(&s->lock);
+
+	/*
+	 * The entry used last first: a thread's calls often come from one
+	 * connection, so one mount and one export, in a row.  Then the
+	 * rest, choosing the victim for a miss on the way.
+	 */
+	victim = NULL;
+	idx = s->mru;
+	e = &s->ent[idx];
+	if (nfsd_exp_ent_match(e, net, client, fsid_type, fsidv, klen)) {
+		this_cpu_inc(nfsd_exp_borrow_pcpu.mru);
+		goto found;
+	}
+	for (i = 0; i < s->nr; i++) {
+		e = &s->ent[i];
+		if (i != s->mru &&
+		    nfsd_exp_ent_match(e, net, client, fsid_type, fsidv, klen)) {
+			idx = i;
+			goto found;
+		}
+		if (!e->exp) {
+			if (!victim || victim->exp)
+				victim = e;
+		} else if (!victim || (victim->exp && e->used < victim->used)) {
+			victim = e;
+		}
+	}
+	goto miss;
+
+found:
+	now = seconds_since_boot();
+	if (nfsd_exp_entry_fresh(e->ekcd, &e->ek->h, now) &&
+	    nfsd_exp_entry_fresh(e->exp->cd, &e->exp->h, now)) {
+		e->used = ++s->clock;
+		s->mru = idx;
+		this_cpu_inc(nfsd_exp_borrow_pcpu.hit);
+		*slotp = s;
+		return e->exp;
+	}
+	/* stale: refill this one, the key is unique */
+	victim = e;
+
+miss:
+
+	/*
+	 * Miss: drop the victim's pair first, so a key change or a fill
+	 * error leaves nothing pinned, then do rqst_exp_find()'s lookup with
+	 * the request's cache_req.  It upcalls and defers exactly as that
+	 * does.
+	 */
+	if (victim->exp && !nfsd_exp_ent_match(victim, net, client, fsid_type,
+					       fsidv, klen))
+		this_cpu_inc(nfsd_exp_borrow_pcpu.evict);
+	nfsd_exp_ent_put(s, victim);
+
+	nn = net_generic(net, nfsd_net_id);
+	ek = exp_find_key(nn->svc_expkey_cache, client, fsid_type, fsidv,
+			  &rqstp->rq_chandle);
+	if (IS_ERR(ek)) {
+		exp = ERR_CAST(ek);
+		goto out_return;
+	}
+	exp = exp_get_by_name(nn->svc_export_cache, client, &ek->ek_path,
+			      &rqstp->rq_chandle);
+	if (IS_ERR(exp)) {
+		cache_put(&ek->h, nn->svc_expkey_cache);
+		goto out_return;
+	}
+	victim->fsid_type = fsid_type;
+	memcpy(victim->fsid, fsidv, klen);
+	victim->ekcd = nn->svc_expkey_cache;
+	victim->ek = ek;
+	victim->exp = exp;
+	victim->net = net;
+	victim->client = client;
+	victim->used = ++s->clock;
+	s->mru = victim - s->ent;
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fill);
+	*slotp = s;
+	return exp;
+
+out_return:
+	nfsd_exp_slot_return(s);
+	return exp;
+skip:
+	this_cpu_inc(nfsd_exp_borrow_pcpu.skip);
+	return NULL;
+}
+
+/**
+ * nfsd_exp_slot_return - return a borrow taken by nfsd_exp_borrow()
+ * @s: the slot
+ *
+ * The only way a borrow ends: from fh_put(), from nfsd_set_fh_dentry()'s
+ * error exit, and from nfsd_exp_borrow()'s fill error.  If a drain ran
+ * while the export was lent, the slot's references are dropped here.
+ * May sleep when it does.
+ */
+void nfsd_exp_slot_return(struct nfsd_exp_slot *s)
+{
+	spin_lock(&s->lock);
+	if (!s->borrowed) {
+		spin_unlock(&s->lock);
+		this_cpu_inc(nfsd_exp_borrow_pcpu.bad_return);
+		WARN_ON_ONCE(1);
+		return;
+	}
+	if (s->dead) {
+		s->dead = false;
+		spin_unlock(&s->lock);
+		/* still ->borrowed: only this owner touches the entries */
+		nfsd_exp_slot_put_all(s);
+		spin_lock(&s->lock);
+	}
+	s->borrowed = false;
+	spin_unlock(&s->lock);
+}
+
+/**
+ * nfsd_exp_slot_exit - drop a slot as its nfsd thread or rtc pool rqst goes
+ * @s: the slot; no request is in flight on its owner
+ *
+ * The thread's nfsd() exits, and svc_rtc_unregister() frees the pool's
+ * rqsts, before nfsd_export_shutdown() purges the net's caches, so no
+ * slot outlives them.
+ */
+void nfsd_exp_slot_exit(struct nfsd_exp_slot *s)
+{
+	if (s->registered) {
+		mutex_lock(&nfsd_exp_slots_mutex);
+		list_del_init(&s->link);
+		mutex_unlock(&nfsd_exp_slots_mutex);
+		s->registered = false;
+	}
+	WARN_ON_ONCE(s->borrowed);
+	nfsd_exp_slot_put_all(s);
+	kfree(s->fh);
+	s->fh = NULL;
+	s->nfh = 0;
+	kfree(s->ent);
+	s->ent = NULL;
+	s->nr = 0;
+	s->enabled = false;
+}
+
+/**
+ * nfsd_exp_slots_drain - drop every nfsd thread's cached exports
+ *
+ * An idle slot's references are dropped here, with the slot claimed so
+ * that its owner takes rqst_exp_find() meanwhile; a slot with a borrow
+ * out is marked dead and its owner drops them when the borrow is
+ * returned.  The unlinked files' dentries handed to the nfsd threads are
+ * dropped too.  May be called with or without nn->nfsd_mutex held.
+ */
+void nfsd_exp_slots_drain(void)
+{
+	struct nfsd_exp_slot *s;
+	LIST_HEAD(batch);
+
+	this_cpu_inc(nfsd_exp_borrow_pcpu.drain);
+	mutex_lock(&nfsd_exp_slots_mutex);
+	list_for_each_entry(s, &nfsd_exp_slots, link) {
+		spin_lock(&s->lock);
+		if (s->borrowed) {
+			s->dead = true;
+			spin_unlock(&s->lock);
+			continue;
+		}
+		s->borrowed = true;
+		spin_unlock(&s->lock);
+		nfsd_exp_slot_put_all(s);
+		spin_lock(&s->lock);
+		s->borrowed = false;
+		spin_unlock(&s->lock);
+	}
+	mutex_unlock(&nfsd_exp_slots_mutex);
+	/* and the dentries handed to the threads, with their mounts */
+	nfsd_dispose_take(&nfsd_fh_dispose_lock, &nfsd_fh_dispose_list, &batch,
+			  UINT_MAX);
+	nfsd_fh_dispose_put(&batch);
+}
+
+static __always_inline bool
+nfsd_fh_ent_match(const struct nfsd_fh_slot_ent *f,
+		  const struct svc_export *exp, int fileid_type,
+		  const u32 *fid, int len)
+{
+	return f->dentry && f->fid[0] == fid[0] && f->len == len &&
+	       f->fileid_type == fileid_type && f->exp == exp &&
+	       !memcmp(f->fid, fid, len * sizeof(u32));
+}
+
+/**
+ * nfsd_fh_borrow - a kept dentry for a file handle under a lent export
+ * @s: the slot that lent @exp, still held by the caller
+ * @exp: the lent export, no_subtree_check and not signing its handles
+ * @fileid_type: the handle's file id type
+ * @fid: the handle's file id
+ * @len: words of @fid
+ *
+ * Return: the kept dentry, lent: no reference is taken for the caller,
+ * and it stays the slot's until the slot is returned, which the caller
+ * does after its last use; NULL on a miss, when the caller decodes the
+ * handle and offers the result to nfsd_fh_borrow_fill().
+ */
+struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *s,
+			      const struct svc_export *exp, int fileid_type,
+			      const u32 *fid, int len)
+{
+	struct nfsd_fh_slot_ent *f;
+	unsigned int i, idx;
+
+	if (!s->nfh || len <= 0 || len > NFSD_FH_SLOT_WORDS)
+		return NULL;
+	idx = s->fh_mru;
+	f = &s->fh[idx];
+	if (nfsd_fh_ent_match(f, exp, fileid_type, fid, len))
+		goto found;
+	for (i = 0; i < s->nfh; i++) {
+		f = &s->fh[i];
+		if (i != s->fh_mru &&
+		    nfsd_fh_ent_match(f, exp, fileid_type, fid, len)) {
+			idx = i;
+			goto found;
+		}
+	}
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_miss);
+	return NULL;
+
+found:
+	/* a decode refuses an unlinked file's handle as stale: so a hit */
+	if (unlikely(!d_inode(f->dentry)->i_nlink)) {
+		nfsd_fh_ent_put(f);
+		this_cpu_inc(nfsd_exp_borrow_pcpu.fh_stale);
+		return NULL;
+	}
+	f->used = ++s->clock;
+	f->last = seconds_since_boot();
+	s->fh_mru = idx;
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_hit);
+	return f->dentry;
+}
+
+/**
+ * nfsd_fh_borrow_fill - keep a file handle's decoded dentry in the slot
+ * @s: the slot that lent @exp, still held by the caller
+ * @exp: the lent export, as given to nfsd_fh_borrow()
+ * @fileid_type: the handle's file id type
+ * @fid: the handle's file id
+ * @len: words of @fid
+ * @dentry: what exportfs_decode_fh_raw() returned for it; the caller keeps
+ *	its reference, and the slot takes one of its own
+ *
+ * Only a regular file is kept, in an empty entry or the least recently
+ * used.  May sleep, when the entry it replaces held the last reference.
+ */
+void nfsd_fh_borrow_fill(struct nfsd_exp_slot *s, struct svc_export *exp,
+			 int fileid_type, const u32 *fid, int len,
+			 struct dentry *dentry)
+{
+	struct nfsd_fh_slot_ent *f, *victim = NULL;
+	unsigned int i;
+
+	if (!s->nfh || len <= 0 || len > NFSD_FH_SLOT_WORDS ||
+	    !d_is_reg(dentry))
+		return;
+	for (i = 0; i < s->nfh; i++) {
+		f = &s->fh[i];
+		if (!f->dentry) {
+			victim = f;
+			break;
+		}
+		if (!victim || f->used < victim->used)
+			victim = f;
+	}
+	if (victim->dentry) {
+		this_cpu_inc(nfsd_exp_borrow_pcpu.fh_evict);
+		nfsd_fh_ent_put(victim);
+	}
+	victim->exp = exp;
+	victim->dentry = dget(dentry);
+	memcpy(victim->fid, fid, len * sizeof(u32));
+	victim->len = len;
+	victim->fileid_type = fileid_type;
+	victim->used = ++s->clock;
+	victim->last = seconds_since_boot();
+	s->fh_mru = victim - s->fh;
+	this_cpu_inc(nfsd_exp_borrow_pcpu.fh_fill);
+}
+
+/* The entry an svc_fh's lent dentry came from, or NULL. */
+static struct nfsd_fh_slot_ent *nfsd_fh_lent_ent(const struct svc_fh *fhp)
+{
+	struct nfsd_exp_slot *s = fhp->fh_exp_slot;
+	struct nfsd_fh_slot_ent *f;
+
+	if (!fhp->fh_dentry_lent || !s || !s->nfh)
+		return NULL;
+	/* a hit made it the most recent; only the slot's owner moves it */
+	f = &s->fh[s->fh_mru];
+	return f->dentry == fhp->fh_dentry ? f : NULL;
+}
+
+/**
+ * nfsd_fh_borrow_file - the open file kept with an svc_fh's lent dentry
+ * @fhp: an svc_fh whose dentry is lent (fh_dentry_lent), its slot held
+ *
+ * Return: the kept nfsd_file, lent: no reference is taken for the
+ * caller, and it stays the slot's until @fhp's slot is returned.  The
+ * caller checks that it still serves (nfsd_file_lookup_cached()).  NULL
+ * when none is kept or @fhp's dentry is not lent.
+ */
+struct nfsd_file *nfsd_fh_borrow_file(const struct svc_fh *fhp)
+{
+	struct nfsd_fh_slot_ent *f = nfsd_fh_lent_ent(fhp);
+
+	return f ? f->nf : NULL;
+}
+
+/**
+ * nfsd_fh_borrow_keep_file - keep an open file with an svc_fh's lent dentry
+ * @fhp: an svc_fh whose dentry is lent (fh_dentry_lent), its slot held
+ * @nf: the file to keep, the caller's reference left to it; NULL to keep
+ *	none
+ *
+ * The entry takes a reference of its own on @nf and drops the one on
+ * the file it kept before.  May sleep, when that was the last.
+ */
+void nfsd_fh_borrow_keep_file(const struct svc_fh *fhp, struct nfsd_file *nf)
+{
+	struct nfsd_fh_slot_ent *f = nfsd_fh_lent_ent(fhp);
+	struct nfsd_file *old;
+
+	if (!f || f->nf == nf)
+		return;
+	old = f->nf;
+	f->nf = nf ? nfsd_file_get(nf) : NULL;
+	if (old)
+		nfsd_file_put(old);
+}
+
+/*
+ * The sweep: every fh_borrow_ttl seconds while any slot is registered,
+ * each idle slot is claimed as a drain claims it, and its kept file
+ * handles unused for @ttl seconds at @now, or whose file is unlinked, are
+ * dropped: an unlinked file's dentry is handed to the nfsd threads.  A
+ * slot in use is left to the next sweep.  Under nfsd_exp_slots_mutex, so
+ * it never runs beside a drain.  Returns whether any slot is still
+ * registered.
+ */
+VISIBLE_IF_KUNIT bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl)
+{
+	struct nfsd_fh_slot_ent *f;
+	struct nfsd_exp_slot *s;
+	unsigned int i;
+	bool more;
+
+	mutex_lock(&nfsd_exp_slots_mutex);
+	list_for_each_entry(s, &nfsd_exp_slots, link) {
+		if (!s->nfh)
+			continue;
+		spin_lock(&s->lock);
+		if (s->borrowed) {
+			spin_unlock(&s->lock);
+			continue;
+		}
+		s->borrowed = true;
+		spin_unlock(&s->lock);
+		for (i = 0; i < s->nfh; i++) {
+			f = &s->fh[i];
+			if (f->dentry && (now - f->last >= ttl ||
+					  !d_inode(f->dentry)->i_nlink)) {
+				if (d_inode(f->dentry)->i_nlink ||
+				    !nfsd_fh_ent_dispose(f))
+					nfsd_fh_ent_put(f);
+				this_cpu_inc(nfsd_exp_borrow_pcpu.fh_aged);
+			}
+		}
+		spin_lock(&s->lock);
+		s->borrowed = false;
+		spin_unlock(&s->lock);
+	}
+	more = !list_empty(&nfsd_exp_slots);
+	mutex_unlock(&nfsd_exp_slots_mutex);
+	return more;
+}
+
+static void nfsd_fh_slots_age(struct work_struct *work)
+{
+	unsigned int ttl = nfsd_fh_ttl();
+
+	/* a slot registered meanwhile queues the work itself */
+	if (nfsd_fh_slots_sweep(seconds_since_boot(), ttl))
+		queue_delayed_work(system_dfl_wq, &nfsd_fh_age_work, ttl * HZ);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/* Set fh_borrow_ttl, so that the suites keep the sweep out of a case. */
+unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl)
+{
+	return xchg(&fh_borrow_ttl, ttl);
+}
+#endif
+
+/**
+ * nfsd_exp_borrow_shutdown - stop the file handle sweep as nfsd unloads
+ *
+ * Every slot is gone by then, so the sweep does not queue itself again.
+ */
+void nfsd_exp_borrow_shutdown(void)
+{
+	cancel_delayed_work_sync(&nfsd_fh_age_work);
+}
+
 struct svc_export *
 rqst_exp_parent(struct svc_rqst *rqstp, struct path *path)
 {
@@ -2435,6 +3328,7 @@ nfsd_export_flush(struct net *net)
 {
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 
+	nfsd_exp_slots_drain();
 	cache_purge(nn->svc_expkey_cache);
 	cache_purge(nn->svc_export_cache);
 }

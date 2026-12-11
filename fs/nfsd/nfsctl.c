@@ -2538,6 +2538,9 @@ int nfsd_nl_cache_flush_doit(struct sk_buff *skb, struct genl_info *info)
 	    nn->svc_expkey_cache)
 		cache_purge(nn->svc_expkey_cache);
 
+	/* purges move no flush_time: drop what idle nfsd threads cache */
+	nfsd_exp_slots_drain();
+
 	mutex_unlock(&nn->nfsd_mutex);
 
 	return 0;
@@ -2591,13 +2594,14 @@ static int nfsd_nl_server_stats_scalars(struct sk_buff *skb,
 			NFSD_A_SERVER_STATS_PAD))
 		return -EMSGSIZE;
 
-	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_NETCNT, statp->netcnt) ||
+	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_NETCNT, svc_stat_netcnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETUDPCNT, statp->netudpcnt) ||
-	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCNT, statp->nettcpcnt) ||
+	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCNT,
+			svc_stat_nettcpcnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_NETTCPCONN, statp->nettcpconn))
 		return -EMSGSIZE;
 
-	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCCNT, statp->rpccnt) ||
+	if (nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCCNT, svc_stat_rpccnt(statp)) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADFMT, statp->rpcbadfmt) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADAUTH, statp->rpcbadauth) ||
 	    nla_put_u32(skb, NFSD_A_SERVER_STATS_RPCBADCLNT, statp->rpcbadclnt))
@@ -3212,6 +3216,7 @@ static void __exit exit_nfsd(void)
 	nfsd_drc_slab_free();
 	nfsd_lockd_shutdown();
 	nfsd4_exit_pnfs();
+	nfsd_exp_borrow_shutdown();
 	nfsd_debugfs_exit();
 	nfsd4_free_slabs();
 }
