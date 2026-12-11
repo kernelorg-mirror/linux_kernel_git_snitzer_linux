@@ -75,3 +75,20 @@ on port a, 107 on b) with no FIFO drops.
 - **No perf work is called for by these two passes.**  A profile would
   be the next step only if a READ falls clearly below 565's range, or
   the drives are not the limit.
+
+## Second part: an IOPS pass, then another READ pass
+
+Mike, 11 December: "now run an IOPS pass and then another READ pass".
+[passes268b.sh](passes268b.sh) `2270`: round 266's IOPS pass
+(`settled-iops.sh` with round 108's `nfs4k.sh`, 4 KiB random READ at
+iodepth 96 over two ports) as t2-r2270, then `read-check.sh` as
+t2-r2271 (once more on RERUN).  Logs are kept as in the first part.
+
+What would decide it: IOPS against build 565's 4.56 to 4.64 M and
+round 267's 4.59 M after the fix; a run near 1.56 M would mean the
+counter's cost is back.  The READ pass's second run says whether
+t2-r2269's 77.00 is the drives' spread or a lower level.
+
+### Results (second part)
+
+(running)
