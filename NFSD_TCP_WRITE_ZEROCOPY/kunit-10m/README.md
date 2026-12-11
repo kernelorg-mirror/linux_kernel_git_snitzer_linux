@@ -747,3 +747,12 @@ suites test `nfs4session.c`, not LOCALIO, and built only with
 Both build with W=1 and no warning in the build tree, which has
 `CONFIG_NFS_V4_SLOT_KUNIT_TEST=m` set in its `.config`; the installed
 c10m has neither module's new form until the next build.
+
+Run alone with `kunit-one.sh` on c10m, no crash, no warning:
+`localio_cpu_kunit` (`/var/tmp/split-localio`): nfs-client-grow 18/18,
+nfs-localio-completion-cpu 7/7, nfs-localio-copies 21/21,
+nfs-localio-write-stable 3/3; `nfs4_slot_kunit` (`/var/tmp/split-slot`):
+nfs4-slot-table 159/159, nfs4-slot-table-stress skipped (no
+`slot_stress_seconds`), no "Test should be marked slow".  The longest
+cases, all `KUNIT_CASE_SLOW()`: `slot_k17_lockdep_max_stripes_test`
+99.5 s, the two `slot_k13_*_crossing` cases 15 s each.
