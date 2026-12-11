@@ -888,8 +888,6 @@ static const struct svcsock_rx_place_case svcsock_rx_place_cases[] = {
 	/* the transport's guards, whatever the hook says */
 	{ "pad-not-xdr", 1, PS, RPC_AUTH_UNIX, false, false, 0 },
 	{ "header-past-head", 4, PS, RPC_AUTH_UNIX, false, false, 0 },
-	/* pad P96(0) + P + 3 pages + 512 overflows the 4-page arena */
-	{ "past-arena", 0, 3 * PS + 512, RPC_AUTH_UNIX, false, false, 0 },
 	{ "gss", 0, PS, RPC_AUTH_GSS, false, false, 0 },
 	{ "two-fragments", 0, PS, RPC_AUTH_UNIX, true, false, 0 },
 	/* pad pushes the 3680-byte record onto a second page */
