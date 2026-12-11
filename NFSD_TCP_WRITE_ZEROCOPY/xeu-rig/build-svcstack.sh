@@ -19,7 +19,7 @@
 . "$(dirname "$0")/common.sh"
 TREE=$(cd "$RIG/../.." && pwd)
 O=${1:-$L/svcstack-$(uname -r)}
-KB=/lib/modules/$(uname -r)/build
+KB=${KB:-/lib/modules/$(uname -r)/build}	# KB=dir: another copy of the running kernel's -devel tree
 [ -e $KB/Module.symvers ] || { echo "the running kernel's -devel package must be installed"; exit 1; }
 rm -rf $O; mkdir -p $O/inc/linux $O/stack
 "$RIG/build-sunrpc.sh" $O/rpc || exit 1
