@@ -468,6 +468,10 @@ struct svc_rqst {
 	/* Catering to nfsd */
 	struct auth_domain *	rq_client;	/* RPC peer info */
 	struct auth_domain *	rq_gssclient;	/* "gss/"-style peer info */
+	/* svcauth_unix's ip_maps and gids cached for this rqst's calls */
+	struct svcauth_unix_borrow *rq_auth_borrow;
+	bool			rq_client_lent;	/* rq_client's ref is the cache's */
+	bool			rq_gi_lent;	/* so is rq_cred.cr_group_info's */
 	struct task_struct	*rq_task;	/* service thread */
 	struct net		*rq_bc_net;	/* pointer to backchannel's
 						 * net namespace
@@ -505,6 +509,7 @@ enum {
 	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 	RQ_WAKING,		/* a wake of this idle thread is in flight */
 	RQ_HANDOFF,		/* the wake brings a transport in rq_handoff */
+	RQ_SEND_MORE,		/* the rtc FIFO sends another reply after it */
 };
 
 #define SVC_NET(rqst) (rqst->rq_xprt ? rqst->rq_xprt->xpt_net : rqst->rq_bc_net)

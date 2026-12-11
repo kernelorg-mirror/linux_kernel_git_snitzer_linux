@@ -1591,6 +1591,24 @@ static inline __u32 tcp_max_tso_deferred_mss(const struct tcp_sock *tp)
 }
 
 /* Returns end sequence number of the receiver's advertised window */
+/**
+ * tcp_tx_done_seq - Where the device has let go of a volatile socket's data
+ * @sk: socket set with tcp_sock_set_tx_volatile()
+ *
+ * Every byte before the returned sequence has been sent by the device (its
+ * skb freed at transmit completion) or acknowledged, so its owner may
+ * reuse the pages that held it: TCP resets the connection rather than
+ * retransmit any of it.  Lockless; it only moves forward.
+ */
+static inline u32 tcp_tx_done_seq(const struct sock *sk)
+{
+	const struct tcp_sock *tp = tcp_sk(sk);
+	u32 done = READ_ONCE(tp->tx_done_seq);
+	u32 una = READ_ONCE(tp->snd_una);
+
+	return after(una, done) ? una : done;
+}
+
 static inline u32 tcp_wnd_end(const struct tcp_sock *tp)
 {
 	return tp->snd_una + tp->snd_wnd;

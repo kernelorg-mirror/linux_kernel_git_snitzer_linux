@@ -14,6 +14,7 @@ struct knfsd_fh;
 struct nfsd_net;
 struct svc_fh;
 struct svc_rqst;
+struct nfsd_exp_slot;
 
 /*
  * FS Locations
@@ -132,6 +133,49 @@ __be32 check_nfsd_access(struct svc_export *exp, struct svc_rqst *rqstp,
 int			nfsd_export_init(struct net *);
 void			nfsd_export_shutdown(struct net *);
 void			nfsd_export_flush(struct net *);
+struct svc_export *nfsd_exp_borrow(struct svc_rqst *rqstp, struct net *net,
+				   struct auth_domain *client,
+				   struct auth_domain *gssclient,
+				   int fsid_type, u32 *fsidv,
+				   struct nfsd_exp_slot **slotp);
+void			nfsd_exp_slot_return(struct nfsd_exp_slot *slot);
+void			nfsd_exp_slot_init(struct nfsd_exp_slot *slot);
+void			nfsd_exp_slot_register(struct nfsd_exp_slot *slot);
+void			nfsd_exp_slot_exit(struct nfsd_exp_slot *slot);
+void			nfsd_exp_slots_drain(void);
+struct dentry *nfsd_fh_borrow(struct nfsd_exp_slot *slot,
+			      const struct svc_export *exp, int fileid_type,
+			      const u32 *fid, int len);
+void nfsd_fh_borrow_fill(struct nfsd_exp_slot *slot, struct svc_export *exp,
+			 int fileid_type, const u32 *fid, int len,
+			 struct dentry *dentry);
+struct svc_fh;
+struct nfsd_file;
+struct nfsd_file *nfsd_fh_borrow_file(const struct svc_fh *fhp);
+void nfsd_fh_borrow_keep_file(const struct svc_fh *fhp, struct nfsd_file *nf);
+void nfsd_exp_borrow_shutdown(void);
+
+/* Per-CPU sums of the export borrow counters (debugfs export_borrow). */
+struct nfsd_exp_borrow_counts {
+	unsigned long	hit;		/* lent the slot's export */
+	unsigned long	mru;		/* the key was the entry used last */
+	unsigned long	fill;		/* missed, filled an entry */
+	unsigned long	evict;		/* a fill that dropped a live entry */
+	unsigned long	skip;		/* ineligible or already borrowed */
+	unsigned long	drain;		/* slot drains */
+	unsigned long	bad_return;	/* return without a borrow (WARN) */
+	unsigned long	fh_hit;		/* a file handle's dentry lent */
+	unsigned long	fh_miss;	/* an eligible handle not kept */
+	unsigned long	fh_fill;	/* a decoded handle kept */
+	unsigned long	fh_evict;	/* a fill that dropped a kept one */
+	unsigned long	fh_stale;	/* a kept handle's file unlinked */
+	unsigned long	fh_aged;	/* kept handles idle past the ttl */
+	unsigned long	fh_handed;	/* of those, unlinked: to the threads */
+};
+
+void			nfsd_exp_borrow_read_counts(struct nfsd_exp_borrow_counts *c);
+struct nfsd_net;
+void			nfsd_fh_dispose(struct nfsd_net *nn);
 struct svc_export *	rqst_exp_get_by_name(struct svc_rqst *,
 					     const struct path *);
 struct svc_export *	rqst_exp_parent(struct svc_rqst *,
@@ -151,8 +195,39 @@ static inline struct svc_export *exp_get(struct svc_export *exp)
 	cache_get(&exp->h);
 	return exp;
 }
+
+/*
+ * Drop the export nfsd_set_fh_dentry() put in an svc_fh: return the
+ * borrow when @slot is set, else put the reference.
+ */
+static inline void nfsd_exp_release(struct svc_export *exp,
+				    struct nfsd_exp_slot *slot)
+{
+	if (slot)
+		nfsd_exp_slot_return(slot);
+	else
+		exp_put(exp);
+}
+
 struct svc_export *rqst_exp_find(struct cache_req *reqp, struct net *net,
 				 struct auth_domain *cl, struct auth_domain *gsscl,
 				 int fsid_type, u32 *fsidv);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+extern const struct cache_detail svc_export_cache_template;
+extern const struct cache_detail svc_expkey_cache_template;
+struct svc_expkey *svc_expkey_lookup(struct cache_detail *cd,
+				     struct svc_expkey *item);
+struct svc_expkey *svc_expkey_update(struct cache_detail *cd,
+				     struct svc_expkey *new,
+				     struct svc_expkey *old);
+struct svc_export *svc_export_lookup(struct svc_export *exp);
+struct svc_export *svc_export_update(struct svc_export *new,
+				     struct svc_export *old);
+void export_stats_init(struct nfsd_net *nn);
+void export_stats_shutdown(struct nfsd_net *nn);
+bool nfsd_fh_slots_sweep(time64_t now, unsigned int ttl);
+unsigned int nfsd_fh_borrow_kunit_ttl(unsigned int ttl);
+#endif
 
 #endif /* NFSD_EXPORT_H */

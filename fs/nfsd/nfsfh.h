@@ -83,6 +83,9 @@ typedef struct svc_fh {
 	int			fh_maxsize;	/* max size for fh_handle */
 	struct dentry *		fh_dentry;	/* validated dentry */
 	struct svc_export *	fh_export;	/* export pointer */
+	struct nfsd_exp_slot	*fh_exp_slot;	/* set: fh_export lent, no ref */
+	bool			fh_dentry_lent;	/* fh_dentry the slot's, no ref */
+	bool			fh_file_lent;	/* its nfsd_file the slot's, no ref */
 
 	bool			fh_want_write;	/* remount protection taken */
 	bool			fh_no_wcc;	/* no wcc data needed */
@@ -232,6 +235,7 @@ __be32	fh_verify(struct svc_rqst *, struct svc_fh *, umode_t, int);
 __be32	fh_verify_local(struct net *, struct svc_cred *, struct auth_domain *,
 			struct svc_fh *, umode_t, int);
 __be32	fh_getattr(const struct svc_fh *fhp, struct kstat *stat);
+__be32	__fh_getattr(const struct svc_fh *fhp, struct kstat *stat);
 __be32	fh_compose(struct svc_fh *, struct svc_export *, struct dentry *, struct svc_fh *);
 __be32	fh_update(struct svc_fh *);
 void	fh_put(struct svc_fh *);
