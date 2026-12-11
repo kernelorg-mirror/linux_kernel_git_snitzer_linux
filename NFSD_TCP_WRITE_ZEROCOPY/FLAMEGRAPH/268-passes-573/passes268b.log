@@ -1,0 +1,3 @@
+22:34:14 IOPS t2-r2270 4k randread iodepth 96 nconnect 12: exit 0, 4.63 M IOPS (ports 2.30 / 2.32 M), completion ms mean / p99 1.16 / 2.70; 1.14 / 2.77 | server busy 80% (busiest 96%) | client busy 89% (busiest 99%) | files written before t | n
+22:39:41 read pass t2-r2271: t2-r2271 read check: FAIL | total 76.58 GB/s | new kernel warnings 0
+22:39:43 passes268b all done; settled.sh audit rest: the settled setting

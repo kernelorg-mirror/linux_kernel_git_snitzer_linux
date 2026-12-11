@@ -91,7 +91,19 @@ t2-r2269's 77.00 is the drives' spread or a lower level.
 
 ### Results (second part)
 
-(running)
+`passes268b.sh 2270`, 22:29 to 22:39; summaries
+[iops-2270.log](iops-2270.log), [read-2271.log](read-2271.log),
+[passes268b.log](passes268b.log); full logs on the client.
+
+| run | pass | result | detail |
+|---|---|---|---|
+| t2-r2270 | IOPS | **4.63 M** (2.30 / 2.32 M) | completion 1.16 / 2.70 ms; server 80% (busiest 96%), client 89% |
+| t2-r2271 | READ | **76.58 FAIL** | port a 37.57, b 39.00 GB/s; drives reading 9.5 to 10.0 GB/s each, 99% busy; no new kernel warnings |
+
+- **IOPS holds** at build 565's 4.56 to 4.64 M: round 267's fix holds.
+- **READ is 4.4 GB/s below the 81.0 mark,** with t2-r2269's 77.00:
+  two passes at 76.6 to 77.0 on this code, with the drives 99% busy at
+  about 9.7 GB/s each, against about 13 alone.  Part three measures it.
 
 ## Third part: READ framed, then READ profiled
 
