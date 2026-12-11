@@ -747,7 +747,7 @@ static void svcsock_rx_actor_split_test(struct kunit *test)
 {
 	const struct svcsock_rx_split_param *param = test->param_value;
 	enum { BODY_LEN = 7 * XDR_UNIT + 19 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
