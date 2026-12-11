@@ -228,6 +228,8 @@ struct svc_rtc_conn {
 	struct llist_head	done;
 	/* calls parked on async I/O; raised only by the work item */
 	atomic_t		parked;
+	/* their replies' bytes (rq_reserved at park), for svc_rtc_send_max */
+	atomic_long_t		parked_bytes;
 };
 
 /*
@@ -266,6 +268,7 @@ struct svc_rtc_rqst {
 	struct list_head	all;
 	bool			queued;	/* reply on the send FIFO */
 	bool			parked;	/* counted in conn and pool ->parked */
+	unsigned int		promised;	/* in conn->parked_bytes */
 };
 
 struct svc_rtc_pool {
@@ -297,6 +300,7 @@ enum {
 enum {
 	SVC_RTC_RECV,			/* work item owns XPT_BUSY */
 	SVC_RTC_STOPPING,		/* svc_rtc_xprt_stop() ran */
+	SVC_RTC_THREAD_CALLS,		/* its last call peeked was not served */
 };
 
 struct svc_rtc_stats {
@@ -318,6 +322,7 @@ void	svc_rtc_queue_send(struct svc_xprt *xprt, struct svc_rtc_send *send);
 void	svc_rtc_stats_sum(struct svc_rtc_stats *sum);
 void	svc_rtc_serv_destroy(struct svc_serv *serv);
 void	svc_rtc_complete(struct svc_rqst *rqstp);
+bool	svc_rtc_has_wspace(struct svc_xprt *xprt);
 #if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
 extern void (*svc_rtc_kunit_published)(struct svc_xprt *xprt);
 extern bool svc_rtc_kunit_no_mem;	/* KUnit: fail the receive pages */
@@ -325,6 +330,8 @@ extern bool svc_rtc_kunit_no_slot;	/* KUnit: fail the request slot */
 extern bool svc_rtc_kunit_no_grow;	/* KUnit: fail pool growth */
 extern unsigned int svc_rtc_kunit_no_grow_hits;	/* growths it failed */
 long svc_rtc_kunit_active(void);	/* KUnit: runs and pool rqsts in use */
+unsigned int svc_rtc_kunit_send_max(unsigned int bytes);
+u64 svc_rtc_kunit_send_full(void);	/* KUnit: receives held back */
 #endif
 void	svc_rtc_pool_resize(struct svc_serv *serv);
 struct seq_file;

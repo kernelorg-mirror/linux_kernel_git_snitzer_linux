@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * KUnit tests for nvmet-tcp's receive of WRITE data into rx_loan region
- * loans.  Included from tcp.c so that the static helpers are reachable.
+ * loans and its sends of READ data from them.  Included from tcp.c so that the static helpers are reachable.
  */
 #include <kunit/test.h>
 
@@ -427,7 +427,8 @@ static struct rx_loan_budget *nvmet_tcp_kunit_budget(struct kunit *test,
 	spin_lock_bh(&lb->lock);
 	lb->contended = false;
 	spin_unlock_bh(&lb->lock);
-	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_region_reset, NULL);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_region_reset,
+					NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	rx_loan_kunit_region(1UL << 16, 0);
 	return lb;
@@ -536,36 +537,45 @@ static void nvmet_tcp_kunit_unit_kept(struct kunit *test)
 {
 	struct nvmet_tcp_kunit *k = test->priv;
 	struct nvmet_tcp_queue *queue = k->queue;
+	/*
+	 * a keeps its first unit's credit when the unit passes to b, so the
+	 * budget (not the reserve) grows with the page: it covers both.
+	 */
+	unsigned int budget = 100 * (PAGE_SIZE / SZ_4K);
 	struct nvmet_tcp_cmd *a, *b;
+	u32 unit;
 
 	nvmet_tcp_kunit_queue_live(test, queue);
-	queue->rx_budget = nvmet_tcp_kunit_budget(test, 100, 6); /* 4 KiB unit */
-	a = nvmet_tcp_kunit_cmd(test, queue, 3 * 4096);
-	b = nvmet_tcp_kunit_cmd(test, queue, 4096);
+	queue->rx_budget = nvmet_tcp_kunit_budget(test, budget, 6);
+	unit = nvmet_tcp_rx_unit(queue->rx_budget);
+	KUNIT_ASSERT_EQ(test, unit, (u32)PAGE_SIZE);	/* one page */
+	KUNIT_ASSERT_GE(test, budget - 6, 2 * nvmet_tcp_rx_entries(unit));
+	a = nvmet_tcp_kunit_cmd(test, queue, 3 * unit);
+	b = nvmet_tcp_kunit_cmd(test, queue, unit);
 
 	KUNIT_ASSERT_TRUE(test, nvmet_tcp_rx_r2t_ok(a));
-	KUNIT_EXPECT_EQ(test, a->r2t_end, 4096U);
+	KUNIT_EXPECT_EQ(test, a->r2t_end, unit);
 	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_r2t_ok(b));
 	KUNIT_EXPECT_FALSE(test, b->cr.linked);
 
 	/* Unit 1 is in: a solicits more and keeps the unit. */
-	a->rbytes_done = 4096;
+	a->rbytes_done = unit;
 	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_unit_done(a));
 	KUNIT_EXPECT_PTR_EQ(test, queue->rx_unit, a);
 	KUNIT_EXPECT_PTR_EQ(test, llist_del_all(&queue->resp_list), &a->lentry);
 	WRITE_ONCE(queue->rx_kicked, true);
 	KUNIT_EXPECT_NULL(test, nvmet_tcp_rx_next_withheld(queue));
 	KUNIT_EXPECT_TRUE(test, nvmet_tcp_rx_r2t_ok(a));
-	KUNIT_EXPECT_EQ(test, a->r2t_end, 2 * 4096U);
+	KUNIT_EXPECT_EQ(test, a->r2t_end, 2 * unit);
 
-	a->rbytes_done = 2 * 4096;
+	a->rbytes_done = 2 * unit;
 	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_unit_done(a));
 	KUNIT_EXPECT_PTR_EQ(test, llist_del_all(&queue->resp_list), &a->lentry);
 	KUNIT_EXPECT_TRUE(test, nvmet_tcp_rx_r2t_ok(a));
-	KUNIT_EXPECT_EQ(test, a->r2t_end, 3 * 4096U);
+	KUNIT_EXPECT_EQ(test, a->r2t_end, 3 * unit);
 
 	/* All of a is in: the unit passes to b, the oldest withheld. */
-	a->rbytes_done = 3 * 4096;
+	a->rbytes_done = 3 * unit;
 	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_unit_done(a));
 	KUNIT_EXPECT_NULL(test, queue->rx_unit);
 	KUNIT_EXPECT_TRUE(test, llist_empty(&queue->resp_list));
@@ -723,6 +733,7 @@ static void nvmet_tcp_kunit_table_cap(struct kunit *test)
 	struct nvmet_tcp_cmd *cmd = kunit_kzalloc(test, sizeof(*cmd),
 						  GFP_KERNEL);
 	u64 rec0, bytes0, rec1, bytes1;
+	u32 unit;
 
 	KUNIT_ASSERT_NOT_NULL(test, nc);
 	KUNIT_ASSERT_NOT_NULL(test, cmd);
@@ -751,14 +762,16 @@ static void nvmet_tcp_kunit_table_cap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bytes1 - bytes0, (u64)SZ_4M);
 
 	/* A capsule larger than a unit: the same, before any allocation. */
-	queue->rx_budget = nvmet_tcp_kunit_budget(test, 100, 6); /* 4 KiB unit */
-	cmd->pdu_len = 8192;
+	queue->rx_budget = nvmet_tcp_kunit_budget(test, 100, 6);
+	unit = nvmet_tcp_rx_unit(queue->rx_budget);
+	KUNIT_ASSERT_EQ(test, unit, (u32)PAGE_SIZE);	/* one page */
+	cmd->pdu_len = 2 * unit;
 	rx_loan_copies_read(&rec0, &bytes0);
-	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_want(cmd, 8192));
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_want(cmd, 2 * unit));
 	rx_loan_copies_read(&rec1, &bytes1);
 	KUNIT_EXPECT_NULL(test, cmd->lt.bvec);
 	KUNIT_EXPECT_EQ(test, rec1 - rec0, 1ULL);
-	KUNIT_EXPECT_EQ(test, bytes1 - bytes0, 8192ULL);
+	KUNIT_EXPECT_EQ(test, bytes1 - bytes0, 2ULL * unit);
 
 	/* A table of one entry: the copy is counted in full all the same. */
 	cmd = nvmet_tcp_kunit_cmd(test, queue, SZ_64K);
@@ -780,10 +793,13 @@ static void nvmet_tcp_kunit_capsule_over_unit(struct kunit *test)
 	struct nvmet_tcp_queue *queue = k->queue;
 	u64 rec0, bytes0, rec1, bytes1;
 	struct nvmet_tcp_cmd *c;
+	u32 unit;
 
 	nvmet_tcp_kunit_queue_live(test, queue);
-	queue->rx_budget = nvmet_tcp_kunit_budget(test, 100, 6); /* 4 KiB unit */
-	c = nvmet_tcp_kunit_cmd(test, queue, 8192);
+	queue->rx_budget = nvmet_tcp_kunit_budget(test, 100, 6);
+	unit = nvmet_tcp_rx_unit(queue->rx_budget);
+	KUNIT_ASSERT_EQ(test, unit, (u32)PAGE_SIZE);	/* one page */
+	c = nvmet_tcp_kunit_cmd(test, queue, 2 * unit);
 	rx_loan_copies_read(&rec0, &bytes0);
 	KUNIT_EXPECT_EQ(test, nvmet_tcp_rx_admit_capsule(c), 1);
 	rx_loan_copies_read(&rec1, &bytes1);
@@ -791,7 +807,7 @@ static void nvmet_tcp_kunit_capsule_over_unit(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, c->cr.linked);
 	KUNIT_EXPECT_NULL(test, queue->rx_unit);
 	KUNIT_EXPECT_EQ(test, rec1 - rec0, 1ULL);
-	KUNIT_EXPECT_EQ(test, bytes1 - bytes0, 8192ULL);
+	KUNIT_EXPECT_EQ(test, bytes1 - bytes0, 2ULL * unit);
 	nvmet_tcp_free_cmd_buffers(c);
 }
 
@@ -1045,6 +1061,7 @@ static void nvmet_tcp_kunit_hold_release(struct kunit *test)
 	queue->data_digest = true;
 	nvmet_tcp_rx_setup(queue);
 	KUNIT_EXPECT_FALSE(test, queue->rx_region);
+	KUNIT_EXPECT_FALSE(test, queue->tx_region);
 	KUNIT_EXPECT_FALSE(test, sk->sk_userlocks & SOCK_RCVBUF_LOCK);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(tcp_sk(sk)->scaling_ratio_max), 0);
 	KUNIT_EXPECT_GE(test, READ_ONCE(sk->sk_rcvbuf),
@@ -1156,7 +1173,8 @@ static void nvmet_tcp_kunit_own_budget(struct kunit *test)
 	/* Actions run last first: kNFSd's restore after the region's. */
 	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_knfsd_restore, k);
 	KUNIT_ASSERT_EQ(test, ret, 0);
-	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_region_reset, NULL);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_region_reset,
+					NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	rx_loan_kunit_region(1UL << 16, 1UL << 12);
 	KUNIT_ASSERT_EQ(test, nvmet_tcp_rx_budget_init(lb), 0);
@@ -1179,6 +1197,856 @@ static void nvmet_tcp_kunit_own_budget(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, nvmet_tcp_rx_budget.write_capped);
 	KUNIT_EXPECT_FALSE(test, nvmet_tcp_rx_budget.read);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(nvmet_tcp_rx_budget.stock) != NULL);
+}
+
+/* A stand-in READ partition of @n pages, gone (pages freed) at test end. */
+struct nvmet_tcp_kunit_tx_region {
+	struct page	**pages;
+	unsigned int	n;
+};
+
+static void nvmet_tcp_kunit_tx_region_free(void *data)
+{
+	struct nvmet_tcp_kunit_tx_region *r = data;
+	unsigned int i;
+
+	rx_loan_tx_flush();
+	rx_loan_kunit_tx_region(NULL, 0);
+	for (i = 0; i < r->n; i++)
+		if (r->pages[i])
+			__free_page(r->pages[i]);
+}
+
+static void nvmet_tcp_kunit_tx_region(struct kunit *test, unsigned int n)
+{
+	struct nvmet_tcp_kunit_tx_region *r;
+	unsigned int i;
+	int ret;
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->pages = kunit_kcalloc(test, n, sizeof(*r->pages), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->pages);
+	r->n = n;
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_tx_region_free,
+					r);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (i = 0; i < n; i++) {
+		r->pages[i] = alloc_page(GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, r->pages[i]);
+	}
+	rx_loan_kunit_tx_region(r->pages, n);
+}
+
+/*
+ * A READ budget over the stand-in region, sized as admission sizes it (the
+ * region less the write budgets) before the test reads its credit.
+ */
+static struct rx_loan_budget *nvmet_tcp_kunit_read_budget(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_budget(test, 64, 0);
+
+	lb->read = true;
+	spin_lock_bh(&lb->lock);
+	rx_loan_budget_update_locked(lb);
+	spin_unlock_bh(&lb->lock);
+	return lb;
+}
+
+/* A READ of @bytes on a READ-eligible queue, to a namespace taking bvecs. */
+static struct nvmet_tcp_cmd *nvmet_tcp_kunit_read(struct kunit *test,
+						  u32 bytes)
+{
+	struct nvmet_tcp_cmd *cmd = kunit_kzalloc(test, sizeof(*cmd),
+						  GFP_KERNEL);
+	struct nvme_command *sqe = kunit_kzalloc(test, sizeof(*sqe),
+						 GFP_KERNEL);
+	struct nvmet_ns *ns = kunit_kzalloc(test, sizeof(*ns), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_NOT_NULL(test, sqe);
+	KUNIT_ASSERT_NOT_NULL(test, ns);
+	cmd->queue = nvmet_tcp_kunit_queue(test);
+	/* Sent from the region whether or not the queue lends on receive. */
+	cmd->queue->tx_region = true;
+	sqe->common.opcode = nvme_cmd_read;
+	ns->data_bvec_ok = true;
+	cmd->req.cmd = sqe;
+	cmd->req.ns = ns;
+	cmd->req.data_bvec_ok = true;
+	cmd->req.transfer_len = bytes;
+	return cmd;
+}
+
+static void nvmet_tcp_kunit_tx_delta(struct nvmet_tcp_tx_stats *base,
+				     struct nvmet_tcp_tx_stats *d)
+{
+	nvmet_tcp_tx_sum(d);
+	d->confined -= base->confined;
+	d->unconfined -= base->unconfined;
+	d->sends -= base->sends;
+	d->copies -= base->copies;
+	d->copy_pages -= base->copy_pages;
+}
+
+/*
+ * A READ is served from READ-partition pages under exact credit; TCP's
+ * references outlive the command's, and the pages and credit come back
+ * only with the last of them.
+ */
+static void nvmet_tcp_kunit_tx_confined(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	u32 bytes = 3 * PAGE_SIZE + 100;
+	struct nvmet_tcp_tx_stats base, d;
+	struct nvmet_tcp_cmd *cmd;
+	struct ubuf_info *ubuf;
+	long avail;
+
+	nvmet_tcp_kunit_tx_region(test, 8);
+	cmd = nvmet_tcp_kunit_read(test, bytes);
+	avail = nvmet_tcp_kunit_avail(lb);
+	nvmet_tcp_tx_sum(&base);
+
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(cmd, bytes, lb));
+	KUNIT_EXPECT_TRUE(test, cmd->flags & NVMET_TCP_F_TX_LOAN);
+	KUNIT_ASSERT_NOT_NULL(test, cmd->tx);
+	KUNIT_EXPECT_NULL(test, cmd->req.sg);
+	KUNIT_EXPECT_NULL(test, cmd->cur_sg);
+	KUNIT_EXPECT_PTR_EQ(test, cmd->req.data_bvec, cmd->iov);
+	KUNIT_EXPECT_EQ(test, cmd->req.data_bvec_cnt, 4U);
+	KUNIT_EXPECT_EQ(test, cmd->req.data_bvec[3].bv_len, 100U);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail - 4);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.confined, 1ULL);
+	KUNIT_EXPECT_EQ(test, d.unconfined, 0ULL);
+	KUNIT_EXPECT_EQ(test, d.sends, 1L);
+
+	/* Sent in two skbs, then the command is done. */
+	ubuf = &cmd->tx->tx.ubuf;
+	refcount_add(2, &ubuf->refcnt);
+	nvmet_tcp_free_cmd_buffers(cmd);
+	KUNIT_EXPECT_FALSE(test, cmd->flags & NVMET_TCP_F_TX_LOAN);
+	KUNIT_EXPECT_NULL(test, cmd->tx);
+	KUNIT_EXPECT_NULL(test, cmd->iov);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+
+	ubuf->ops->complete(NULL, ubuf, true);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	ubuf->ops->complete(NULL, ubuf, true);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.sends, 0L);
+}
+
+/* A command freed before its data went out returns at once. */
+static void nvmet_tcp_kunit_tx_unsent(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *cmd;
+	long avail;
+
+	nvmet_tcp_kunit_tx_region(test, 4);
+	cmd = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+	avail = nvmet_tcp_kunit_avail(lb);
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(cmd, 2 * PAGE_SIZE, lb));
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 2U);
+	nvmet_tcp_free_cmd_buffers(cmd);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+}
+
+/*
+ * Pages short: the stock sgl, the credit returned at once; a READ larger
+ * than the partition never asks for credit.  Neither waits.
+ */
+static void nvmet_tcp_kunit_tx_unconfined(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *first, *cmd, *big;
+	struct nvmet_tcp_tx_stats base, d;
+	long avail;
+
+	nvmet_tcp_kunit_tx_region(test, 4);
+	first = nvmet_tcp_kunit_read(test, 3 * PAGE_SIZE);
+	cmd = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+	big = nvmet_tcp_kunit_read(test, 5 * PAGE_SIZE);
+	avail = nvmet_tcp_kunit_avail(lb);
+	nvmet_tcp_tx_sum(&base);
+
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(first, 3 * PAGE_SIZE, lb));
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(cmd, 2 * PAGE_SIZE, lb));
+	KUNIT_EXPECT_FALSE(test, cmd->flags & NVMET_TCP_F_TX_LOAN);
+	KUNIT_EXPECT_NULL(test, cmd->iov);
+	KUNIT_EXPECT_NULL(test, cmd->req.data_bvec);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 1U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail - 3);
+
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(big, 5 * PAGE_SIZE, lb));
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail - 3);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.confined, 1ULL);
+	KUNIT_EXPECT_EQ(test, d.unconfined, 2ULL);
+
+	nvmet_tcp_free_cmd_buffers(first);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+}
+
+/*
+ * The backend refuses the bvec (a misaligned length): the send is
+ * undone, pages and credit back, and the READ takes the stock sgl.
+ */
+static void nvmet_tcp_kunit_tx_bvec_refused(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_tx_stats base, d;
+	struct nvmet_tcp_cmd *cmd;
+	long avail;
+
+	nvmet_tcp_kunit_tx_region(test, 4);
+	cmd = nvmet_tcp_kunit_read(test, PAGE_SIZE + 4);
+	cmd->req.ns->data_bvec_len_mask = 511;
+	avail = nvmet_tcp_kunit_avail(lb);
+	nvmet_tcp_tx_sum(&base);
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(cmd, PAGE_SIZE + 4, lb));
+	KUNIT_EXPECT_FALSE(test, cmd->flags & NVMET_TCP_F_TX_LOAN);
+	KUNIT_EXPECT_NULL(test, cmd->iov);
+	KUNIT_EXPECT_NULL(test, cmd->tx);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.unconfined, 1ULL);
+	KUNIT_EXPECT_EQ(test, d.sends, 0L);
+}
+
+/*
+ * A send whose pages TCP copied (zerocopy_success false on one of its
+ * skbs) is counted with its pages at release; one zero copy is not.
+ */
+static void nvmet_tcp_kunit_tx_copied(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *zc, *cp;
+	struct nvmet_tcp_tx_stats base, d;
+	struct ubuf_info *ubuf;
+
+	nvmet_tcp_kunit_tx_region(test, 8);
+	zc = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+	cp = nvmet_tcp_kunit_read(test, 3 * PAGE_SIZE);
+	nvmet_tcp_tx_sum(&base);
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(zc, 2 * PAGE_SIZE, lb));
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(cp, 3 * PAGE_SIZE, lb));
+
+	ubuf = &zc->tx->tx.ubuf;
+	refcount_inc(&ubuf->refcnt);
+	nvmet_tcp_free_cmd_buffers(zc);
+	ubuf->ops->complete(NULL, ubuf, true);
+
+	/* Two skbs: the first copied, the last zero copy. */
+	ubuf = &cp->tx->tx.ubuf;
+	refcount_add(2, &ubuf->refcnt);
+	nvmet_tcp_free_cmd_buffers(cp);
+	ubuf->ops->complete(NULL, ubuf, false);
+	ubuf->ops->complete(NULL, ubuf, true);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.sends, 0L);
+	KUNIT_EXPECT_EQ(test, d.copies, 1ULL);
+	KUNIT_EXPECT_EQ(test, d.copy_pages, 3ULL);
+}
+
+/* An skb that carries @ubuf's send, as TCP's first zero-copy append. */
+static struct sk_buff *nvmet_tcp_kunit_tx_skb(struct kunit *test,
+					      struct ubuf_info *ubuf)
+{
+	struct sk_buff *skb = alloc_skb(0, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	KUNIT_ASSERT_NOT_NULL(test, ubuf->ops->link_skb);
+	KUNIT_ASSERT_EQ(test, ubuf->ops->link_skb(skb, ubuf), 0);
+	KUNIT_ASSERT_PTR_EQ(test, skb_zcopy(skb), ubuf);
+	return skb;
+}
+
+/* Chaining is built in only with CONFIG_RX_LOAN_TX_LINK. */
+#define NVMET_TCP_KUNIT_NEED_TX_LINK(test)				\
+	do {								\
+		if (!IS_ENABLED(CONFIG_RX_LOAN_TX_LINK))		\
+			kunit_skip(test, "CONFIG_RX_LOAN_TX_LINK=n");	\
+	} while (0)
+
+/*
+ * Consecutive READs share skbs (->link_skb): each READ's pages and credit
+ * come back only when the last skb carrying any of the chain is freed,
+ * whichever skb that is, and not with the command.
+ */
+static void nvmet_tcp_kunit_tx_linked(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *a, *b;
+	struct ubuf_info *ua, *ub;
+	struct sk_buff *s1, *s2;
+	long avail;
+	int order;
+
+	NVMET_TCP_KUNIT_NEED_TX_LINK(test);
+	nvmet_tcp_kunit_tx_region(test, 8);
+	avail = nvmet_tcp_kunit_avail(lb);
+	for (order = 0; order < 2; order++) {
+		a = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+		b = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+		KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(a, 2 * PAGE_SIZE, lb));
+		KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(b, 2 * PAGE_SIZE, lb));
+		ua = &a->tx->tx.ubuf;
+		ub = &b->tx->tx.ubuf;
+
+		/* s1 carries a's data then b's head; s2 the rest of b's. */
+		s1 = nvmet_tcp_kunit_tx_skb(test, ua);
+		KUNIT_ASSERT_EQ(test, ub->ops->link_skb(s1, ub), 0);
+		KUNIT_EXPECT_PTR_EQ(test, skb_zcopy(s1), ua);
+		KUNIT_EXPECT_EQ(test, ua->ops->link_skb(s1, ua), 0);
+		s2 = nvmet_tcp_kunit_tx_skb(test, ub);
+
+		nvmet_tcp_free_cmd_buffers(a);
+		nvmet_tcp_free_cmd_buffers(b);
+		rx_loan_tx_flush();
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+		KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail - 4);
+
+		kfree_skb(order ? s2 : s1);
+		rx_loan_tx_flush();
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+		KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail - 4);
+
+		kfree_skb(order ? s1 : s2);
+		rx_loan_tx_flush();
+		KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+		KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+	}
+}
+
+static void nvmet_tcp_kunit_other_complete(struct sk_buff *skb,
+					   struct ubuf_info *uarg,
+					   bool zerocopy_success)
+{
+	if (refcount_dec_and_test(&uarg->refcnt))
+		return;
+}
+
+static const struct ubuf_info_ops nvmet_tcp_kunit_other_ops = {
+	.complete = nvmet_tcp_kunit_other_complete,
+};
+
+/*
+ * A READ starts its own skb behind another provider's send, behind a send
+ * whose chain is full, and when it is in a chain already; each refused READ
+ * comes back on its own.
+ */
+static void nvmet_tcp_kunit_tx_link_refused(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *cmd[RX_LOAN_KUNIT_TX_CHAIN_MAX + 2];
+	struct ubuf_info other = {
+		.ops = &nvmet_tcp_kunit_other_ops,
+		.flags = SKBFL_ZEROCOPY_FRAG,
+		.refcnt = REFCOUNT_INIT(1),
+	};
+	struct sk_buff *s1, *s2, *s3;
+	struct ubuf_info *u0, *u1;
+	unsigned int i, n = ARRAY_SIZE(cmd);
+	long avail;
+
+	NVMET_TCP_KUNIT_NEED_TX_LINK(test);
+	nvmet_tcp_kunit_tx_region(test, n);
+	avail = nvmet_tcp_kunit_avail(lb);
+	for (i = 0; i < n; i++) {
+		cmd[i] = nvmet_tcp_kunit_read(test, PAGE_SIZE);
+		KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(cmd[i], PAGE_SIZE,
+							  lb));
+	}
+	u0 = &cmd[0]->tx->tx.ubuf;
+
+	/* Another provider's skb. */
+	s1 = alloc_skb(0, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	skb_zcopy_init(s1, &other);
+	KUNIT_EXPECT_EQ(test, u0->ops->link_skb(s1, u0), -EEXIST);
+	KUNIT_EXPECT_PTR_EQ(test, skb_zcopy(s1), &other);
+	kfree_skb(s1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&other.refcnt), 0U);
+
+	/* The chain fills at its cap; the next READ is refused. */
+	s1 = nvmet_tcp_kunit_tx_skb(test, u0);
+	for (i = 1; i < RX_LOAN_KUNIT_TX_CHAIN_MAX; i++) {
+		struct ubuf_info *u = &cmd[i]->tx->tx.ubuf;
+
+		KUNIT_EXPECT_EQ(test, u->ops->link_skb(s1, u), 0);
+	}
+	u1 = &cmd[RX_LOAN_KUNIT_TX_CHAIN_MAX]->tx->tx.ubuf;
+	KUNIT_EXPECT_EQ(test, u1->ops->link_skb(s1, u1), -EEXIST);
+	/* A new skb behind a member of a full chain is refused too. */
+	s2 = nvmet_tcp_kunit_tx_skb(test, &cmd[5]->tx->tx.ubuf);
+	KUNIT_EXPECT_EQ(test, u1->ops->link_skb(s2, u1), -EEXIST);
+
+	/* A send in a chain does not join another. */
+	s3 = nvmet_tcp_kunit_tx_skb(test, u1);
+	u0 = &cmd[RX_LOAN_KUNIT_TX_CHAIN_MAX + 1]->tx->tx.ubuf;
+	KUNIT_EXPECT_EQ(test, u0->ops->link_skb(s3, u0), 0);
+	KUNIT_EXPECT_EQ(test, cmd[2]->tx->tx.ubuf.ops->link_skb(s3,
+				&cmd[2]->tx->tx.ubuf), -EEXIST);
+
+	for (i = 0; i < n; i++)
+		nvmet_tcp_free_cmd_buffers(cmd[i]);
+	kfree_skb(s3);
+	rx_loan_tx_flush();
+	/* The refused READs' own chain is back; the full chain is not. */
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 2U);
+	kfree_skb(s1);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 2U);
+	kfree_skb(s2);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), n);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+}
+
+/* One copied skb of a chain counts every READ of it as copied. */
+static void nvmet_tcp_kunit_tx_link_copied(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_tx_stats base, d;
+	struct nvmet_tcp_cmd *a, *b;
+	struct ubuf_info *ua, *ub;
+	struct sk_buff *s1;
+
+	NVMET_TCP_KUNIT_NEED_TX_LINK(test);
+	nvmet_tcp_kunit_tx_region(test, 8);
+	a = nvmet_tcp_kunit_read(test, 2 * PAGE_SIZE);
+	b = nvmet_tcp_kunit_read(test, 3 * PAGE_SIZE);
+	nvmet_tcp_tx_sum(&base);
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(a, 2 * PAGE_SIZE, lb));
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(b, 3 * PAGE_SIZE, lb));
+	ua = &a->tx->tx.ubuf;
+	ub = &b->tx->tx.ubuf;
+	s1 = nvmet_tcp_kunit_tx_skb(test, ua);
+	KUNIT_ASSERT_EQ(test, ub->ops->link_skb(s1, ub), 0);
+	nvmet_tcp_free_cmd_buffers(a);
+	nvmet_tcp_free_cmd_buffers(b);
+	/* TCP copied s1's frags (skb_copy_ubufs()), then freed it. */
+	skb_zcopy_clear(s1, false);
+	kfree_skb(s1);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 8U);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.sends, 0L);
+	KUNIT_EXPECT_EQ(test, d.copies, 2ULL);
+	KUNIT_EXPECT_EQ(test, d.copy_pages, 5ULL);
+}
+
+/*
+ * Up to NVMET_TCP_TX_INLINE pages the bvecs are the command's own; a
+ * larger READ allocates them, and both come back whole.
+ */
+static void nvmet_tcp_kunit_tx_inline(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	u32 small = NVMET_TCP_TX_INLINE * PAGE_SIZE;
+	u32 large = (NVMET_TCP_TX_INLINE + 4) * PAGE_SIZE;
+	struct nvmet_tcp_cmd *cmd, *big;
+	long avail;
+
+	nvmet_tcp_kunit_tx_region(test, 2 * NVMET_TCP_TX_INLINE + 4);
+	cmd = nvmet_tcp_kunit_read(test, small);
+	big = nvmet_tcp_kunit_read(test, large);
+	avail = nvmet_tcp_kunit_avail(lb);
+
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(cmd, small, lb));
+	KUNIT_EXPECT_PTR_EQ(test, cmd->iov, &cmd->tx_bv[0]);
+	KUNIT_EXPECT_EQ(test, cmd->req.data_bvec_cnt, NVMET_TCP_TX_INLINE);
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_tx_want(big, large, lb));
+	KUNIT_EXPECT_PTR_NE(test, big->iov, &big->tx_bv[0]);
+	KUNIT_EXPECT_EQ(test, big->req.data_bvec_cnt, NVMET_TCP_TX_INLINE + 4);
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 0U);
+
+	nvmet_tcp_free_cmd_buffers(cmd);
+	nvmet_tcp_free_cmd_buffers(big);
+	KUNIT_EXPECT_NULL(test, cmd->iov);
+	KUNIT_EXPECT_NULL(test, big->iov);
+	rx_loan_tx_flush();
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(),
+			2 * NVMET_TCP_TX_INLINE + 4);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_kunit_avail(lb), avail);
+}
+
+/* Not a READ the region serves: no pages, no credit, nothing counted. */
+static void nvmet_tcp_kunit_tx_ineligible(struct kunit *test)
+{
+	struct rx_loan_budget *lb = nvmet_tcp_kunit_read_budget(test);
+	struct nvmet_tcp_cmd *write, *stock, *sgl;
+	struct nvmet_tcp_tx_stats base, d;
+
+	nvmet_tcp_kunit_tx_region(test, 4);
+	write = nvmet_tcp_kunit_read(test, PAGE_SIZE);
+	write->req.cmd->common.opcode = nvme_cmd_write;
+	stock = nvmet_tcp_kunit_read(test, PAGE_SIZE);
+	stock->queue->tx_region = false;
+	stock->queue->rx_region = true;
+	sgl = nvmet_tcp_kunit_read(test, PAGE_SIZE);
+	sgl->req.data_bvec_ok = false;
+	nvmet_tcp_tx_sum(&base);
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(write, PAGE_SIZE, lb));
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(stock, PAGE_SIZE, lb));
+	KUNIT_EXPECT_FALSE(test, nvmet_tcp_tx_want(sgl, PAGE_SIZE, lb));
+	KUNIT_EXPECT_EQ(test, rx_loan_kunit_tx_free(), 4U);
+	nvmet_tcp_kunit_tx_delta(&base, &d);
+	KUNIT_EXPECT_EQ(test, d.confined, 0ULL);
+	KUNIT_EXPECT_EQ(test, d.unconfined, 0ULL);
+}
+
+/* The region's parameters, put back as the test found them. */
+struct nvmet_tcp_kunit_params {
+	unsigned int pages;
+	unsigned int read_pages;
+	bool failed;
+};
+
+static void nvmet_tcp_kunit_params_restore(void *data)
+{
+	struct nvmet_tcp_kunit_params *st = data;
+
+	page_pool_rx_region_kunit_config(st->pages, st->read_pages, st->failed);
+}
+
+/*
+ * The region's computed read split, one rule for every READ consumer:
+ * their READ floors rounded up to a power of two, at most half the
+ * region's cap, added to the write partition; none while no consumer asks
+ * for one, or where half the cap could not hold one maximum READ.  A
+ * read_pages override wins over it.
+ */
+static void nvmet_tcp_kunit_read_split(struct kunit *test)
+{
+	const unsigned long rmin = PAGE_POOL_RX_REGION_READ_MIN;
+	const unsigned long ram = 1UL << 24;	/* pages: cap 1UL << 18 */
+	const unsigned long cap = 1UL << 18;
+	struct nvmet_tcp_kunit_params *st;
+	unsigned long nr, nr_read, nr_write, want, small;
+	int ret;
+
+	/* No READ consumer: no split, the region as sized before. */
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR, 0,
+						 ram, &nr_read);
+	nr_write = page_pool_rx_region_kunit_size_for(0, NVMET_TCP_RX_FLOOR,
+						      ram);
+	KUNIT_EXPECT_EQ(test, nr, nr_write);
+	KUNIT_EXPECT_EQ(test, nr_read, 0UL);
+
+	/* nvmet-tcp alone on a NIC with no pool: rx floor + READ floor. */
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR,
+						 NVMET_TCP_TX_READ_FLOOR_MAX,
+						 ram, &nr_read);
+	want = roundup_pow_of_two((unsigned long)NVMET_TCP_TX_READ_FLOOR_MAX);
+	KUNIT_EXPECT_EQ(test, nr_read, min(want, cap / 2));
+	KUNIT_EXPECT_EQ(test, nr, nr_read + nr_write);
+	KUNIT_EXPECT_LE(test, nr, cap);
+
+	/* A small READ floor still gets one maximum READ, rounded. */
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR, 1,
+						 ram, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr_read, roundup_pow_of_two(rmin));
+
+	/* Write demand past what the split leaves is cut to fit the cap. */
+	nr = page_pool_rx_region_kunit_split_for(0, cap, cap, ram, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr_read, cap / 2);
+	KUNIT_EXPECT_EQ(test, nr, cap);
+
+	/* Half the cap too small for one maximum READ: no split. */
+	small = 64 * roundup_pow_of_two(rmin);		/* RAM/64 */
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR,
+						 NVMET_TCP_TX_READ_FLOOR_MAX,
+						 small, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr_read, 0UL);
+
+	/* The read_pages override wins. */
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	page_pool_rx_region_kunit_params(&st->pages, &st->read_pages,
+					 &st->failed);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_params_restore,
+					st);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	page_pool_rx_region_kunit_config(st->pages, 2 * rmin, st->failed);
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR,
+						 NVMET_TCP_TX_READ_FLOOR_MAX,
+						 ram, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr_read, 2 * rmin);
+	/* ... in the total too: the region is the write partition plus it. */
+	KUNIT_EXPECT_EQ(test, nr, nr_write + 2 * rmin);
+	/* Write demand past what it leaves is cut to fit the cap. */
+	nr = page_pool_rx_region_kunit_split_for(0, cap, cap, ram, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr_read, 2 * rmin);
+	KUNIT_EXPECT_EQ(test, nr, cap);
+	/* An override of the whole cap leaves no write partition: unsplit. */
+	page_pool_rx_region_kunit_config(st->pages, cap, st->failed);
+	nr = page_pool_rx_region_kunit_split_for(0, NVMET_TCP_RX_FLOOR,
+						 NVMET_TCP_TX_READ_FLOOR_MAX,
+						 ram, &nr_read);
+	KUNIT_EXPECT_EQ(test, nr, nr_write);
+	KUNIT_EXPECT_EQ(test, nr_read, 0UL);
+}
+
+static void nvmet_tcp_kunit_consumer_gone(void *data)
+{
+	struct rx_loan_consumer *c = data;
+
+	if (READ_ONCE(c->registered))
+		rx_loan_consumer_unregister(c);
+	rx_loan_consumer_destroy(c);
+}
+
+/*
+ * A consumer's READ floor counts toward the split: its region floor until
+ * it sets its own (kNFSd never does: its READ floor follows its threads as
+ * its region floor does), then its own; both come off when it goes.
+ */
+static void nvmet_tcp_kunit_read_floor_consumer(struct kunit *test)
+{
+	struct rx_loan_consumer *c = kunit_kzalloc(test, sizeof(*c),
+						   GFP_KERNEL);
+	unsigned long base = page_pool_rx_region_kunit_read_demand();
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_consumer_gone, c);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	rx_loan_consumer_register(c, NULL, "kunit", 3000);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(),
+			base + 3000);
+	rx_loan_consumer_set_floor(c, 5000);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(),
+			base + 5000);
+	rx_loan_consumer_set_read_floor(c, 100);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(),
+			base + 100);
+	/* Its own READ floor set, the region floor no longer moves it. */
+	rx_loan_consumer_set_floor(c, 7000);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(),
+			base + 100);
+	rx_loan_consumer_unregister(c);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(), base);
+}
+
+/*
+ * A port's READ floor: every queue full of maximum READs, its MDTS within
+ * NVMET_TCP_MAXH2CDATA, clamped to NVMET_TCP_TX_READ_FLOOR_MAX.
+ */
+static void nvmet_tcp_kunit_read_floor_port(struct kunit *test)
+{
+	struct nvmet_port port = { .max_queue_size = -1 };
+
+	/* Defaults (1024 deep, MDTS unlimited): the clamp. */
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_tx_read_floor(&port),
+			(unsigned long)NVMET_TCP_TX_READ_FLOOR_MAX);
+	/* 4 deep, 8 KiB transfers: 128 queues x 4 x 2 pages on 4 KiB. */
+	port.max_queue_size = 4;
+	port.mdts = 1;
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_tx_read_floor(&port),
+			(unsigned long)NVMET_NR_QUEUES * 4 *
+			DIV_ROUND_UP(SZ_8K, PAGE_SIZE));
+	/* An MDTS past NVMET_TCP_MAXH2CDATA is held to it. */
+	port.max_queue_size = 1;
+	port.mdts = 12;
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_tx_read_floor(&port),
+			(unsigned long)NVMET_NR_QUEUES *
+			DIV_ROUND_UP(NVMET_TCP_MAXH2CDATA, PAGE_SIZE));
+}
+
+/* Put the module's consumer back as the test found it. */
+struct nvmet_tcp_kunit_consumer_state {
+	bool on;
+	unsigned long read_pages;
+	unsigned long read_floor;
+	bool read_floor_own;
+};
+
+static void nvmet_tcp_kunit_consumer_restore(void *data)
+{
+	struct nvmet_tcp_kunit_consumer_state *st = data;
+
+	mutex_lock(&nvmet_tcp_rx_consumer_lock);
+	if (nvmet_tcp_rx_consumer_on && !st->on) {
+		rx_loan_consumer_unregister(&nvmet_tcp_rx_consumer);
+		nvmet_tcp_rx_consumer_on = false;
+	}
+	nvmet_tcp_tx_read_pages = st->read_pages;
+	if (nvmet_tcp_rx_consumer_on) {
+		/*
+		 * Still registered: its READ demand follows the floor.  A live
+		 * consumer always has its own (nvmet_tcp_rx_consumer_start()).
+		 */
+		rx_loan_consumer_set_read_floor(&nvmet_tcp_rx_consumer,
+						st->read_floor);
+	} else {
+		nvmet_tcp_rx_consumer.read_floor = st->read_floor;
+		nvmet_tcp_rx_consumer.read_floor_own = st->read_floor_own;
+	}
+	mutex_unlock(&nvmet_tcp_rx_consumer_lock);
+}
+
+/*
+ * A queue at ICReq, on a port with nvmet's defaults; the module's consumer
+ * is put back as found at test end.
+ */
+static struct nvmet_tcp_queue *
+nvmet_tcp_kunit_icreq_queue(struct kunit *test)
+{
+	struct nvmet_tcp_kunit_consumer_state *st;
+	struct nvmet_tcp_queue *queue = nvmet_tcp_kunit_queue(test);
+	struct nvmet_tcp_port *port = kunit_kzalloc(test, sizeof(*port),
+						    GFP_KERNEL);
+	struct nvmet_port *nport = kunit_kzalloc(test, sizeof(*nport),
+						 GFP_KERNEL);
+	int ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, port);
+	KUNIT_ASSERT_NOT_NULL(test, nport);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	nport->max_queue_size = -1;
+	port->nport = nport;
+	queue->port = port;
+	mutex_lock(&nvmet_tcp_rx_consumer_lock);
+	st->on = nvmet_tcp_rx_consumer_on;
+	st->read_pages = nvmet_tcp_tx_read_pages;
+	st->read_floor = nvmet_tcp_rx_consumer.read_floor;
+	st->read_floor_own = nvmet_tcp_rx_consumer.read_floor_own;
+	mutex_unlock(&nvmet_tcp_rx_consumer_lock);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_consumer_restore,
+					st);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	return queue;
+}
+
+/* TLS or a data digest: neither READ-eligible nor lending, ever. */
+static void nvmet_tcp_kunit_setup_gates(struct kunit *test)
+{
+	struct nvmet_tcp_queue *queue = nvmet_tcp_kunit_icreq_queue(test);
+	unsigned long base = page_pool_rx_region_kunit_read_demand();
+
+	queue->data_digest = true;
+	nvmet_tcp_rx_setup(queue);
+	KUNIT_EXPECT_FALSE(test, queue->tx_region);
+	KUNIT_EXPECT_FALSE(test, queue->rx_region);
+	queue->data_digest = false;
+	queue->tls_pskid = 1;
+	nvmet_tcp_rx_setup(queue);
+	KUNIT_EXPECT_FALSE(test, queue->tx_region);
+	KUNIT_EXPECT_FALSE(test, queue->rx_region);
+	queue->tls_pskid = 0;
+	/* Neither registered a READ floor. */
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(), base);
+}
+
+/*
+ * No listed device's pool attached (ENA: none ever is): the queue is
+ * READ-eligible, registers nvmet-tcp's READ floor, and stays stock on
+ * receive, holding nothing.
+ */
+static void nvmet_tcp_kunit_setup_no_pool(struct kunit *test)
+{
+	struct nvmet_tcp_queue *queue;
+	unsigned long base;
+	struct sock *sk;
+
+	if (page_pool_rx_region_exists())
+		kunit_skip(test, "a region exists");
+	queue = nvmet_tcp_kunit_icreq_queue(test);
+	sk = queue->sock->sk;
+	base = page_pool_rx_region_kunit_read_demand();
+	if (nvmet_tcp_rx_consumer_on)
+		kunit_skip(test, "nvmet-tcp's consumer is live");
+	sk->sk_userlocks |= SOCK_RCVBUF_LOCK;	/* a held listener's */
+	nvmet_tcp_rx_setup(queue);
+	KUNIT_EXPECT_TRUE(test, queue->tx_region);
+	KUNIT_EXPECT_FALSE(test, queue->rx_region);
+	KUNIT_EXPECT_NULL(test, queue->rx_budget);
+	KUNIT_EXPECT_FALSE(test, sk->sk_userlocks & SOCK_RCVBUF_LOCK);
+	KUNIT_EXPECT_FALSE(test, rx_loan_region_lends());
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(),
+			base + NVMET_TCP_TX_READ_FLOOR_MAX);
+	/* Nothing carved at ICReq: a READ carves it (rx_loan_tx_bind()). */
+	KUNIT_EXPECT_FALSE(test, page_pool_rx_region_exists());
+}
+
+/*
+ * Putting back a consumer that was live puts its READ demand back too: a
+ * test that raised the READ floor of a registered consumer leaves the
+ * region's read demand as it found it.
+ */
+static void nvmet_tcp_kunit_restore_live(struct kunit *test)
+{
+	struct nvmet_tcp_kunit_consumer_state *st;
+	struct nvmet_port nport = { .max_queue_size = 1, .mdts = 1 };
+	unsigned long live;
+
+	if (nvmet_tcp_rx_consumer_on)
+		kunit_skip(test, "nvmet-tcp's consumer is live");
+	nvmet_tcp_kunit_icreq_queue(test);	/* unregisters it at test end */
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	nvmet_tcp_rx_consumer_start(&nport);
+	KUNIT_ASSERT_TRUE(test, nvmet_tcp_rx_consumer_on);
+	live = page_pool_rx_region_kunit_read_demand();
+	mutex_lock(&nvmet_tcp_rx_consumer_lock);
+	st->on = nvmet_tcp_rx_consumer_on;
+	st->read_pages = nvmet_tcp_tx_read_pages;
+	st->read_floor = nvmet_tcp_rx_consumer.read_floor;
+	st->read_floor_own = nvmet_tcp_rx_consumer.read_floor_own;
+	mutex_unlock(&nvmet_tcp_rx_consumer_lock);
+
+	nport.max_queue_size = -1;	/* nvmet's defaults: a larger floor */
+	nport.mdts = 0;
+	nvmet_tcp_rx_consumer_start(&nport);
+	KUNIT_ASSERT_GT(test, page_pool_rx_region_kunit_read_demand(), live);
+	nvmet_tcp_kunit_consumer_restore(st);
+	KUNIT_EXPECT_EQ(test, page_pool_rx_region_kunit_read_demand(), live);
+	KUNIT_EXPECT_EQ(test, nvmet_tcp_rx_consumer.read_floor, st->read_floor);
+}
+
+static void nvmet_tcp_kunit_budget_resize(void *data)
+{
+	rx_loan_budget_reconfigure(data);
+}
+
+/* A listed device's pool attached (the stand-in region): as before. */
+static void nvmet_tcp_kunit_setup_pool(struct kunit *test)
+{
+	struct nvmet_tcp_queue *queue = nvmet_tcp_kunit_icreq_queue(test);
+	int ret;
+
+	/* Actions run last first: the budget resized after the region goes. */
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_budget_resize,
+					&nvmet_tcp_rx_budget);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = kunit_add_action_or_reset(test, nvmet_tcp_kunit_region_reset,
+					NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	rx_loan_kunit_region(1UL << 16, 1UL << 12);
+	KUNIT_ASSERT_TRUE(test, rx_loan_region_lends());
+	nvmet_tcp_rx_setup(queue);
+	KUNIT_EXPECT_TRUE(test, queue->tx_region);
+	KUNIT_EXPECT_TRUE(test, queue->rx_region);
+	KUNIT_EXPECT_PTR_EQ(test, queue->rx_budget, &nvmet_tcp_rx_budget);
 }
 
 static struct kunit_case nvmet_tcp_rx_loan_cases[] = {
@@ -1206,6 +2074,23 @@ static struct kunit_case nvmet_tcp_rx_loan_cases[] = {
 	KUNIT_CASE(nvmet_tcp_kunit_hold_release),
 	KUNIT_CASE(nvmet_tcp_kunit_listener_release),
 	KUNIT_CASE(nvmet_tcp_kunit_own_budget),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_confined),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_unsent),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_unconfined),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_bvec_refused),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_ineligible),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_copied),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_inline),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_linked),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_link_refused),
+	KUNIT_CASE(nvmet_tcp_kunit_tx_link_copied),
+	KUNIT_CASE(nvmet_tcp_kunit_read_split),
+	KUNIT_CASE(nvmet_tcp_kunit_read_floor_consumer),
+	KUNIT_CASE(nvmet_tcp_kunit_read_floor_port),
+	KUNIT_CASE(nvmet_tcp_kunit_setup_gates),
+	KUNIT_CASE(nvmet_tcp_kunit_setup_no_pool),
+	KUNIT_CASE(nvmet_tcp_kunit_setup_pool),
+	KUNIT_CASE(nvmet_tcp_kunit_restore_live),
 	{}
 };
 
