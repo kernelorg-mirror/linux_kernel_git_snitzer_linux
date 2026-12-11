@@ -270,6 +270,73 @@ svcsock_rx_alloc_fixture(struct kunit *test, unsigned int capacity)
 					      capacity);
 }
 
+static int svcsock_rx_real_thread(void *data)
+{
+	return 0;
+}
+
+static void svcsock_rx_real_destroy(void *data)
+{
+	struct svc_serv *serv = data;
+
+	svc_destroy(&serv);
+}
+
+static void svcsock_rx_real_rqst_free(void *data)
+{
+	svc_rqst_free(data);
+}
+
+/*
+ * A real service of @bufsize, a request from svc_rqst_alloc() whose rq_arg
+ * svc_alloc_arg() sets, as for a server thread, and a connection's receive
+ * state sized as svc_setup_socket() sizes it.  The svc_sock holds no socket.
+ */
+static struct svcsock_rx_fixture *
+svcsock_rx_real_fixture(struct kunit *test, unsigned int bufsize)
+{
+	struct svcsock_rx_fixture *fixture;
+	struct svc_serv *serv;
+	unsigned long pages;
+
+	serv = svc_create(&svcsock_rx_test_program, bufsize,
+			  svcsock_rx_real_thread);
+	KUNIT_ASSERT_NOT_NULL(test, serv);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_real_destroy, serv), 0);
+	pages = svc_serv_maxpages(serv);
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	fixture->svsk = kunit_kzalloc(test,
+				      struct_size(fixture->svsk, sk_pages, pages),
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture->svsk);
+	svc_tcp_rx_wait_init(fixture->svsk);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_credit_forget_action,
+				fixture->svsk), 0);
+	fixture->svsk->sk_rx =
+		svc_tcp_rx_state_alloc_entries(svc_serv_maxbvecs(serv), pages,
+					       GFP_KERNEL, NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, fixture->svsk->sk_rx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_free_state,
+				fixture->svsk->sk_rx), 0);
+	fixture->svsk->sk_maxpages = pages;
+	fixture->svsk->sk_xprt.xpt_server = serv;
+	/* Classification looks up the budget of the transport's namespace. */
+	fixture->svsk->sk_xprt.xpt_net = &init_net;
+
+	fixture->rqstp = svc_rqst_alloc(serv, &serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, fixture->rqstp);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				svcsock_rx_real_rqst_free, fixture->rqstp), 0);
+	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(fixture->rqstp));
+	fixture->rqstp->rq_xprt = &fixture->svsk->sk_xprt;
+	return fixture;
+}
+
 static void svcsock_rx_fill_body(u8 *body, unsigned int len, u32 direction,
 				 u32 auth)
 {
@@ -869,7 +936,7 @@ static void svcsock_rx_write_placement_copy_test(struct kunit *test)
 	unsigned int body_len = P + c->data;
 	unsigned int frags = c->two_frags ? 2 : 1;
 	unsigned int wire = frags * sizeof(rpc_fraghdr) + body_len;
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture(test, 4096);
 	struct svc_rqst *rqstp = fixture->rqstp;
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	u8 *record = kunit_kzalloc(test, wire, GFP_KERNEL);
@@ -12385,7 +12452,7 @@ static void svcsock_rx_gate_later_skb_copied_test(struct kunit *test)
 	const unsigned int split = PAGE_SIZE / 2;
 	const unsigned int body = svcsock_rx_gate_body(shape);
 	const unsigned int len = sizeof(rpc_fraghdr) + body;
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture(test, 4096);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	struct svcsock_rx_actor_state actor = {};
 	read_descriptor_t desc = { .count = len };
