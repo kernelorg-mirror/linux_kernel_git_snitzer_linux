@@ -817,7 +817,7 @@ static void svcsock_rx_actor_split_test(struct kunit *test)
 static void svcsock_rx_small_record_copied_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 19 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1112,7 +1112,7 @@ static void svcsock_rx_small_record_split_test(struct kunit *test)
 {
 	const struct svcsock_rx_split_param *param = test->param_value;
 	enum { BODY_LEN = 7 * XDR_UNIT + 19 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1158,7 +1158,7 @@ static void svcsock_rx_small_record_split_test(struct kunit *test)
 static void svcsock_rx_release_payload_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 19 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -5663,7 +5663,7 @@ static void svcsock_rx_capacity_plus_one_test(struct kunit *test)
 static void svcsock_rx_partial_save_restore_test(struct kunit *test)
 {
 	enum { BODY_LEN = 7 * XDR_UNIT + 12 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *request_state = fixture->rqstp->rq_tcp_rx;
 	struct svc_tcp_rx_state *socket_state = fixture->svsk->sk_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
@@ -12373,7 +12373,7 @@ static void svcsock_rx_gate_ena_write_copied_test(struct kunit *test)
 				       SVCSOCK_RX_ENA_FIRST_OFF;
 	const unsigned int len = sizeof(rpc_fraghdr) +
 				 svcsock_rx_gate_body(shape);
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct page *pages[2];
 	unsigned int refs[2];
 	struct sk_buff *skb;
