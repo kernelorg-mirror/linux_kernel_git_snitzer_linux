@@ -65,7 +65,12 @@ struct nfs_client {
 
 	u32			cl_minorversion;/* NFSv4 minorversion */
 	unsigned int		cl_nconnect;	/* Number of connections */
+	struct delayed_work	cl_grow_work;	/* adds transports: no nconnect= */
+	bool			cl_grow_ready;	/* last period's sample said grow */
 	unsigned int		cl_max_connect; /* max number of xprts allowed */
+	/* NFSv3 trunkaddr= set after cl_addr, written order; never changes */
+	struct sockaddr_storage	cl_trunk[7];
+	unsigned int		cl_ntrunk;
 	const char *		cl_principal;	/* used for machine cred */
 	struct xprtsec_parms	cl_xprtsec;	/* xprt security policy */
 
@@ -121,6 +126,10 @@ struct nfs_client {
 #define NFS_SP4_MACH_CRED_PNFS_CLEANUP  7 /* LAYOUTRETURN */
 	wait_queue_head_t	cl_lock_waitq;
 	bool			cl_may_notify_lock;
+	/* fs_locations addresses for session trunk discovery */
+	struct work_struct	cl_trunk_work;
+	spinlock_t		cl_trunk_lock;
+	struct list_head	cl_trunk_addrs;	/* under cl_trunk_lock */
 #endif /* CONFIG_NFS_V4 */
 
 	/* Our own IP address, as a null-terminated string.
@@ -170,6 +179,7 @@ struct nfs_server {
 #define NFS_MOUNT_WRITE_EAGER		0x01000000
 #define NFS_MOUNT_WRITE_WAIT		0x02000000
 #define NFS_MOUNT_TRUNK_DISCOVERY	0x04000000
+#define NFS_MOUNT_TRUNK_DISCOVERY_DEFAULT	0x80000000
 #define NFS_MOUNT_SHUTDOWN			0x08000000
 #define NFS_MOUNT_NO_ALIGNWRITE		0x10000000
 #define NFS_MOUNT_FORCE_RDIRPLUS	0x20000000
@@ -288,6 +298,7 @@ struct nfs_server {
 	void (*destroy)(struct nfs_server *);
 
 	atomic_t active; /* Keep trace of any activity to this server */
+	struct work_struct	deactivate_work; /* deferred final deactivate_super() */
 
 	/* mountd-related mount options */
 	struct sockaddr_storage	mountd_address;

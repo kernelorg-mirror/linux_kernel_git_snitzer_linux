@@ -463,6 +463,7 @@ int nfs_inode_set_delegation(struct inode *inode, const struct cred *cred,
 	delegation->cred = get_cred(cred);
 	delegation->inode = inode;
 	delegation->flags = 1<<NFS_DELEGATION_REFERENCED;
+	delegation->pushed_mtime = inode_get_mtime(inode);
 	INIT_LIST_HEAD(&delegation->entry);
 	switch (deleg_type) {
 	case NFS4_OPEN_DELEGATE_READ_ATTRS_DELEG:
@@ -511,6 +512,10 @@ int nfs_inode_set_delegation(struct inode *inode, const struct cred *cred,
 		orphaned = true;
 		goto out;
 	}
+	/* The server holds what the old delegation last pushed. */
+	spin_lock(&old_delegation->lock);
+	delegation->pushed_mtime = old_delegation->pushed_mtime;
+	spin_unlock(&old_delegation->lock);
 	freeme = old_delegation;
 add_new:
 	/*
@@ -1584,6 +1589,76 @@ bool nfs4_copy_delegation_stateid(struct inode *inode, fmode_t flags,
 out:
 	rcu_read_unlock();
 	return ret;
+}
+
+/**
+ * nfs4_delegation_time_to_push - decide whether fsync must send the mtime
+ * @inode: inode being fsync'd
+ * @datasync: true for fdatasync
+ * @stateid: filled with the delegation stateid when returning true
+ * @mtime: filled with the inode mtime to send
+ * @cred: filled with a reference to the delegation cred when returning true
+ *
+ * Returns true if @inode holds a valid write delegation with delegated
+ * timestamps whose last pushed mtime differs from the inode mtime. A
+ * returning delegation is still pushed because fsync does not wait for
+ * DELEGRETURN; if the return wins the race the server answers a stateid
+ * error, which is ignored, and the return (or the server stamping now)
+ * covers the times. A revoked delegation is skipped.
+ */
+bool nfs4_delegation_time_to_push(struct inode *inode, bool datasync,
+		nfs4_stateid *stateid, struct timespec64 *mtime,
+		const struct cred **cred)
+{
+	struct nfs_delegation *delegation;
+	bool ret = false;
+
+	rcu_read_lock();
+	delegation = rcu_dereference(NFS_I(inode)->delegation);
+	if (!delegation)
+		goto out;
+	/* Writers update the delegated mtime under i_lock; do not nest it. */
+	spin_lock(&inode->i_lock);
+	*mtime = inode_get_mtime(inode);
+	spin_unlock(&inode->i_lock);
+	spin_lock(&delegation->lock);
+	ret = nfs_fsync_deleg_time_push(datasync,
+			(delegation->type & FMODE_WRITE) &&
+			!test_bit(NFS_DELEGATION_REVOKED, &delegation->flags) &&
+			test_bit(NFS_DELEGATION_DELEGTIME, &delegation->flags),
+			mtime, &delegation->pushed_mtime);
+	if (ret) {
+		nfs4_stateid_copy(stateid, &delegation->stateid);
+		*cred = get_cred(delegation->cred);
+	}
+	spin_unlock(&delegation->lock);
+out:
+	rcu_read_unlock();
+	return ret;
+}
+
+/**
+ * nfs4_delegation_time_pushed - record that the server holds @mtime
+ * @inode: inode
+ * @stateid: stateid the push was sent under
+ * @mtime: mtime that was sent
+ *
+ * A replaced delegation (different stateid other) is left alone.
+ */
+void nfs4_delegation_time_pushed(struct inode *inode,
+		const nfs4_stateid *stateid, const struct timespec64 *mtime)
+{
+	struct nfs_delegation *delegation;
+
+	rcu_read_lock();
+	delegation = rcu_dereference(NFS_I(inode)->delegation);
+	if (delegation) {
+		spin_lock(&delegation->lock);
+		if (nfs4_stateid_match_other(&delegation->stateid, stateid))
+			delegation->pushed_mtime = *mtime;
+		spin_unlock(&delegation->lock);
+	}
+	rcu_read_unlock();
 }
 
 /**

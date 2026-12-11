@@ -1487,7 +1487,14 @@ pnfs_nfs_generic_sync(struct inode *inode, bool datasync)
 	ret = nfs_commit_inode(inode, FLUSH_SYNC);
 	if (ret < 0)
 		return ret;
-	if (datasync)
+	/*
+	 * A datasync owes the MDS the file size.  The client cannot tell the
+	 * size the MDS holds (i_size may include unflushed extensions), so a
+	 * driver whose DS writes reach the MDS only through LAYOUTCOMMIT sends
+	 * any outstanding one; pnfs_layoutcommit_inode() waits for one in
+	 * flight.
+	 */
+	if (datasync && !pnfs_ld_layoutcommit_on_datasync(inode))
 		return 0;
 	return pnfs_layoutcommit_inode(inode, true);
 }

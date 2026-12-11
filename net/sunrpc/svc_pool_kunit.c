@@ -5,17 +5,21 @@
  * steal, the thread split, and the adaptive idle spin.
  */
 
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/kref.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/sunrpc/svc.h>
 #include <linux/sunrpc/svc_xprt.h>
+#include <linux/sunrpc/svcsock.h>
 
 #define SVC_POOL_TEST_CPUS	16
 
@@ -452,9 +456,8 @@ static void svc_pool_node_wrap_test(struct kunit *test)
 	svc_pool_test_xprts(test, rig, 5, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							0), &rig->pools[5]);
-	/* pool 9's node has no work, so it looks near its place in node 0 */
-	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
-							9), &rig->pools[5]);
+	/* before sleeping, pool 9 looks only on its own node */
+	KUNIT_EXPECT_NULL(test, svc_pool_steal_source(rig->pools, rig->ext, 9));
 	svc_pool_test_xprts(test, rig, 11, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							6), &rig->pools[11]);
@@ -573,6 +576,15 @@ static void svc_pool_three_node_test(struct kunit *test)
 	struct svc_xprt *x;
 	unsigned int s, p, i, from, pass;
 
+	/*
+	 * The per-cpu pools of each node form one run, so a far walk needs at
+	 * most nodes-1 hops, and MAX_NUMNODES hops always suffice. This case
+	 * relabels pools onto three nodes, so it needs two hops. Without NUMA
+	 * MAX_NUMNODES is 1 and the bound allows one hop.
+	 */
+	if (MAX_NUMNODES < 3)
+		kunit_skip(test, "needs MAX_NUMNODES >= 3");
+
 	for (pass = 0; pass < 2; pass++) {
 		for (s = 2; s <= 10; s++) {
 			rig = svc_pool_test_rig(test, 14, 1, NULL);
@@ -665,6 +677,7 @@ static void svc_pool_no_cross_beyond_window_test(struct kunit *test)
 	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 24, 2, NULL);
 	struct svc_serv *serv = svc_pool_test_serv(test, rig);
 	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
+	struct svc_xprt *x13, *got;
 	struct svc_rqst *near, *remote;
 	unsigned int from = UINT_MAX;
 
@@ -678,22 +691,27 @@ static void svc_pool_no_cross_beyond_window_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &near->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &remote->rq_flags));
 	/* pool 10's thread takes pool 0's work before other nodes' work */
-	svc_pool_test_xprts(test, rig, 13, 1);
+	x13 = svc_pool_test_xprts(test, rig, 13, 1);
 	KUNIT_EXPECT_PTR_EQ(test, svc_xprt_steal(rig->pools, rig->ext, 10,
 						 &from), &x[0]);
 	KUNIT_EXPECT_EQ(test, from, 0U);
 	/* with that thread claimed, the other node's thread is */
 	svc_pool_enqueue_xprt(serv, &rig->pools[0], &x[1]);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &remote->rq_flags));
-	/* pool 12's own thread is claimed, pool 13's work has none: taken */
 	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
 							3), &rig->pools[0]);
 	lwq_dequeue(&rig->pools[0].sp_xprts, struct svc_xprt, xpt_ready);
-	KUNIT_EXPECT_PTR_EQ(test, svc_pool_steal_source(rig->pools, rig->ext,
-							3), &rig->pools[13]);
-	/* an unclaimed idle thread of pool 13 serves it: left alone */
-	svc_pool_test_idle(test, rig, 13);
+	/* before sleeping, pool 3 looks only on its own node */
 	KUNIT_EXPECT_NULL(test, svc_pool_steal_source(rig->pools, rig->ext, 3));
+	/* claimed, pool 12's own thread is busy, pool 13's work has none: taken */
+	from = UINT_MAX;
+	got = svc_xprt_steal(rig->pools, rig->ext, 3, &from);
+	KUNIT_EXPECT_PTR_EQ(test, got, x13);
+	KUNIT_EXPECT_EQ(test, from, 13U);
+	/* an unclaimed idle thread of pool 13 serves it: left alone */
+	svc_pool_test_xprts(test, rig, 13, 1);
+	svc_pool_test_idle(test, rig, 13);
+	KUNIT_EXPECT_NULL(test, svc_xprt_steal(rig->pools, rig->ext, 3, &from));
 }
 
 static void svc_pool_share_test(struct kunit *test)
@@ -919,14 +937,43 @@ static void svc_thread_pass_claim_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, llist_del_first_this(
 				&rig->pools[0].sp_idle_threads, &old->rq_idle));
 	KUNIT_EXPECT_TRUE(test, test_and_clear_bit(RQ_WAKING, &old->rq_flags));
-	svc_thread_pass_claim(old);
+	svc_thread_pass_claim(old, false);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &new->rq_flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING_SIB, &new->rq_flags));
 	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &sib->rq_flags));
 	/* the first idle thread is claimed: the claim goes to a sibling */
-	svc_thread_pass_claim(old);
+	svc_thread_pass_claim(old, false);
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &sib->rq_flags));
 	KUNIT_EXPECT_EQ(test,
 			percpu_counter_sum(&rig->ext[0].sibling_wakes), 1);
+	/* a claim made for a sibling's work stays one when passed on */
+	clear_bit(RQ_WAKING, &new->rq_flags);
+	svc_thread_pass_claim(old, true);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &new->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &new->rq_flags));
+}
+
+/* A claim made for a sibling's work does not stop a local wake */
+static void svc_pool_sibling_claim_test(struct kunit *test)
+{
+	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 12, 1, NULL);
+	struct svc_serv *serv = svc_pool_test_serv(test, rig);
+	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
+	struct svc_rqst *t, *other;
+
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	kref_init(&x[0].xpt_ref);
+	kref_init(&x[1].xpt_ref);
+	t = svc_pool_test_idle(test, rig, 3);
+	other = svc_pool_test_idle(test, rig, 4);
+	/* pool 2's work finds no local thread; the forward walk claims pool 3's */
+	svc_pool_enqueue_xprt(serv, &rig->pools[2], &x[0]);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &t->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &t->rq_flags));
+	/* pool 3's own work must not rely on that sibling claim: it wakes pool 4's */
+	svc_pool_enqueue_xprt(serv, &rig->pools[3], &x[1]);
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &other->rq_flags));
+	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING_SIB, &other->rq_flags));
 }
 
 /* The enqueue path: local claim first, else a sibling that steals */
@@ -934,13 +981,14 @@ static void svc_pool_enqueue_sibling_test(struct kunit *test)
 {
 	struct svc_pool_test_rig *rig = svc_pool_test_rig(test, 12, 1, NULL);
 	struct svc_serv *serv = svc_pool_test_serv(test, rig);
-	struct svc_xprt *x = kunit_kcalloc(test, 2, sizeof(*x), GFP_KERNEL);
-	struct svc_rqst *sib, *local;
+	struct svc_xprt *x = kunit_kcalloc(test, 3, sizeof(*x), GFP_KERNEL);
+	struct svc_rqst *sib, *local, *sib6;
 	unsigned int from = UINT_MAX;
 
 	KUNIT_ASSERT_NOT_NULL(test, x);
 	kref_init(&x[0].xpt_ref);
 	kref_init(&x[1].xpt_ref);
+	kref_init(&x[2].xpt_ref);
 	/* pool 0's only thread is busy; pool 2 has an idle one */
 	sib = svc_pool_test_idle(test, rig, 2);
 	svc_pool_enqueue_xprt(serv, &rig->pools[0], &x[0]);
@@ -959,6 +1007,16 @@ static void svc_pool_enqueue_sibling_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(RQ_WAKING, &local->rq_flags));
 	KUNIT_EXPECT_EQ(test,
 			percpu_counter_sum(&rig->ext[5].sibling_wakes), 0);
+
+	/* the local first idle thread is already claimed: it takes the
+	 * queued work before it sleeps, so no sibling is walked or woken
+	 */
+	sib6 = svc_pool_test_idle(test, rig, 6);
+	svc_pool_enqueue_xprt(serv, &rig->pools[5], &x[2]);
+	KUNIT_EXPECT_FALSE(test, test_bit(RQ_WAKING, &sib6->rq_flags));
+	KUNIT_EXPECT_EQ(test,
+			percpu_counter_sum(&rig->ext[5].sibling_wakes), 0);
+	KUNIT_EXPECT_FALSE(test, lwq_empty(&rig->pools[5].sp_xprts));
 }
 
 static void svc_pool_steal_test(struct kunit *test)
@@ -1164,6 +1222,250 @@ static void svc_idle_spin_hit_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, percpu_counter_sum(&rig->ext[0].spin_hits), 2);
 }
 
+/*
+ * The not-first victim: svc_set_pool_threads() lowering a pool to 0
+ * while its idle list is U -> T, and T, not first, takes the stop token
+ * at its pre-sleep recheck.  T cannot leave the idle list, so the stop
+ * returns only if T hands the token back to the head.
+ *
+ * Real threads on a real svc_create() service run svc_recv().  The
+ * order comes from three test-side holds, none of which sets an svc
+ * flag:
+ *  - T's svc_thread_sibling_work() (a static stub, only in T) holds T,
+ *    listed and running, until the token is set;
+ *  - U is listed in front of T and asleep before the stop starts;
+ *  - a kthread holds U's cpu with preemption off from before the stop
+ *    until T has slept, so U's token check, after the stop's wake,
+ *    comes after T's.
+ */
+#define SVC_POOL_STOP_HOLD	(2 * HZ)	/* bound on each hold */
+#define SVC_POOL_STOP_WAIT	HZ		/* bound on the stop */
+
+struct svc_pool_stop_ctx {
+	struct kunit		*test;
+	struct svc_serv		*serv;
+	struct task_struct	*t, *u;		/* referenced */
+	struct svc_rqst		*t_rqstp, *u_rqstp;
+	struct completion	t_listed, hog_on, stopped;
+	atomic_t		started, victims;
+	unsigned int		hog_cpu, t_cpu, stop_cpu;
+	bool			t_released, t_held_out, hog_held_out;
+	int			stop_err;
+};
+
+static struct svc_pool_stop_ctx *svc_pool_stop_cur;
+
+static struct svc_program svc_pool_stop_prog = {
+	.pg_name	= "svc-pool-stop",
+};
+
+static void svc_pool_stop_park(void)
+{
+	for (;;) {
+		set_current_state(TASK_IDLE);
+		if (kthread_should_stop())
+			break;
+		schedule();
+	}
+	__set_current_state(TASK_RUNNING);
+}
+
+/* T's sibling-work check: hold T, listed and running, until the token */
+static bool svc_pool_stop_sibling_work(struct svc_rqst *rqstp,
+				       struct svc_steal_cycle *cyc)
+{
+	struct svc_pool_stop_ctx *c = svc_pool_stop_cur;
+	unsigned long end = jiffies + SVC_POOL_STOP_HOLD;
+
+	if (READ_ONCE(c->t_released))
+		return false;
+	complete(&c->t_listed);
+	while (!test_bit(SP_NEED_VICTIM, &rqstp->rq_pool->sp_flags)) {
+		if (time_after(jiffies, end)) {
+			WRITE_ONCE(c->t_held_out, true);
+			break;
+		}
+		cpu_relax();
+	}
+	WRITE_ONCE(c->t_released, true);
+	/* as svc_thread_sibling_work() for an unpooled service */
+	return false;
+}
+
+static int svc_pool_stop_threadfn(void *data)
+{
+	struct svc_rqst *rqstp = data;
+	struct svc_pool_stop_ctx *c = svc_pool_stop_cur;
+	bool is_t = atomic_inc_return(&c->started) == 1;
+
+	get_task_struct(current);
+	if (is_t) {
+		c->t = current;
+		c->t_rqstp = rqstp;
+		/* only T's svc_thread_sibling_work() is redirected */
+		current->kunit_test = c->test;
+	} else {
+		c->u = current;
+		c->u_rqstp = rqstp;
+	}
+	set_cpus_allowed_ptr(current,
+			     cpumask_of(is_t ? c->t_cpu : c->hog_cpu));
+	svc_thread_init_status(rqstp, 0);
+
+	while (!kthread_should_stop() && !svc_thread_should_stop(rqstp))
+		svc_recv(rqstp, 0);
+	if (test_bit(RQ_VICTIM, &rqstp->rq_flags))
+		atomic_inc(&c->victims);
+	current->kunit_test = NULL;
+	svc_exit_thread(rqstp);
+	return 0;
+}
+
+/* Keep U off its cpu until T has slept after its token check */
+static int svc_pool_stop_hog(void *data)
+{
+	struct svc_pool_stop_ctx *c = data;
+	unsigned long end = jiffies + SVC_POOL_STOP_HOLD;
+
+	preempt_disable();
+	complete(&c->hog_on);
+	while (!READ_ONCE(c->t_released) || task_is_runnable(c->t)) {
+		if (time_after(jiffies, end)) {
+			WRITE_ONCE(c->hog_held_out, true);
+			break;
+		}
+		cpu_relax();
+	}
+	preempt_enable();
+	svc_pool_stop_park();
+	return 0;
+}
+
+static int svc_pool_stop_stopper(void *data)
+{
+	struct svc_pool_stop_ctx *c = data;
+
+	c->stop_err = svc_set_pool_threads(c->serv, &c->serv->sv_pools[0],
+					   0, 0);
+	complete(&c->stopped);
+	svc_pool_stop_park();
+	return 0;
+}
+
+static struct task_struct *svc_pool_stop_spawn(struct kunit *test,
+					       int (*fn)(void *),
+					       struct svc_pool_stop_ctx *c,
+					       unsigned int cpu)
+{
+	struct task_struct *task = kthread_create(fn, c, "svc-stop-test");
+
+	if (IS_ERR(task))
+		return NULL;
+	kthread_bind(task, cpu);
+	wake_up_process(task);
+	return task;
+}
+
+static void svc_pool_stop_not_first_victim_test(struct kunit *test)
+{
+	struct task_struct *hog = NULL, *stopper = NULL;
+	struct svc_pool_stop_ctx *c;
+	struct svc_pool *pool;
+	unsigned long end;
+	bool u_asleep = false, u_stopped = false;
+	long ok = 0;
+
+	if (!cpu_online(1) || !cpu_online(2) || !cpu_online(3))
+		kunit_skip(test, "needs cpus 0-3 (UML: CONFIG_SMP, ncpus=4)");
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->test = test;
+	c->hog_cpu = 1;
+	c->t_cpu = 2;
+	c->stop_cpu = 3;
+	init_completion(&c->t_listed);
+	init_completion(&c->hog_on);
+	init_completion(&c->stopped);
+	/* off the hog's cpu, so the hold cannot stall the test */
+	KUNIT_ASSERT_EQ(test, set_cpus_allowed_ptr(current, cpumask_of(0)), 0);
+	c->serv = svc_create(&svc_pool_stop_prog, 0, svc_pool_stop_threadfn);
+	KUNIT_ASSERT_NOT_NULL(test, c->serv);
+	pool = &c->serv->sv_pools[0];
+	svc_pool_stop_cur = c;
+	kunit_activate_static_stub(test, svc_thread_sibling_work,
+				   svc_pool_stop_sibling_work);
+
+	/* T: listed, running, held */
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(c->serv, pool, 0, 1), 0);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&c->t_listed,
+						SVC_POOL_STOP_HOLD), 0);
+	/* U: listed in front of T, asleep */
+	KUNIT_EXPECT_EQ(test, svc_set_pool_threads(c->serv, pool, 0, 2), 0);
+	end = jiffies + SVC_POOL_STOP_HOLD;
+	while (!time_after(jiffies, end)) {
+		if (c->u_rqstp &&
+		    READ_ONCE(pool->sp_idle_threads.first) ==
+		    &c->u_rqstp->rq_idle && !task_is_runnable(c->u)) {
+			u_asleep = true;
+			break;
+		}
+		msleep(1);
+	}
+	KUNIT_EXPECT_TRUE_MSG(test, u_asleep, "U not asleep first on the list");
+	if (u_asleep)
+		KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(c->u_rqstp->rq_idle.next),
+				    &c->t_rqstp->rq_idle);
+
+	/* hold U's cpu, then lower the pool to 0 */
+	hog = svc_pool_stop_spawn(test, svc_pool_stop_hog, c, c->hog_cpu);
+	KUNIT_EXPECT_NOT_NULL(test, hog);
+	if (hog)
+		wait_for_completion(&c->hog_on);
+	stopper = svc_pool_stop_spawn(test, svc_pool_stop_stopper, c,
+				      c->stop_cpu);
+	KUNIT_EXPECT_NOT_NULL(test, stopper);
+	if (stopper)
+		ok = wait_for_completion_timeout(&c->stopped,
+						 SVC_POOL_STOP_WAIT);
+	KUNIT_EXPECT_NE_MSG(test, ok, 0,
+			    "svc_set_pool_threads(0) did not return: a victim slept holding RQ_VICTIM");
+	KUNIT_EXPECT_FALSE_MSG(test, READ_ONCE(c->t_held_out),
+			       "T was released by its bound, not the token");
+	KUNIT_EXPECT_FALSE_MSG(test, READ_ONCE(c->hog_held_out),
+			       "U's cpu was released by its bound, not T's sleep");
+	if (stopper && !ok) {
+		/* U leaves the list for good; the next round reaches T */
+		kthread_stop(c->u);
+		u_stopped = true;
+		ok = wait_for_completion_timeout(&c->stopped,
+						 5 * SVC_POOL_STOP_WAIT);
+	} else if (ok) {
+		/* one token, one victim */
+		KUNIT_EXPECT_EQ(test, atomic_read(&c->victims), 2);
+	}
+	if (!ok) {
+		KUNIT_FAIL(test, "svc threads not joined; service leaked");
+		if (hog)
+			kthread_stop(hog);
+		return;
+	}
+	KUNIT_EXPECT_EQ(test, c->stop_err, 0);
+	KUNIT_EXPECT_EQ(test, pool->sp_nrthreads, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SP_NEED_VICTIM, &pool->sp_flags));
+	if (hog)
+		kthread_stop(hog);
+	kthread_stop(stopper);
+	/* both left through svc_exit_thread(); reap the tasks */
+	kthread_stop(c->t);
+	if (!u_stopped)
+		kthread_stop(c->u);
+	put_task_struct(c->t);
+	put_task_struct(c->u);
+	kunit_deactivate_static_stub(test, svc_thread_sibling_work);
+	svc_pool_stop_cur = NULL;
+	svc_destroy(&c->serv);
+}
+
 static struct kunit_case svc_pool_test_cases[] = {
 	KUNIT_CASE(svc_pool_map_one_node_test),
 	KUNIT_CASE(svc_pool_map_two_node_test),
@@ -1188,11 +1490,13 @@ static struct kunit_case svc_pool_test_cases[] = {
 	KUNIT_CASE(svc_wake_up_threadless_test),
 	KUNIT_CASE(svc_thread_pass_claim_test),
 	KUNIT_CASE(svc_pool_enqueue_sibling_test),
+	KUNIT_CASE(svc_pool_sibling_claim_test),
 	KUNIT_CASE(svc_pool_steal_test),
 	KUNIT_CASE(svc_pool_steal_race_test),
 	KUNIT_CASE(svc_idle_spin_arith_test),
 	KUNIT_CASE(svc_idle_spin_hit_test),
 	KUNIT_CASE(svc_idle_spin_off_test),
+	KUNIT_CASE(svc_pool_stop_not_first_victim_test),
 	{}
 };
 

@@ -131,12 +131,23 @@ struct nfsd4_callback_ops {
  * fields that are of general use to any stateid.
  */
 struct nfs4_stid {
-	refcount_t		sc_count;
+	/*
+	 * Read on every stateid-bearing READ/WRITE without a lock: sc_stateid
+	 * (si_generation by READ_ONCE; writers WRITE_ONCE under sc_lock),
+	 * sc_type, sc_status, sc_client, sc_file, sc_export, sc_free.  These
+	 * share the first cacheline; sc_count, which each such I/O writes
+	 * twice, starts the second.
+	 */
+	stateid_t		sc_stateid;
 
 	/* A new stateid is added to the cl_stateids idr early before it
 	 * is fully initialised.  Its sc_type is then zero.  After
 	 * initialisation the sc_type it set under cl_lock, and then
-	 * never changes.
+	 * never changes.  It is set with smp_store_release() as the last
+	 * store of that cl_lock section, so a lockless reader that loads it
+	 * with smp_load_acquire() sees the stateid initialised.  A COPY
+	 * stid sets it without cl_lock, also last and with release; the
+	 * lockless reader rejects SC_TYPE_COPY.
 	 */
 #define SC_TYPE_OPEN		BIT(0)
 #define SC_TYPE_LOCK		BIT(1)
@@ -150,7 +161,9 @@ struct nfs4_stid {
  * ->cl_lock protects the bits set as one is disposed of
  * (SC_STATUS_CLOSED, SC_STATUS_FREEABLE, SC_STATUS_FREED) and sc_status for
  * open, lock, and layout stateids. ->st_mutex also protects sc_status for
- * open stateids.
+ * open stateids.  These locks serialise writers only: find_stateid_by_type()
+ * and nfsd4_verify_open_stid() read sc_status with READ_ONCE() and no lock.
+ * Writers only set bits, so a lockless reader sees the old or the new value.
  */
 /*
  * For an open stateid kept around *only* to process close replays.
@@ -165,13 +178,20 @@ struct nfs4_stid {
 #define SC_STATUS_FREED		BIT(4)
 	unsigned short		sc_status;
 
-	struct list_head	sc_cp_list;
-	stateid_t		sc_stateid;
-	spinlock_t		sc_lock;
 	struct nfs4_client	*sc_client;
 	struct nfs4_file	*sc_file;
 	struct svc_export	*sc_export;
 	void			(*sc_free)(struct nfs4_stid *);
+
+	refcount_t		sc_count ____cacheline_aligned_in_smp;
+	/* Serialises si_generation bumps; the I/O path does not take it. */
+	spinlock_t		sc_lock;
+	union {
+		struct list_head	sc_cp_list;
+		/* sc_free frees the memory after a grace period: an
+		 * RCU find_stateid_by_type() may still read it. */
+		struct rcu_head		sc_rcu;
+	};
 };
 
 /* Keep a list of stateids issued by the COPY_NOTIFY, associate it with the
@@ -382,9 +402,19 @@ static inline struct nfs4_delegation *delegstateid(struct nfs4_stid *s)
 
 /* Maximum number of slots per session.  This is for sanity-check only.
  * It could be increased if we had a mechanism to shutdown misbehaving clients.
- * A large number can be needed to get good throughput on high-latency servers.
+ * A large number can be needed to get good throughput on high-latency servers:
+ * one session completes at most slots / round-trip requests per second.
+ * 65536 is the client's NFS4_MAX_SLOT_TABLE.  Slots are allocated only as
+ * granted, each one slab object of struct nfsd4_slot (104 bytes on 64-bit)
+ * plus the reply cache the client asked for (maxresp_cached less
+ * NFSD_MIN_HDR_SEQ_SZ, at most NFSD_SLOT_CACHE_SIZE).  CREATE_SESSION
+ * allocates every slot it grants up front; growth on the top slot adds the
+ * rest.  A fully granted session therefore holds 65536 objects: 8 MiB
+ * (kmalloc-128) with no cached reply, the Linux client's fore channel, and
+ * 256 MiB (kmalloc-4k) with maxresp_cached at the check_forechannel_attrs()
+ * clamp, all of it on one CREATE_SESSION.  There is no per-client budget.
  */
-#define NFSD_MAX_SLOTS_PER_SESSION	2048
+#define NFSD_MAX_SLOTS_PER_SESSION	65536
 /* Maximum  session per slot cache size */
 #define NFSD_SLOT_CACHE_SIZE		2048
 /* Maximum number of NFSD_SLOT_CACHE_SIZE slots per session */
@@ -406,6 +436,14 @@ struct nfsd4_slot {
 #define NFSD4_SLOT_CACHED	(1 << 3)
 #define NFSD4_SLOT_REUSED	(1 << 4)
 	u8	sl_flags;
+	/*
+	 * Serialises the SEQUENCE entry path, the done path's flag store and
+	 * a free against each other on this slot.  Order: client_lock ->
+	 * sl_lock -> cl_lock; sl_lock -> client_lock is spin_trylock() only.
+	 * Freed slots go after an RCU grace period (lookup is under RCU).
+	 */
+	spinlock_t	sl_lock;
+	struct rcu_head	sl_rcu;
 	char	sl_data[];
 };
 
@@ -459,17 +497,30 @@ struct nfsd4_conn {
 	struct svc_xprt *cn_xprt;
 	struct svc_xpt_user cn_xpt_user;
 	struct nfsd4_session *cn_session;
+	struct rcu_head cn_rcu;
 /* CDFC4_FORE, CDFC4_BACK: */
 	unsigned char cn_flags;
 };
+
+/*
+ * Both unlinkers (nfsd4_del_conns(), nfsd4_conn_lost()) use list_del_rcu(),
+ * which keeps ->next for RCU readers and poisons ->prev: that is the mark,
+ * since list_empty() never becomes true.  Read under cl_lock.
+ */
+static inline bool nfsd4_conn_unlinked(const struct nfsd4_conn *c)
+{
+	return c->cn_persession.prev == LIST_POISON2;
+}
 
 /* Maximum number of slots that nfsd will use in the backchannel */
 #define NFSD_BC_SLOT_TABLE_SIZE		(sizeof(u32) * 8)
 
 /*
  * Representation of a v4.1+ session. These are refcounted in a similar fashion
- * to the nfs4_client. References are only taken when the server is actively
- * working on the object (primarily during the processing of compounds).
+ * to the nfs4_client. While the session is on its client's cl_sessions list,
+ * the list holds one reference (the table reference); every other reference
+ * is taken when the server is actively working on the object (primarily
+ * during the processing of compounds). se_hash is walked under RCU.
  */
 struct nfsd4_session {
 	atomic_t		se_ref;
@@ -477,7 +528,7 @@ struct nfsd4_session {
 	u32			se_cb_slot_avail; /* bitmap of available slots */
 	u32			se_cb_highest_slot;	/* highest slot client wants */
 	u32			se_cb_prog;
-	struct list_head	se_hash;	/* hash by sessionid */
+	struct hlist_node	se_hash;	/* hash by sessionid, RCU */
 	struct list_head	se_perclnt;
 	struct list_head	se_all_sessions;/* global list of sessions */
 	struct nfs4_client	*se_client;
@@ -485,11 +536,20 @@ struct nfsd4_session {
 	struct nfsd4_channel_attrs se_fchannel;
 	struct nfsd4_cb_sec	se_cb_sec;
 	struct list_head	se_conns;
+	atomic64_t		se_conn_gen;	/* replaced on each unlink */
 	u32			se_cb_seq_nr[NFSD_BC_SLOT_TABLE_SIZE];
 	struct xarray		se_slots;	/* forward channel slots */
 	u16			se_slot_gen;
 	bool			se_dead;
 	u32			se_target_maxslots;
+	/*
+	 * The highest slot a SEQUENCE used in the current shrinker interval
+	 * and in the one before, and the start of the current one.  The slot
+	 * shrinker leaves the target above both (nfsd4_session_slots_idle()).
+	 */
+	u32			se_slot_hiwater;
+	u32			se_slot_hiwater_prev;
+	unsigned long		se_slot_hiwater_stamp;
 	struct rcu_head		rcu_head;
 };
 
@@ -529,10 +589,18 @@ static inline u64 nfsd4_sessionid_rand(const struct nfsd4_sessionid *sid)
  * |                   | due to conflict      |                             |
  * |------------------------------------------------------------------------|
  */
+/*
+ * NFSD4_HANDOFF: a writer is deciding on the client under client_lock, or
+ * the client is expired.  Only SEQUENCE's lockless lookup tests
+ * cl_state != NFSD4_ACTIVE (it then takes client_lock); every other lockless
+ * test compares against NFSD4_COURTESY or NFSD4_EXPIRABLE, so it reads
+ * NFSD4_HANDOFF as NFSD4_ACTIVE.
+ */
 enum {
 	NFSD4_ACTIVE = 0,
 	NFSD4_COURTESY,
 	NFSD4_EXPIRABLE,
+	NFSD4_HANDOFF,
 };
 
 /*
@@ -642,6 +710,11 @@ struct nfs4_client {
 	atomic_t		cl_cb_inflight;	/* Outstanding callbacks */
 
 	unsigned int		cl_state;
+	/*
+	 * Last release of a slot-pinned SEQUENCE (nfsd4_sequence_done()),
+	 * which does not renew cl_time; the laundromat renews from it.
+	 */
+	time64_t		cl_seq_time;
 	atomic_t		cl_delegs_in_recall;
 	/* Length of cl_delegations, updated under nn->deleg_lock */
 	unsigned int		cl_deleg_count;
@@ -652,6 +725,7 @@ struct nfs4_client {
 	struct xarray		cl_dev_fences;
 	struct mutex		cl_fence_mutex;
 #endif
+	struct rcu_head		cl_rcu;	/* lockless SEQUENCE lookup */
 };
 
 /* struct nfs4_client_reset
@@ -1097,5 +1171,74 @@ bool cl_id_in_use_locked(struct nfsd_net *nn, u32 id);
 __be32 nfsd4_assign_clid_locked(struct nfs4_client *clp, struct nfsd_net *nn,
 				struct nfs4_client *conf, nfs4_verifier *verf);
 time64_t nfsd4_next_boot_time(struct nfsd_net *nn);
+struct nfsd4_session *nfsd4_kunit_get_session(struct net *net,
+					      struct nfs4_sessionid *sid);
+void nfsd4_kunit_put_session(struct nfsd4_session *ses);
+bool nfsd4_kunit_conn_bound(struct svc_xprt *xpt, struct nfsd4_session *ses);
+void nfsd4_kunit_uncache_conns(struct nfsd4_session *ses);
+int nfsd4_kunit_reduce_slots(struct nfsd4_session *ses, int dec);
+int nfsd4_kunit_shrink_session(struct nfsd4_session *ses);
+void nfsd4_kunit_age_slot_mark(struct nfsd4_session *ses);
+struct wait_queue_head *nfsd4_kunit_close_wq(void);
+void nfsd4_kunit_close_wq_wake(void);
+struct kunit;
+void nfsd4_kunit_reduce_in_response(struct kunit *test);
+void nfsd4_kunit_ack_shrink(struct nfsd4_session *ses, u32 slotid, u32 highest,
+			    u32 target, u16 gen);
+__be32 nfsd4_kunit_mark_client_expired(struct nfs4_client *clp);
+void nfsd4_kunit_expire_client(struct nfs4_client *clp);
+void nfsd4_kunit_force_expire_client(struct nfs4_client *clp);
+unsigned int nfsd4_kunit_reap_clients(struct net *net, time64_t cutoff);
+extern atomic_t nfsd4_kunit_stid_frees;
+struct nfs4_stid *nfsd4_kunit_new_typed_stid(struct nfs4_client *clp,
+					     unsigned short type);
+#if IS_ENABLED(CONFIG_NFSD_PNFS)
+struct nfs4_stid *nfsd4_kunit_new_layout_stid(struct nfs4_client *clp,
+					      struct nfs4_file *fp);
+#else
+static inline struct nfs4_stid *
+nfsd4_kunit_new_layout_stid(struct nfs4_client *clp, struct nfs4_file *fp)
+{
+	return NULL;
+}
+#endif
+void nfsd4_kunit_close40(struct nfs4_stid *s);
+struct nfs4_stid *nfsd4_kunit_find_stid(struct nfs4_client *clp, stateid_t *t,
+					unsigned short typemask,
+					unsigned short ok_states);
+#endif
+
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+/* Where a SEQUENCE or the laundromat parks for a KUnit case */
+enum nfsd4_kunit_park_at {
+	NFSD4_KUNIT_PARK_NONE,
+	NFSD4_KUNIT_PARK_SLOT,		/* slot loaded, not yet locked */
+	NFSD4_KUNIT_PARK_CLIENT,	/* client read, not yet pinned */
+	NFSD4_KUNIT_PARK_SLOW,		/* backed out, before its client put */
+	NFSD4_KUNIT_PARK_STORE,		/* done path, before the cache stores */
+	NFSD4_KUNIT_PARK_COURTESY,	/* laundromat: COURTESY decided, not stored */
+	NFSD4_KUNIT_PARK_CONN,		/* connection check, on a conn of the walk */
+	NFSD4_KUNIT_PARK_STID,		/* stateid lookup: typed, not yet pinned */
+	NFSD4_KUNIT_PARK_STID_REF,	/* stateid lookup: pinned, not rechecked */
+	NFSD4_KUNIT_PARK_INIT,		/* open/lock stid init: in the idr, not yet built */
+	NFSD4_KUNIT_PARK_PIN,		/* slot claimed (INUSE), liveness not read */
+};
+void nfsd4_kunit_park(enum nfsd4_kunit_park_at at);
+void nfsd4_kunit_park_init(struct nfs4_stid *s);
+stateid_t nfsd4_kunit_parked_stateid(void);
+struct nfs4_stid *nfsd4_kunit_find_stid_rcu(struct nfs4_client *clp,
+					    stateid_t *t,
+					    unsigned short typemask,
+					    unsigned short ok_states);
+void nfsd4_kunit_park_arm(enum nfsd4_kunit_park_at at);
+bool nfsd4_kunit_park_wait(unsigned long end);
+void nfsd4_kunit_park_release(void);
+/* Session slot growth bound; a case drives it to keep its table small */
+extern int nfsd4_kunit_slot_ceiling;
+#define NFSD4_SLOT_CEILING	READ_ONCE(nfsd4_kunit_slot_ceiling)
+#else
+#define nfsd4_kunit_park(at)	do { } while (0)
+#define NFSD4_SLOT_CEILING	NFSD_MAX_SLOTS_PER_SESSION
+#define nfsd4_kunit_park_init(s)	do { } while (0)
 #endif
 #endif   /* NFSD4_STATE_H */

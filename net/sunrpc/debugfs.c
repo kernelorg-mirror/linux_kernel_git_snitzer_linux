@@ -41,7 +41,10 @@ tasks_show(struct seq_file *f, void *v)
 /*
  * While the iterator points at a task, the lock of that task's shard is
  * held, so the task cannot be unlinked and freed.  Only one shard lock
- * is held at a time.
+ * is held at a time.  Every bound task is listed (not only those holding
+ * a slot, as upstream), so a read holds off binds and releases on a shard
+ * for as long as it walks it; accepted, as this file is a root-only
+ * diagnostic.
  */
 static void *
 tasks_start(struct seq_file *f, loff_t *ppos)
@@ -98,9 +101,9 @@ tasks_stop(struct seq_file *f, void *v)
 
 	if (task)
 		spin_unlock(&clnt->cl_task_shards[task->tk_shard].lock);
-	seq_printf(f, "clnt[%pISpc] RPC tasks[%d]\n",
+	seq_printf(f, "clnt[%pISpc] RPC tasks[%u]\n",
 		   (struct sockaddr *)&clnt->cl_xprt->addr,
-		   atomic_read(&clnt->cl_task_count));
+		   rpc_clnt_nr_tasks(clnt));
 }
 
 static const struct seq_operations tasks_seq_operations = {

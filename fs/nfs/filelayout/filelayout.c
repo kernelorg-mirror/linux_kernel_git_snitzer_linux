@@ -172,7 +172,7 @@ static int filelayout_async_handle_error(struct rpc_task *task,
 		 * layout is destroyed and a new valid layout is obtained.
 		 */
 		pnfs_destroy_layout(NFS_I(inode));
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		goto reset;
 	/* RPC connection errors */
 	case -ECONNREFUSED:
@@ -189,7 +189,7 @@ static int filelayout_async_handle_error(struct rpc_task *task,
 		nfs4_mark_deviceid_unavailable(devid);
 		pnfs_error_mark_layout_for_return(inode, lseg, NULL);
 		pnfs_set_lo_fail(lseg);
-		rpc_wake_up(&tbl->slot_tbl_waitq);
+		nfs4_slot_tbl_wake_all(tbl);
 		fallthrough;
 	default:
 reset:
@@ -310,7 +310,7 @@ static void filelayout_read_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
-	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client);
 }
 
 static int filelayout_write_done_cb(struct rpc_task *task,
@@ -406,7 +406,7 @@ static void filelayout_write_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
-	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(hdr->inode)->client);
 }
 
 static void filelayout_commit_prepare(struct rpc_task *task, void *data)
@@ -423,7 +423,7 @@ static void filelayout_commit_count_stats(struct rpc_task *task, void *data)
 {
 	struct nfs_commit_data *cdata = data;
 
-	rpc_count_iostats(task, NFS_SERVER(cdata->inode)->client->cl_metrics);
+	rpc_count_iostats(task, NFS_SERVER(cdata->inode)->client);
 }
 
 static const struct rpc_call_ops filelayout_read_call_ops = {

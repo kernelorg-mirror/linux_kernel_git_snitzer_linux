@@ -20,6 +20,7 @@
 #include <linux/sunrpc/xprtmultipath.h>
 #include <linux/inetdevice.h>
 #include <linux/moduleparam.h>
+#include <linux/hash.h>
 #include <linux/topology.h>
 #include <net/inet_dscp.h>
 #include <net/route.h>
@@ -36,10 +37,10 @@ static const struct rpc_xprt_iter_ops rpc_xprt_iter_roundrobin;
 
 /*
  * The policy of an nconnect switch: each CPU its own transport (Y), or
- * round-robin over the transports, skipping any that holds more than
- * the switch's average queue (N, the default).  Read when a transport is
- * added, and the round-robin's queue count is kept only under N, so it
- * is fixed at load.  xprt_numa_map takes effect only under Y.
+ * round-robin over the transports, taking the shortest-queued of the
+ * rotor's turn and up to three more transports at a per-pick stride (N,
+ * the default).  Read when a transport is added, so it is fixed at load.
+ * xprt_numa_map takes effect only under Y.
  */
 bool rpc_xprt_nconnect_percpu __read_mostly;
 module_param_named(nconnect_percpu, rpc_xprt_nconnect_percpu, bool, 0444);
@@ -49,12 +50,13 @@ static const struct rpc_xprt_iter_ops rpc_xprt_iter_listall;
 static const struct rpc_xprt_iter_ops rpc_xprt_iter_listoffline;
 
 /*
- * The switch's transports in list order, for the round-robin choice: it
- * finds the last transport used by its place here instead of by walking
- * the list, which reads every transport's xprt_switch and state, lines
- * each task writes on whichever CPU runs it.  Rebuilt under xps_lock at
- * each change to the list and read under RCU; NULL when empty or when an
- * allocation failed, and the choice then walks the list as before.
+ * The switch's transports in list order, for the round-robin choice: each
+ * CPU indexes it from its own rotor instead of walking the list, which
+ * reads every transport's xprt_switch and state, lines each task writes on
+ * whichever CPU runs it.  Rebuilt under xps_lock at each change to the list
+ * and read under RCU; NULL when empty or when an allocation failed, and the
+ * choice then walks the list from the iterator cursor, without the balance
+ * rule, until the next change to the list.
  */
 struct rpc_xprt_switch_array {
 	struct rcu_head		rcu;
@@ -221,7 +223,6 @@ struct rpc_xprt_switch *xprt_switch_alloc(struct rpc_xprt *xprt,
 		xprt->main = true;
 		RCU_INIT_POINTER(xps->xps_array, NULL);
 		xps->xps_iter_ops = &rpc_xprt_iter_singular;
-		atomic_long_set(&xps->xps_queuelen, 0);
 		RCU_INIT_POINTER(xps->xps_cpu_map, NULL);
 		rpc_sysfs_xprt_switch_setup(xps, xprt, gfp_flags);
 		rpc_xprt_numa_assign(xprt, xps);
@@ -867,72 +868,106 @@ struct rpc_xprt *__xprt_switch_find_next_entry_roundrobin(struct list_head *head
 	return xprt_switch_find_first_entry(head);
 }
 
-/*
- * As __xprt_switch_find_next_entry_roundrobin(): the first active
- * transport after @cur, else the first active one, @cur included; or the
- * first active one when @cur is NULL or no longer the switch's.
- */
-static
-struct rpc_xprt *xprt_switch_array_next_roundrobin(struct rpc_xprt_switch *xps,
-		const struct rpc_xprt *cur)
-{
-	struct rpc_xprt_switch_array *a = rcu_dereference(xps->xps_array);
-	unsigned int i, start = 0;
-
-	if (!a)
-		return __xprt_switch_find_next_entry_roundrobin(&xps->xps_xprt_list,
-								cur);
-	for (i = 0; cur && i < a->n; i++) {
-		if (a->xprts[i] == cur) {
-			start = i + 1;
-			break;
-		}
-	}
-	for (i = 0; i < a->n; i++) {
-		struct rpc_xprt *pos = a->xprts[(start + i) % a->n];
-
-		if (xprt_is_active(pos))
-			return pos;
-	}
-	return NULL;
-}
-
 static
 struct rpc_xprt *xprt_switch_find_next_entry_roundrobin(struct rpc_xprt_switch *xps,
 		const struct rpc_xprt *cur)
 {
-	return xprt_switch_array_next_roundrobin(xps, cur);
+	return __xprt_switch_find_next_entry_roundrobin(&xps->xps_xprt_list, cur);
 }
 
+/*
+ * Each CPU walks the transport array from its own rotor, so a task's pick
+ * writes only this CPU's counter. The iterator cursor, which shares its
+ * cacheline with the switch pointer every task reads, is written only by
+ * the list walk used when the array could not be allocated. Switches hash
+ * to one of eight rotors, so two switches that one thread alternates
+ * between usually advance separate counters and each still cycles. A lost
+ * increment (a migration between the read and the write) only repeats a
+ * starting point.
+ */
+#define RPC_XPRT_ROTOR_BITS	3
+static DEFINE_PER_CPU(unsigned int, rpc_xprt_rotor[1 << RPC_XPRT_ROTOR_BITS]);
+
+/*
+ * Candidates compared per balanced pick. Two would cap any transport at
+ * 2/n of the picks, so a fast one could not take its share; four lift
+ * the cap to up to 4/n.
+ */
+#define RPC_XPRT_PICK_CHOICES	4
+
+/*
+ * The first active transport from this CPU's rotor; with @balanced, the
+ * shortest-queued of it and up to three more at a stride drawn
+ * from the rotor value (a tie keeps the rotor's turn), so no
+ * switch-wide queue count is written per task. The extra candidates are
+ * not fixed to the array neighbours: a fixed pairing is correlated and
+ * lets a run of deep transports keep being picked. Only their queuelen
+ * is read, and only a candidate shorter than the best so far is checked
+ * for active. Without the array, the plain list round-robin.
+ */
 static
-struct rpc_xprt *xprt_switch_find_next_entry_balanced(struct rpc_xprt_switch *xps,
-		const struct rpc_xprt *cur)
+struct rpc_xprt *xprt_iter_next_entry_rotor(struct rpc_xprt_iter *xpi,
+		bool balanced)
 {
-	struct rpc_xprt *xprt;
-	unsigned int nactive;
+	struct rpc_xprt_switch *xps = rcu_dereference(xpi->xpi_xpswitch);
+	struct rpc_xprt_switch_array *a;
+	struct rpc_xprt *pos, *first = NULL, *best;
+	unsigned int i, j, f = 0, n, r, s;
+	long bq, q;
 
-	for (;;) {
-		unsigned long xprt_queuelen, xps_queuelen;
-
-		xprt = xprt_switch_array_next_roundrobin(xps, cur);
-		if (!xprt)
+	if (xps == NULL)
+		return NULL;
+	a = rcu_dereference(xps->xps_array);
+	if (!a)
+		return xprt_iter_next_entry_multiple(xpi,
+				xprt_switch_find_next_entry_roundrobin);
+	/*
+	 * A cursor left by the list walk would make xprt_iter_xprt() look
+	 * for a transport that may since have been removed.
+	 */
+	if (unlikely(READ_ONCE(xpi->xpi_cursor)))
+		WRITE_ONCE(xpi->xpi_cursor, NULL);
+	n = a->n;
+	if (!n)
+		return NULL;
+	r = raw_cpu_inc_return(rpc_xprt_rotor[hash_ptr(xps,
+						RPC_XPRT_ROTOR_BITS)]);
+	j = (r + raw_smp_processor_id()) % n;
+	for (i = 0; i < n; i++) {
+		f = j;
+		pos = a->xprts[j];
+		if (++j == n)
+			j = 0;
+		if (xprt_is_active(pos)) {
+			first = pos;
 			break;
-		xprt_queuelen = atomic_long_read(&xprt->queuelen);
-		xps_queuelen = atomic_long_read(&xps->xps_queuelen);
-		nactive = READ_ONCE(xps->xps_nactive);
-		/* Exit loop if xprt_queuelen <= average queue length */
-		if (xprt_queuelen * nactive <= xps_queuelen)
-			break;
-		cur = xprt;
+		}
 	}
-	return xprt;
+	if (!first || !balanced || n == 1)
+		return first;
+	best = first;
+	bq = atomic_long_read(&first->queuelen);
+	s = 1 + hash_32(r, 32) % (n - 1);
+	for (i = 1, j = f; i < RPC_XPRT_PICK_CHOICES && bq; i++) {
+		j += s;
+		if (j >= n)
+			j -= n;
+		if (j == f)
+			continue;
+		pos = a->xprts[j];
+		q = atomic_long_read(&pos->queuelen);
+		if (q < bq && xprt_is_active(pos)) {
+			best = pos;
+			bq = q;
+		}
+	}
+	return best;
 }
 
 static
 struct rpc_xprt *xprt_iter_next_entry_roundrobin(struct rpc_xprt_iter *xpi)
 {
-	return xprt_iter_next_entry_multiple(xpi,
-			xprt_switch_find_next_entry_balanced);
+	return xprt_iter_next_entry_rotor(xpi, true);
 }
 
 /*
@@ -956,13 +991,11 @@ struct rpc_xprt *xprt_iter_next_entry_percpu(struct rpc_xprt_iter *xpi)
 	if (map)
 		xprt = map->xprt[raw_smp_processor_id()];
 	if (!xprt || !xprt_is_active(xprt))
-		return xprt_iter_next_entry_multiple(xpi,
-				xprt_switch_find_next_entry_roundrobin);
+		return xprt_iter_next_entry_rotor(xpi, false);
 	len = atomic_long_read(&xprt->queuelen);
 	if (len < RPC_XPRT_PERCPU_SPILL)
 		return xprt;
-	other = xprt_iter_next_entry_multiple(xpi,
-			xprt_switch_find_next_entry_roundrobin);
+	other = xprt_iter_next_entry_rotor(xpi, false);
 	if (other && 2 * atomic_long_read(&other->queuelen) < len)
 		return other;
 	return xprt;
@@ -1087,7 +1120,9 @@ void xprt_iter_destroy(struct rpc_xprt_iter *xpi)
  * @xpi: pointer to rpc_xprt_iter
  *
  * Returns a pointer to the struct rpc_xprt that is currently
- * pointed to by the cursor.
+ * pointed to by the cursor. A round-robin or per-CPU pick from the
+ * transport array leaves the cursor unset, so for those switches this
+ * is the first active transport.
  * Caller must be holding rcu_read_lock().
  */
 struct rpc_xprt *xprt_iter_xprt(struct rpc_xprt_iter *xpi)

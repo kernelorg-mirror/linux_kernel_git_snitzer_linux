@@ -725,6 +725,8 @@ xfs_bmbt_commit_staged_btree(
 	ifp = xfs_ifork_ptr(cur->bc_ino.ip, whichfork);
 	xfs_idestroy_fork(ifp);
 	memcpy(ifp, ifake->if_fork, sizeof(struct xfs_ifork));
+	if (whichfork == XFS_DATA_FORK)
+		xfs_dw_cache_clear(cur->bc_ino.ip);
 
 	switch (ifp->if_format) {
 	case XFS_DINODE_FMT_EXTENTS:

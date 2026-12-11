@@ -20,6 +20,7 @@
 #include "pnfs.h"
 #include "netns.h"
 #include "sysfs.h"
+#include <kunit/visibility.h>
 
 #define NFSDBG_FACILITY		NFSDBG_CLIENT
 
@@ -218,6 +219,9 @@ struct nfs_client *nfs4_alloc_client(const struct nfs_client_initdata *cl_init)
 	init_waitqueue_head(&clp->cl_lock_waitq);
 	INIT_LIST_HEAD(&clp->pending_cb_stateids);
 	INIT_LIST_HEAD(&clp->cl_deviceid_deletes);
+	INIT_WORK(&clp->cl_trunk_work, nfs4_trunk_work);
+	spin_lock_init(&clp->cl_trunk_lock);
+	INIT_LIST_HEAD(&clp->cl_trunk_addrs);
 
 	if (cl_init->minorversion != 0)
 		__set_bit(NFS_CS_INFINITE_SLOTS, &clp->cl_flags);
@@ -287,6 +291,12 @@ static void nfs4_destroy_callback(struct nfs_client *clp)
 
 static void nfs4_shutdown_client(struct nfs_client *clp)
 {
+	/*
+	 * The grow work reads cl_session, which the shutdown below destroys;
+	 * nfs_free_client() cancels the work after that.  The work is armed
+	 * only at client init, so nothing re-arms it once it is cancelled.
+	 */
+	cancel_delayed_work_sync(&clp->cl_grow_work);
 	if (__test_and_clear_bit(NFS_CS_RENEWD, &clp->cl_res_state))
 		nfs4_kill_renewd(clp);
 	clp->cl_mvops->shutdown_client(clp);
@@ -379,7 +389,15 @@ static int nfs4_init_client_minor_version(struct nfs_client *clp)
 	return nfs4_init_callback(clp);
 }
 
-static void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old)
+/* v4.1+ clients grow; v4.0 never does */
+VISIBLE_IF_KUNIT void nfs4_client_arm_grow(struct nfs_client *clp)
+{
+	if (clp->cl_minorversion)
+		nfs_client_start_grow(clp);
+}
+EXPORT_SYMBOL_IF_KUNIT(nfs4_client_arm_grow);
+
+VISIBLE_IF_KUNIT void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old)
 {
 	struct sockaddr_storage clp_addr, old_addr;
 	struct sockaddr *clp_sap = (struct sockaddr *)&clp_addr;
@@ -391,8 +409,7 @@ static void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old)
 		.servername = old->cl_hostname,
 	};
 	struct rpc_add_xprt_ctl ctl = {
-		.max_connect = test_bit(NFS_CS_PNFS, &clp->cl_flags) ?
-			clp->cl_max_connect : old->cl_max_connect,
+		.max_connect = nfs_client_max_connect(clp),
 		.count_addr = true,
 	};
 	/*
@@ -432,6 +449,17 @@ static void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old)
 	if (rpc_clnt_xprt_switch_has_addr(old->cl_rpcclient, clp_sap))
 		return;
 
+	if (!test_bit(NFS_CS_PNFS, &clp->cl_flags)) {	/* TCP, TLS, RDMA */
+		char buf[RPC_MAX_ADDRBUFLEN];
+		size_t len;
+
+		if (!old->cl_max_connect && !nfs4_trunk_default_ok(old))
+			return;
+		len = rpc_ntop(clp_sap, buf, sizeof(buf));
+		nfs4_trunk_add_async(old, buf, len, rpc_get_port(clp_sap), true);
+		return;
+	}
+
 	if (rpc_clnt_add_xprt(old->cl_rpcclient, &xprt_args,
 			      rpc_clnt_test_and_add_xprt, &ctl) < 0)
 		return;
@@ -455,6 +483,7 @@ static void nfs4_add_trunk(struct nfs_client *clp, struct nfs_client *old)
 			break;
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs4_add_trunk);
 
 /**
  * nfs4_init_client - Initialise an NFS4 client record
@@ -816,6 +845,8 @@ static int nfs4_set_client(struct nfs_server *server,
 		nfs_put_client(clp);
 		return -ELOOP;
 	}
+
+	nfs4_client_arm_grow(clp);
 
 	/*
 	 * Query for the lease time on clientid setup or renewal

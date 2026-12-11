@@ -52,6 +52,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/task_work.h>
+#include <linux/debugfs.h>
 
 #include <linux/nfs_fs.h>
 #include <linux/nfs_dio.h>
@@ -68,14 +69,16 @@
 #include "fscache.h"
 #include "nfstrace.h"
 
+#include <kunit/visibility.h>
+
 #define NFSDBG_FACILITY		NFSDBG_VFS
 
 static struct kmem_cache *nfs_direct_cachep;
 
 static const struct nfs_pgio_completion_ops nfs_direct_write_completion_ops;
 static const struct nfs_commit_completion_ops nfs_direct_commit_completion_ops;
-static void nfs_direct_write_complete(struct nfs_direct_req *dreq);
-static void nfs_direct_write_schedule_work(struct work_struct *work);
+VISIBLE_IF_KUNIT void nfs_direct_write_complete(struct nfs_direct_req *dreq);
+VISIBLE_IF_KUNIT void nfs_direct_write_schedule_work(struct work_struct *work);
 
 static inline void get_dreq(struct nfs_direct_req *dreq)
 {
@@ -257,20 +260,50 @@ static ssize_t nfs_direct_extract_pages(struct nfs_direct_req *dreq,
 	return bytes ? bytes : err;
 }
 
-/* Extend inode admission with empty-cache exclusion for the NFSv3 path. */
+#if IS_ENABLED(CONFIG_SUNRPC_XPRT_KUNIT_TEST)
+/*
+ * Test hook, built only with CONFIG_SUNRPC_XPRT_KUNIT_TEST (no module
+ * parameter): a test writes 1 to <debugfs>/nfs_kunit/nowait_admit_hold to hold
+ * the next NOWAIT direct I/O between admission and issue.  The submitter sets
+ * it to 2, then spins without sleeping until the test sets 0.
+ * The submitter is in task context with no spinlock held, so the spin may
+ * cond_resched(); that is a preemption, not a voluntary sleep.
+ */
+static u32 nfs_nowait_admit_hold;
+static struct dentry *nfs_kunit_dentry;
+
+static void nfs_direct_nowait_admit_hold(void)
+{
+	if (READ_ONCE(nfs_nowait_admit_hold) != 1 ||
+	    cmpxchg(&nfs_nowait_admit_hold, 1, 2) != 1)
+		return;
+	while (READ_ONCE(nfs_nowait_admit_hold) == 2)
+		cond_resched();
+}
+#else
+static inline void nfs_direct_nowait_admit_hold(void) {}
+#endif
+
+/*
+ * Extend inode admission with empty-cache exclusion for the NOWAIT path.  The
+ * nrpages check is unlocked, as is the one before invalidation in blocking
+ * O_DIRECT: no lock held across issue could keep a folio out (an mmap fault
+ * or a buffered read can insert one after the check), so a folio inserted
+ * after the check is the race blocking O_DIRECT already has.  A read does
+ * not change the file under it; a write drops it after issue
+ * (nfs_direct_write_nowait_invalidate()).
+ */
 static int nfs_direct_start_io_nowait(struct inode *inode)
 {
-	struct address_space *mapping = inode->i_mapping;
 	int ret = nfs_start_io_direct_nowait(inode);
 
 	if (ret < 0)
 		return ret;
-	if (!down_write_trylock(&mapping->invalidate_lock))
+	if (READ_ONCE(inode->i_mapping->nrpages))
 		goto out_unlock;
-	if (mapping->nrpages) {
-		filemap_invalidate_unlock(mapping);
-		goto out_unlock;
-	}
+	nfs_direct_nowait_admit_hold();
+	/* Until the submitter returns, report any sleep (P1) */
+	non_block_start();
 	return ret;
 out_unlock:
 	if (ret == NFS_IO_DIRECT_LOCKLESS)
@@ -317,9 +350,9 @@ static void nfs_direct_req_free(struct kref *kref)
 
 	pnfs_release_ds_info(&dreq->ds_cinfo, dreq->inode);
 	if (dreq->l_ctx != NULL)
-		nfs_put_lock_context(dreq->l_ctx);
+		nfs_put_lock_context_async(dreq->l_ctx);
 	if (dreq->ctx != NULL)
-		put_nfs_open_context(dreq->ctx);
+		put_nfs_open_context_async(dreq->ctx);
 	kmem_cache_free(nfs_direct_cachep, dreq);
 }
 
@@ -708,8 +741,7 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 	size_t requested_bytes = 0;
 	size_t rsize = max_t(size_t, NFS_SERVER(inode)->rsize, PAGE_SIZE);
 	LIST_HEAD(nfs_page_list);
-	bool nowait = NFS_PROTO(inode)->version == 3 && dreq->iocb &&
-		(dreq->iocb->ki_flags & IOCB_NOWAIT);
+	bool nowait = dreq->iocb && (dreq->iocb->ki_flags & IOCB_NOWAIT);
 	/* A NOWAIT read batches only from a bvec: nfs_direct_read_batch() */
 	bool batch_ok = !nowait || iov_iter_is_bvec(iter);
 	bool local = batch_ok && IS_ENABLED(CONFIG_NFS_LOCALIO) &&
@@ -717,7 +749,8 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 		     nfs_server_is_local(NFS_SERVER(inode)->nfs_client);
 	bool batch = batch_ok && READ_ONCE(direct_read_batching);
 
-	nfs_pageio_init_read(&desc, dreq->inode, false,
+	/* NOWAIT never takes a layout driver's pg_ops (pnfs_update_layout()) */
+	nfs_pageio_init_read(&desc, dreq->inode, nowait,
 			     &nfs_direct_read_completion_ops);
 	desc.pg_nowait = nowait;
 	get_dreq(dreq);
@@ -865,14 +898,18 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 	ssize_t result, requested;
 	size_t count = iov_iter_count(iter);
 	bool lockless = false;
-	bool nowait = NFS_PROTO(inode)->version == 3 &&
-		(iocb->ki_flags & IOCB_NOWAIT);
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 
 	if (nowait) {
 		if (is_sync_kiocb(iocb) || swap ||
 		    nfs_direct_nowait_multi_request(iter, count,
 						    NFS_SERVER(inode)->rsize))
 			return -EAGAIN;
+#if IS_ENABLED(CONFIG_NFS_V4)
+		/* pNFS: layout get and recovery may sleep in the submitter */
+		if (pnfs_enabled_sb(NFS_SERVER(inode)))
+			return -EAGAIN;
+#endif
 		result = nfs_key_timeout_notify_nowait(file);
 		if (result)
 			return result;
@@ -909,13 +946,8 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 		goto out_release;
 	}
 	dreq->l_ctx = l_ctx;
-	if (!is_sync_kiocb(iocb)) {
+	if (!is_sync_kiocb(iocb))
 		dreq->iocb = iocb;
-	} else if (iocb->ki_flags & IOCB_NOWAIT) {
-		result = -EAGAIN;
-		nfs_direct_req_release(dreq);
-		goto out_release;
-	}
 
 	if (user_backed_iter(iter))
 		dreq->flags = NFS_ODIRECT_SHOULD_DIRTY;
@@ -923,8 +955,6 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 	if (!swap) {
 		if (nowait)
 			result = nfs_direct_start_io_nowait(inode);
-		else if (iocb->ki_flags & IOCB_NOWAIT)
-			result = nfs_start_io_direct_nowait(inode);
 		else
 			result = nfs_start_io_direct(inode);
 		if (result < 0) {
@@ -953,7 +983,6 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 			nfs_add_stats(inode, NFSIOS_DIRECTREADBYTES, count);
 			task_io_account_read(count);
 		}
-		filemap_invalidate_unlock(mapping);
 	}
 	if (!swap && !lockless)
 		nfs_end_io_direct(inode);
@@ -976,6 +1005,8 @@ ssize_t nfs_file_direct_read(struct kiocb *iocb, struct iov_iter *iter,
 	} else {
 		result = requested;
 	}
+	if (nowait)
+		non_block_end();
 
 out_release:
 	nfs_direct_req_release(dreq);
@@ -999,7 +1030,7 @@ MODULE_PARM_DESC(direct_write_batching,
  * request stands for the whole batch on the commit list.  An UNSTABLE WRITE
  * is sent again if its COMMIT finds the server's write verifier changed: an
  * nfs_page's request is added to a new WRITE, but a batch's request covers
- * only its first page, so the batch is sent again whole, FILE_SYNC, from the
+ * only its first page, so the batch is sent again whole and stable, from the
  * pages kept here (nfs_direct_write_reschedule()).  The pages are given back
  * only when nothing can be sent again, as the write finishes.  The record
  * holds a reference on the request, so that its address is not reused by
@@ -1061,7 +1092,10 @@ static int nfs_direct_write_batch_send(struct nfs_pageio_descriptor *desc,
 					 wb->count, wb->pinned);
 	if (IS_ERR(hdr))
 		return PTR_ERR(hdr);
-	/* nfs_pgio_header_from_pages() asks for FILE_SYNC. */
+	/*
+	 * nfs_pgio_header_from_pages() asks for FILE_SYNC (DATA_SYNC for an
+	 * O_DSYNC request, nfs_pgio_stable_how()).
+	 */
 	if (unstable)
 		hdr->args.stable = NFS_UNSTABLE;
 	set_bit(NFS_IOHDR_KEPT_PAGES, &hdr->flags);
@@ -1340,7 +1374,34 @@ static void nfs_direct_write_finish(struct nfs_direct_req *dreq)
 	nfs_direct_complete(dreq);
 }
 
-static void nfs_direct_write_schedule_work(struct work_struct *work)
+/*
+ * An aio O_DSYNC or O_SYNC write gets no generic_write_sync() after it, so
+ * a LAYOUTCOMMIT that the layout driver owes a datasync (a flexfiles DS
+ * write that extended the file) is sent here, from nfsiod, before
+ * ki_complete.  A synchronous write sends it from generic_write_sync().
+ * Such an aio write on these layouts therefore always finishes from nfsiod
+ * and holds that worker for one LAYOUTCOMMIT round trip.
+ */
+static bool nfs_direct_write_needs_sync(struct nfs_direct_req *dreq)
+{
+	return dreq->iocb && iocb_is_dsync(dreq->iocb) &&
+	       pnfs_ld_layoutcommit_on_datasync(dreq->inode);
+}
+
+static void nfs_direct_write_sync(struct nfs_direct_req *dreq)
+{
+	int err = pnfs_sync_inode(dreq->inode,
+				  !(dreq->iocb->ki_flags & IOCB_SYNC));
+
+	/* As generic_write_sync(): a failed sync fails the write. */
+	if (err < 0) {
+		if (!dreq->error)
+			dreq->error = err;
+		dreq->count = 0;
+	}
+}
+
+VISIBLE_IF_KUNIT void nfs_direct_write_schedule_work(struct work_struct *work)
 {
 	struct nfs_direct_req *dreq = container_of(work, struct nfs_direct_req, work);
 	int flags = dreq->flags;
@@ -1355,9 +1416,12 @@ static void nfs_direct_write_schedule_work(struct work_struct *work)
 			nfs_direct_write_reschedule(dreq);
 			break;
 		default:
+			if (nfs_direct_write_needs_sync(dreq))
+				nfs_direct_write_sync(dreq);
 			nfs_direct_write_finish(dreq);
 	}
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_schedule_work);
 
 /*
  * Called by whoever drops the last I/O reference on the dreq.
@@ -1376,7 +1440,7 @@ static void nfs_direct_write_schedule_work(struct work_struct *work)
  * has been dropped; nfs_direct_complete() drops the I/O side's kref
  * exactly as the nfsiod path did.
  */
-static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
+VISIBLE_IF_KUNIT void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 {
 	bool optimized = nfs_localio_optimized_completion_enabled();
 
@@ -1386,7 +1450,8 @@ static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 	case NFS_ODIRECT_RESCHED_WRITES:
 		break;
 	default:
-		if (!atomic_long_read(&dreq->mds_cinfo.ncommit)) {
+		if (!atomic_long_read(&dreq->mds_cinfo.ncommit) &&
+		    !nfs_direct_write_needs_sync(dreq)) {
 			if (!optimized || (!IS_ENABLED(CONFIG_PREEMPT_RT) &&
 			    preemptible() && !rcu_preempt_depth() &&
 			    task_is_running(current) && !is_idle_task(current))) {
@@ -1398,6 +1463,7 @@ static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 	}
 	queue_work(nfsiod_workqueue, &dreq->work); /* Calls nfs_direct_write_schedule_work */
 }
+EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_complete);
 
 static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 {
@@ -1480,7 +1546,10 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 		hdr->page_array.pagevec = hdr->page_array.page_array;
 		hdr->page_array.npages = 0;
 	} else if (test_bit(NFS_IOHDR_LOCAL_PAGES, &hdr->flags)) {
-		/* LOCALIO batches request FILE_SYNC and never need a commit list. */
+		/*
+		 * LOCALIO batches request FILE_SYNC (DATA_SYNC for an O_DSYNC
+		 * direct request) and never need a commit list.
+		 */
 		nfs_direct_release_batch(hdr->page_array.pagevec,
 					 hdr->page_array.npages,
 					 test_bit(NFS_IOHDR_PINNED_PAGES,
@@ -1556,113 +1625,30 @@ static const struct nfs_pgio_completion_ops nfs_direct_write_completion_ops = {
 
 
 /*
- * Issue, from nfsiod_nowait_workqueue, the NOWAIT direct write over RPC
- * whose requests nfs_direct_write_nowait_queue() built.  This is the pageio
- * of nfs_direct_write_schedule_iovec() for a NOWAIT write: one request, sent
- * only by nfs_pageio_complete(), so an add failure leaves nothing issued
- * and the whole write completes with that error.  pg_nowait_rpc keeps the
- * submitter's route (RPC, not re-decided) and lets the header and page
- * array allocations sleep: this is a kworker.
- *
- * The invalidation below may wait on a folio that an RPC's release, an
- * nfsiod work item, unlocks or ends writeback on.  That is why this runs on
- * its own WQ_MEM_RECLAIM workqueue and never on nfsiod: with nfsiod down to
- * its rescuer, this item must not stand in front of that release.
+ * The page cache invalidation of a NOWAIT direct write that found pages
+ * after issue, run for its submitter, which must not sleep.  It holds the
+ * write's dreq I/O reference, so the write, and with it the i_dio_count
+ * reference, completes only after the invalidation, as on the blocking path.
+ * The invalidation may wait on a folio that an RPC's release, an nfsiod work
+ * item, unlocks or ends writeback on.  That is why this runs on its own
+ * WQ_MEM_RECLAIM workqueue and never on nfsiod: with nfsiod down to its
+ * rescuer, this item must not stand in front of that release.
  */
-static void nfs_direct_write_nowait_issue(struct work_struct *work)
+static void nfs_direct_write_nowait_invalidate(struct work_struct *work)
 {
 	struct nfs_direct_req *dreq = container_of(work, struct nfs_direct_req,
 						   nowait_work);
-	struct inode *inode = dreq->inode;
-	struct nfs_pageio_descriptor desc;
-	pgoff_t first = dreq->io_start >> PAGE_SHIFT;
-	pgoff_t last = (dreq->io_start + dreq->max_count - 1) >> PAGE_SHIFT;
 
-	trace_nfs_direct_write_schedule_iovec(dreq);
-	nfs_pageio_init_write(&desc, inode,
-			      nfs_local_direct_write_flush(dreq->iocb), false,
-			      &nfs_direct_write_completion_ops);
-	desc.pg_nowait = true;
-	desc.pg_nowait_rpc = true;
-	desc.pg_dreq = dreq;
-	while (!list_empty(&dreq->nowait_reqs)) {
-		struct nfs_page *req = nfs_list_entry(dreq->nowait_reqs.next);
-		int error;
-
-		nfs_list_remove_request(req);
-		nfs_lock_request(req);
-		if (nfs_pageio_add_request(&desc, req))
-			continue;
-		error = desc.pg_error;
-		nfs_unlock_and_release_request(req);
-		nfs_release_request_list(&dreq->nowait_reqs);
-		WARN_ON_ONCE(!nfs_pageio_discard(&desc, error));
-		nfs_direct_set_error(dreq, error, dreq->io_start);
-		break;
-	}
-	nfs_pageio_complete(&desc);
-
-	/* As nfs_direct_write_schedule_iovec(): still inside i_dio_count. */
-	if (inode->i_mapping->nrpages)
-		invalidate_inode_pages2_range(inode->i_mapping, first, last);
-
+	/*
+	 * The range fixed at submit, as on the blocking path: completion
+	 * may already have clamped max_count on an error or short write.
+	 */
+	invalidate_inode_pages2_range(dreq->inode->i_mapping,
+				      dreq->io_start >> PAGE_SHIFT,
+				      dreq->nowait_last);
 	/* Not the submitter: no i_rwsem held and no iov_iter to outlive. */
 	if (put_dreq(dreq))
 		nfs_direct_write_complete(dreq);
-}
-
-/*
- * A NOWAIT direct write the submitter routed to RPC is one request (see
- * nfs_direct_write_nowait_refused()).  Do here, on the submitter, what needs
- * its mm: pin every user page with fast-only GUP and create the write's
- * nfs_page requests, which own the pins and need nothing of @iter or its
- * iovec array afterwards.  If that fails, release them all and return the
- * error (-EAGAIN for want of a page or memory) having issued nothing, as
- * nfs_direct_write_schedule_iovec() does.  Otherwise queue the request
- * build and the RPC issue to nfsiod_nowait_workqueue, so that a batch is not
- * built and sent serially on the submitter, and return the count for the
- * caller's -EIOCBQUEUED.  The i_dio_count and dreq I/O references taken
- * here pass to nfs_direct_write_nowait_issue().
- */
-static ssize_t nfs_direct_write_nowait_queue(struct nfs_direct_req *dreq,
-					     struct iov_iter *iter, loff_t pos,
-					     bool dio_ref_held)
-{
-	struct inode *inode = dreq->inode;
-	/* desc.pg_bsize of the issue: NOWAIT is NFSv3 only, so never pNFS */
-	unsigned int bsize = NFS_SERVER(inode)->wsize;
-	size_t wsize = max_t(size_t, bsize, PAGE_SIZE);
-	size_t count = iov_iter_count(iter);
-	ssize_t result;
-
-	INIT_LIST_HEAD(&dreq->nowait_reqs);
-	/* A lockless nfs_start_io_direct() already took our i_dio_count ref */
-	if (!dio_ref_held)
-		inode_dio_begin(inode);
-	while (iov_iter_count(iter)) {
-		result = nfs_direct_extract_pages(dreq, iter, wsize, &pos,
-						  &dreq->nowait_reqs, bsize);
-		if (result <= 0) {
-			nfs_release_request_list(&dreq->nowait_reqs);
-			inode_dio_end(inode);
-			nfs_direct_req_release(dreq);
-			return result == -ENOMEM || !result ? -EAGAIN : result;
-		}
-	}
-	nfs_account_write_io(inode, count);
-	get_dreq(dreq);
-	INIT_WORK(&dreq->nowait_work, nfs_direct_write_nowait_issue);
-	queue_work(nfsiod_nowait_workqueue, &dreq->nowait_work);
-	return count;
-}
-
-/* Whether a direct write to @server may go to LOCALIO. */
-static bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
-					  struct nfs_server *server)
-{
-	return nfs_server_is_local(server->nfs_client) ||
-	       (IS_ENABLED(CONFIG_NFS_LOCALIO) &&
-		rcu_access_pointer(ctx->nfl.nfs_uuid));
 }
 
 /*
@@ -1780,14 +1766,10 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 	/* A NOWAIT write is not batched by RPC. */
 	bool batch = !nowait && READ_ONCE(direct_write_batching);
 
-	/* Routed at admission (nfs_direct_write_nowait_refused()) */
-	if (dreq->nowait_rpc)
-		return nfs_direct_write_nowait_queue(dreq, iter, pos,
-						     dio_ref_held);
-
 	trace_nfs_direct_write_schedule_iovec(dreq);
 
-	nfs_pageio_init_write(&desc, inode, ioflags, false,
+	/* NOWAIT never takes a layout driver's pg_ops (pnfs_update_layout()) */
+	nfs_pageio_init_write(&desc, inode, ioflags, nowait,
 			      &nfs_direct_write_completion_ops);
 	desc.pg_nowait = nowait;
 	desc.pg_dreq = dreq;
@@ -1914,10 +1896,22 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 	 * lockless (the request may otherwise complete, and drop the
 	 * reference, before we get here).  Completion of the request is
 	 * therefore held until the invalidation is done; that only costs
-	 * anything when the mapping has pages.
+	 * anything when the mapping has pages.  A NOWAIT submitter must not
+	 * sleep, so a worker invalidates and finishes for it; one that
+	 * started nothing has nothing to invalidate.
 	 */
-	if (invalidate && inode->i_mapping->nrpages)
-		invalidate_inode_pages2_range(inode->i_mapping, first, last);
+	if (invalidate && inode->i_mapping->nrpages) {
+		if (!nowait) {
+			invalidate_inode_pages2_range(inode->i_mapping, first,
+						      last);
+		} else if (requested_bytes) {
+			dreq->nowait_last = last;
+			INIT_WORK(&dreq->nowait_work,
+				  nfs_direct_write_nowait_invalidate);
+			queue_work(nfsiod_nowait_workqueue, &dreq->nowait_work);
+			return requested_bytes;
+		}
+	}
 
 	/*
 	 * If no bytes were started, return the error, and let the
@@ -1950,6 +1944,63 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 	return requested_bytes;
 }
 
+/*
+ * A NOWAIT direct write is all or nothing (see
+ * nfs_direct_nowait_multi_request()), so refuse one that needs more than one
+ * request.  For a write that would go to LOCALIO, also refuse one whose ends
+ * LOCALIO would refuse: not aligned to the backing file's direct I/O offset
+ * alignment, or inside a page (see nfs_dio_write_shares_page()).
+ */
+static bool nfs_direct_write_nowait_refused(struct kiocb *iocb,
+					    struct iov_iter *iter,
+					    struct inode *inode, size_t count)
+{
+	struct nfs_open_context *ctx = nfs_file_open_context(iocb->ki_filp);
+	struct nfs_server *server = NFS_SERVER(inode);
+	u32 align;
+
+	if (nfs_direct_nowait_multi_request(iter, count, server->wsize))
+		return true;
+	if (!nfs_direct_write_may_go_local(ctx, server))
+		return false;
+	if (nfs_dio_write_shares_page(iocb->ki_pos, count))
+		return true;
+	align = READ_ONCE(ctx->nfl.nowait_offset_align);
+	return align > PAGE_SIZE &&
+	       ((iocb->ki_pos | (iocb->ki_pos + count)) & (align - 1));
+}
+
+/*
+ * Wait for a synchronous write's WRITEs (an aio write returns -EIOCBQUEUED)
+ * and sync it as O_DSYNC/O_SYNC ask.  As in generic_file_write_iter(), a
+ * failed sync fails the write; ki_pos still moves past the bytes written, so
+ * the caller reverts only the rest of @iter.
+ */
+static ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
+				     struct kiocb *iocb, loff_t pos)
+{
+	ssize_t result = nfs_direct_wait(dreq);
+
+	if (result > 0) {
+		iocb->ki_pos = pos + result;
+		/*
+		 * O_DSYNC alone needs no barrier on other direct I/O: see
+		 * nfs_file_fsync_direct().
+		 */
+		if ((iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) == IOCB_DSYNC &&
+		    !IS_SYNC(file_inode(iocb->ki_filp))) {
+			int err = nfs_file_fsync_direct(iocb->ki_filp, pos,
+							iocb->ki_pos - 1);
+
+			if (err < 0)
+				result = err;
+		} else {
+			result = generic_write_sync(iocb, result);
+		}
+	}
+	return result;
+}
+
 /**
  * nfs_file_direct_write - file direct write operation for NFS files
  * @iocb: target I/O control block
@@ -1971,36 +2022,6 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
  * Note that O_APPEND is not supported for NFS direct writes, as there
  * is no atomic O_APPEND write facility in the NFS protocol.
  */
-/*
- * A NOWAIT direct write is all or nothing (see
- * nfs_direct_nowait_multi_request()), so refuse one that needs more than one
- * request.  For a write that would go to LOCALIO, also refuse one whose ends
- * LOCALIO would refuse: not aligned to the backing file's direct I/O offset
- * alignment, or inside a page (see nfs_dio_write_shares_page()).  Route the
- * write here, once: set *@rpc when it goes over RPC, which the issue then
- * follows without deciding again.
- */
-static bool nfs_direct_write_nowait_refused(struct kiocb *iocb,
-					    struct iov_iter *iter,
-					    struct inode *inode, size_t count,
-					    bool *rpc)
-{
-	struct nfs_open_context *ctx = nfs_file_open_context(iocb->ki_filp);
-	struct nfs_server *server = NFS_SERVER(inode);
-	u32 align;
-
-	if (nfs_direct_nowait_multi_request(iter, count, server->wsize))
-		return true;
-	*rpc = !nfs_direct_write_may_go_local(ctx, server);
-	if (*rpc)
-		return false;
-	if (nfs_dio_write_shares_page(iocb->ki_pos, count))
-		return true;
-	align = READ_ONCE(ctx->nfl.nowait_offset_align);
-	return align > PAGE_SIZE &&
-	       ((iocb->ki_pos | (iocb->ki_pos + count)) & (align - 1));
-}
-
 ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 			      bool swap)
 {
@@ -2011,14 +2032,19 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	struct inode *inode = mapping->host;
 	struct nfs_direct_req *dreq;
 	struct nfs_lock_context *l_ctx;
+	struct nfs_open_context *ctx;
 	struct iov_iter nowait_iter;
 	loff_t pos;
 	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
-	bool nowait_rpc = false;
 
 	if (nowait) {
-		if (is_sync_kiocb(iocb) || swap || NFS_PROTO(inode)->version != 3 ||
-		    (iocb->ki_flags & IOCB_APPEND))
+		if (is_sync_kiocb(iocb) || swap || (iocb->ki_flags & IOCB_APPEND) ||
+		    !nfs_nowait_write_capable(NFS_SERVER(inode),
+					      NFS_PROTO(inode)->version))
+			return -EAGAIN;
+		/* auto: LOCALIO may serve this write, so io-wq runs it blocking. */
+		ctx = nfs_file_open_context(file);
+		if (nfs_nowait_write_refuse_local(ctx, NFS_SERVER(inode)))
 			return -EAGAIN;
 		nowait_iter = *iter;
 		iter = &nowait_iter;
@@ -2035,8 +2061,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	if (result <= 0)
 		return result;
 	count = result;
-	if (nowait && nfs_direct_write_nowait_refused(iocb, iter, inode, count,
-						      &nowait_rpc))
+	if (nowait && nfs_direct_write_nowait_refused(iocb, iter, inode, count))
 		return -EAGAIN;
 	nfs_add_stats(mapping->host, NFSIOS_DIRECTWRITTENBYTES, count);
 
@@ -2054,7 +2079,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	dreq->io_start = pos;
 	if (nowait)
 		dreq->max_good_end = 0;
-	dreq->nowait_rpc = nowait_rpc;
+	dreq->datasync = nfs_direct_iocb_datasync(iocb->ki_flags);
 	dreq->ctx = get_nfs_open_context(nfs_file_open_context(iocb->ki_filp));
 	l_ctx = nfs_get_lock_context_gfp(dreq->ctx,
 			nowait ? GFP_NOWAIT | __GFP_ACCOUNT : GFP_KERNEL_ACCOUNT);
@@ -2096,37 +2121,21 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 						    nfs_local_direct_write_flush(iocb),
 						    true, lockless);
 
-		if (nowait)
-			filemap_invalidate_unlock(mapping);
 		if (!lockless)
 			nfs_end_io_direct(inode);
 	}
 
 	if (requested > 0) {
-		result = nfs_direct_wait(dreq);
-		if (result > 0) {
-			requested -= result;
-			iocb->ki_pos = pos + result;
-			/*
-			 * XXX: should check the sync's retval.  O_DSYNC
-			 * alone needs no barrier on other direct I/O: see
-			 * nfs_file_fsync_direct().
-			 */
-			if ((iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) ==
-			    IOCB_DSYNC && !IS_SYNC(inode))
-				nfs_file_fsync_direct(file,
-						      iocb->ki_pos - result,
-						      iocb->ki_pos - 1);
-			else
-				generic_write_sync(iocb, result);
-		}
+		result = nfs_direct_write_wait(dreq, iocb, pos);
 		/* See nfs_file_direct_read(): @iter may be gone by now */
 		if (result != -EIOCBQUEUED)
-			iov_iter_revert(iter, requested);
+			iov_iter_revert(iter, requested - (iocb->ki_pos - pos));
 	} else {
 		result = requested;
 	}
 	nfs_fscache_invalidate(inode, FSCACHE_INVAL_DIO_WRITE);
+	if (nowait)
+		non_block_end();
 out_release:
 	nfs_direct_req_release(dreq);
 out:
@@ -2136,7 +2145,8 @@ out:
 /**
  * nfs_init_directcache - create a slab cache for nfs_direct_req structures
  *
- * Also creates the LOCALIO direct I/O copy counters' debugfs file.
+ * Also creates the LOCALIO direct I/O copy counters' debugfs file (and, under
+ * the KUnit config, the nfs_kunit debugfs directory).
  */
 int __init nfs_init_directcache(void)
 {
@@ -2148,16 +2158,25 @@ int __init nfs_init_directcache(void)
 		return -ENOMEM;
 
 	nfs_local_copies_init();
+#if IS_ENABLED(CONFIG_SUNRPC_XPRT_KUNIT_TEST)
+	nfs_kunit_dentry = debugfs_create_dir("nfs_kunit", NULL);
+	debugfs_create_u32("nowait_admit_hold", 0600, nfs_kunit_dentry,
+			   &nfs_nowait_admit_hold);
+#endif
 	return 0;
 }
 
 /**
  * nfs_destroy_directcache - destroy the slab cache for nfs_direct_req structures
  *
- * Also removes the LOCALIO direct I/O copy counters' debugfs file.
+ * Also removes the LOCALIO direct I/O copy counters' debugfs file and, with
+ * CONFIG_SUNRPC_XPRT_KUNIT_TEST, the nfs_kunit debugfs directory.
  */
 void nfs_destroy_directcache(void)
 {
 	nfs_local_copies_exit();
+#if IS_ENABLED(CONFIG_SUNRPC_XPRT_KUNIT_TEST)
+	debugfs_remove(nfs_kunit_dentry);
+#endif
 	kmem_cache_destroy(nfs_direct_cachep);
 }

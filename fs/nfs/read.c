@@ -111,10 +111,17 @@ void nfs_pageio_reset_read_mds(struct nfs_pageio_descriptor *pgio)
 }
 EXPORT_SYMBOL_GPL(nfs_pageio_reset_read_mds);
 
+/*
+ * A NOWAIT submitter allocates without sleeping, as nfs_pgio_header_alloc()
+ * does; a failure here makes the caller send READ instead of READ_PLUS.
+ */
 bool nfs_read_alloc_scratch(struct nfs_pgio_header *hdr, size_t size)
 {
+	gfp_t gfp = test_bit(NFS_IOHDR_NOWAIT, &hdr->flags) ?
+		    GFP_NOWAIT : GFP_KERNEL;
+
 	WARN_ON(hdr->res.scratch != NULL);
-	hdr->res.scratch = kmalloc(size, GFP_KERNEL);
+	hdr->res.scratch = kmalloc(size, gfp);
 	return hdr->res.scratch != NULL;
 }
 EXPORT_SYMBOL_GPL(nfs_read_alloc_scratch);

@@ -54,6 +54,14 @@ struct sock_xprt {
 	} xmit;
 
 	/*
+	 * A NOWAIT leg's drain owns the socket by lock_sock_try() from its
+	 * first record to xs_tcp_flush_send(), under the send lock.
+	 */
+	bool			leg_owned;
+	int			leg_sndbuf;
+	gfp_t			leg_allocation;
+
+	/*
 	 * Connection of transports
 	 */
 	unsigned long		sock_state;

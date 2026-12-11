@@ -40,6 +40,7 @@
 #include <linux/sunrpc/rpc_pipe_fs.h>
 #include <linux/sunrpc/metrics.h>
 #include <linux/sunrpc/bc_xprt.h>
+#include <kunit/visibility.h>
 #include <trace/events/sunrpc.h>
 
 #include "sunrpc.h"
@@ -375,9 +376,19 @@ static void rpc_free_clid(struct rpc_clnt *clnt)
 
 /*
  * The client's task list is split into shards, each on its own cache
- * line.  A shard per CPU would cost too much memory on servers with many
- * clients (nfsd creates an rpc_clnt for every NFSv4 callback channel),
- * and a modest number of shards already makes lock collisions rare.
+ * line, one per CPU id (rounded up to a power of two) up to 256, so that
+ * the bind and the unlink of a task on a large host take a lock no other
+ * submitting CPU takes.  A shard is 64 bytes (128 with spinlock debugging
+ * or lockdep), so the array is at most 16 KiB (32 KiB), order 2 (3), at or
+ * below PAGE_ALLOC_COSTLY_ORDER: kzalloc(), not kvzalloc().  It is paid
+ * per clnt, and clnts are many on some hosts: nfsd creates one for every
+ * NFSv4 callback channel, and rpcb_getport_async() creates a short-lived
+ * one per call (from rpciod; an allocation failure only delays the getport
+ * retry).  Each such clnt zeroes the array and inits its locks here, and
+ * takes every shard lock once in rpc_clnt_set_dying().  The iostats are
+ * sharded with it only for a clnt created with nconnect > 1 and its
+ * clones; every other clnt keeps RPC_CLNT_IOSTATS_SHARDS (16) shards of
+ * cl_maxproc entries, as one per task shard costs MiBs per clnt.
  */
 static int rpc_clnt_alloc_task_shards(struct rpc_clnt *clnt)
 {
@@ -386,6 +397,8 @@ static int rpc_clnt_alloc_task_shards(struct rpc_clnt *clnt)
 	BUILD_BUG_ON_NOT_POWER_OF_2(RPC_CLNT_MAX_TASK_SHARDS);
 	/* task->tk_shard is an unsigned char */
 	BUILD_BUG_ON(RPC_CLNT_MAX_TASK_SHARDS - 1 > U8_MAX);
+	/* For the cache line alignment below */
+	BUILD_BUG_ON(!is_power_of_2(sizeof(struct rpc_task_shard)));
 
 	n = min_t(unsigned int, roundup_pow_of_two(nr_cpu_ids),
 		  RPC_CLNT_MAX_TASK_SHARDS);
@@ -408,9 +421,11 @@ static int rpc_clnt_alloc_task_shards(struct rpc_clnt *clnt)
 /*
  * Lockless test that every shard was empty when it was examined.  Unlike
  * list_empty() on a single list, this is not a snapshot: a task can be
- * linked on a shard already examined while another task is still linked
- * on a shard not yet examined.  rpc_shutdown_client() and
- * rpc_release_client() explain why that is enough for them.
+ * bound and linked on a shard already examined while another task is
+ * still linked on a shard not yet examined.  rpc_shutdown_client()
+ * explains why that is enough for it.  Up to 256 line reads; the
+ * shutdown wait repeats it on every destroy_wait wake, which is a cold
+ * path.
  */
 static bool rpc_clnt_tasks_empty(const struct rpc_clnt *clnt)
 {
@@ -420,48 +435,6 @@ static bool rpc_clnt_tasks_empty(const struct rpc_clnt *clnt)
 		if (!list_empty(&clnt->cl_task_shards[i].tasks))
 			return false;
 	return true;
-}
-
-/*
- * Link @task on a shard of @clnt's task list.  Only the task itself links
- * and unlinks tk_task, and does so from its own FSM steps or after it
- * has finished running, so the lockless list_empty() test here and in
- * rpc_clnt_del_task() is reliable: list operations on neighboring tasks
- * change tk_task.next while @task is linked, but never make it point
- * back to tk_task.
- */
-static void rpc_clnt_add_task(struct rpc_clnt *clnt, struct rpc_task *task)
-{
-	struct rpc_task_shard *shard;
-	unsigned int idx;
-
-	/* Already linked by an earlier pass through call_reserveresult()? */
-	if (!list_empty(&task->tk_task))
-		return;
-	/*
-	 * Any shard is correct.  Using the current CPU's shard keeps this
-	 * CPU's insertions on one cache line; migrating right after
-	 * sampling the CPU number is harmless.
-	 */
-	idx = raw_smp_processor_id() & (clnt->cl_task_nshards - 1);
-	shard = &clnt->cl_task_shards[idx];
-	spin_lock(&shard->lock);
-	task->tk_shard = idx;
-	list_add_tail(&task->tk_task, &shard->tasks);
-	spin_unlock(&shard->lock);
-}
-
-static void rpc_clnt_del_task(struct rpc_clnt *clnt, struct rpc_task *task)
-{
-	struct rpc_task_shard *shard;
-
-	/* Tasks that never obtained a request slot were never linked */
-	if (list_empty(&task->tk_task))
-		return;
-	shard = &clnt->cl_task_shards[task->tk_shard];
-	spin_lock(&shard->lock);
-	list_del(&task->tk_task);
-	spin_unlock(&shard->lock);
 }
 
 static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
@@ -505,14 +478,29 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	clnt->cl_vers     = version->number;
 	clnt->cl_stats    = args->stats ? : program->stats;
 	rpc_stat_alloc_version(clnt->cl_stats, program, clnt->cl_vers);
-	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
 	rpc_init_pipe_dir_head(&clnt->cl_pipedir_objects);
-	err = -ENOMEM;
-	if (clnt->cl_metrics == NULL)
-		goto out_no_stats;
 	err = rpc_clnt_alloc_task_shards(clnt);
 	if (err)
 		goto out_no_shards;
+	/*
+	 * One iostats shard per task shard for a clnt created with nconnect >
+	 * 1; a clone (no nconnect in its args) carries its parent's IO and
+	 * takes its parent's count, which is at most its own cl_task_nshards
+	 * (nr_cpu_ids is fixed).  Every other clnt keeps at most
+	 * RPC_CLNT_IOSTATS_SHARDS.
+	 */
+	BUILD_BUG_ON_NOT_POWER_OF_2(RPC_CLNT_IOSTATS_SHARDS);
+	if (parent)
+		clnt->cl_iostats_nshards = parent->cl_iostats_nshards;
+	else if (args->nconnect > 1)
+		clnt->cl_iostats_nshards = clnt->cl_task_nshards;
+	else
+		clnt->cl_iostats_nshards = min(clnt->cl_task_nshards,
+					       RPC_CLNT_IOSTATS_SHARDS);
+	clnt->cl_metrics  = rpc_alloc_iostats(clnt);
+	err = -ENOMEM;
+	if (clnt->cl_metrics == NULL)
+		goto out_no_stats;
 	clnt->cl_program  = program;
 	spin_lock_init(&clnt->cl_lock);
 
@@ -548,10 +536,10 @@ static struct rpc_clnt * rpc_new_client(const struct rpc_create_args *args,
 	return clnt;
 
 out_no_path:
-	kfree(clnt->cl_task_shards);
-out_no_shards:
 	rpc_free_iostats(clnt->cl_metrics);
 out_no_stats:
+	kfree(clnt->cl_task_shards);
+out_no_shards:
 	put_cred(clnt->cl_cred);
 	rpc_free_clid(clnt);
 out_no_clid:
@@ -1057,6 +1045,30 @@ void rpc_pm_notifier_unregister(void)
 }
 
 /*
+ * Mark @clnt dying, once.  The caller holds the final own reference or is
+ * rpc_shutdown_client().  cl_drain starts at one for the own references
+ * (dropped by the final cl_count put) and gains each shard's bound tasks
+ * under that shard's lock, so a bind or release on a shard counts in
+ * cl_drain exactly when it sees that shard's @dying.
+ */
+static void rpc_clnt_set_dying(struct rpc_clnt *clnt)
+{
+	unsigned int i;
+
+	if (xchg(&clnt->cl_dying, true))
+		return;
+	atomic_set(&clnt->cl_drain, 1);
+	for (i = 0; i < clnt->cl_task_nshards; i++) {
+		struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
+		spin_lock(&shard->lock);
+		shard->dying = true;
+		atomic_add(shard->count, &clnt->cl_drain);
+		spin_unlock(&shard->lock);
+	}
+}
+
+/*
  * Kill all tasks for the given client.
  * XXX: kill their descendants as well?
  */
@@ -1065,6 +1077,18 @@ void rpc_killall_tasks(struct rpc_clnt *clnt)
 	struct rpc_task	*rovr;
 	unsigned int i;
 
+	/*
+	 * A task is listed from its bind, before rpc_execute() activates it,
+	 * and rpc_signal_task() skips a task that is not active.
+	 * Store-buffering pair: the caller writes cl_shutdown, then this
+	 * walk reads the shard lists and RPC_TASK_ACTIVE; the task lists
+	 * itself, writes RPC_TASK_ACTIVE (rpc_set_active(), full barrier
+	 * after it), then reads cl_shutdown (call_start()).  With this
+	 * barrier one of the two sees the other's stores, so a task this
+	 * walk misses or skips fails in call_start().  It precedes the
+	 * lockless empty test, which is one of those reads.
+	 */
+	smp_mb();
 	if (rpc_clnt_tasks_empty(clnt))
 		return;
 
@@ -1111,6 +1135,8 @@ __rpc_cancel_tasks(struct rpc_clnt *clnt, int error,
 	unsigned long count = 0;
 	unsigned int i;
 
+	/* Orders the caller's cl_shutdown store; see rpc_killall_tasks(). */
+	smp_mb();
 	if (rpc_clnt_tasks_empty(clnt))
 		return 0;
 	for (i = 0; i < clnt->cl_task_nshards; i++) {
@@ -1213,22 +1239,38 @@ void rpc_shutdown_client(struct rpc_clnt *clnt)
 
 	clnt->cl_shutdown = 1;
 	/*
-	 * A task can be linked on a shard that this test has already found
-	 * empty.  Such a task got past call_start() before cl_shutdown took
-	 * effect, for example a backlogged task handed the slot of a task
-	 * that is exiting, and with a single list it could equally have
-	 * been linked just after list_empty().  It holds its own reference
-	 * to @clnt, and the cl_task_count wait below covers it as before.
+	 * From here every task release counts in cl_drain and wakes
+	 * destroy_wait.  Our own reference keeps the bias, so cl_drain == 1
+	 * plus the pins (a TLS connect worker) means no task is bound.
+	 *
+	 * A task is listed from its bind until its release, whether or not
+	 * it holds a request slot, so the loop below signals every bound
+	 * task (sleeping in a prepare step or on the backlog included) and
+	 * waits until all are released; only rpc_pin_client() pins are not
+	 * listed.  A task bound after rpc_clnt_set_dying() locked its shard
+	 * sees cl_shutdown and fails with -EIO in call_start().  A task
+	 * listed but not yet active when killall walks its shard is skipped
+	 * there, and sees cl_shutdown in call_start() (the barriers in
+	 * rpc_killall_tasks() and rpc_set_active()); if a task is linked on
+	 * a shard the test below has already found empty, it was bound
+	 * after cl_shutdown, so it fails the same way, and it counts in
+	 * cl_drain, which holds the clnt until it is released.
 	 */
+	rpc_clnt_set_dying(clnt);
 	while (!rpc_clnt_tasks_empty(clnt)) {
 		rpc_killall_tasks(clnt);
 		wait_event_timeout(destroy_wait,
 			rpc_clnt_tasks_empty(clnt), 1 * HZ);
 	}
 
-	/* wait for tasks still in workqueue or waitqueue */
+	/*
+	 * Every task listed above is released.  Wait for tasks bound after
+	 * the test (failing in call_start()).  Best effort: the two counts
+	 * are read apart, and cl_drain holds the clnt regardless.
+	 */
 	wait_event_timeout(destroy_wait,
-			   atomic_read(&clnt->cl_task_count) == 0, 1 * HZ);
+			   atomic_read(&clnt->cl_drain) ==
+			   1 + READ_ONCE(clnt->cl_task_shards[0].pins), 1 * HZ);
 
 	rpc_release_client(clnt);
 }
@@ -1252,6 +1294,8 @@ static void rpc_free_client_work(struct work_struct *work)
 	rpc_free_clid(clnt);
 	rpc_clnt_remove_pipedir(clnt);
 	xprt_put(rcu_dereference_raw(clnt->cl_xprt));
+	/* kvfree() may sleep; rpc_free_client() runs from any task release */
+	rpc_free_iostats(clnt->cl_metrics);
 
 	kfree(clnt->cl_task_shards);
 	kfree(clnt);
@@ -1266,8 +1310,6 @@ rpc_free_client(struct rpc_clnt *clnt)
 	if (clnt->cl_parent != clnt)
 		parent = clnt->cl_parent;
 	rpc_unregister_client(clnt);
-	rpc_free_iostats(clnt->cl_metrics);
-	clnt->cl_metrics = NULL;
 	xprt_iter_destroy(&clnt->cl_xpi);
 	put_cred(clnt->cl_cred);
 
@@ -1277,66 +1319,112 @@ rpc_free_client(struct rpc_clnt *clnt)
 }
 
 /*
- * Free an RPC client
+ * cl_drain of a dying clnt reached zero: no own reference and no bound task
+ * remain.  Release the auth first, as the final cl_count put did while
+ * tasks held cl_count: bound tasks bind their creds through cl_auth
+ * (call_refresh()).  RPCSEC_GSS may send NULL calls in order to release
+ * remaining GSS contexts; they bind on dying shards and count in cl_drain,
+ * set back to one around the release, and the last of them comes back here
+ * with cl_auth NULL.  Returns the parent whose own reference to drop.
+ */
+static struct rpc_clnt *rpc_clnt_drained(struct rpc_clnt *clnt)
+{
+	if (clnt->cl_auth != NULL) {
+		atomic_set(&clnt->cl_drain, 1);
+		rpcauth_release(clnt->cl_auth);
+		clnt->cl_auth = NULL;
+		if (!atomic_dec_and_test(&clnt->cl_drain))
+			return NULL;
+	}
+	return rpc_free_client(clnt);
+}
+
+/*
+ * Drop the final own reference.  Tasks do not hold cl_count, so some may
+ * still be bound (an async child such as rpcb_getport_async()'s); the last
+ * of them releases the auth and frees the clnt.
  */
 static struct rpc_clnt *
 rpc_free_auth(struct rpc_clnt *clnt)
 {
-	/*
-	 * Note: RPCSEC_GSS may need to send NULL RPC calls in order to
-	 *       release remaining GSS contexts. This mechanism ensures
-	 *       that it can do so safely.
-	 */
-	if (clnt->cl_auth != NULL) {
-		rpcauth_release(clnt->cl_auth);
-		clnt->cl_auth = NULL;
-	}
-	if (refcount_dec_and_test(&clnt->cl_count))
-		return rpc_free_client(clnt);
-	return NULL;
+	if (!refcount_dec_and_test(&clnt->cl_count))
+		return NULL;
+	rpc_clnt_set_dying(clnt);
+	if (!atomic_dec_and_test(&clnt->cl_drain))
+		return NULL;
+	return rpc_clnt_drained(clnt);
 }
 
-/**
- * rpc_hold_client - acquire a reference on an rpc_clnt
- * @clnt: rpc_clnt to pin
- *
- * Pairs with rpc_release_client().
+/*
+ * A task, or a pin taken on a task's behalf, leaves its shard of a dying
+ * clnt.  Do not touch @clnt after a decrement that is not the last: whoever
+ * takes cl_drain to zero frees it.
  */
-void rpc_hold_client(struct rpc_clnt *clnt)
+static void rpc_clnt_drain_put(struct rpc_clnt *clnt)
 {
-	refcount_inc(&clnt->cl_count);
+	struct rpc_clnt *parent;
+
+	if (!atomic_dec_and_test(&clnt->cl_drain)) {
+		wake_up(&destroy_wait);
+		return;
+	}
+	parent = rpc_clnt_drained(clnt);
+	if (parent)
+		rpc_release_client(parent);
 }
 
 /**
- * rpc_release_client - release a reference on an rpc_clnt
+ * rpc_pin_client - pin an rpc_clnt on behalf of a bound task
+ * @clnt: rpc_clnt to pin; the caller's task is bound to it
+ *
+ * The pin counts as a bound task on shard 0, so it keeps @clnt alive even
+ * after the final own reference is gone, as the task's cl_count reference
+ * did before tasks were counted per shard.  rpc_shutdown_client() does not
+ * wait for pins.  Pairs with rpc_unpin_client().
+ */
+void rpc_pin_client(struct rpc_clnt *clnt)
+{
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[0];
+
+	spin_lock(&shard->lock);
+	shard->count++;
+	shard->pins++;
+	if (unlikely(shard->dying))
+		atomic_inc(&clnt->cl_drain);
+	spin_unlock(&shard->lock);
+}
+
+/**
+ * rpc_unpin_client - drop a pin taken by rpc_pin_client()
+ * @clnt: rpc_clnt to unpin; may be freed on return
+ */
+void rpc_unpin_client(struct rpc_clnt *clnt)
+{
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[0];
+	bool dying;
+
+	spin_lock(&shard->lock);
+	shard->count--;
+	shard->pins--;
+	dying = shard->dying;
+	spin_unlock(&shard->lock);
+	if (unlikely(dying))
+		rpc_clnt_drain_put(clnt);
+}
+
+/**
+ * rpc_release_client - release an own reference on an rpc_clnt
  * @clnt: rpc_clnt to release
  *
- * Pairs with rpc_hold_client(). The rpc_clnt's resources are
- * freed once its reference count drops to zero.
+ * Drops a cl_count reference: the creator's, a clone's on its parent, or
+ * one taken with refcount_inc_not_zero().  Tasks and rpc_pin_client() pins
+ * hold none.  The rpc_clnt's resources are freed once no own reference and
+ * no bound task remain.
  */
 void
 rpc_release_client(struct rpc_clnt *clnt)
 {
 	do {
-		/*
-		 * Wake rpc_shutdown_client().  The full barrier in
-		 * wq_has_sleeper() pairs with the one in
-		 * prepare_to_wait_event(): either the waiter sees the task
-		 * list removal or cl_task_count decrement that preceded
-		 * this call, or this call sees the waiter.  The same
-		 * barrier separates this caller's unlink from its scan of
-		 * the other shards, so concurrent unlinks on different
-		 * shards cannot all miss one another: an execution in
-		 * which every scan misses some unlink would contain a
-		 * cycle of full barriers and from-read edges, which the
-		 * kernel memory model forbids.  Once every shard is empty,
-		 * either the waiter's own test sees that, or at least one
-		 * caller here sees the waiter and every shard empty.  Keep
-		 * wq_has_sleeper() as the first test.
-		 */
-		if (wq_has_sleeper(&destroy_wait) &&
-		    rpc_clnt_tasks_empty(clnt))
-			wake_up(&destroy_wait);
 		if (refcount_dec_not_one(&clnt->cl_count))
 			break;
 		clnt = rpc_free_auth(clnt);
@@ -1386,16 +1474,8 @@ EXPORT_SYMBOL_GPL(rpc_bind_new_program);
 struct rpc_xprt *
 rpc_task_get_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
-	struct rpc_xprt_switch *xps;
-
 	if (!xprt)
 		return NULL;
-	if (!rpc_xprt_nconnect_percpu) {
-		rcu_read_lock();
-		xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
-		atomic_long_inc(&xps->xps_queuelen);
-		rcu_read_unlock();
-	}
 	atomic_long_inc(&xprt->queuelen);
 	return xprt;
 }
@@ -1403,15 +1483,7 @@ rpc_task_get_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 static void
 rpc_task_release_xprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 {
-	struct rpc_xprt_switch *xps;
-
 	atomic_long_dec(&xprt->queuelen);
-	if (!rpc_xprt_nconnect_percpu) {
-		rcu_read_lock();
-		xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
-		atomic_long_dec(&xps->xps_queuelen);
-		rcu_read_unlock();
-	}
 	xprt_put(xprt);
 }
 
@@ -1435,12 +1507,19 @@ void rpc_task_release_client(struct rpc_task *task)
 
 	rpc_task_release_transport(task);
 	if (clnt != NULL) {
-		/* Remove from client task list */
-		rpc_clnt_del_task(clnt, task);
-		task->tk_client = NULL;
-		atomic_dec(&clnt->cl_task_count);
+		struct rpc_task_shard *shard =
+			&clnt->cl_task_shards[task->tk_shard];
+		bool dying;
 
-		rpc_release_client(clnt);
+		/* Remove from the shard's task list (linked at bind) */
+		spin_lock(&shard->lock);
+		list_del(&task->tk_task);
+		shard->count--;
+		dying = shard->dying;
+		spin_unlock(&shard->lock);
+		task->tk_client = NULL;
+		if (unlikely(dying))
+			rpc_clnt_drain_put(clnt);
 	}
 }
 
@@ -1477,12 +1556,29 @@ void rpc_task_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 		task->tk_xprt = rpc_task_get_next_xprt(clnt);
 }
 
+/* The only transport a NOWAIT leg may run on (design C (ii-a)) */
+static bool rpc_task_xprt_is_tcp(const struct rpc_task *task)
+{
+	return task->tk_xprt &&
+	       task->tk_xprt->xprt_class->ident == XPRT_TRANSPORT_TCP;
+}
+
 static
 void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 {
+	unsigned int i = rpc_clnt_shard_id(clnt);
+	struct rpc_task_shard *shard = &clnt->cl_task_shards[i];
+
 	rpc_task_set_transport(task, clnt);
 	task->tk_client = clnt;
-	refcount_inc(&clnt->cl_count);
+	task->tk_shard = i;
+	spin_lock(&shard->lock);
+	shard->count++;
+	list_add_tail(&task->tk_task, &shard->tasks);
+	task->tk_pid = rpc_task_shard_pid(++shard->pid, i);
+	if (unlikely(shard->dying))
+		atomic_inc(&clnt->cl_drain);
+	spin_unlock(&shard->lock);
 	if (clnt->cl_softrtry)
 		task->tk_flags |= RPC_TASK_SOFT;
 	if (clnt->cl_softerr)
@@ -1491,7 +1587,6 @@ void rpc_task_set_client(struct rpc_task *task, struct rpc_clnt *clnt)
 		task->tk_flags |= RPC_TASK_NO_RETRANS_TIMEOUT;
 	if (clnt->cl_netunreach_fatal)
 		task->tk_flags |= RPC_TASK_NETUNREACH_FATAL;
-	atomic_inc(&clnt->cl_task_count);
 }
 
 static void
@@ -1525,16 +1620,34 @@ static const struct rpc_call_ops rpc_default_ops = {
  */
 struct rpc_task *rpc_run_task(const struct rpc_task_setup *task_setup_data)
 {
+	bool nowait = task_setup_data->inline_nowait;
 	struct rpc_task *task;
 
 	task = rpc_new_task(task_setup_data);
 	if (IS_ERR(task))
 		return task;
+	/*
+	 * A NOWAIT leg reports any sleep (P1, CONFIG_DEBUG_ATOMIC_SLEEP).
+	 * Not over rpc_new_task(): NFS passes its own task, and allocating
+	 * one uses rpc_task_gfp_mask(), which may reclaim.
+	 *
+	 * The suspensions in xprt_sendmsg() and xs_tcp_flush_send() drop
+	 * exactly one level, so a caller must not hold a window of its own
+	 * across this call (nfs_initiate_pgio() suspends its own for that).
+	 */
+	if (nowait)
+		non_block_start();
 
 	if (!RPC_IS_ASYNC(task))
 		task->tk_flags |= RPC_TASK_CRED_NOREF;
 
 	rpc_task_set_client(task, task_setup_data->rpc_client);
+	/* A NOWAIT leg runs on the tk_xprt just chosen: only TCP keeps it */
+	if (test_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate) &&
+	    !rpc_task_xprt_is_tcp(task)) {
+		clear_bit(RPC_TASK_LEG_NOWAIT, &task->tk_runstate);
+		task->tk_flags &= ~RPC_TASK_INLINE_OK;
+	}
 	rpc_task_set_rpc_message(task, task_setup_data->rpc_message);
 
 	if (task->tk_action == NULL)
@@ -1542,6 +1655,8 @@ struct rpc_task *rpc_run_task(const struct rpc_task_setup *task_setup_data)
 
 	atomic_inc(&task->tk_count);
 	rpc_execute(task);
+	if (nowait)
+		non_block_end();
 	return task;
 }
 EXPORT_SYMBOL_GPL(rpc_run_task);
@@ -2065,6 +2180,21 @@ call_start(struct rpc_task *task)
 		clnt->cl_program->version[clnt->cl_vers]->counts[idx]++;
 	task->tk_action = call_reserve;
 	rpc_task_set_transport(task, clnt);
+	/* A MOVEABLE task may have moved: the leg stays only on TCP */
+	if (rpc_task_in_nowait_leg(task) && !rpc_task_xprt_is_tcp(task))
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+}
+
+/*
+ * Out of memory: a NOWAIT leg hands the task to rpciod, which retries with
+ * GFP_KERNEL at once; any other context backs off for @delay.
+ */
+static void rpc_delay_nomem(struct rpc_task *task, unsigned long delay)
+{
+	if (rpc_task_in_nowait_leg(task))
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
+	else
+		rpc_delay(task, delay);
 }
 
 /*
@@ -2097,8 +2227,14 @@ call_reserveresult(struct rpc_task *task)
 		if (task->tk_rqstp) {
 			task->tk_action = call_refresh;
 
-			/* Add to the client's list of all tasks */
-			rpc_clnt_add_task(task->tk_client, task);
+			/*
+			 * Listed since its bind.  A task that passed
+			 * call_start() before a shutdown and got its slot
+			 * after it fails here; one that misses the store
+			 * here is listed and killall reaches it.
+			 */
+			if (unlikely(task->tk_client->cl_shutdown))
+				rpc_call_rpcerror(task, -EIO);
 			return;
 		}
 		rpc_call_rpcerror(task, -EIO);
@@ -2107,7 +2243,7 @@ call_reserveresult(struct rpc_task *task)
 
 	switch (status) {
 	case -ENOMEM:
-		rpc_delay(task, HZ >> 2);
+		rpc_delay_nomem(task, HZ >> 2);
 		fallthrough;
 	case -EAGAIN:	/* woken up; retry */
 		task->tk_action = call_retry_reserve;
@@ -2179,7 +2315,7 @@ call_refreshresult(struct rpc_task *task)
 	case -EKEYEXPIRED:
 		break;
 	case -ENOMEM:
-		rpc_delay(task, HZ >> 4);
+		rpc_delay_nomem(task, HZ >> 4);
 		return;
 	}
 	trace_rpc_refresh_status(task);
@@ -2232,7 +2368,7 @@ call_allocate(struct rpc_task *task)
 
 	if (RPC_IS_ASYNC(task) || !fatal_signal_pending(current)) {
 		task->tk_action = call_allocate;
-		rpc_delay(task, HZ>>4);
+		rpc_delay_nomem(task, HZ>>4);
 		return;
 	}
 
@@ -2292,8 +2428,10 @@ call_encode(struct rpc_task *task)
 		/* Was the error nonfatal? */
 		switch (task->tk_status) {
 		case -EAGAIN:
-		case -ENOMEM:
 			rpc_delay(task, HZ >> 4);
+			break;
+		case -ENOMEM:
+			rpc_delay_nomem(task, HZ >> 4);
 			break;
 		case -EKEYEXPIRED:
 			if (!task->tk_cred_retry) {
@@ -2352,6 +2490,11 @@ call_bind(struct rpc_task *task)
 
 	if (xprt_bound(xprt)) {
 		task->tk_action = call_connect;
+		return;
+	}
+	/* rpcbind allocates and sends on its own transport */
+	if (rpc_task_in_nowait_leg(task)) {
+		set_bit(RPC_TASK_LEG_HANDOFF, &task->tk_runstate);
 		return;
 	}
 
@@ -2547,8 +2690,6 @@ call_connect_status(struct rpc_task *task)
 
 				xprt_release(task);
 				value = atomic_long_dec_return(&xprt->queuelen);
-				if (!rpc_xprt_nconnect_percpu)
-					atomic_long_dec(&xps->xps_queuelen);
 				if (value == 0)
 					rpc_xprt_switch_remove_xprt(xps, saved,
 								    true);
@@ -2611,6 +2752,36 @@ call_transmit_status(struct rpc_task *task)
 	task->tk_action = call_status;
 
 	/*
+	 * Woken from xprt->pending, where xprt_lock_write() parked @task
+	 * with tk_status 0 instead of sleeping on xprt->sending.  If the
+	 * lock holder sent the request, @task is in the state
+	 * xprt_request_wait_receive() leaves: the wake is a reply, timeout
+	 * or disconnect for call_status(), unless it is the -EAGAIN retry
+	 * kick, which lost the race with the send.  If not sent, a reply
+	 * (to an earlier transmission) or the kick means "retry the lock".
+	 * A disconnect also wakes ->pending with -EAGAIN: a sent task then
+	 * re-sleeps and xprt_request_wait_receive() wakes it with -ENOTCONN
+	 * once the connection is gone (one extra wake, same outcome).
+	 *
+	 * Woken unsent, @task owns the kick (see xprt_kick_parked()) until
+	 * its next xprt_lock_write() or, if it exits first, xprt_release().
+	 */
+	if (test_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate)) {
+		if (rpc_task_transmitted(task)) {
+			clear_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+			if (task->tk_status != -EAGAIN)
+				return;
+			task->tk_status = 0;
+			xprt_request_wait_receive(task);
+			return;
+		}
+		set_bit(RPC_TASK_XMIT_KICKED, &task->tk_runstate);
+		clear_bit(RPC_TASK_XMIT_PARKED, &task->tk_runstate);
+		if (task->tk_status == 0)
+			task->tk_status = -EAGAIN;
+	}
+
+	/*
 	 * Common case: success.  Force the compiler to put this
 	 * test first.
 	 */
@@ -2635,7 +2806,7 @@ call_transmit_status(struct rpc_task *task)
 		 */
 	case -ENOMEM:
 	case -ENOBUFS:
-		rpc_delay(task, HZ>>2);
+		rpc_delay_nomem(task, HZ>>2);
 		fallthrough;
 	case -EBADSLT:
 	case -EAGAIN:
@@ -2670,20 +2841,14 @@ call_transmit_status(struct rpc_task *task)
 }
 
 /*
- * The transmit lock holder sent @task's request while @task slept on
- * xprt->sending in call_transmit().  Give @task the state that
- * call_transmit_status() sets on success, so that it can be put to sleep
- * on xprt->pending without running.  Returns false if @task is not
- * waiting in call_transmit().
+ * True if @task is in call_transmit() (its next step is
+ * call_transmit_status()), the only caller of xprt_prepare_transmit()
+ * whose wait for the transport write lock may be parked on xprt->pending.
+ * call_bind(), call_connect() and the backchannel keep ->sending.
  */
-bool rpc_task_set_transmit_done(struct rpc_task *task)
+bool rpc_task_transmit_may_park(const struct rpc_task *task)
 {
-	if (task->tk_action != call_transmit_status ||
-	    !rpc_task_transmitted(task))
-		return false;
-	task->tk_status = 0;
-	task->tk_action = call_status;
-	return true;
+	return task->tk_action == call_transmit_status;
 }
 
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)
@@ -2785,6 +2950,17 @@ call_status(struct rpc_task *task)
 	status = task->tk_status;
 	if (status >= 0) {
 		task->tk_action = call_decode;
+		/*
+		 * Run the reply's decode and exit as this one step.  call_decode()
+		 * does not sleep on the way to rpc_exit_task, and a tk_rpc_status
+		 * set meanwhile leaves rpc_exit_task to run next with this
+		 * tk_status anyway, so one check covers both.
+		 */
+		if (rpc_task_may_fold(task)) {
+			call_decode(task);
+			if (task->tk_action == rpc_exit_task)
+				rpc_exit_task(task);
+		}
 		return;
 	}
 
@@ -3269,6 +3445,10 @@ static void rpc_cb_add_xprt_done(struct rpc_task *task, void *calldata)
 
 	if (task->tk_status == 0)
 		rpc_xprt_switch_add_xprt(data->xps, data->xprt);
+	else
+		pr_info_ratelimited("SUNRPC: transport to %s did not answer (%d), not added\n",
+				    data->xprt->address_strings[RPC_DISPLAY_ADDR],
+				    task->tk_status);
 }
 
 static void rpc_cb_add_xprt_release(void *calldata)
@@ -3575,13 +3755,13 @@ static int rpc_xprt_offline(struct rpc_clnt *clnt,
 	if (err)
 		goto out;
 
-	if (wait_on_bit_lock(&xprt->state, XPRT_LOCKED, TASK_KILLABLE)) {
+	if (xprt_lock_killable(xprt)) {
 		err = -EINTR;
 		goto out;
 	}
 	xprt_set_offline_locked(xprt, xps);
 
-	xprt_release_write(xprt, NULL);
+	xprt_unlock_killable(xprt);
 out:
 	xprt_put(xprt);
 	xprt_switch_put(xps);
@@ -3689,9 +3869,9 @@ EXPORT_SYMBOL_GPL(rpc_clnt_xprt_switch_has_addr);
 #if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
 static void rpc_show_header(struct rpc_clnt *clnt)
 {
-	printk(KERN_INFO "clnt[%pISpc] RPC tasks[%d]\n",
+	printk(KERN_INFO "clnt[%pISpc] RPC tasks[%u]\n",
 	       (struct sockaddr *)&clnt->cl_xprt->addr,
-	       atomic_read(&clnt->cl_task_count));
+	       rpc_clnt_nr_tasks(clnt));
 	printk(KERN_INFO "-pid- flgs status -client- --rqstp- "
 		"-timeout ---ops--\n");
 }
@@ -3711,6 +3891,14 @@ static void rpc_show_task(const struct rpc_clnt *clnt,
 		task->tk_action, rpc_waitq);
 }
 
+/*
+ * Takes every shard lock of every clnt (up to 256 per clnt) under
+ * rpc_client_lock and prints each bound task with its shard lock held,
+ * which holds off binds and releases on that shard.  Upstream lists a task
+ * only once it has a slot to bound this diagnostic lock hold; here every
+ * bound task is listed, and a shard holds the tasks bound from one CPU.
+ * Accepted: this is a root-only diagnostic.
+ */
 void rpc_show_tasks(struct net *net)
 {
 	struct rpc_clnt *clnt;
@@ -3737,6 +3925,7 @@ void rpc_show_tasks(struct net *net)
 	}
 	spin_unlock(&sn->rpc_client_lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(rpc_show_tasks);
 #endif
 
 #if IS_ENABLED(CONFIG_SUNRPC_SWAP)

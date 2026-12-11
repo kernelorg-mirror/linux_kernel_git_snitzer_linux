@@ -383,7 +383,7 @@ static ssize_t rpc_sysfs_xprt_dstaddr_store(struct kobject *kobj,
 		return -EOPNOTSUPP;
 	}
 
-	if (wait_on_bit_lock(&xprt->state, XPRT_LOCKED, TASK_KILLABLE)) {
+	if (xprt_lock_killable(xprt)) {
 		count = -EINTR;
 		goto out_put;
 	}
@@ -411,7 +411,7 @@ static ssize_t rpc_sysfs_xprt_dstaddr_store(struct kobject *kobj,
 
 	xprt_force_disconnect(xprt);
 out:
-	xprt_release_write(xprt, NULL);
+	xprt_unlock_killable(xprt);
 out_put:
 	xprt_put(xprt);
 	return count;
@@ -446,7 +446,7 @@ static ssize_t rpc_sysfs_xprt_state_change(struct kobject *kobj,
 		goto out_put;
 	}
 
-	if (wait_on_bit_lock(&xprt->state, XPRT_LOCKED, TASK_KILLABLE)) {
+	if (xprt_lock_killable(xprt)) {
 		count = -EINTR;
 		goto out_put;
 	}
@@ -466,7 +466,7 @@ static ssize_t rpc_sysfs_xprt_state_change(struct kobject *kobj,
 	}
 
 release_tasks:
-	xprt_release_write(xprt, NULL);
+	xprt_unlock_killable(xprt);
 out_put:
 	xprt_put(xprt);
 	xprt_switch_put(xps);
@@ -487,10 +487,10 @@ static ssize_t rpc_sysfs_xprt_del_xprt(struct kobject *kobj,
 
 	if (xprt->main) {
 		count = -EINVAL;
-		goto release_tasks;
+		goto out_put;
 	}
 
-	if (wait_on_bit_lock(&xprt->state, XPRT_LOCKED, TASK_KILLABLE)) {
+	if (xprt_lock_killable(xprt)) {
 		count = -EINTR;
 		goto out_put;
 	}
@@ -498,8 +498,7 @@ static ssize_t rpc_sysfs_xprt_del_xprt(struct kobject *kobj,
 	xprt_set_offline_locked(xprt, xps);
 	xprt_delete_locked(xprt, xps);
 
-release_tasks:
-	xprt_release_write(xprt, NULL);
+	xprt_unlock_killable(xprt);
 out_put:
 	xprt_put(xprt);
 	xprt_switch_put(xps);

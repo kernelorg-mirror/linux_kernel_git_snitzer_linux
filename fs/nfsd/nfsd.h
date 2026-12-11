@@ -45,6 +45,9 @@ enum {
 /* Maximum number of operations per session compound */
 #define NFSD_MAX_OPS_PER_COMPOUND	200
 
+#define NFSD_IDLE_TIMEO		(5 * HZ)	/* idle period before a thread above min may exit */
+#define NFSD_IDLE_RETRY		1		/* lost nfsd_mutex: 1-jiffy timeout */
+
 extern struct svc_program	nfsd_programs[];
 extern const struct svc_version	nfsd_version2, nfsd_version3, nfsd_version4;
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -52,6 +55,11 @@ const struct svc_procedure *nfsd3_procedure(unsigned int procedure);
 #if IS_ENABLED(CONFIG_NFSD_V4)
 const struct svc_procedure *nfsd4_procedure(unsigned int procedure);
 #endif
+bool nfsd_nrthreads_range(int n, int count, unsigned int min_threads,
+			  unsigned int nrpools, unsigned int *nrmin,
+			  unsigned int *nrmax);
+long __must_check nfsd_dynthread_step(struct svc_rqst *rqstp, struct net *net,
+				      int ret, bool *have_mutex);
 #endif
 extern struct mutex		nfsd_global_mutex;
 extern atomic_t			nfsd_th_cnt;		/* number of available threads */
@@ -127,8 +135,8 @@ struct nfsd_fh_slot_ent {
 };
 
 /*
- * The exports an nfsd thread has cached, for NFSv3 requests from an
- * AUTH_SYS or AUTH_NULL client: up to @nr entries, the least recently
+ * The exports an nfsd thread has cached, for NFSv3 and NFSv4 requests
+ * from an AUTH_SYS or AUTH_NULL client: up to @nr entries, the least recently
  * used replaced on a miss.  A request whose key matches one borrows that
  * export for the life of its svc_fh instead of looking it up and taking
  * and dropping shared references.

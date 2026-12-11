@@ -1446,6 +1446,8 @@ xfs_swap_extent_forks(
 	 * Swap the data forks of the inodes
 	 */
 	swap(ip->i_df, tip->i_df);
+	xfs_dw_cache_clear(ip);
+	xfs_dw_cache_clear(tip);
 
 	/*
 	 * Fix the on-disk inode values

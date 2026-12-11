@@ -29,6 +29,7 @@
 #include <linux/pagemap.h>
 #include <linux/gfp.h>
 #include <linux/rmap.h>
+#include <linux/sched/mm.h>
 #include <linux/compaction.h>
 #include <linux/swap_ops.h>
 #include <linux/uaccess.h>
@@ -47,10 +48,31 @@
 static const struct vm_operations_struct nfs_file_vm_ops;
 
 /* Sampled at open: an open file keeps the FMODE_NOWAIT it was given. */
-static bool nfs_nowait_writable = false;
-module_param_named(nowait_writable, nfs_nowait_writable, bool, 0644);
+static int nfs_nowait_writable = NFS_NOWAIT_WRITABLE_AUTO;
+
+static int nfs_nowait_writable_set(const char *val, const struct kernel_param *kp)
+{
+	int mode, ret = nfs_nowait_writable_parse(val, &mode);
+
+	if (!ret)
+		WRITE_ONCE(*(int *)kp->arg, mode);
+	return ret;
+}
+
+static int nfs_nowait_writable_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%s\n",
+			  nfs_nowait_writable_name(READ_ONCE(*(int *)kp->arg)));
+}
+
+static const struct kernel_param_ops nfs_nowait_writable_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = nfs_nowait_writable_set,
+	.get = nfs_nowait_writable_get,
+};
+module_param_cb(nowait_writable, &nfs_nowait_writable_ops, &nfs_nowait_writable, 0644);
 MODULE_PARM_DESC(nowait_writable,
-		 "Allow io_uring NOWAIT direct writes on writable NFSv3 files (default N; applies to new opens)");
+		 "io_uring NOWAIT direct writes on writable NFSv3 and non-pNFS NFSv4 files: auto (default; inline over RPC, io-wq when LOCALIO may serve the write), Y (always inline), N (always io-wq); applies to new opens");
 
 int nfs_check_flags(int flags)
 {
@@ -79,17 +101,39 @@ nfs_file_open(struct inode *inode, struct file *filp)
 	res = nfs_open(inode, filp);
 	if (res == 0) {
 		filp->f_mode |= FMODE_CAN_ODIRECT;
-		if (!(filp->f_mode & FMODE_WRITE) ||
-		    (NFS_PROTO(inode)->version == 3 &&
-		     READ_ONCE(nfs_nowait_writable)))
-			filp->f_mode |= FMODE_NOWAIT;
-		if (NFS_PROTO(inode)->version == 3) {
-			nfs_ctx_key_to_expire(nfs_file_open_context(filp), inode);
-			nfs_local_open_prepare(filp);
-		}
+		nfs_file_open_nowait(filp);
 	}
 	return res;
 }
+
+/**
+ * nfs_file_open_nowait - advertise FMODE_NOWAIT on an NFS open
+ * @filp: file whose open context is set
+ *
+ * A read-only open is always NOWAIT; a writable one is when it can take
+ * NOWAIT direct writes (nfs_nowait_write_capable()) under nfs.nowait_writable.
+ * NFSv3 and NFSv4 also prepare what NOWAIT direct I/O admission needs: the
+ * context's ll_cred and its LOCALIO nowait_file.  May sleep: open paths only.
+ */
+void nfs_file_open_nowait(struct file *filp)
+{
+	struct inode *inode = file_inode(filp);
+	struct nfs_open_context *ctx = nfs_file_open_context(filp);
+	int mode = READ_ONCE(nfs_nowait_writable);
+	u32 version = NFS_PROTO(inode)->version;
+
+	if (nfs_nowait_open_sets_fmode(mode,
+			nfs_nowait_write_capable(NFS_SERVER(inode), version),
+			!!(filp->f_mode & FMODE_WRITE)))
+		filp->f_mode |= FMODE_NOWAIT;
+	if (version == 2)
+		return;
+	if (mode == NFS_NOWAIT_WRITABLE_AUTO)
+		set_bit(NFS_CONTEXT_NOWAIT_AUTO, &ctx->flags);
+	nfs_ctx_key_to_expire(ctx, inode);
+	nfs_local_open_prepare(filp);
+}
+EXPORT_SYMBOL_GPL(nfs_file_open_nowait);
 
 int
 nfs_file_release(struct inode *inode, struct file *filp)
@@ -266,12 +310,31 @@ nfs_file_fsync_commit(struct file *file, int datasync)
 	ret2 = file_check_and_advance_wb_err(file);
 	if (ret2 < 0)
 		return ret2;
-	if (!ret && !datasync && nfs_local_dsync_enabled()) {
+	if (ret)
+		return ret;
+	/*
+	 * The metadata COMMIT for earlier DATA_SYNC writes.  When a whole-file
+	 * COMMIT was already sent since this pass began, wait for it (it may
+	 * be another thread's, still in flight: rpcs_out was raised before the
+	 * bit was set) instead of sending a second one; its error reaches the
+	 * mapping.  None is sent when every WRITE reply since the last
+	 * successful whole-file COMMIT was FILE_SYNC.
+	 */
+	switch (nfs_fsync_metadata_commit(datasync, nfs_local_dsync_enabled(),
+					  nfs_file_open_context(file),
+					  NFS_I(inode))) {
+	case NFS_FSYNC_METADATA_NONE:
+		return 0;
+	case NFS_FSYNC_METADATA_WAIT:
+		ret = nfs_commit_inode(inode, FLUSH_SYNC);
+		break;
+	case NFS_FSYNC_METADATA_SEND:
 		ret = nfs_commit_file(file);
-		ret2 = file_check_and_advance_wb_err(file);
-		if (ret2 < 0)
-			return ret2;
+		break;
 	}
+	ret2 = file_check_and_advance_wb_err(file);
+	if (ret2 < 0)
+		return ret2;
 	return ret;
 }
 
@@ -293,6 +356,8 @@ __nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync,
 	}
 
 	for (;;) {
+		/* Direct writes are drained: a COMMIT sent from here covers them */
+		nfs_fsync_pass_begin(nfs_file_open_context(file));
 		ret = file_write_and_wait_range(file, start, end);
 		if (ret != 0)
 			break;
@@ -567,6 +632,9 @@ static void nfs_invalidate_folio(struct folio *folio, size_t offset,
  */
 static bool nfs_release_folio(struct folio *folio, gfp_t gfp)
 {
+	unsigned int nofs;
+	int ret;
+
 	dfprintk(PAGECACHE, "NFS: release_folio(%p)\n", folio);
 
 	/* If the private flag is set, then the folio is not freeable */
@@ -574,8 +642,11 @@ static bool nfs_release_folio(struct folio *folio, gfp_t gfp)
 		if ((current_gfp_context(gfp) & GFP_KERNEL) != GFP_KERNEL ||
 		    current_is_kswapd() || current_is_kcompactd())
 			return false;
-		if (nfs_wb_folio_reclaim(folio->mapping->host, folio) < 0 ||
-		    folio_test_private(folio))
+		/* Folio locked: keep the flush's RPC legs on rpciod */
+		nofs = memalloc_nofs_save();
+		ret = nfs_wb_folio_reclaim(folio->mapping->host, folio);
+		memalloc_nofs_restore(nofs);
+		if (ret < 0 || folio_test_private(folio))
 			return false;
 	}
 	return nfs_fscache_release_folio(folio, gfp);
@@ -738,10 +809,11 @@ static vm_fault_t nfs_vm_page_mkwrite(struct vm_fault *vmf)
 {
 	struct file *filp = vmf->vma->vm_file;
 	struct inode *inode = file_inode(filp);
-	unsigned pagelen;
+	unsigned pagelen, nofs;
 	vm_fault_t ret = VM_FAULT_NOPAGE;
 	struct address_space *mapping;
 	struct folio *folio = page_folio(vmf->page);
+	bool updated;
 
 	dfprintk(PAGECACHE, "NFS: vm_page_mkwrite(%pD2(%llu), offset %lld)\n",
 		 filp, filp->f_mapping->host->i_ino,
@@ -772,8 +844,12 @@ static vm_fault_t nfs_vm_page_mkwrite(struct vm_fault *vmf)
 		goto out_unlock;
 
 	ret = VM_FAULT_LOCKED;
-	if (nfs_flush_incompatible(filp, folio) == 0 &&
-	    nfs_update_folio(filp, folio, 0, pagelen) == 0)
+	/* Folio and mmap or VMA lock held: keep any flush's RPC legs on rpciod */
+	nofs = memalloc_nofs_save();
+	updated = nfs_flush_incompatible(filp, folio) == 0 &&
+		  nfs_update_folio(filp, folio, 0, pagelen) == 0;
+	memalloc_nofs_restore(nofs);
+	if (updated)
 		goto out;
 
 	ret = VM_FAULT_SIGBUS;

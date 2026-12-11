@@ -1133,7 +1133,12 @@ svc_rqst_alloc(struct svc_serv *serv, struct svc_pool *pool, int node)
 	if (!rqstp->rq_bvec)
 		goto out_enomem;
 
-	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(rqstp->rq_maxbvecs,
+	/*
+	 * Sized as svc_setup_socket() sizes a connection's state, without
+	 * rq_bvec's headroom for the record marker: svc_tcp_rx_exchange()
+	 * swaps the two only if their tables are the same size.
+	 */
+	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(svc_serv_maxbvecs(serv),
 							  rqstp->rq_maxpages,
 							  GFP_KERNEL, node);
 	if (!rqstp->rq_tcp_rx)
@@ -1199,8 +1204,25 @@ svc_prepare_thread(struct svc_serv *serv, struct svc_pool *pool, int node)
  */
 bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 {
+	return svc_pool_claim_idle_thread(pool, false);
+}
+EXPORT_SYMBOL_GPL(svc_pool_wake_idle_thread);
+
+/**
+ * svc_pool_claim_idle_thread - svc_pool_wake_idle_thread() for a caller
+ * @pool: service thread pool
+ * @sibling: the work is another pool's
+ *
+ * A @sibling claim also sets RQ_WAKING_SIB, in the same atomic step, so
+ * that a wake for @pool's own work does not take the claim for its own
+ * (svc_pool_wake_for_work()).  The thread clears it when it goes idle.
+ */
+bool svc_pool_claim_idle_thread(struct svc_pool *pool, bool sibling)
+{
 	struct svc_rqst	*rqstp;
 	struct llist_node *ln;
+	unsigned long flags;
+	bool claimed;
 
 	rcu_read_lock();
 	ln = READ_ONCE(pool->sp_idle_threads.first);
@@ -1216,12 +1238,27 @@ bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 		/* A woken thread stays first on the idle list until it
 		 * runs.  A running thread on the list is spinning or about
 		 * to sleep: it rechecks its queue and RQ_WAKING after
-		 * setting its task state, and the test_and_set_bit() here
-		 * orders the work queued by the caller before the
-		 * task_is_running() read, so it needs no wakeup.
+		 * setting its task state, and the test_and_set_bit() or
+		 * the successful try_cmpxchg() here orders the work queued
+		 * by the caller before the task_is_running() read, so it
+		 * needs no wakeup.
 		 */
-		if (!test_bit(RQ_WAKING, &rqstp->rq_flags) &&
-		    !test_and_set_bit(RQ_WAKING, &rqstp->rq_flags)) {
+		if (sibling) {
+			/* retry while only other bits change under us */
+			flags = READ_ONCE(rqstp->rq_flags);
+			do {
+				if (flags & BIT(RQ_WAKING))
+					break;
+			} while (!try_cmpxchg(&rqstp->rq_flags, &flags,
+					      flags | BIT(RQ_WAKING) |
+					      BIT(RQ_WAKING_SIB)));
+			claimed = !(flags & BIT(RQ_WAKING));
+		} else {
+			claimed = !test_bit(RQ_WAKING, &rqstp->rq_flags) &&
+				  !test_and_set_bit(RQ_WAKING,
+						    &rqstp->rq_flags);
+		}
+		if (claimed) {
 			if (!task_is_running(rqstp->rq_task)) {
 				wake_up_process(rqstp->rq_task);
 				trace_svc_pool_thread_wake(pool,
@@ -1242,7 +1279,7 @@ bool svc_pool_wake_idle_thread(struct svc_pool *pool)
 	trace_svc_pool_thread_noidle(pool, 0);
 	return false;
 }
-EXPORT_SYMBOL_GPL(svc_pool_wake_idle_thread);
+EXPORT_SYMBOL_GPL(svc_pool_claim_idle_thread);
 
 /**
  * svc_pool_hand_idle_thread - give a transport to an idle thread of @pool
@@ -1388,45 +1425,28 @@ svc_stop_kthreads(struct svc_serv *serv, struct svc_pool *pool, int nrservs)
 	return 0;
 }
 
-/**
- * svc_set_pool_threads - adjust number of threads per pool
- * @serv: RPC service to adjust
- * @pool: Specific pool from which to choose threads
- * @min_threads: min number of threads to run in @pool
- * @max_threads: max number of threads in @pool (0 means kill all threads)
- *
- * Create or destroy threads in @pool to bring it into an acceptable range
- * between @min_threads and @max_threads.
- *
- * If @min_threads is 0 or larger than @max_threads, then it is ignored and
- * the pool will be set to run a static @max_threads number of threads.
- *
- * Caller must ensure mutual exclusion between this and server startup or
- * shutdown.
- *
- * Returns zero on success or a negative errno if an error occurred while
- * starting a thread.
+/*
+ * The pools' maxima are published: pools left without threads are served
+ * by one that has them, and the receive region's floor follows the
+ * threads, so that the region, carved at the first connection, READ or NIC
+ * pool, is sized for them.
  */
-int
-svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
-		     unsigned int min_threads, unsigned int max_threads)
+static void svc_pools_threads_published(struct svc_serv *serv)
 {
-	int delta;
-
-	if (!pool)
-		return -EINVAL;
-
-	/* clamp min threads to the max */
-	if (min_threads > max_threads)
-		min_threads = max_threads;
-
-	pool->sp_nrthrmin = min_threads;
-	pool->sp_nrthrmax = max_threads;
-	/* pools left without threads are served by one that has them */
 	svc_pool_ext_layout(serv->sv_pools, serv->sv_pool_ext,
 			    svc_serv_nrpools(serv));
-	/* the receive region's floor follows the threads */
 	svc_tcp_rx_serv_threads(serv);
+}
+
+/*
+ * Start or stop @pool's threads to bring them within its published
+ * sp_nrthrmin..sp_nrthrmax.
+ */
+static int svc_pool_adjust_threads(struct svc_serv *serv, struct svc_pool *pool)
+{
+	unsigned int min_threads = pool->sp_nrthrmin;
+	unsigned int max_threads = pool->sp_nrthrmax;
+	int delta;
 
 	/*
 	 * When min_threads is set, then only change the number of
@@ -1454,6 +1474,50 @@ svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 		return err;
 	}
 	return 0;
+}
+
+/**
+ * svc_set_pool_threads - adjust number of threads per pool
+ * @serv: RPC service to adjust
+ * @pool: Specific pool from which to choose threads
+ * @min_threads: min number of threads to run in @pool
+ * @max_threads: max number of threads in @pool (0 means kill all threads)
+ *
+ * Create or destroy threads in @pool to bring it into an acceptable range
+ * between @min_threads and @max_threads.
+ *
+ * If @min_threads is 0 or larger than @max_threads, then it is ignored and
+ * the pool will be set to run a static @max_threads number of threads.
+ *
+ * Caller must ensure mutual exclusion between this and server startup or
+ * shutdown.
+ *
+ * Returns zero on success or a negative errno if an error occurred while
+ * starting a thread.
+ */
+int
+svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
+		     unsigned int min_threads, unsigned int max_threads)
+{
+	if (!pool)
+		return -EINVAL;
+
+	/* clamp min threads to the max */
+	if (min_threads > max_threads)
+		min_threads = max_threads;
+
+	pool->sp_nrthrmin = min_threads;
+	/*
+	 * Keeps the ceiling in step with this pool's maximum, the delta
+	 * against the old one; svc_pools_publish_threads() sets it as the
+	 * sum of the maxima it publishes.  Callers are serialized, readers
+	 * are not.
+	 */
+	WRITE_ONCE(serv->sv_maxthreads,
+		   serv->sv_maxthreads - pool->sp_nrthrmax + max_threads);
+	pool->sp_nrthrmax = max_threads;
+	svc_pools_threads_published(serv);
+	return svc_pool_adjust_threads(serv, pool);
 }
 EXPORT_SYMBOL_GPL(svc_set_pool_threads);
 
@@ -1528,6 +1592,64 @@ svc_pool_split_next(struct svc_pool_split *s, const struct svc_pool_ext *ext,
 EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
 
 /**
+ * svc_pools_publish_threads - publish every pool's thread range
+ * @serv: RPC service
+ * @min_threads: minimum for each pool of @nthreads, or the service's, see below
+ * @nthreads: each pool's maximum, @n entries; pools beyond them get none.
+ *	NULL: @n threads are split over the pools as svc_set_num_threads()
+ *	does, with @min_threads split the same way.
+ * @n: the number of @nthreads entries, or the threads to split
+ * @running: publish each pool's running thread count as its maximum, from
+ *	the pool alone: @min_threads, @nthreads and @n are not read.  A mode
+ *	of its own, so no thread count can select it.
+ *
+ * Sets every pool's sp_nrthrmin and sp_nrthrmax, the service's thread
+ * ceiling (their sum, see svc_serv_maxthreads()), lays out the pools and
+ * sets the receive region's floor, in one pass.  The callers of
+ * svc_set_num_threads() and nfsd_set_nrthreads() publish before any thread
+ * of their call starts, so a thread that accepts a connection carves the
+ * receive region for the threads the call asks for, not for the pools set
+ * so far, and publish again with @running when a thread did not
+ * start: each pool's maximum is then the threads it has, so routing and the
+ * floor follow what runs, and the next write sets the ranges again.
+ * Starts and stops nothing; caller holds the service's mutex.
+ */
+void svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
+			       const int *nthreads, unsigned int n, bool running)
+{
+	unsigned int nrpools = svc_serv_nrpools(serv);
+	unsigned int served = min(n, nrpools);
+	struct svc_pool_split split;
+	unsigned int i, rank = 0, sum = 0;
+
+	if (!running && !nthreads)
+		svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, n);
+	for (i = 0; i < nrpools; i++) {
+		struct svc_pool *pool = &serv->sv_pools[i];
+		unsigned int threads, pmin;
+
+		if (running) {
+			threads = READ_ONCE(pool->sp_nrthreads);
+			pmin = pool->sp_nrthrmin;
+		} else if (nthreads) {
+			threads = i < n ? nthreads[i] : 0;
+			pmin = min_threads;
+		} else {
+			threads = svc_pool_split_next(&split, serv->sv_pool_ext, i);
+			pmin = threads && min_threads ?
+			       max(1U, svc_pool_share(min_threads, rank++, served)) : 0;
+		}
+		WRITE_ONCE(pool->sp_nrthrmax, threads);
+		WRITE_ONCE(pool->sp_nrthrmin, min(pmin, threads));
+		sum += threads;
+	}
+	/* the ceiling svc_serv_maxthreads() reports: every maximum just set */
+	WRITE_ONCE(serv->sv_maxthreads, sum);
+	svc_pools_threads_published(serv);
+}
+EXPORT_SYMBOL_GPL(svc_pools_publish_threads);
+
+/**
  * svc_set_num_threads - adjust number of threads in serv
  * @serv: RPC service to adjust
  * @min_threads: min number of threads to run, split over the pools
@@ -1548,65 +1670,37 @@ EXPORT_SYMBOL_IF_KUNIT(svc_pool_split_next);
  * the number of pools with threads when that is larger, and never more
  * than @nrservs.
  *
+ * Every pool's range is published by svc_pools_publish_threads() before
+ * any thread starts, then each pool is started or stopped to its range.
+ *
  * Caller must ensure mutual exclusion between this and server startup or
  * shutdown.
  *
  * Returns zero on success or a negative errno if an error occurred while
  * starting a thread. On failure, some pools may have already been
- * adjusted; the caller is responsible for recovery.
+ * adjusted and every pool's maximum is the threads it runs; the caller is
+ * responsible for recovery.
  */
 int
 svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 		    unsigned int nrservs)
 {
 	unsigned int nrpools = svc_serv_nrpools(serv);
-	unsigned int served = min(nrservs, nrpools);
-	struct svc_pool_split split;
-	unsigned int i, rank = 0;
+	unsigned int i;
 	int err = 0;
 
-	svc_pool_split_init(&split, serv->sv_pool_ext, nrpools, nrservs);
+	svc_pools_publish_threads(serv, min_threads, NULL, nrservs, false);
 	for (i = 0; i < nrpools; ++i) {
-		unsigned int threads = svc_pool_split_next(&split,
-							   serv->sv_pool_ext,
-							   i);
-		unsigned int min = 0;
-
-		if (threads && min_threads)
-			min = max(1U, svc_pool_share(min_threads, rank++,
-						     served));
-		err = svc_set_pool_threads(serv, &serv->sv_pools[i], min,
-					   threads);
+		err = svc_pool_adjust_threads(serv, &serv->sv_pools[i]);
 		if (err)
 			break;
 	}
+	if (err)
+		svc_pools_publish_threads(serv, 0, NULL, 0, true);
 	svc_rtc_pool_resize(serv);
 	return err;
 }
 EXPORT_SYMBOL_GPL(svc_set_num_threads);
-
-/**
- * svc_serv_maxthreads - report a service's configured thread ceiling
- * @serv: RPC service to query
- *
- * A pooled service sizes its threads dynamically, so the number of
- * threads running at any moment tracks recent load rather than the
- * service's capacity. The per-pool maximum is the stable figure a
- * consumer should size against.
- *
- * The caller must keep @serv valid for the duration of the call.
- *
- * Return: the sum of every pool's maximum thread count.
- */
-unsigned int svc_serv_maxthreads(const struct svc_serv *serv)
-{
-	unsigned int i, max = 0;
-
-	for (i = 0; i < svc_serv_nrpools(serv); i++)
-		max += data_race(serv->sv_pools[i].sp_nrthrmax);
-	return max;
-}
-EXPORT_SYMBOL_GPL(svc_serv_maxthreads);
 
 /**
  * svc_rqst_replace_page - Replace one page in rq_respages[]
@@ -1799,25 +1893,48 @@ EXPORT_SYMBOL_GPL(svc_rqst_rx_region_unconfine);
  *
  * Swaps the next @n reply page slots for region pages, saving the pages
  * they held.  Each READ fills its own slots when it runs, so slots other
- * operations already encoded into are never touched.
+ * operations already encoded into are never touched.  A first slot that
+ * rq_res.page_len already writes into (a READ after other page data) is
+ * used as is when it holds a region page (an earlier READ's last), else
+ * its bytes so far are copied into the region page that replaces it, and
+ * rq_res_stream follows the copy.
  *
- * Return: false when too few region pages are left; the READ then uses
- * the request's own pages.
+ * Return: false when too few region pages are left.
  */
 bool svc_rqst_rx_region_fill(struct svc_rqst *rqstp, unsigned int n)
 {
 	unsigned int slot = rqstp->rq_next_page - rqstp->rq_respages;
-	unsigned int i;
+	unsigned int base = rqstp->rq_res.page_len & ~PAGE_MASK;
+	struct xdr_stream *xdr = &rqstp->rq_res_stream;
+	unsigned int i = 0;
+	struct page *old;
+	long delta;
 
-	if (!svc_rqst_rx_region_held(rqstp) ||
-	    rqstp->rq_rx_region_used + n > rqstp->rq_rx_region_count ||
+	if (!svc_rqst_rx_region_held(rqstp))
+		return false;
+	if (n && base && test_bit(slot, rqstp->rq_rx_region_map)) {
+		i = 1;
+		slot++;
+	}
+	if (rqstp->rq_rx_region_used + n - i > rqstp->rq_rx_region_count ||
 	    n > rqstp->rq_page_end - rqstp->rq_next_page)
 		return false;
-	for (i = 0; i < n; i++, slot++) {
-		rqstp->rq_rx_region_saved[slot] = rqstp->rq_respages[slot];
+	for (; i < n; i++, slot++) {
+		old = rqstp->rq_respages[slot];
+		rqstp->rq_rx_region_saved[slot] = old;
 		rqstp->rq_respages[slot] =
 			rqstp->rq_rx_region_pages[rqstp->rq_rx_region_used++];
 		__set_bit(slot, rqstp->rq_rx_region_map);
+		if (i || !base)
+			continue;
+		memcpy(page_address(rqstp->rq_respages[slot]),
+		       page_address(old), base);
+		if (xdr->page_ptr != &rqstp->rq_respages[slot])
+			continue;
+		delta = page_address(rqstp->rq_respages[slot]) -
+			page_address(old);
+		xdr->p = (__be32 *)((char *)xdr->p + delta);
+		xdr->end = (__be32 *)((char *)xdr->end + delta);
 	}
 	return true;
 }

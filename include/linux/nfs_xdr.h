@@ -840,6 +840,7 @@ struct nfs_setattrargs {
 	const struct nfs_server *	server; /* Needed for name mapping */
 	const u32 *			bitmask;
 	const struct nfs4_label		*label;
+	const struct nfs4_delegattr	*delegattr; /* if set: TIME_DELEG SETATTR, no GETATTR */
 };
 
 struct nfs_setaclargs {
@@ -1655,7 +1656,6 @@ enum {
 	NFS_IOHDR_NOWAIT,
 	NFS_IOHDR_LOCAL_PAGES,
 	NFS_IOHDR_FRAGMENTED,	/* requests are not page-contiguous; LOCALIO only */
-	NFS_IOHDR_NOWAIT_RPC,	/* NOWAIT I/O its submitter routed to RPC */
 	NFS_IOHDR_PINNED_PAGES,	/* LOCAL_PAGES pinned, else not referenced */
 	NFS_IOHDR_KEPT_PAGES,	/* LOCAL_PAGES kept by the dreq, not the header */
 	NFS_IOHDR_RELEASE_IN_PLACE, /* layout driver's task released in place */
@@ -1747,6 +1747,7 @@ struct nfs_commit_data {
 	const struct nfs_commit_completion_ops *completion_ops;
 	int (*commit_done_cb) (struct rpc_task *task, struct nfs_commit_data *data);
 	unsigned long		flags;
+	unsigned long		unstable_seq;	/* replies covered, see fs/nfs/internal.h */
 };
 
 struct nfs_pgio_completion_ops {

@@ -59,6 +59,8 @@ enum svc_tcp_rx_reason {
 	SVC_TCP_RX_REASON_INVARIANT,
 	SVC_TCP_RX_REASON_SMALL,
 	SVC_TCP_RX_REASON_NO_BUDGET,
+	/* the loan's pages would not split direct where a copy's would */
+	SVC_TCP_RX_REASON_UNALIGNED,
 };
 
 /*
@@ -102,6 +104,14 @@ struct svc_tcp_rx_state {
 	u32			target_vers;
 	u32			target_proc;
 	bool			target_counted;
+	/*
+	 * Where body offset 0 lands in rq_pages (< PAGE_SIZE): a copied
+	 * NFSv3 WRITE's payload starts at its file position's offset in a
+	 * page (svc_tcp_rx_place()).  0 for every other record.
+	 */
+	u16			pad;
+	/* the header is short of what places the record: ask again, next skb */
+	bool			place_pending;
 } ____cacheline_aligned;
 
 /*
@@ -217,17 +227,29 @@ void svc_tcp_rx_state_free(struct svc_tcp_rx_state *state);
 struct svc_tcp_rx_budget *svc_tcp_rx_budget_read_for(struct svc_sock *svsk);
 
 /*
+ * Where a call's payload lies: @payload bytes into the record (from the
+ * xid), for the file position whose offset in a page is @align.
+ */
+struct svc_rx_place {
+	u32	payload;
+	u32	align;
+};
+
+/*
  * A program's hook that names the target of a call whose payload is about
  * to be loaned, from the record's first @len bytes at @head (from the
  * xid): a nonzero key for the filesystem it writes, 0 for none known.
+ * With @place, it also fills *@place for a call whose payload it found
+ * within @len, and leaves it zero otherwise.
  */
 typedef u32 (*svc_rx_target_fn)(u32 vers, u32 proc, const __be32 *head,
-				unsigned int len);
+				unsigned int len, struct svc_rx_place *place);
 int svc_rx_target_register(u32 program, svc_rx_target_fn fn);
 void svc_rx_target_unregister(u32 program);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 extern unsigned int svc_tcp_rx_copy_below;
+extern bool svc_tcp_rx_loan_tiled_only;
 
 enum svc_tcp_rx_kunit_fault {
 	SVC_TCP_RX_KUNIT_FAULT_NONE,
@@ -333,6 +355,8 @@ bool svc_tcp_rx_budget_copy(struct svc_sock *svsk);
 long svc_tcp_rx_budget_avail(void);
 unsigned int svc_tcp_rx_budget_cost_factor(void);
 long svc_tcp_rx_budget_kunit_avail(void);
+void svc_tcp_rx_target_kunit_park(struct svc_sock *svsk);
+bool svc_tcp_rx_target_kunit_waiting(struct svc_sock *svsk);
 long svc_tcp_rx_budget_reserve_avail(void);
 void svc_tcp_rx_release_payload(struct svc_sock *svsk, struct svc_rqst *rqstp);
 int svc_tcp_rx_bounce(struct svc_sock *svsk, struct svc_rqst *rqstp,
@@ -356,7 +380,7 @@ void svc_tcp_rx_region_park_free(struct svc_rx_region_park *park);
 void svc_tcp_rx_region_unconfine_op(struct svc_rqst *rqstp, bool served);
 void svc_rx_region_share_stall(struct svc_sock *svsk, unsigned int share,
 			       unsigned int held, __be32 xid);
-unsigned int svc_rx_region_share(const struct svc_sock *svsk, unsigned int n,
+unsigned int svc_rx_region_share(const struct svc_sock *svsk,
 				 unsigned long span);
 void svc_tcp_init(struct svc_sock *svsk, struct svc_serv *serv);
 void svc_tcp_rx_region_kunit_read_region(struct page **pages, unsigned int n);

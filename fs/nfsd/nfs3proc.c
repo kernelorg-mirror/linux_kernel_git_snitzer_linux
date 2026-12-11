@@ -10,6 +10,7 @@
 #include <linux/magic.h>
 #include <linux/namei.h>
 #include <linux/sunrpc/svc.h>
+#include <linux/nfs4.h>
 #include <kunit/visibility.h>
 #include <linux/cred.h>
 #include <linux/sunrpc/svc_xprt.h>
@@ -1901,6 +1902,7 @@ static unsigned int nfsd3_read_pages(struct svc_rqst *rqstp)
 	struct READ3args_wrapper *argp = rqstp->rq_argp;
 	u32 count = min_t(u32, argp->xdrgen.count, svc_max_payload(rqstp));
 
+	rqstp->rq_rx_region_reads = 1;
 	return count ? DIV_ROUND_UP(count, PAGE_SIZE) + 1 : 0;
 }
 
@@ -2241,14 +2243,39 @@ static bool nfsd3_rtc_want(struct svc_xprt *xprt)
 		READ_ONCE(nfsd_io_cache_write) == NFSD_IO_DIRECT);
 }
 
-static bool nfsd3_rtc_want_call(struct svc_xprt *xprt, u32 prog, u32 vers,
-				u32 proc)
+/*
+ * NFSv4.1+ SEQUENCE, PUTFH, READ (v4.2+ also READ_PLUS; last: the thread
+ * path reads direct only as the last op) or WRITE, with at most one more op
+ * after a WRITE (the compound's shape check, nfsd4_rtc_shape(), admits only
+ * GETATTR there).
+ * Any other COMPOUND goes to a thread unreceived, so it is decoded once.
+ */
+static bool nfsd4_rtc_want_call(const struct svc_call_peek *pk)
 {
-	if (prog != NFS_PROGRAM || vers != 3)
+	if (pk->minorversion < 1 || pk->ops[0] != OP_SEQUENCE ||
+	    pk->ops[1] != OP_PUTFH)
 		return false;
-	if (proc == NFSPROC3_READ)
+	if (pk->ops[2] == OP_READ ||
+	    (pk->ops[2] == OP_READ_PLUS && pk->minorversion >= 2))
+		return pk->opcnt == 3 && READ_ONCE(nfsd_rtc_read_on);
+	if (pk->ops[2] == OP_WRITE)
+		return (pk->opcnt == 3 || pk->opcnt == 4) &&
+		       READ_ONCE(nfsd_rtc_write_on);
+	return false;
+}
+
+static bool nfsd3_rtc_want_call(struct svc_xprt *xprt,
+				const struct svc_call_peek *pk)
+{
+	if (pk->prog != NFS_PROGRAM)
+		return false;
+	if (pk->vers == 4)
+		return pk->proc == NFSPROC4_COMPOUND && nfsd4_rtc_want_call(pk);
+	if (pk->vers != 3)
+		return false;
+	if (pk->proc == NFSPROC3_READ)
 		return READ_ONCE(nfsd_rtc_read_on);
-	if (proc == NFSPROC3_WRITE)
+	if (pk->proc == NFSPROC3_WRITE)
 		return READ_ONCE(nfsd_rtc_write_on);
 	return false;
 }
@@ -2304,6 +2331,10 @@ static void nfsd3_rtc_rqst_done(struct svc_rqst *rqstp)
 		nfsd_cache_update(rqstp, c->drc_rp, RC_NOCACHE, NULL);
 		c->drc_rp = NULL;
 	}
+	/* Likewise a SEQUENCE slot an NFSv4 attempt carried (never cached). */
+	if (IS_ENABLED(CONFIG_NFSD_V4) && c && c->v4_slot &&
+	    !test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
+		nfsd4_rtc_carry_release(rqstp);
 	/* A shared kworker must not keep the client's credentials. */
 	put_cred(revert_creds(get_cred(current_real_cred())));
 	/* Disposal of unhashed files (fput, may sleep) stays on threads. */
@@ -2319,6 +2350,8 @@ static int nfsd3_rtc_complete(struct svc_rqst *rqstp)
 	u32 eof = 0;
 	__be32 status;
 
+	if (IS_ENABLED(CONFIG_NFSD_V4) && rqstp->rq_vers == 4)
+		return nfsd4_rtc_complete(rqstp);
 	if (rqstp->rq_proc == NFSPROC3_WRITE) {
 		struct WRITE3args_wrapper *wargp = rqstp->rq_argp;
 		struct nfsd3_writeres *wresp = rqstp->rq_resp;

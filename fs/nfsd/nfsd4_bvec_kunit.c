@@ -61,7 +61,6 @@ static void nfsd4_bvec_init_buf(struct xdr_buf *buf, void *head,
 #define NFSD4_BVEC_MAX_SEGMENTS	8U
 #define NFSD4_Q35_MAX_OPS	6U
 #define NFSD4_Q35_MAX_WIRE	1024U
-#define NFSD4_Q35_MAX_THREADS	4U
 #define NFSD4_Q35_LEGACY_OFFSET	13U
 
 struct nfsd4_bvec_fixture {
@@ -355,7 +354,6 @@ static void nfsd4_q35_session_cleanup(void *data)
 static struct nfsd4_q35_session_owner *
 nfsd4_q35_session_owner_alloc(struct kunit *test)
 {
-	struct nfsd_kunit_env *env = test->priv;
 	struct nfsd4_q35_session_owner *owner;
 	int ret;
 
@@ -367,9 +365,8 @@ nfsd4_q35_session_owner_alloc(struct kunit *test)
 	 * A session's connection is the request's transport, on the test's
 	 * service, so closing that is a connection lost, as it is to a server.
 	 */
-	KUNIT_ASSERT_NOT_NULL(test, nfsd4_kunit_serv(&init_net));
-	/* SEQUENCE grows a session's slots up to its service's thread limit. */
-	env->serv->sv_pools[0].sp_nrthrmax = NFSD4_Q35_MAX_THREADS;
+	if (!nfsd4_kunit_serv(&init_net))
+		kunit_skip(test, "needs nfsd running in the initial namespace");
 	owner->cleanup_rqst = nfsd_kunit_rqst(test);
 	ret = kunit_add_action_or_reset(test, nfsd4_q35_session_cleanup,
 					owner);
@@ -1115,6 +1112,8 @@ static void nfsd4_bvec_savemem_lifetime_test(struct kunit *test)
 	memcpy(scratch, expected, sizeof(expected));
 	context->rqstp = nfsd_kunit_rqst(test);
 	context->args = context->rqstp->rq_argp;
+	/* As nfs4svc_decode_compoundargs() sets them before any decoder. */
+	context->args->rqstp = context->rqstp;
 	context->args->xdr = &context->xdr;
 	context->xdr.scratch.iov_base = scratch;
 	context->xdr.scratch.iov_len = sizeof(expected);
