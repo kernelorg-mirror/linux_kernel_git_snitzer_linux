@@ -5,7 +5,9 @@
 # README.md beside this script.
 #
 # kunit is loaded enable=1 with a filter that matches no suite, so a suite
-# runs only when its module loads with filter_glob='*'.  The suites linked
+# runs only when its module loads with filter_glob='*'.  Modules come out
+# with rmmod: modprobe -r would also unload kunit once nothing uses it,
+# and a later module would load it again with no filter.  The suites linked
 # into nfsd.ko run by reloading nfsd with the filter naming them.  Each
 # step writes "kunit10m <step>: start" to the kernel log and syncs before
 # it runs, so the last such line names the step a crash took the host in.
@@ -27,7 +29,7 @@ step() {	# step NAME CMD...
 	return $rc
 }
 # no newline: filter_glob keeps it, and "*\n" matches no suite
-filt() { printf %s "$1" > $FG; }
+filt() { printf %s "$1" > $FG || { say "cannot set filter_glob: is kunit loaded?"; exit 1; }; }
 keep() {	# keep TAG: the results of every suite that ran, while loaded
 	local d
 	for d in /sys/kernel/debug/kunit/*/; do
@@ -48,16 +50,16 @@ run_mod() {	# run_mod TAG MODULE; a TAG named in SKIP does not run
 	step load-$1 modprobe $2 || { say "$1: modprobe $2 failed"; filt $NONE; return; }
 	keep $1
 	filt $NONE
-	step unload-$1 modprobe -r $2
+	step unload-$1 rmmod $2
 	summ $1
 }
 run_nfsd() {	# run_nfsd TAG GLOB: the suites linked into nfsd.ko
-	lsmod | grep -q '^nfsd ' && step rmmod-nfsd-$1 modprobe -r nfsd
+	lsmod | grep -q '^nfsd ' && step rmmod-nfsd-$1 rmmod nfsd
 	filt "$2"
 	step load-nfsd-$1 modprobe nfsd
 	keep nfsd-$1
 	filt $NONE
-	step unload-nfsd-$1 modprobe -r nfsd
+	step unload-nfsd-$1 rmmod nfsd
 	summ nfsd-$1
 }
 
@@ -73,6 +75,9 @@ mountpoint -q /proc/fs/nfsd && umount /proc/fs/nfsd
 lsmod | grep -q '^nfsd ' && { step rmmod-nfsd modprobe -r nfsd || { say "nfsd will not unload"; exit 1; }; }
 lsmod | grep -q '^kunit ' && { step rmmod-kunit modprobe -r kunit || { say "kunit will not unload"; exit 1; }; }
 step kunit-on modprobe kunit enable=1 filter_glob=$NONE || exit 1
+# nfsd under the filter that matches nothing: the modules that need it
+# below do not run its linked suites; run_nfsd runs them, once each.
+step nfsd-quiet modprobe nfsd || exit 1
 
 # No sockets first.
 run_mod xdr xdr_kunit
@@ -101,6 +106,7 @@ run_mod nfsd4bvec nfsd4_bvec_kunit
 run_mod svcpool svc_pool_kunit
 run_mod svcsock svcsock_kunit
 # Linked into nfsd.ko.
+step rmmod-nfsd-quiet rmmod nfsd
 run_nfsd borrow 'sunrpc-nfsd-export-borrow'
 run_nfsd fslocs 'sunrpc-nfsd4-fs-locations'
 run_nfsd rtc 'sunrpc-nfsd-rtc*'
