@@ -55,7 +55,7 @@ adds to `redhat/configs` are the 13 marked "new, 10M".
 | `nfs_v3_trunkaddr_kunit` | `NFS_V3_TRUNKADDR_KUNIT_TEST` | nfs_v3_trunkaddr | 36 | new, 10M |
 | `nfs4_trunk_kunit` | `NFS_V4_TRUNK_KUNIT_TEST` | nfs4-trunk-discovery, nfs4-trunk-cap | 20 | new, 10M |
 | `nfs_ds_inline_kunit` | `NFS_DS_INLINE_KUNIT_TEST` | nfs-ds-no-inline | 2 | new, 10M |
-| `nfs_direct_dsync_kunit` | `NFS_DIRECT_DSYNC_KUNIT_TEST` | nfs-direct-dsync | 15 | new, 10M |
+| `nfs_direct_dsync_kunit` | `NFS_DIRECT_DSYNC_KUNIT_TEST` | nfs-direct-dsync | 13 | new, 10M; 2 cases moved to `dsync-real.sh` |
 | `nfs_nowait_auto_kunit` | `NFS_NOWAIT_AUTO_KUNIT_TEST` | nfs-nowait-auto | 6 | new, 10M |
 | `nfs_fsync_commit_kunit` | `NFS_FSYNC_COMMIT_KUNIT_TEST` | nfs-fsync-commit | 16 | new, 10M |
 | `nfs_fsync_deleg_time_kunit` | `NFS_FSYNC_DELEG_TIME_KUNIT_TEST` | nfs-fsync-deleg-time | 6 | new, 10M |
@@ -144,6 +144,30 @@ reloading nfsd with the filter naming them.  `svc_rtc_kunit` runs
 last.  It writes `steps.log`, one `<step>.out` a step, `dmesg.txt` and
 `summary.txt` (totals and every `not ok`).
 
+## A real mount: `dsync-real.sh`
+
+Mike, 10 December: "all the 'fake file' business is not a good pattern,
+it encourages using fiction that doesn't actually reflect real usage of
+the code".  The result of a synchronous O_DIRECT|O_DSYNC write is tested
+on a real NFS mount instead of with a fake file
+(`./dsync-real.sh OUTDIR`, after `run.sh`):
+
+- NFSv3 over loopback, LOCALIO off, from an XFS image of its own in
+  `/var/tmp`, exported to 127.0.0.1 only; all of it removed at the end.
+- The export is filled up.  A buffered write on a second fd extends the
+  file, and its writeback gets ENOSPC, which the client's mapping
+  records.  An O_DSYNC write on an fd opened before the error then
+  overwrites allocated blocks.  Its WRITE succeeds, so only its sync,
+  `nfs_file_fsync_direct()`, can fail it.
+- Four checks: a good sync returns the count; the failed sync fails the
+  write with the writeback error; the next write returns its count (the
+  error is reported once); the failed write's bytes are on the server.
+
+On dcv11 (before "NFS: a synchronous O_DSYNC direct write returns its
+sync error") it fails the second check, as it should: "pwrite returned
+65536, the writeback error was not reported" (`/var/tmp/dsync-real-dcv11b/`).
+The other three pass.
+
 ## Recording results
 
 Each run's totals and every `not ok` go into "Results" below, in a docs
@@ -205,5 +229,18 @@ the NFS inode the fixture does not have.  The fix is Mike's to decide
 (the test adapted to the canary's O_DSYNC path, or the two cases
 limited to what that path lets a fake file reach).
 
-`nfs_direct_dsync_kunit` is not to be loaded again until then; the
-other modules run with `SKIP=dsync ./run.sh OUTDIR`.
+Mike: "fix the test to work with the canary's O_DSYNC path", then, on
+the fake file, "it encourages using fiction".  Done on the canary:
+
+- "NFS: drop the fake-file cases of the O_DSYNC direct write result"
+  (`8a681c2a6ca18`) removes the two cases; nfs-direct-dsync has 13.
+- "NFS: stop exposing nfs_direct_write_wait() for the KUnit suites"
+  (`fd7ec920e1836`): no case calls it now, so it is static again.
+- `dsync-real.sh` (above) tests the write's result on a real mount.
+- c10m rebuilt from `fd7ec920e1836` in `main73-dcv12` (W=1, no
+  warnings; `/root/kernel/build-474-c10m-2.log`) and installed again:
+  nfs `F15A0871114448D8D691FCF`, nfs_direct_dsync_kunit
+  `249B62B6D51D315EE76A8F0`.  c10m is the next boot only.
+
+Run 2 runs every module again, `nfs_direct_dsync_kunit` included, then
+`dsync-real.sh`.
