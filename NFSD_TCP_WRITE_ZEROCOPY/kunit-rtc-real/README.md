@@ -63,9 +63,11 @@ needed `=Y`.
      that assertion fails, the transport sat busy somewhere `rtc_e2e_quiesce()`
      does not look.
   2. **The fixture's `XPT_BUSY`** (`67bac035d26e`): `rtc_fixture_new()`
-     asserts `!test_and_set_bit(XPT_BUSY)` right after the accept, with
-     no wait for that pass.  If it trips, have the fixture call
-     `rtc_e2e_quiesce()` too.
+     asserts `!test_and_set_bit(XPT_BUSY)` once `rtc_e2e_quiesce()` has
+     run out the accept's pass, with the hook (if any) still registered
+     (added in a later commit).  If that assert trips, the pass left the
+     transport busy somewhere `rtc_e2e_quiesce()` does not look, as in
+     item 1.
   3. **`rtc_e2e_recvs()`** counts whole calls below the server socket's
      `copied_seq`.  A receive that reads ahead (one read taking two
      records) would count calls as received before they are served.

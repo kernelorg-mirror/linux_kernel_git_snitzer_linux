@@ -1121,6 +1121,8 @@ static struct rtc_real *rtc_real_new(struct kunit *test)
 	return rtc_real_open(test, &rtc_e2e_ops, true, true);
 }
 
+static void rtc_e2e_quiesce(struct kunit *test, struct svc_serv *serv);
+
 static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
 {
 	struct rtc_fixture *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
@@ -1132,6 +1134,8 @@ static struct rtc_fixture *rtc_fixture_new(struct kunit *test, bool attach)
 	f->serv = f->r->serv;
 	f->xprt = rtc_real_conn(f->r);
 	svc_xprt_get(f->xprt);
+	/* The accept's pass over the empty socket, run out with the hook on. */
+	rtc_e2e_quiesce(test, f->serv);
 	if (attach)
 		svc_rtc_unregister(f->serv);
 	/* As svc_xprt_enqueue() leaves it to a work item or a thread. */
