@@ -3335,13 +3335,13 @@ svc_tcp_rx_exchange(struct svc_tcp_rx_state **active,
 	 * checked once, at publish or, for a record that never gets there,
 	 * by svc_tcp_rx_release_refs() before its page goes back.
 	 */
-	if (WARN_ON(!state || !*empty ||
-		    state->lt.capacity != (*empty)->lt.capacity ||
-		    state->arena_pages != (*empty)->arena_pages ||
-		    svc_tcp_rx_is_empty(state) ||
-		    state->mode == SVC_TCP_RX_PUBLISHED ||
-		    !svc_tcp_rx_counts_valid(state) ||
-		    !svc_tcp_rx_is_empty(*empty)))
+	if (WARN_ON_ONCE(!state || !*empty ||
+			 state->lt.capacity != (*empty)->lt.capacity ||
+			 state->arena_pages != (*empty)->arena_pages ||
+			 svc_tcp_rx_is_empty(state) ||
+			 state->mode == SVC_TCP_RX_PUBLISHED ||
+			 !svc_tcp_rx_counts_valid(state) ||
+			 !svc_tcp_rx_is_empty(*empty)))
 		return -EINVAL;
 	swap(*active, *empty);
 	return 0;

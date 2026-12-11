@@ -1976,8 +1976,8 @@ static bool nfs_direct_write_nowait_refused(struct kiocb *iocb,
  * failed sync fails the write; ki_pos still moves past the bytes written, so
  * the caller reverts only the rest of @iter.
  */
-VISIBLE_IF_KUNIT ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
-					       struct kiocb *iocb, loff_t pos)
+static ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
+				     struct kiocb *iocb, loff_t pos)
 {
 	ssize_t result = nfs_direct_wait(dreq);
 
@@ -2000,7 +2000,6 @@ VISIBLE_IF_KUNIT ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
 	}
 	return result;
 }
-EXPORT_SYMBOL_IF_KUNIT(nfs_direct_write_wait);
 
 /**
  * nfs_file_direct_write - file direct write operation for NFS files

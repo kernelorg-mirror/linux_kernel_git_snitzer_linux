@@ -2453,7 +2453,7 @@ static void xk_tcp_nowait_nomem(struct kunit *test)
 	KUNIT_EXPECT_GE_MSG(test, sock_handoffs, 1U,
 			    "no hand-off at the socket allocation site");
 #else
-	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+	kunit_skip(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
 #endif
 }
 
@@ -2535,7 +2535,7 @@ static void xk_tcp_nowait_nomem_repeat(struct kunit *test)
 	}
 	KUNIT_EXPECT_EQ(test, ctx->sk->sk_allocation, allocation);
 #else
-	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+	kunit_skip(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
 #endif
 }
 
@@ -2807,7 +2807,7 @@ static void xk_restore_sweep(struct kunit *test, bool raise)
 	if (!raise)
 		KUNIT_EXPECT_GE(test, shrunk, 1U);
 #else
-	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+	kunit_skip(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
 #endif
 }
 
@@ -2970,7 +2970,7 @@ static void xk_tcp_nowait_partial(struct kunit *test)
 	}
 	KUNIT_EXPECT_GE_MSG(test, partial, 1U, "no miss after a partial send");
 #else
-	KUNIT_FAIL(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
+	kunit_skip(test, "needs CONFIG_FAILSLAB (current->fail_nth)");
 #endif
 }
 

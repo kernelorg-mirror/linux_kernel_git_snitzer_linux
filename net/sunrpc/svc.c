@@ -1133,7 +1133,12 @@ svc_rqst_alloc(struct svc_serv *serv, struct svc_pool *pool, int node)
 	if (!rqstp->rq_bvec)
 		goto out_enomem;
 
-	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(rqstp->rq_maxbvecs,
+	/*
+	 * Sized as svc_setup_socket() sizes a connection's state, without
+	 * rq_bvec's headroom for the record marker: svc_tcp_rx_exchange()
+	 * swaps the two only if their tables are the same size.
+	 */
+	rqstp->rq_tcp_rx = svc_tcp_rx_state_alloc_entries(svc_serv_maxbvecs(serv),
 							  rqstp->rq_maxpages,
 							  GFP_KERNEL, node);
 	if (!rqstp->rq_tcp_rx)

@@ -365,7 +365,8 @@ nfsd4_q35_session_owner_alloc(struct kunit *test)
 	 * A session's connection is the request's transport, on the test's
 	 * service, so closing that is a connection lost, as it is to a server.
 	 */
-	KUNIT_ASSERT_NOT_NULL(test, nfsd4_kunit_serv(&init_net));
+	if (!nfsd4_kunit_serv(&init_net))
+		kunit_skip(test, "needs nfsd running in the initial namespace");
 	owner->cleanup_rqst = nfsd_kunit_rqst(test);
 	ret = kunit_add_action_or_reset(test, nfsd4_q35_session_cleanup,
 					owner);

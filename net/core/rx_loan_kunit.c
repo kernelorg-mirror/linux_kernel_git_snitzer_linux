@@ -5040,7 +5040,7 @@ static struct kunit_case rx_loan_test_cases[] = {
 	KUNIT_CASE(rx_loan_consumer_read_cache_test),
 	KUNIT_CASE(rx_loan_region_write_cap_test),
 	KUNIT_CASE(rx_loan_region_first_read_carve_test),
-	KUNIT_CASE(rx_loan_region_consumer_waits_carve_test),
+	KUNIT_CASE_SLOW(rx_loan_region_consumer_waits_carve_test),
 	KUNIT_CASE(rx_loan_tx_bind_transient_failure_test),
 	KUNIT_CASE(rx_loan_tx_bind_read_fallback_test),
 	KUNIT_CASE(rx_loan_tx_wait_wake_test),

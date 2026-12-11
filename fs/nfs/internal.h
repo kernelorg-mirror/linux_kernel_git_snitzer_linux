@@ -1896,8 +1896,6 @@ struct nfs_direct_req {
 /* direct.c, visible to the KUnit suite only */
 void nfs_direct_write_complete(struct nfs_direct_req *dreq);
 void nfs_direct_write_schedule_work(struct work_struct *work);
-ssize_t nfs_direct_write_wait(struct nfs_direct_req *dreq,
-			      struct kiocb *iocb, loff_t pos);
 #endif
 
 static inline bool nfs_direct_iocb_datasync(int ki_flags)

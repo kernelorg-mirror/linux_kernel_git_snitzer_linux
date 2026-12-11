@@ -255,6 +255,18 @@ config NFS_DS_INLINE_KUNIT_TEST
 
 	  If unsure, say N.
 
+config NFS_V4_SLOT_KUNIT_TEST
+	tristate "KUnit tests for the NFSv4.1 session slot table" if !KUNIT_ALL_TESTS
+	depends on NFS_V4 && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the NFSv4.1 session slot table: how a request
+	  takes a free slot id, how a request that finds none waits and
+	  is handed one, and how the table's highest usable slot follows
+	  the load.  These tests need no server.
+
+	  If unsure, say N.
+
 config NFS_V4_TRUNK_KUNIT_TEST
 	tristate "KUnit tests for NFSv4.1 asynchronous trunk discovery" if !KUNIT_ALL_TESTS
 	depends on NFS_V4 && KUNIT

@@ -4029,10 +4029,11 @@ bool svc_rqst_set_arg_len(struct svc_rqst *rqstp, unsigned int len)
 }
 EXPORT_SYMBOL_GPL(svc_rqst_set_arg_len);
 
-static bool svc_alloc_arg(struct svc_rqst *rqstp)
+VISIBLE_IF_KUNIT bool svc_alloc_arg(struct svc_rqst *rqstp)
 {
 	return __svc_alloc_arg(rqstp, NULL);
 }
+EXPORT_SYMBOL_IF_KUNIT(svc_alloc_arg);
 
 /*
  * One idle period's steal walks.  The walk over the whole node (and the

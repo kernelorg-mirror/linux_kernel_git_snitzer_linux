@@ -375,6 +375,12 @@ static int rtcn_init(struct kunit *test)
 	inode = alloc_anon_inode(t->mnt->mnt_sb);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(inode));
 	inode->i_mode = S_IFREG | 0644;
+	/*
+	 * Blocks of RTCN_ALIGN, as the alignment the file reports: a direct
+	 * write's end is aligned only on a block, so the cases' sector units
+	 * are block units too.
+	 */
+	inode->i_blkbits = ilog2(RTCN_ALIGN);
 	i_size_write(inode, RTCN_SIZE);
 	t->file = alloc_file_pseudo(inode, t->mnt, "nfsd-rtc-kunit", O_RDWR,
 				    &rtcn_fops);
