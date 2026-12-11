@@ -1367,7 +1367,7 @@ static void svcsock_rx_prefix_only_then_loan_test(struct kunit *test)
 		FIRST_RECORD_LEN = sizeof(rpc_fraghdr) + FIRST_BODY_LEN,
 		SECOND_RECORD_LEN = sizeof(rpc_fraghdr) + SECOND_BODY_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_rqst *rqstp = fixture->rqstp;
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	struct svcsock_rx_actor_state actor = {};
