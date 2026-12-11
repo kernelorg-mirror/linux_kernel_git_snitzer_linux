@@ -595,311 +595,9 @@ static void rtc_send_stop_mid_batch(struct kunit *test)
 }
 
 /*
- * TCP flat combining (svcsock.c), run without a socket: the
- * svc_tcp_kunit_hooks send hook logs each record sent on the test's own
- * svc_sock in place of sending it.
- */
-#define RTC_TCP_NSENDERS	(3 * SVC_TCP_SEND_BATCH + 1)
-/* So long that a sender left to its timeout shows in the elapsed time. */
-#define RTC_TCP_WAIT_MS		30000
-/* A record sent by a task that is not one of the senders */
-#define RTC_TCP_NOBODY		UINT_MAX
-
-struct rtc_tcp_set;
-
-struct rtc_tcp_sender {
-	struct work_struct	work;
-	struct rtc_tcp_set	*set;
-	struct svc_rqst		*rqstp;		/* NULL: a backchannel Call */
-	struct xdr_buf		xdr;
-	/* The kworker running this sender, while it runs */
-	struct task_struct	*running;
-	/* Its trylock failed and it is about to sleep (the wait hook ran) */
-	bool			parked;
-	int			result;
-};
-
-struct rtc_tcp_set {
-	struct svc_serv		serv;
-	struct svc_sock		*svsk;
-	struct rtc_tcp_sender	senders[RTC_TCP_NSENDERS];
-	unsigned int		nsenders;
-	/* Written by the send hook, under xpt_mutex */
-	unsigned int		log[RTC_TCP_NSENDERS];	/* whose record */
-	unsigned int		by[RTC_TCP_NSENDERS];	/* sent by sender */
-	unsigned int		nlog;
-	unsigned int		bad;
-};
-
-static struct rtc_tcp_set *rtc_tcp_cur;
-
-static const struct svc_xprt_ops rtc_tcp_xprt_ops = {
-	.xpo_send_unlock = svc_tcp_xpo_send_unlock,
-};
-
-/* The sender running in this task, if any: one sender per kworker at a time. */
-static unsigned int rtc_tcp_sender_id(struct rtc_tcp_set *set)
-{
-	unsigned int i;
-
-	for (i = 0; i < set->nsenders; i++)
-		if (READ_ONCE(set->senders[i].running) == current)
-			return i;
-	return RTC_TCP_NOBODY;
-}
-
-/*
- * Only the current test's svc_sock is faked; anything else (no test
- * running, or a live connection) is sent for real.  The senders run in
- * kworkers, where kunit_get_current_test() is NULL, so the test is
- * found through rtc_tcp_cur rather than through current.
- */
-static bool rtc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
-			    struct xdr_buf *xdr, rpc_fraghdr marker, int *sent)
-{
-	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
-	struct rtc_tcp_sender *s;
-
-	if (!set || svsk != set->svsk)
-		return false;
-	s = container_of(xdr, struct rtc_tcp_sender, xdr);
-	if (!mutex_is_locked(&svsk->sk_xprt.xpt_mutex) || s->rqstp != rqstp ||
-	    marker != cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | xdr->len) ||
-	    set->nlog >= RTC_TCP_NSENDERS) {
-		set->bad++;
-	} else {
-		set->log[set->nlog] = s - set->senders;
-		set->by[set->nlog] = rtc_tcp_sender_id(set);
-		set->nlog++;
-	}
-	*sent = xdr->len + sizeof(marker);
-	return true;
-}
-
-/*
- * Called by a sender whose trylock failed, just before it sleeps: from
- * here on it sends nothing until it is handed the role, its record is
- * sent, or its wait times out.
- */
-static unsigned long rtc_tcp_wait_jiffies(const struct svc_sock *svsk)
-{
-	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
-	unsigned int id;
-
-	if (!set || svsk != set->svsk)
-		return 0;
-	id = rtc_tcp_sender_id(set);
-	if (id != RTC_TCP_NOBODY)
-		WRITE_ONCE(set->senders[id].parked, true);
-	return msecs_to_jiffies(RTC_TCP_WAIT_MS);
-}
-
-static const struct svc_tcp_kunit_hooks rtc_tcp_hooks = {
-	.sendmsg	= rtc_tcp_sendmsg,
-	.wait		= rtc_tcp_wait_jiffies,
-};
-
-static void rtc_tcp_sender_fn(struct work_struct *work)
-{
-	struct rtc_tcp_sender *s = container_of(work, struct rtc_tcp_sender,
-						work);
-
-	WRITE_ONCE(s->running, current);
-	s->result = __svc_tcp_send(s->set->svsk, s->rqstp, &s->xdr,
-				   cpu_to_be32(RPC_LAST_STREAM_FRAGMENT |
-					       s->xdr.len));
-	WRITE_ONCE(s->running, NULL);
-}
-
-/*
- * Start the senders one at a time, each parked (queued, trylock failed,
- * about to sleep) before the next starts, so that queue order is index
- * order and no sender's trylock can still win after the caller's
- * release.  The caller holds xpt_mutex.  False if one did not park.
- */
-static bool rtc_tcp_start(struct rtc_tcp_set *set)
-{
-	unsigned int i, tries;
-
-	for (i = 0; i < set->nsenders; i++) {
-		queue_work(system_unbound_wq, &set->senders[i].work);
-		for (tries = 0; !READ_ONCE(set->senders[i].parked); tries++) {
-			if (tries == 20000)
-				return false;
-			usleep_range(200, 500);
-		}
-	}
-	return true;
-}
-
-/*
- * Wait for every sender to return, then disarm the hooks.  Runs on the
- * pass path before the checks, and again as a kunit action at test exit
- * (harmless twice), so a failed assertion cannot leave them armed.
- */
-static void rtc_tcp_cleanup(void *data)
-{
-	struct rtc_tcp_set *set = data;
-	unsigned int i;
-
-	for (i = 0; i < set->nsenders; i++)
-		flush_work(&set->senders[i].work);
-	RCU_INIT_POINTER(svc_tcp_kunit_hooks, NULL);
-	WRITE_ONCE(rtc_tcp_cur, NULL);
-	/* No caller is left inside the hooks, or reading set, after this. */
-	synchronize_rcu();
-}
-
-/* Senders: every third one a backchannel Call, the rest replies. */
-static struct rtc_tcp_set *rtc_tcp_set_new(struct kunit *test,
-					   unsigned int nsenders, bool attach)
-{
-	struct rtc_tcp_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
-	struct svc_rqst *rqstp = kunit_kzalloc(test, sizeof(*rqstp),
-					       GFP_KERNEL);
-	unsigned int i;
-
-	KUNIT_ASSERT_NOT_NULL(test, set);
-	KUNIT_ASSERT_NOT_NULL(test, rqstp);
-	set->svsk = kunit_kzalloc(test, sizeof(*set->svsk), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, set->svsk);
-	/* Before the attach: svc_reply_tx_attach() reads xpo_tx_volatile. */
-	set->svsk->sk_xprt.xpt_ops = &rtc_tcp_xprt_ops;
-	rtc_xprt_setup(test, &set->serv, &set->svsk->sk_xprt, attach);
-	init_llist_head(&set->svsk->sk_send_queue);
-	set->nsenders = nsenders;
-	for (i = 0; i < nsenders; i++) {
-		struct rtc_tcp_sender *s = &set->senders[i];
-
-		INIT_WORK(&s->work, rtc_tcp_sender_fn);
-		s->set = set;
-		s->rqstp = i % 3 ? rqstp : NULL;
-		s->xdr.len = 4 * (i + 1);
-	}
-	/* Registered after the allocations, so it runs before they go. */
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, rtc_tcp_cleanup, set),
-			0);
-	WRITE_ONCE(rtc_tcp_cur, set);
-	rcu_assign_pointer(svc_tcp_kunit_hooks, &rtc_tcp_hooks);
-	return set;
-}
-
-/*
- * Every record sent once, under xpt_mutex, in queue order; every sender
- * got its own result; no sender sent more than its bound; the mutex ends
- * free with nothing queued.
- */
-static void rtc_tcp_expect_done(struct kunit *test, struct rtc_tcp_set *set,
-				u64 start)
-{
-	struct svc_sock *svsk = set->svsk;
-	unsigned int i, k, n;
-
-	KUNIT_EXPECT_EQ(test, set->bad, 0U);
-	KUNIT_EXPECT_EQ(test, set->nlog, set->nsenders);
-	for (k = 0; k < set->nlog; k++)
-		KUNIT_EXPECT_EQ(test, set->log[k], k);
-	for (i = 0; i < set->nsenders; i++) {
-		struct rtc_tcp_sender *s = &set->senders[i];
-		unsigned int max = SVC_TCP_SEND_BATCH;
-
-		KUNIT_EXPECT_EQ(test, s->result,
-				(int)(s->xdr.len + sizeof(__be32)));
-		if (s->rqstp)
-			max += SVC_TCP_COMBINE_BUDGET;
-		for (n = 0, k = 0; k < set->nlog; k++)
-			n += set->by[k] == i;
-		KUNIT_EXPECT_LE(test, n, max);
-	}
-	/* Nothing waited out its timeout: the role was handed on each time. */
-	KUNIT_EXPECT_LT(test, ktime_get_ns() - start,
-			(u64)RTC_TCP_WAIT_MS * NSEC_PER_MSEC / 2);
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&svsk->sk_xprt.xpt_mutex));
-	KUNIT_EXPECT_TRUE(test, llist_empty(&svsk->sk_send_queue));
-	KUNIT_EXPECT_NULL(test, svsk->sk_send_held);
-}
-
-/*
- * Senders queued behind a holder: the holder's release hands the role to
- * the oldest, and each combiner sends a bounded run before handing on.
- */
-static void rtc_tcp_combine_fifo(struct kunit *test)
-{
-	struct rtc_tcp_set *set = rtc_tcp_set_new(test, RTC_TCP_NSENDERS,
-						  false);
-	struct svc_xprt *xprt = &set->svsk->sk_xprt;
-	unsigned int k;
-	bool queued;
-	u64 start;
-
-	mutex_lock(&xprt->xpt_mutex);
-	queued = rtc_tcp_start(set);
-	start = ktime_get_ns();
-	svc_tcp_xpo_send_unlock(xprt);
-	rtc_tcp_cleanup(set);
-	KUNIT_EXPECT_TRUE(test, queued);
-	rtc_tcp_expect_done(test, set, start);
-	/* The releasing holder (this task) sent none of them. */
-	for (k = 0; k < set->nlog; k++)
-		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
-	rtc_xprt_teardown(test, &set->serv, xprt);
-}
-
-struct rtc_tcp_gate {
-	struct svc_rtc_send	send;
-	struct rtc_tcp_set	*set;
-	bool			locked;
-	bool			queued;
-};
-
-/* An rtc FIFO reply whose "send" queues the TCP senders behind it. */
-static void rtc_tcp_gate_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
-			    bool dead)
-{
-	struct rtc_tcp_gate *g = container_of(send, struct rtc_tcp_gate, send);
-
-	g->locked = !dead && mutex_is_locked(&xprt->xpt_mutex);
-	g->queued = !dead && rtc_tcp_start(g->set);
-}
-
-/*
- * The rtc FIFO's release, with senders queued during its batch, sends
- * none of them (the work item stays within its own budget) and hands the
- * role to the oldest, which sends its own record first.
- */
-static void rtc_tcp_rtc_release_hands_off(struct kunit *test)
-{
-	struct rtc_tcp_gate *g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
-	struct rtc_tcp_set *set;
-	struct svc_xprt *xprt;
-	unsigned int k;
-	u64 start;
-
-	KUNIT_ASSERT_NOT_NULL(test, g);
-	set = rtc_tcp_set_new(test, SVC_TCP_SEND_BATCH + 2, true);
-	xprt = &set->svsk->sk_xprt;
-	g->send.fn = rtc_tcp_gate_fn;
-	g->set = set;
-	llist_add(&g->send.node, &xprt->xpt_rtc->sendq);
-	start = ktime_get_ns();
-	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(xprt->xpt_rtc, false), 1U);
-	rtc_tcp_cleanup(set);
-	KUNIT_EXPECT_TRUE(test, g->locked);
-	KUNIT_EXPECT_TRUE(test, g->queued);
-	rtc_tcp_expect_done(test, set, start);
-	/* The rtc release (this task) sent none of them. */
-	for (k = 0; k < set->nlog; k++)
-		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
-	if (set->nlog)
-		KUNIT_EXPECT_EQ(test, set->by[0], 0U);
-	rtc_xprt_teardown(test, &set->serv, xprt);
-}
-
-/*
- * S-0: the rtc drain does not wait on xpt_mutex.  These drive one
- * reply through a TCP fixture (xpo_send_unlock set, so the drain takes
- * the trylock + SVC_RTC_SEND_WANT path).
+ * S-0: the rtc drain does not wait on xpt_mutex.  The cases drive one
+ * reply through a transport with xpo_send_unlock set, so the drain takes
+ * the trylock + SVC_RTC_SEND_WANT path.
  */
 struct rtc_s0_send {
 	struct svc_rtc_send	send;
@@ -952,186 +650,6 @@ static void rtc_s0_stats_expect(struct kunit *test,
 				const struct svc_s0_stats *st, u64 miss,
 				u64 self, u64 recheck) { }
 #endif
-
-/*
- * A drain that misses xpt_mutex sends nothing, sets WANT and returns;
- * the holder's release clears WANT and kicks the work item, whose pass
- * sends the reply exactly once, under the mutex.  Deterministic order:
- * this task is the holder.
- */
-static void rtc_s0_miss_release_kicks(struct kunit *test)
-{
-	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
-	struct rtc_tcp_set *set;
-	struct svc_rtc_conn *conn;
-	struct svc_xprt *xprt;
-	struct svc_s0_stats st;
-
-	KUNIT_ASSERT_NOT_NULL(test, s);
-	set = rtc_tcp_set_new(test, 0, true);
-	xprt = &set->svsk->sk_xprt;
-	conn = xprt->xpt_rtc;
-	s->send.fn = rtc_s0_send_fn;
-	rtc_s0_stats_begin(test, &st);
-
-	mutex_lock(&xprt->xpt_mutex);
-	llist_add(&s->send.node, &conn->sendq);
-	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
-	KUNIT_EXPECT_TRUE(test, conn->drain_missed);
-	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 0);
-	svc_tcp_xpo_send_unlock(xprt);
-	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
-	rtc_s0_flush(conn);
-
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
-	KUNIT_EXPECT_TRUE(test, s->locked);
-	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
-	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, 0U);
-	KUNIT_EXPECT_NULL(test, conn->pending);
-	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
-	rtc_s0_stats_expect(test, &st, 1, 0, 1);
-	rtc_tcp_cleanup(set);
-	rtc_xprt_teardown(test, &set->serv, xprt);
-}
-
-/*
- * The holder unlocks, the drain's next trylock wins before the holder
- * tests WANT: the win clears WANT (self_clear) and the holder's late
- * test finds it clear and kicks nothing.  Deterministic order: this task
- * plays both sides, the holder's unlock and its WANT test split.
- */
-static void rtc_s0_win_clears_want(struct kunit *test)
-{
-	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
-	struct rtc_tcp_set *set;
-	struct svc_rtc_conn *conn;
-	struct svc_xprt *xprt;
-	struct svc_s0_stats st;
-
-	KUNIT_ASSERT_NOT_NULL(test, s);
-	set = rtc_tcp_set_new(test, 0, true);
-	xprt = &set->svsk->sk_xprt;
-	conn = xprt->xpt_rtc;
-	s->send.fn = rtc_s0_send_fn;
-	rtc_s0_stats_begin(test, &st);
-
-	mutex_lock(&xprt->xpt_mutex);
-	llist_add(&s->send.node, &conn->sendq);
-	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
-	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
-	mutex_unlock(&xprt->xpt_mutex);
-	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 1U);
-	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
-	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
-	smp_mb();
-	svc_rtc_send_released(xprt);
-	rtc_s0_flush(conn);
-
-	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
-	KUNIT_EXPECT_TRUE(test, s->locked);
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&xprt->xpt_mutex));
-	rtc_s0_stats_expect(test, &st, 1, 1, 0);
-	rtc_tcp_cleanup(set);
-	rtc_xprt_teardown(test, &set->serv, xprt);
-}
-
-struct rtc_s0_holder {
-	struct work_struct	work;
-	struct svc_xprt		*xprt;
-	struct completion	locked;
-	unsigned int		hold_us;
-};
-
-/* Take xpt_mutex, hold it a while, release through the S-0 helper. */
-static void rtc_s0_holder_fn(struct work_struct *work)
-{
-	struct rtc_s0_holder *h = container_of(work, struct rtc_s0_holder,
-					       work);
-
-	mutex_lock(&h->xprt->xpt_mutex);
-	complete(&h->locked);
-	if (h->hold_us)
-		udelay(h->hold_us);
-	svc_tcp_xpo_send_unlock(h->xprt);
-}
-
-#define RTC_S0_RACE_ITERS	2000
-
-/*
- * No lost reply when a release races the miss: two kworkers, racing
- * (not a fixed order).  Odd rounds wait until the holder has the mutex
- * (the drain then misses, and the release lands somewhere in or after
- * the miss sequence); even rounds do not wait.  Each round a holder kworker takes and releases
- * xpt_mutex while a reply is queued with svc_rtc_queue_send(), whose
- * pass drains it.  After the holder and every pass are flushed the
- * reply must have been sent exactly once: a miss whose release kick
- * was lost would leave it queued (the pass does not kick itself after a
- * miss).  At the end WANT is clear and, with counters, every miss's
- * WANT was cleared once.
- */
-static void rtc_s0_release_races_miss(struct kunit *test)
-{
-	struct rtc_s0_send *sends;
-	struct rtc_s0_holder h;
-	struct rtc_tcp_set *set;
-	struct svc_rtc_conn *conn;
-	struct svc_xprt *xprt;
-	struct svc_s0_stats st;
-	unsigned int i, lost = 0, twice = 0;
-
-	sends = kunit_kcalloc(test, RTC_S0_RACE_ITERS, sizeof(*sends),
-			      GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, sends);
-	set = rtc_tcp_set_new(test, 0, true);
-	xprt = &set->svsk->sk_xprt;
-	conn = xprt->xpt_rtc;
-	h.xprt = xprt;
-	init_completion(&h.locked);
-	INIT_WORK_ONSTACK(&h.work, rtc_s0_holder_fn);
-	rtc_s0_stats_begin(test, &st);
-
-	for (i = 0; i < RTC_S0_RACE_ITERS; i++) {
-		struct rtc_s0_send *s = &sends[i];
-
-		s->send.fn = rtc_s0_send_fn;
-		h.hold_us = get_random_u32_below(i & 1 ? 200 : 20);
-		reinit_completion(&h.locked);
-		queue_work(system_unbound_wq, &h.work);
-		if (i & 1)
-			wait_for_completion(&h.locked);
-		svc_rtc_queue_send(xprt, &s->send);
-		flush_work(&h.work);
-		rtc_s0_flush(conn);
-		lost += atomic_read(&s->calls) == 0;
-		twice += atomic_read(&s->calls) > 1;
-		if (atomic_read(&s->calls) == 0)
-			break;
-	}
-	destroy_work_on_stack(&h.work);
-	KUNIT_EXPECT_EQ(test, lost, 0U);
-	KUNIT_EXPECT_EQ(test, twice, 0U);
-	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
-	KUNIT_EXPECT_NULL(test, conn->pending);
-	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
-#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
-	{
-		struct svc_s0_stats now;
-
-		svc_s0_stats_sum(&now);
-		KUNIT_EXPECT_EQ(test, now.drain_miss - st.drain_miss,
-				(now.drain_self_clear - st.drain_self_clear) +
-				(now.drain_recheck_hit - st.drain_recheck_hit));
-		kunit_info(test, "misses %llu second_win %llu\n",
-			   now.drain_miss - st.drain_miss,
-			   now.drain_second_win - st.drain_second_win);
-		KUNIT_EXPECT_EQ(test, svc_s0_stats_set("0", NULL), 0);
-	}
-#endif
-	/* A stranded reply is released unsent by teardown's final pass. */
-	rtc_tcp_cleanup(set);
-	rtc_xprt_teardown(test, &set->serv, xprt);
-}
 
 /* One hook per service; unregister returns with no run outstanding. */
 static void rtc_register_once(struct kunit *test)
@@ -3202,7 +2720,12 @@ static void rtc_real_lo_up(struct kunit *test)
 							lo), 0);
 }
 
-static struct rtc_real *rtc_real_new(struct kunit *test)
+/*
+ * A real service with one thread, its TCP listener on 127.0.0.1, and one
+ * accepted connection from r->client.  @small_window: the client's
+ * receive buffer at its smallest, so that replies fill the window.
+ */
+static struct rtc_real *__rtc_real_new(struct kunit *test, bool small_window)
 {
 	struct sockaddr_in addr = {
 		.sin_family = AF_INET,
@@ -3235,7 +2758,8 @@ static struct rtc_real *rtc_real_new(struct kunit *test)
 			       &r->client);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	/* The smallest window: the replies fill it and stay in the send queue. */
-	sock_set_rcvbuf(r->client->sk, 0);
+	if (small_window)
+		sock_set_rcvbuf(r->client->sk, 0);
 	ret = kernel_connect(r->client, (struct sockaddr_unsized *)&addr,
 			     sizeof(addr), 0);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -3245,6 +2769,11 @@ static struct rtc_real *rtc_real_new(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, rtc_real_conn(r));
 	KUNIT_ASSERT_NOT_NULL(test, rtc_real_conn(r)->xpt_rtc);
 	return r;
+}
+
+static struct rtc_real *rtc_real_new(struct kunit *test)
+{
+	return __rtc_real_new(test, true);
 }
 
 static void rtc_real_send_calls(struct kunit *test, struct rtc_real *r,
@@ -3322,6 +2851,620 @@ static void rtc_real_read_replies(struct kunit *test, struct rtc_real *r,
 			KUNIT_EXPECT_EQ(test, be32_to_cpu(p[8 + j]),
 					x * 2654435761u + j);
 	}
+}
+
+/*
+ * TCP flat combining (svcsock.c), on rtc_real_new()'s accepted
+ * connection: a real svc_sock with svc_tcp_ops, of a real service.  Each
+ * reply sender holds its own svc_rqst, from svc_rqst_alloc() with its
+ * pages from svc_alloc_arg(), its reply in rq_res as svc_process() sets
+ * it up.  Every record goes out on the socket, and the client reads them
+ * back.  The svc_tcp_kunit_hooks send hook only watches (which sender
+ * sent each record, and that it held xpt_mutex); the wait hook marks a
+ * queued sender parked.
+ */
+#define RTC_TCP_NSENDERS	(3 * SVC_TCP_SEND_BATCH + 1)
+/* So long that a sender left to its timeout shows in the elapsed time. */
+#define RTC_TCP_WAIT_MS		30000
+/* A record sent by a task that is not one of the senders */
+#define RTC_TCP_NOBODY		UINT_MAX
+
+struct rtc_tcp_set;
+
+struct rtc_tcp_sender {
+	struct work_struct	work;
+	struct rtc_tcp_set	*set;
+	struct svc_rqst		*rqstp;		/* NULL: a backchannel Call */
+	struct xdr_buf		*xdr;		/* rqstp's rq_res, or bc_xdr */
+	struct xdr_buf		bc_xdr;		/* a backchannel Call's */
+	/* The kworker running this sender, while it runs */
+	struct task_struct	*running;
+	/* Its trylock failed and it is about to sleep (the wait hook ran) */
+	bool			parked;
+	int			result;
+};
+
+struct rtc_tcp_set {
+	struct rtc_real		*r;
+	struct svc_sock		*svsk;		/* r's connection */
+	struct rtc_tcp_sender	senders[RTC_TCP_NSENDERS];
+	unsigned int		nsenders;
+	/* Written by the send hook, under xpt_mutex, in send order */
+	unsigned int		log[RTC_TCP_NSENDERS];	/* whose record */
+	unsigned int		by[RTC_TCP_NSENDERS];	/* sent by sender */
+	unsigned int		nlog;
+	unsigned int		bad;
+};
+
+static struct rtc_tcp_set *rtc_tcp_cur;
+
+/* The sender running in this task, if any: one sender per kworker at a time. */
+static unsigned int rtc_tcp_sender_id(struct rtc_tcp_set *set)
+{
+	unsigned int i;
+
+	for (i = 0; i < set->nsenders; i++)
+		if (READ_ONCE(set->senders[i].running) == current)
+			return i;
+	return RTC_TCP_NOBODY;
+}
+
+/*
+ * Log each record about to be sent on the current test's svc_sock, then
+ * let it be sent (return false): the hook watches and replaces nothing.
+ * The senders run in kworkers, where kunit_get_current_test() is NULL,
+ * so the test is found through rtc_tcp_cur rather than through current.
+ */
+static bool rtc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
+			    struct xdr_buf *xdr, rpc_fraghdr marker, int *sent)
+{
+	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
+	unsigned int i;
+
+	if (!set || svsk != set->svsk)
+		return false;
+	for (i = 0; i < set->nsenders; i++)
+		if (set->senders[i].xdr == xdr)
+			break;
+	if (i == set->nsenders ||
+	    !mutex_is_locked(&svsk->sk_xprt.xpt_mutex) ||
+	    set->senders[i].rqstp != rqstp ||
+	    marker != cpu_to_be32(RPC_LAST_STREAM_FRAGMENT | xdr->len) ||
+	    set->nlog >= RTC_TCP_NSENDERS) {
+		set->bad++;
+	} else {
+		set->log[set->nlog] = i;
+		set->by[set->nlog] = rtc_tcp_sender_id(set);
+		set->nlog++;
+	}
+	return false;
+}
+
+/*
+ * Called by a sender whose trylock failed, just before it sleeps: from
+ * here on it sends nothing until it is handed the role, its record is
+ * sent, or its wait times out.
+ */
+static unsigned long rtc_tcp_wait_jiffies(const struct svc_sock *svsk)
+{
+	struct rtc_tcp_set *set = READ_ONCE(rtc_tcp_cur);
+	unsigned int id;
+
+	if (!set || svsk != set->svsk)
+		return 0;
+	id = rtc_tcp_sender_id(set);
+	if (id != RTC_TCP_NOBODY)
+		WRITE_ONCE(set->senders[id].parked, true);
+	return msecs_to_jiffies(RTC_TCP_WAIT_MS);
+}
+
+static const struct svc_tcp_kunit_hooks rtc_tcp_hooks = {
+	.sendmsg	= rtc_tcp_sendmsg,
+	.wait		= rtc_tcp_wait_jiffies,
+};
+
+static void rtc_tcp_sender_fn(struct work_struct *work)
+{
+	struct rtc_tcp_sender *s = container_of(work, struct rtc_tcp_sender,
+						work);
+
+	WRITE_ONCE(s->running, current);
+	s->result = __svc_tcp_send(s->set->svsk, s->rqstp, s->xdr,
+				   cpu_to_be32(RPC_LAST_STREAM_FRAGMENT |
+					       s->xdr->len));
+	WRITE_ONCE(s->running, NULL);
+}
+
+/*
+ * Start the senders one at a time, each parked (queued, trylock failed,
+ * about to sleep) before the next starts, so that queue order is index
+ * order and no sender's trylock can still win after the caller's
+ * release.  The caller holds xpt_mutex.  False if one did not park.
+ */
+static bool rtc_tcp_start(struct rtc_tcp_set *set)
+{
+	unsigned int i, tries;
+
+	for (i = 0; i < set->nsenders; i++) {
+		queue_work(system_unbound_wq, &set->senders[i].work);
+		for (tries = 0; !READ_ONCE(set->senders[i].parked); tries++) {
+			if (tries == 20000)
+				return false;
+			usleep_range(200, 500);
+		}
+	}
+	return true;
+}
+
+/*
+ * Wait for every sender to return, then disarm the hooks.  Runs on the
+ * pass path before the checks, and again as a kunit action at test exit
+ * (harmless twice), so a failed assertion cannot leave them armed.
+ */
+static void rtc_tcp_cleanup(void *data)
+{
+	struct rtc_tcp_set *set = data;
+	unsigned int i;
+
+	for (i = 0; i < set->nsenders; i++)
+		flush_work(&set->senders[i].work);
+	RCU_INIT_POINTER(svc_tcp_kunit_hooks, NULL);
+	WRITE_ONCE(rtc_tcp_cur, NULL);
+	/* No caller is left inside the hooks, or reading set, after this. */
+	synchronize_rcu();
+}
+
+/* Sender @i's record: i + 1 words, word j being (i << 16) | j. */
+static unsigned int rtc_tcp_record_len(unsigned int i)
+{
+	return (i + 1) * sizeof(__be32);
+}
+
+static void rtc_tcp_record_fill(__be32 *p, unsigned int i)
+{
+	unsigned int j;
+
+	for (j = 0; j <= i; j++)
+		p[j] = cpu_to_be32(i << 16 | j);
+}
+
+static void rtc_tcp_rqst_free(void *data)
+{
+	svc_rqst_free(data);
+}
+
+/*
+ * A reply of @len bytes on @set's connection, from a request as a server
+ * thread holds one: rq_res as svc_process() sets it up, the reply in its
+ * head, in rq_respages[0].
+ */
+static struct svc_rqst *rtc_tcp_reply_new(struct kunit *test,
+					  struct rtc_tcp_set *set,
+					  unsigned int i)
+{
+	struct svc_serv *serv = set->r->serv;
+	struct svc_rqst *rqstp;
+	struct xdr_buf *res;
+
+	rqstp = svc_rqst_alloc(serv, &serv->sv_pools[0], NUMA_NO_NODE);
+	KUNIT_ASSERT_NOT_NULL(test, rqstp);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+				rtc_tcp_rqst_free, rqstp), 0);
+	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(rqstp));
+	rqstp->rq_xprt = &set->svsk->sk_xprt;
+	res = &rqstp->rq_res;
+	rqstp->rq_next_page = &rqstp->rq_respages[1];
+	res->head[0].iov_base = page_address(rqstp->rq_respages[0]);
+	res->head[0].iov_len = rtc_tcp_record_len(i);
+	res->pages = rqstp->rq_next_page;
+	res->page_base = 0;
+	res->page_len = 0;
+	res->buflen = PAGE_SIZE;
+	res->tail[0].iov_base = NULL;
+	res->tail[0].iov_len = 0;
+	res->len = rtc_tcp_record_len(i);
+	rtc_tcp_record_fill(res->head[0].iov_base, i);
+	return rqstp;
+}
+
+/*
+ * @nsenders senders on a real connection: every third one a backchannel
+ * Call (its message in a kmalloc'd buffer, as an rpc_rqst's is), the rest
+ * replies.  The client's window is the default: the records fit in it.
+ */
+static struct rtc_tcp_set *rtc_tcp_set_new(struct kunit *test,
+					   unsigned int nsenders)
+{
+	struct rtc_tcp_set *set = kunit_kzalloc(test, sizeof(*set), GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, set);
+	set->r = __rtc_real_new(test, false);
+	set->svsk = container_of(rtc_real_conn(set->r), struct svc_sock,
+				 sk_xprt);
+	set->nsenders = nsenders;
+	for (i = 0; i < nsenders; i++) {
+		struct rtc_tcp_sender *s = &set->senders[i];
+
+		INIT_WORK(&s->work, rtc_tcp_sender_fn);
+		s->set = set;
+		if (i % 3) {
+			s->rqstp = rtc_tcp_reply_new(test, set, i);
+			s->xdr = &s->rqstp->rq_res;
+		} else {
+			__be32 *buf = kunit_kzalloc(test, rtc_tcp_record_len(i),
+						    GFP_KERNEL);
+
+			KUNIT_ASSERT_NOT_NULL(test, buf);
+			rtc_tcp_record_fill(buf, i);
+			s->bc_xdr.head[0].iov_base = buf;
+			s->bc_xdr.head[0].iov_len = rtc_tcp_record_len(i);
+			s->bc_xdr.len = rtc_tcp_record_len(i);
+			s->bc_xdr.buflen = rtc_tcp_record_len(i);
+			s->xdr = &s->bc_xdr;
+		}
+	}
+	/* Registered after the allocations, so it runs before they go. */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, rtc_tcp_cleanup, set),
+			0);
+	WRITE_ONCE(rtc_tcp_cur, set);
+	rcu_assign_pointer(svc_tcp_kunit_hooks, &rtc_tcp_hooks);
+	return set;
+}
+
+/*
+ * The client reads every record, in queue order, each whole: the bytes
+ * on the stream are the ones each sender queued.
+ */
+static void rtc_tcp_read_records(struct kunit *test, struct rtc_tcp_set *set)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(RTC_REAL_WAIT_MS);
+	size_t len = 0, got = 0, off = 0;
+	unsigned int i, j;
+	__be32 *buf;
+
+	for (i = 0; i < set->nsenders; i++)
+		len += sizeof(__be32) + rtc_tcp_record_len(i);
+	if (!len)
+		return;
+	buf = kunit_kzalloc(test, len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	while (got < len && time_before(jiffies, deadline)) {
+		struct msghdr msg = { .msg_flags = MSG_DONTWAIT };
+		struct kvec iov = {
+			.iov_base = (u8 *)buf + got,
+			.iov_len = len - got,
+		};
+		int ret = kernel_recvmsg(set->r->client, &msg, &iov, 1,
+					 iov.iov_len, MSG_DONTWAIT);
+
+		if (ret > 0)
+			got += ret;
+		else if (ret == -EAGAIN)
+			msleep(1);
+		else
+			break;
+	}
+	KUNIT_ASSERT_EQ(test, got, len);
+	for (i = 0; i < set->nsenders; i++) {
+		const __be32 *p = buf + off;
+
+		KUNIT_EXPECT_EQ(test, be32_to_cpu(p[0]),
+				RPC_LAST_STREAM_FRAGMENT |
+				rtc_tcp_record_len(i));
+		for (j = 0; j <= i; j++)
+			KUNIT_EXPECT_EQ(test, be32_to_cpu(p[1 + j]),
+					i << 16 | j);
+		off += 1 + i + 1;
+	}
+}
+
+/*
+ * Every rtc pass on the connection flushed: no reply left queued,
+ * xpt_mutex free, and no run or rqst of the service in use.
+ */
+static void rtc_tcp_set_done(struct kunit *test, struct rtc_tcp_set *set)
+{
+	struct svc_xprt *xprt = &set->svsk->sk_xprt;
+	struct svc_rtc_conn *conn = xprt->xpt_rtc;
+
+	rtc_tcp_cleanup(set);
+	flush_work(&conn->work);
+	flush_work(&conn->work_alt);
+	flush_work(&conn->work);
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&xprt->xpt_mutex));
+	KUNIT_EXPECT_EQ(test, rtc_active(set->r->serv), 0);
+}
+
+/*
+ * Every record sent once, under xpt_mutex, in queue order; every sender
+ * got its own result; no sender sent more than its bound; the mutex ends
+ * free with nothing queued.
+ */
+static void rtc_tcp_expect_done(struct kunit *test, struct rtc_tcp_set *set,
+				u64 start)
+{
+	struct svc_sock *svsk = set->svsk;
+	unsigned int i, k, n;
+
+	KUNIT_EXPECT_EQ(test, set->bad, 0U);
+	KUNIT_EXPECT_EQ(test, set->nlog, set->nsenders);
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_EQ(test, set->log[k], k);
+	for (i = 0; i < set->nsenders; i++) {
+		struct rtc_tcp_sender *s = &set->senders[i];
+		unsigned int max = SVC_TCP_SEND_BATCH;
+
+		KUNIT_EXPECT_EQ(test, s->result,
+				(int)(s->xdr->len + sizeof(__be32)));
+		if (s->rqstp)
+			max += SVC_TCP_COMBINE_BUDGET;
+		for (n = 0, k = 0; k < set->nlog; k++)
+			n += set->by[k] == i;
+		KUNIT_EXPECT_LE(test, n, max);
+	}
+	/* Nothing waited out its timeout: the role was handed on each time. */
+	KUNIT_EXPECT_LT(test, ktime_get_ns() - start,
+			(u64)RTC_TCP_WAIT_MS * NSEC_PER_MSEC / 2);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&svsk->sk_xprt.xpt_mutex));
+	KUNIT_EXPECT_TRUE(test, llist_empty(&svsk->sk_send_queue));
+	KUNIT_EXPECT_NULL(test, svsk->sk_send_held);
+	rtc_tcp_read_records(test, set);
+}
+
+/*
+ * Senders queued behind a holder: the holder's release hands the role to
+ * the oldest, and each combiner sends a bounded run before handing on.
+ */
+static void rtc_tcp_combine_fifo(struct kunit *test)
+{
+	struct rtc_tcp_set *set = rtc_tcp_set_new(test, RTC_TCP_NSENDERS);
+	struct svc_xprt *xprt = &set->svsk->sk_xprt;
+	unsigned int k;
+	bool queued;
+	u64 start;
+
+	mutex_lock(&xprt->xpt_mutex);
+	queued = rtc_tcp_start(set);
+	start = ktime_get_ns();
+	svc_tcp_xpo_send_unlock(xprt);
+	rtc_tcp_cleanup(set);
+	KUNIT_EXPECT_TRUE(test, queued);
+	rtc_tcp_expect_done(test, set, start);
+	/* The releasing holder (this task) sent none of them. */
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
+	rtc_tcp_set_done(test, set);
+}
+
+struct rtc_tcp_gate {
+	struct svc_rtc_send	send;
+	struct rtc_tcp_set	*set;
+	bool			locked;
+	bool			queued;
+};
+
+/* An rtc FIFO reply whose "send" queues the TCP senders behind it. */
+static void rtc_tcp_gate_fn(struct svc_xprt *xprt, struct svc_rtc_send *send,
+			    bool dead)
+{
+	struct rtc_tcp_gate *g = container_of(send, struct rtc_tcp_gate, send);
+
+	g->locked = !dead && mutex_is_locked(&xprt->xpt_mutex);
+	g->queued = !dead && rtc_tcp_start(g->set);
+}
+
+/*
+ * The rtc FIFO's release, with senders queued during its batch, sends
+ * none of them (the work item stays within its own budget) and hands the
+ * role to the oldest, which sends its own record first.
+ */
+static void rtc_tcp_rtc_release_hands_off(struct kunit *test)
+{
+	struct rtc_tcp_gate *g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_xprt *xprt;
+	unsigned int k;
+	u64 start;
+
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	set = rtc_tcp_set_new(test, SVC_TCP_SEND_BATCH + 2);
+	xprt = &set->svsk->sk_xprt;
+	g->send.fn = rtc_tcp_gate_fn;
+	g->set = set;
+	llist_add(&g->send.node, &xprt->xpt_rtc->sendq);
+	start = ktime_get_ns();
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(xprt->xpt_rtc, false), 1U);
+	rtc_tcp_cleanup(set);
+	KUNIT_EXPECT_TRUE(test, g->locked);
+	KUNIT_EXPECT_TRUE(test, g->queued);
+	rtc_tcp_expect_done(test, set, start);
+	/* The rtc release (this task) sent none of them. */
+	for (k = 0; k < set->nlog; k++)
+		KUNIT_EXPECT_NE(test, set->by[k], RTC_TCP_NOBODY);
+	if (set->nlog)
+		KUNIT_EXPECT_EQ(test, set->by[0], 0U);
+	rtc_tcp_set_done(test, set);
+}
+
+/*
+ * A drain that misses xpt_mutex sends nothing, sets WANT and returns;
+ * the holder's release clears WANT and kicks the work item, whose pass
+ * sends the reply exactly once, under the mutex.  Deterministic order:
+ * this task is the holder.
+ */
+static void rtc_s0_miss_release_kicks(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	set = rtc_tcp_set_new(test, 0);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	s->send.fn = rtc_s0_send_fn;
+	rtc_s0_stats_begin(test, &st);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_EXPECT_TRUE(test, conn->drain_missed);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 0);
+	svc_tcp_xpo_send_unlock(xprt);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	rtc_s0_flush(conn);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_TRUE(test, s->locked);
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	KUNIT_EXPECT_EQ(test, conn->calls_since_miss, 0U);
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+	rtc_s0_stats_expect(test, &st, 1, 0, 1);
+	rtc_tcp_set_done(test, set);
+}
+
+/*
+ * The holder unlocks, the drain's next trylock wins before the holder
+ * tests WANT: the win clears WANT (self_clear) and the holder's late
+ * test finds it clear and kicks nothing.  Deterministic order: this task
+ * plays both sides, the holder's unlock and its WANT test split.
+ */
+static void rtc_s0_win_clears_want(struct kunit *test)
+{
+	struct rtc_s0_send *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	set = rtc_tcp_set_new(test, 0);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	s->send.fn = rtc_s0_send_fn;
+	rtc_s0_stats_begin(test, &st);
+
+	mutex_lock(&xprt->xpt_mutex);
+	llist_add(&s->send.node, &conn->sendq);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 0U);
+	KUNIT_EXPECT_TRUE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	mutex_unlock(&xprt->xpt_mutex);
+	KUNIT_EXPECT_EQ(test, svc_rtc_drain_sends(conn, false), 1U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_FALSE(test, conn->drain_missed);
+	smp_mb();
+	svc_rtc_send_released(xprt);
+	rtc_s0_flush(conn);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&s->calls), 1);
+	KUNIT_EXPECT_TRUE(test, s->locked);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&xprt->xpt_mutex));
+	rtc_s0_stats_expect(test, &st, 1, 1, 0);
+	rtc_tcp_set_done(test, set);
+}
+
+struct rtc_s0_holder {
+	struct work_struct	work;
+	struct svc_xprt		*xprt;
+	struct completion	locked;
+	unsigned int		hold_us;
+};
+
+/* Take xpt_mutex, hold it a while, release through the S-0 helper. */
+static void rtc_s0_holder_fn(struct work_struct *work)
+{
+	struct rtc_s0_holder *h = container_of(work, struct rtc_s0_holder,
+					       work);
+
+	mutex_lock(&h->xprt->xpt_mutex);
+	complete(&h->locked);
+	if (h->hold_us)
+		udelay(h->hold_us);
+	svc_tcp_xpo_send_unlock(h->xprt);
+}
+
+#define RTC_S0_RACE_ITERS	2000
+
+/*
+ * No lost reply when a release races the miss: two kworkers, racing
+ * (not a fixed order).  Odd rounds wait until the holder has the mutex
+ * (the drain then misses, and the release lands somewhere in or after
+ * the miss sequence); even rounds do not wait.  Each round a holder kworker takes and releases
+ * xpt_mutex while a reply is queued with svc_rtc_queue_send(), whose
+ * pass drains it.  After the holder and every pass are flushed the
+ * reply must have been sent exactly once: a miss whose release kick
+ * was lost would leave it queued (the pass does not kick itself after a
+ * miss).  At the end WANT is clear and, with counters, every miss's
+ * WANT was cleared once.
+ */
+static void rtc_s0_release_races_miss(struct kunit *test)
+{
+	struct rtc_s0_send *sends;
+	struct rtc_s0_holder h;
+	struct rtc_tcp_set *set;
+	struct svc_rtc_conn *conn;
+	struct svc_xprt *xprt;
+	struct svc_s0_stats st;
+	unsigned int i, lost = 0, twice = 0;
+
+	sends = kunit_kcalloc(test, RTC_S0_RACE_ITERS, sizeof(*sends),
+			      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sends);
+	set = rtc_tcp_set_new(test, 0);
+	xprt = &set->svsk->sk_xprt;
+	conn = xprt->xpt_rtc;
+	h.xprt = xprt;
+	init_completion(&h.locked);
+	INIT_WORK_ONSTACK(&h.work, rtc_s0_holder_fn);
+	rtc_s0_stats_begin(test, &st);
+
+	for (i = 0; i < RTC_S0_RACE_ITERS; i++) {
+		struct rtc_s0_send *s = &sends[i];
+
+		s->send.fn = rtc_s0_send_fn;
+		h.hold_us = get_random_u32_below(i & 1 ? 200 : 20);
+		reinit_completion(&h.locked);
+		queue_work(system_unbound_wq, &h.work);
+		if (i & 1)
+			wait_for_completion(&h.locked);
+		svc_rtc_queue_send(xprt, &s->send);
+		flush_work(&h.work);
+		rtc_s0_flush(conn);
+		lost += atomic_read(&s->calls) == 0;
+		twice += atomic_read(&s->calls) > 1;
+		if (atomic_read(&s->calls) == 0)
+			break;
+	}
+	destroy_work_on_stack(&h.work);
+	KUNIT_EXPECT_EQ(test, lost, 0U);
+	KUNIT_EXPECT_EQ(test, twice, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(SVC_RTC_SEND_WANT, &conn->flags));
+	KUNIT_EXPECT_NULL(test, conn->pending);
+	KUNIT_EXPECT_TRUE(test, llist_empty(&conn->sendq));
+#if IS_ENABLED(CONFIG_SUNRPC_DEBUG)
+	{
+		struct svc_s0_stats now;
+
+		svc_s0_stats_sum(&now);
+		KUNIT_EXPECT_EQ(test, now.drain_miss - st.drain_miss,
+				(now.drain_self_clear - st.drain_self_clear) +
+				(now.drain_recheck_hit - st.drain_recheck_hit));
+		kunit_info(test, "misses %llu second_win %llu\n",
+			   now.drain_miss - st.drain_miss,
+			   now.drain_second_win - st.drain_second_win);
+		KUNIT_EXPECT_EQ(test, svc_s0_stats_set("0", NULL), 0);
+	}
+#endif
+	/* A stranded reply is released unsent when the service goes. */
+	rtc_tcp_set_done(test, set);
 }
 
 /*
