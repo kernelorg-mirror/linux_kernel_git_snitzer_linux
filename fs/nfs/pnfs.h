@@ -504,6 +504,28 @@ static inline void pnfs_put_ds_dev(struct nfs4_deviceid_node *dev)
 		nfs4_put_deviceid_node(dev);
 }
 
+/*
+ * Put the device node reference carried by an in-flight I/O unless that
+ * may free the node: true if it was put, or there was none.  A node that
+ * may not be cached is unhashed by the put that leaves its cache's
+ * reference alone (nfs4_put_deviceid_node()), so that one is not put
+ * here either.  The flag is only ever cleared, which raises the bar no
+ * higher than needed.
+ */
+static inline bool pnfs_put_ds_dev_not_last(struct nfs4_deviceid_node *dev)
+{
+	if (!dev)
+		return true;
+	return atomic_add_unless(&dev->ref, -1,
+			test_bit(NFS_DEVICEID_NOCACHE, &dev->flags) ? 2 : 1);
+}
+
+/* Put a layout segment reference unless it is the last: true if put */
+static inline bool pnfs_put_lseg_not_last(struct pnfs_layout_segment *lseg)
+{
+	return !lseg || refcount_dec_not_one(&lseg->pls_refcount);
+}
+
 void nfs4_mark_deviceid_unavailable(struct nfs4_deviceid_node *node);
 bool nfs4_test_deviceid_unavailable(struct nfs4_deviceid_node *node);
 void nfs4_deviceid_purge_client(const struct nfs_client *);
