@@ -1224,7 +1224,7 @@ static void rtc_e2e_serve_xprt(struct kunit *test, struct svc_serv *serv,
  * queue the stopped thread left) is run out here, so that a case starts
  * with the connection idle and nothing queued.
  */
-static void rtc_e2e_settle(struct kunit *test, struct svc_serv *serv)
+static void rtc_e2e_quiesce(struct kunit *test, struct svc_serv *serv)
 {
 	struct svc_xprt *x;
 	unsigned int i;
@@ -1263,7 +1263,7 @@ static struct rtc_e2e *rtc_e2e_new(struct kunit *test, u32 proc)
 	rtc_e2e_setup(test, &r->e, proc);
 	rtc_e2e_cur = &r->e;
 	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(r->serv, 2), 0);
-	rtc_e2e_settle(test, r->serv);
+	rtc_e2e_quiesce(test, r->serv);
 	KUNIT_ASSERT_FALSE(test, test_bit(XPT_BUSY, &r->e.xprt->xpt_flags));
 	return &r->e;
 }
@@ -1279,7 +1279,7 @@ static struct rtc_e2e *rtc_e2e_new2(struct kunit *test, u32 proc,
 	rtc_e2e_setup(test, &r->e2, proc);
 	rtc_e2e_cur = &r->e;
 	KUNIT_ASSERT_EQ(test, svc_rtc_pool_set(r->serv, 2), 0);
-	rtc_e2e_settle(test, r->serv);
+	rtc_e2e_quiesce(test, r->serv);
 	KUNIT_ASSERT_FALSE(test, test_bit(XPT_BUSY, &r->e.xprt->xpt_flags));
 	KUNIT_ASSERT_FALSE(test, test_bit(XPT_BUSY, &r->e2.xprt->xpt_flags));
 	*e2 = &r->e2;

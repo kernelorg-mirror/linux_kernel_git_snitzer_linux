@@ -58,13 +58,14 @@ needed `=Y`.
   transport's state, not an rtc bug.  These are the places to look
   first, all in `604d216fca92` unless noted:
   1. **The accept-time pass.** The accept sets `XPT_DATA`.
-     `rtc_e2e_settle()` drains the work item and serves anything a
+     `rtc_e2e_quiesce()` drains the work item and serves anything a
      stopped thread left queued, then asserts `XPT_BUSY` is clear.  If
-     that assertion fails, the transport sat busy somewhere the settle
+     that assertion fails, the transport sat busy somewhere `rtc_e2e_quiesce()`
      does not look.
   2. **The fixture's `XPT_BUSY`** (`67bac035d26e`): `rtc_fixture_new()`
      asserts `!test_and_set_bit(XPT_BUSY)` right after the accept, with
-     no settle.  If it trips, give the fixture the same settle.
+     no wait for that pass.  If it trips, have the fixture call
+     `rtc_e2e_quiesce()` too.
   3. **`rtc_e2e_recvs()`** counts whole calls below the server socket's
      `copied_seq`.  A receive that reads ahead (one read taking two
      records) would count calls as received before they are served.
