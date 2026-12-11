@@ -54,6 +54,8 @@
 #include <linux/jump_label.h>
 #include <kunit/visibility.h>
 
+#include <linux/nfs.h>
+#include <linux/nfs4.h>
 #include <linux/sunrpc/types.h>
 #include <linux/sunrpc/clnt.h>
 #include <linux/sunrpc/xdr.h>
@@ -68,6 +70,7 @@
 #include "sunrpc.h"
 #include "netns.h"
 #include <linux/debugfs.h>
+#include <linux/nfs_dio.h>
 
 #define RPCDBG_FACILITY	RPCDBG_SVCXPRT
 
@@ -81,6 +84,17 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_copy_below);
 module_param(svc_tcp_rx_copy_below, uint, 0644);
 MODULE_PARM_DESC(svc_tcp_rx_copy_below,
 		 "Copy, rather than loan, whole RPC records of at most this many bytes (0: loan all)");
+
+/*
+ * Loan only records whose pages a direct write could take as a copy's
+ * would (svc_tcp_rx_loan_tiles()).  KUnit clears it for the tests whose
+ * fixtures lay frags out anywhere; nothing else does.
+ */
+VISIBLE_IF_KUNIT bool svc_tcp_rx_loan_tiled_only __read_mostly = true;
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_loan_tiled_only);
+
+/* Records copied because their loan would not split direct; per CPU. */
+static DEFINE_PER_CPU(u64, svc_tcp_rx_loan_skipped);
 
 /*
  * Asked once the marker is in.  The record is whole in this fragment when
@@ -427,9 +441,37 @@ static unsigned int svc_tcp_rx_rcvbuf_effective(void)
  * parks off-thread, never retried by the client.
  */
 static bool svc_tcp_rx_region_reads __read_mostly;
-module_param(svc_tcp_rx_region_reads, bool, 0644);
+
+/* Y also re-arms a carve that failed: the next READ tries again. */
+static void svc_tcp_rx_region_reads_store(bool on)
+{
+	WRITE_ONCE(svc_tcp_rx_region_reads, on);
+	if (on)
+		page_pool_rx_region_rearm();
+}
+
+static int svc_tcp_rx_region_reads_set(const char *val,
+				       const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val ?: "1", &on);
+
+	if (ret)
+		return ret;
+	svc_tcp_rx_region_reads_store(on);
+	return 0;
+}
+
+static const struct kernel_param_ops svc_tcp_rx_region_reads_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = svc_tcp_rx_region_reads_set,
+	.get = param_get_bool,
+};
+module_param_cb(svc_tcp_rx_region_reads, &svc_tcp_rx_region_reads_ops,
+		&svc_tcp_rx_region_reads, 0644);
+__MODULE_PARM_TYPE(svc_tcp_rx_region_reads, "bool");
 MODULE_PARM_DESC(svc_tcp_rx_region_reads,
-		 "Confine NFSD READ payloads to the rx region, served by direct I/O (default: N; the region is off unless rx_region_dev is set or svc_tcp_rx_region_reads=Y; autosize sizes a region once opted in, it does not enable one)");
+		 "Confine NFSD READ payloads to the rx region, served by direct I/O; N serves them unconfined (the region is carved at the first READ unless rx_region_dev already carved one; autosize sizes a region once opted in, it does not enable one; Y re-arms a carve that failed)");
 
 /*
  * svc_tcp_rx_region_conn_share and rx_loan/sunrpc/conn_share, one for all;
@@ -501,6 +543,12 @@ struct svc_tcp_rx_budget {
 	atomic64_t		bounce_refused;
 	/* confined NFSD READs (svc_tcp_rx_region_read) */
 	atomic64_t		read_unconfined;
+	/*
+	 * of those, served because rx_loan_tx_bind() failed: no region yet
+	 * (the first carve still allocating), a failed carve, or no READ
+	 * descriptors (rx_loan_txs_failed, which no write re-arms)
+	 */
+	atomic64_t		read_unbound;
 	atomic64_t		read_short;
 	atomic64_t		share_stalls;
 	/* the targets' windows (svc_tcp_rx_target_window) */
@@ -960,7 +1008,7 @@ static const struct kernel_param_ops svc_tcp_rx_conn_share_ops = {
 module_param_cb(svc_tcp_rx_region_conn_share, &svc_tcp_rx_conn_share_ops,
 		NULL, 0644);
 MODULE_PARM_DESC(svc_tcp_rx_region_conn_share,
-		 "Most rx region pages one connection's READ replies may hold (0: auto, the READ partition over the open connections, at most 2048 pages and at least one largest READ, with at most two largest READs in flight; read back as \"0 (auto)\")");
+		 "Most rx region pages one connection's READ replies may hold (0: auto, the READ partition over the open connections, at most 2048 pages and at least one largest READ; read back as \"0 (auto)\")");
 
 /*
  * A window of loaned records for each target.  A program names a call's
@@ -1104,7 +1152,7 @@ static void svc_tcp_rx_target_unwait_locked(struct svc_sock *svsk)
 	svsk->sk_rx_target_wait = NULL;
 }
 
-/* A transport going away, or admitted elsewhere, stops waiting. */
+/* A transport going away, admitted elsewhere or reading on unadmitted stops waiting. */
 static void svc_tcp_rx_target_forget(struct svc_sock *svsk)
 {
 	struct svc_tcp_rx_target *t = READ_ONCE(svsk->sk_rx_target_wait);
@@ -1170,6 +1218,33 @@ static void svc_tcp_rx_target_put(struct svc_tcp_rx_state *state)
 #define SVC_RX_TARGET_HEAD	512
 
 /*
+ * Ask @fn about a call from its first bytes: the @plen (>= the prefix)
+ * already read, at @prefix, then what follows of it, @len bytes at @offset
+ * in @skb (as many whole words as fit SVC_RX_TARGET_HEAD).  False if they
+ * cannot be read; else *@key is the hook's answer and *@place (if not NULL)
+ * what it filled.
+ */
+static bool svc_tcp_rx_ask_hook(svc_rx_target_fn fn, const void *prefix,
+				unsigned int plen, u32 vers, u32 proc,
+				const struct sk_buff *skb, unsigned int offset,
+				unsigned int len, struct svc_rx_place *place,
+				u32 *key)
+{
+	__be32 head[SVC_RX_TARGET_HEAD / XDR_UNIT];
+	unsigned int n;
+
+	if (WARN_ON_ONCE(plen > sizeof(head)))
+		return false;
+	memcpy(head, prefix, plen);
+	n = min_t(unsigned int, len, sizeof(head) - plen);
+	if (skb_copy_bits(skb, offset, (u8 *)head + plen, n))
+		return false;
+	n = (plen + n) & ~(XDR_UNIT - 1);
+	*key = fn(vers, proc, head, n, place);
+	return true;
+}
+
+/*
  * Admit @rqstp's record to its target's window, at its first skb that
  * carries region pages (@skb from @offset, @len of the record in it).
  * True: counted, or not a record any window counts (no window, no hook for
@@ -1188,8 +1263,6 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
 	struct svc_tcp_rx_target *t;
 	struct svc_sock *pos;
 	svc_rx_target_fn fn;
-	__be32 head[SVC_RX_TARGET_HEAD / XDR_UNIT];
-	unsigned int n;
 	u32 key;
 
 	if (state->target_counted)
@@ -1199,13 +1272,12 @@ static bool svc_tcp_rx_target_admit(struct svc_sock *svsk,
 	fn = svc_rx_target_hook(state->target_prog);
 	if (!fn)
 		goto pass;
-	memcpy(head, page_address(rqstp->rq_pages[0]), SVC_TCP_RX_FIXED_BYTES);
-	n = min_t(unsigned int, len, sizeof(head) - SVC_TCP_RX_FIXED_BYTES);
-	n &= ~(XDR_UNIT - 1);
-	if (skb_copy_bits(skb, offset, (u8 *)head + SVC_TCP_RX_FIXED_BYTES, n))
+	if (!svc_tcp_rx_ask_hook(fn, page_address(rqstp->rq_pages[0]) +
+				 state->pad, SVC_TCP_RX_FIXED_BYTES,
+				 state->target_vers,
+				 state->target_proc, skb, offset, len, NULL,
+				 &key))
 		goto pass;	/* unreadable: the walk says so */
-	key = fn(state->target_vers, state->target_proc, head,
-		 SVC_TCP_RX_FIXED_BYTES + n);
 	if (!key) {
 		atomic64_inc(&c->target_unkeyed);
 		goto pass;
@@ -1251,11 +1323,14 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 	struct rx_loan_waiter *pos;
 	u64 copies, copy_bytes;
 	long target_inflight = 0;
-	int len;
+	u64 skipped = 0;
+	int len, cpu;
 
 	if (!c)
 		return scnprintf(buf, size, "none\n");
 	rx_loan_copies_read(&copies, &copy_bytes);
+	for_each_possible_cpu(cpu)
+		skipped += per_cpu(svc_tcp_rx_loan_skipped, cpu);
 	spin_lock_bh(&c->lb->lock);
 	list_for_each_entry(pos, &c->lb->waiters, node) {
 		if (pos->exact)
@@ -1270,8 +1345,8 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 	/* Q-B: READ fields appended to every budget's line */
 	len = scnprintf(buf, size,
 			"budget %u reserve_size %u avail %ld reserve %ld inflight %ld waiters %u admitted %llu denied %llu paused %llu overrun %llu orphaned %llu cost_factor %u hold_factor %u lent %u bounced %llu bounce_refused %llu"
-			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
-			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu\n",
+			" read_inflight %ld read_waiters %u read_admitted %llu read_parked %llu read_granted %llu read_completed %llu read_unconfined %llu read_unbound %llu read_short %llu share_stalls %llu copies %llu copy_bytes %llu"
+			" target_window %u target_inflight %ld target_paused %llu target_unkeyed %llu loan_skipped_unaligned %llu\n",
 			c->lb->budget, c->lb->reserve_size, c->lb->avail + sum.pages,
 			c->lb->reserve, (long)c->lb->inflight_count + sum.records,
 			waiters, c->lb->admitted + sum.admitted, c->lb->denied,
@@ -1283,11 +1358,12 @@ static int svc_tcp_rx_budget_format(struct svc_tcp_rx_budget *c, char *buf,
 			sum.read_inflight, read_waiters, sum.read_admitted,
 			c->lb->read_parked, c->lb->read_granted, sum.read_completed,
 			(u64)atomic64_read(&c->read_unconfined),
+			(u64)atomic64_read(&c->read_unbound),
 			(u64)atomic64_read(&c->read_short),
 			(u64)atomic64_read(&c->share_stalls), copies, copy_bytes,
 			READ_ONCE(svc_tcp_rx_target_window), target_inflight,
 			(u64)atomic64_read(&c->target_paused),
-			(u64)atomic64_read(&c->target_unkeyed));
+			(u64)atomic64_read(&c->target_unkeyed), skipped);
 	spin_unlock_bh(&c->lb->lock);
 	return len;
 }
@@ -1597,16 +1673,12 @@ VISIBLE_IF_KUNIT unsigned long svc_tcp_rx_consumer_floor(unsigned int nrthreads,
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_consumer_floor);
 
 /*
- * @serv's request contexts: its pools' maxima, or the threads running if
+ * @serv's request contexts: its thread ceiling, or the threads running if
  * more, plus the rtc pool rqsts, which receive into the same region.
  */
 static unsigned int svc_tcp_rx_serv_nthreads(struct svc_serv *serv)
 {
-	unsigned int i, threads = 0, nrpools = svc_serv_nrpools(serv);
-
-	for (i = 0; i < nrpools; i++)
-		threads += READ_ONCE(serv->sv_pools[i].sp_nrthrmax);
-	return max(threads, READ_ONCE(serv->sv_nrthreads)) +
+	return max(svc_serv_maxthreads(serv), READ_ONCE(serv->sv_nrthreads)) +
 	       READ_ONCE(serv->sv_rtc_nr);
 }
 
@@ -1675,7 +1747,8 @@ EXPORT_SYMBOL_GPL(svc_tcp_rx_consumer_stop);
 
 /**
  * svc_tcp_rx_serv_threads - @serv's thread count is being set
- * @serv: the server whose pool threads svc_set_pool_threads() sets
+ * @serv: the server whose pool threads svc_pools_publish_threads() and
+ *	svc_set_pool_threads() set
  *
  * The floor of the consumer @serv registered follows its threads (the
  * pools' maxima, or the threads running if more), so that the region,
@@ -2437,13 +2510,16 @@ svc_tcp_rx_credit_kick_locked(struct svc_tcp_rx_budget *c,
 	return rx_loan_kick_locked(c->lb, NULL, granted);
 }
 
-/* Return a READ's credit (not its overrun) and pass it on. */
+/*
+ * Return a READ's credit (not its overrun) and pass it on, to the stock of
+ * @cpu, the CPU it was granted on (rx_loan_waiter.cpu).
+ */
 static void
 svc_tcp_rx_budget_read_return(struct svc_tcp_rx_budget *c,
 			      struct rx_loan_consumer *rc, long credit,
-			      long reserve)
+			      long reserve, unsigned int cpu)
 {
-	rx_loan_grant_return(c->lb, rc, credit, reserve);
+	rx_loan_grant_return_cpu(c->lb, rc, credit, reserve, cpu);
 }
 
 /*
@@ -2753,6 +2829,28 @@ void svc_tcp_rx_budget_kunit_free(struct svc_tcp_rx_budget *c)
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_free);
 
+/* @svsk waits, by hand, on a place in the initial budget's first target. */
+void svc_tcp_rx_target_kunit_park(struct svc_sock *svsk)
+{
+	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
+
+	spin_lock_bh(&c->target_lock);
+	list_add_tail(&svsk->sk_rx_target_node, &c->targets[0].waiters);
+	svsk->sk_rx_target_wait = &c->targets[0];
+	spin_unlock_bh(&c->target_lock);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_target_kunit_park);
+
+/* @svsk is parked, or a waiter remains on the first target. */
+bool svc_tcp_rx_target_kunit_waiting(struct svc_sock *svsk)
+{
+	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
+
+	return svsk->sk_rx_target_wait || !list_empty(&svsk->sk_rx_target_node) ||
+	       !list_empty(&c->targets[0].waiters);
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_target_kunit_waiting);
+
 /* Stocked credit is available. */
 long svc_tcp_rx_budget_kunit_avail(void)
 {
@@ -2818,12 +2916,10 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_default_avail);
 struct rx_loan_consumer *svc_tcp_rx_kunit_consumer(unsigned int nrthreads,
 						   unsigned int max_payload)
 {
-	/* unpooled: svc_serv_nrpools() is 1, so it needs its one pool */
-	struct svc_pool pool = { .sp_nrthrmax = nrthreads };
 	struct svc_serv serv = {
 		.sv_nrthreads	= nrthreads,
+		.sv_maxthreads	= nrthreads,
 		.sv_max_payload	= max_payload,
-		.sv_pools	= &pool,
 	};
 	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
 
@@ -2859,19 +2955,18 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_grant);
 void svc_tcp_rx_budget_kunit_grant_return(struct svc_tcp_rx_budget *c,
 					  struct rx_loan_waiter *w)
 {
-	rx_loan_grant_return(c->lb, w->consumer, w->credit, w->reserve);
+	rx_loan_grant_return_cpu(c->lb, w->consumer, w->credit, w->reserve,
+				 w->cpu);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_budget_kunit_grant_return);
 
 /* The initial namespace's server sets @nrthreads, as svc_set_pool_threads(). */
 void svc_tcp_rx_kunit_threads(unsigned int nrthreads, unsigned int max_payload)
 {
-	/* unpooled: svc_serv_nrpools() is 1, so it needs its one pool */
-	struct svc_pool pool = { .sp_nrthrmax = nrthreads };
 	struct svc_serv serv = {
 		.sv_nrthreads	= nrthreads,
+		.sv_maxthreads	= nrthreads,
 		.sv_max_payload	= max_payload,
-		.sv_pools	= &pool,
 	};
 	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_initial();
 	struct svc_serv *was;
@@ -3240,13 +3335,13 @@ svc_tcp_rx_exchange(struct svc_tcp_rx_state **active,
 	 * checked once, at publish or, for a record that never gets there,
 	 * by svc_tcp_rx_release_refs() before its page goes back.
 	 */
-	if (WARN_ON(!state || !*empty ||
-		    state->lt.capacity != (*empty)->lt.capacity ||
-		    state->arena_pages != (*empty)->arena_pages ||
-		    svc_tcp_rx_is_empty(state) ||
-		    state->mode == SVC_TCP_RX_PUBLISHED ||
-		    !svc_tcp_rx_counts_valid(state) ||
-		    !svc_tcp_rx_is_empty(*empty)))
+	if (WARN_ON_ONCE(!state || !*empty ||
+			 state->lt.capacity != (*empty)->lt.capacity ||
+			 state->arena_pages != (*empty)->arena_pages ||
+			 svc_tcp_rx_is_empty(state) ||
+			 state->mode == SVC_TCP_RX_PUBLISHED ||
+			 !svc_tcp_rx_counts_valid(state) ||
+			 !svc_tcp_rx_is_empty(*empty)))
 		return -EINVAL;
 	swap(*active, *empty);
 	return 0;
@@ -3608,14 +3703,16 @@ struct svc_rx_region_tx {
 	u16				credit;	/* from avail */
 	u16				reserve;	/* from the reserve */
 	u32				share;	/* the connection's, at admission */
-	bool				shared;	/* counted in the connection share */
-	bool				sent;
+	u16				cpu;	/* the credit's stock (w.cpu) */
+	/* bits: the owner writes them before the handoff, alone */
+	bool				shared:1;	/* counted in the connection share */
+	bool				sent:1;
 	/*
 	 * the credit is charged to the namespace's consumer (as granted:
 	 * it may have unregistered since).  A flag, not the pointer, keeps
 	 * the descriptor in its slot; the consumer is the namespace's.
 	 */
-	bool				charged;
+	bool				charged:1;
 };
 static_assert(sizeof(struct svc_rx_region_tx) <= RX_LOAN_TX_SIZE);
 static_assert(offsetof(struct svc_rx_region_tx, tx) == 0);
@@ -3662,11 +3759,13 @@ svc_rx_region_tx_make(struct svc_rx_region_park *w, struct page **pages)
 	tx->xid = w->xid;
 	tx->credit = w->w.credit;
 	tx->reserve = w->w.reserve;
+	tx->cpu = w->w.cpu;
 	tx->share = w->share;
 	tx->shared = w->shared;	/* the share goes with the pages */
-	tx->charged = w->w.consumer;
+	tx->charged = !!w->w.consumer;
 	tx->sent = false;
-	w->shared = false;
+	w->shared = false;	/* credit, share and pages are the tx's now */
+	w->granted = false;
 	return tx;
 }
 
@@ -3674,16 +3773,15 @@ svc_rx_region_tx_make(struct svc_rx_region_park *w, struct page **pages)
 #define SVC_RX_REGION_SHARE_MAX	2048UL
 
 /*
- * Most region pages @svsk may hold once it admits an @n-page READ, out of
+ * Most region pages @svsk may hold once it admits a READ, out of
  * a READ partition of @span pages.  R, one largest READ with its direct-I/O
  * alignment page, is the floor; B is the partition over the open
- * connections, at most SVC_RX_REGION_SHARE_MAX.  A largest READ (@n == R)
- * fits within min(B, 2R), so at most two of their replies are in flight;
- * any other READ fits within B.  A nonzero svc_tcp_rx_region_conn_share is
- * the share of every READ.
+ * connections, at most SVC_RX_REGION_SHARE_MAX.  Every READ, a largest one
+ * included, fits within B, so a connection may pipeline as many largest
+ * replies as B holds.  A nonzero svc_tcp_rx_region_conn_share is the share
+ * of every READ.
  */
 VISIBLE_IF_KUNIT unsigned int svc_rx_region_share(const struct svc_sock *svsk,
-						  unsigned int n,
 						  unsigned long span)
 {
 	unsigned int share = READ_ONCE(svc_tcp_rx_region_conn_share);
@@ -3695,9 +3793,8 @@ VISIBLE_IF_KUNIT unsigned int svc_rx_region_share(const struct svc_sock *svsk,
 	r = DIV_ROUND_UP(svsk->sk_xprt.xpt_server->sv_max_payload,
 			 PAGE_SIZE) + 1;
 	conns = max(atomic_read(&svc_tcp_rx_region_conns), 1);
-	share = max_t(unsigned long, r,
-		      min(span / conns, SVC_RX_REGION_SHARE_MAX));
-	return n == r ? min(share, 2 * r) : share;
+	return max_t(unsigned long, r,
+		     min(span / conns, SVC_RX_REGION_SHARE_MAX));
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rx_region_share);
 
@@ -3757,10 +3854,9 @@ static bool svc_rx_region_share_get(struct svc_sock *svsk, unsigned int n,
  * Return @n pages of the share, then reserve it for each READ that waited
  * for room and fits, oldest first, and replay only those: each is admitted
  * on its reservation, and a waiter that does not fit stays parked, since
- * replaying it would only park it again.  A waiter that does not fit, a
- * largest READ held back by its 2R share or any READ held back by B, does
- * not hold back a smaller one behind it, so the waiters admitted are those
- * a replay of every waiter would admit.  The walk stops once B is full,
+ * replaying it would only park it again.  A waiter that does not fit within
+ * B does not hold back a smaller one behind it, so the waiters admitted are
+ * those a replay of every waiter would admit.  The walk stops once B is full,
  * since every READ is at least a page (svc_rqst_rx_region_read()).  A
  * reservation is pages in flight, so none is left without a waker.  A
  * closing connection's waiters are dropped by svc_rx_region_conn_drain(),
@@ -3782,7 +3878,7 @@ static void svc_rx_region_share_put(struct svc_sock *svsk, unsigned int n,
 			break;
 		if (!span) {
 			span = rx_loan_tx_span();
-			b = svc_rx_region_share(svsk, 0, span);
+			b = svc_rx_region_share(svsk, span);
 		}
 		cur = atomic_read(&svsk->sk_rx_region_inflight);
 		if (cur >= b)
@@ -3790,8 +3886,8 @@ static void svc_rx_region_share_put(struct svc_sock *svsk, unsigned int n,
 		/* Held back by B: pass over it on its count alone. */
 		if (cur && cur + park->count > b)
 			continue;
-		park->share = svc_rx_region_share(svsk, park->count, span);
-		/* Held back by its 2R share: pass over it too. */
+		park->share = b;
+		/* Lost the room to a concurrent admission: pass over it. */
 		if (!svc_rx_region_share_get(svsk, park->count, park->share,
 					     park->xid))
 			continue;
@@ -3814,7 +3910,7 @@ static void svc_rx_region_tx_release(struct svc_rx_region_tx *tx)
 {
 	struct svc_tcp_rx_budget *c = tx->budget;
 	struct svc_sock *svsk = tx->svsk;
-	unsigned int count = tx->tx.count, share = tx->share;
+	unsigned int count = tx->tx.count, share = tx->share, cpu = tx->cpu;
 	long credit = tx->credit, reserve = tx->reserve;
 	bool shared = tx->shared, charged = tx->charged;
 
@@ -3825,7 +3921,7 @@ static void svc_rx_region_tx_release(struct svc_rx_region_tx *tx)
 	/* the consumer it was granted to, registered or not now */
 	svc_tcp_rx_budget_read_return(c, charged ?
 				      svc_tcp_rx_net_consumer(svsk) : NULL,
-				      credit, reserve);
+				      credit, reserve, cpu);
 	if (shared)
 		svc_rx_region_share_put(svsk, count, share);
 	svc_xprt_put(&svsk->sk_xprt);
@@ -3889,15 +3985,121 @@ VISIBLE_IF_KUNIT void svc_tcp_rx_region_unconfine_op(struct svc_rqst *rqstp,
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_region_unconfine_op);
 
-/* xpo_rx_region_park_free: a parked READ is dropped before its replay. */
-VISIBLE_IF_KUNIT void svc_tcp_rx_region_park_free(struct svc_rx_region_park *park)
+/*
+ * Return what @park holds on every exit but its send: its page wait, the
+ * pages served into it, its credit (never its overrun) and its share.
+ * The credit's waiter wakes run from kick_work and the give folds into
+ * a serve pass on this CPU, so a drop from a wake never nests.
+ */
+/*
+ * Put back a copied park's share bias (§4), carrying the park's share as
+ * every put does.
+ */
+static void svc_rx_region_extra_put(struct svc_rx_region_park *park)
 {
-	/* Granted while parked: its credit (never its overrun) goes back. */
+	unsigned int extra = park->extra;
+
+	if (!extra)
+		return;
+	park->extra = 0;
+	svc_rx_region_share_put(park->svsk, extra, park->share);
+}
+
+/*
+ * A parked WRITE+READ holds a copy of its payload, which no slot or credit
+ * bounds: stall its connection until the copy replays.  The bias exceeds
+ * every share a put can carry (SVC_RX_REGION_SHARE_MAX), so no put can
+ * unstall the connection while it is held (review r2 P2).
+ */
+static void svc_rx_region_extra_get(struct svc_rx_region_park *park)
+{
+	struct svc_sock *svsk = park->svsk;
+
+	if (park->extra)
+		return;
+	park->extra = max(1U << 20, park->share);
+	svc_rx_region_share_stall(svsk, park->share,
+		atomic_add_return(park->extra, &svsk->sk_rx_region_inflight),
+		park->xid);
+}
+
+/*
+ * A park carries no per-thread receive state: rq_xprt_ctxt is this
+ * thread's rq_tcp_rx, which the replay may reach on another thread, or
+ * never.  Finish it here (its payload, if any, is already copied out).
+ */
+static void svc_rx_region_defer_ctxt(struct svc_sock *svsk,
+				     struct svc_rqst *rqstp)
+{
+	svc_tcp_release_ctxt(&svsk->sk_xprt, rqstp->rq_xprt_ctxt);
+	rqstp->rq_xprt_ctxt = NULL;
+}
+
+/*
+ * Defer @rqstp for a region park.  At its first park a WRITE payload is
+ * copied out and the loan released (its write credit keeps the in-flight
+ * order, so it must not wait on READ pages); a replay reuses the deferral
+ * and its copy.
+ */
+static struct svc_deferred_req *svc_rx_region_defer(struct svc_rqst *rqstp)
+{
+	struct svc_sock *svsk = container_of(rqstp->rq_xprt, struct svc_sock,
+					     sk_xprt);
+	struct xdr_buf *arg = &rqstp->rq_arg;
+	unsigned int len = arg->page_len, off, n;
+	struct page *page;
+	LIST_HEAD(copy);
+
+	if (test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
+		return svc_defer_rx_region(rqstp, NULL, 0);
+	if (!len || rqstp->rq_deferred) {
+		svc_rx_region_defer_ctxt(svsk, rqstp);
+		return svc_defer_rx_region(rqstp, NULL, 0);
+	}
+	/* Refuse before the release, never after it: nfsd runs it then. */
+	if (WARN_ON_ONCE(!svc_defer_rx_region_fits(rqstp, len)))
+		return NULL;
+	/* The payload came in rq_pages-sized records: it fits on replay. */
+	WARN_ON_ONCE(DIV_ROUND_UP(len, PAGE_SIZE) >= rqstp->rq_maxpages);
+	for (off = 0; off < len; off += n) {
+		n = min_t(unsigned int, len - off, PAGE_SIZE);
+		page = alloc_page(GFP_KERNEL | __GFP_NOFAIL);
+		WARN_ON_ONCE(read_bytes_from_xdr_buf(arg,
+				arg->head[0].iov_len + off,
+				page_address(page), n));
+		list_add_tail(&page->lru, &copy);
+	}
+	svc_tcp_rx_release_payload(svsk, rqstp);
+	svc_rx_region_defer_ctxt(svsk, rqstp);
+	return svc_defer_rx_region(rqstp, &copy, len);
+}
+
+static void svc_rx_region_park_drop(struct svc_rx_region_park *park)
+{
+	if (park->paged) {
+		rx_loan_tx_unwait(&park->pw);
+		if (park->got)
+			rx_loan_tx_give(rx_loan_tx_make(park->pages, park->got,
+							&svc_rx_region_tx_ops));
+		kvfree(park->pages);
+		park->pages = NULL;
+		park->got = 0;
+		park->paged = false;
+	}
 	if (park->granted)
 		rx_loan_grant_drop(park->w.budget, park->w.consumer,
 				   park->w.credit, park->w.reserve);
+	park->granted = false;
 	if (park->shared)
 		svc_rx_region_share_put(park->svsk, park->count, park->share);
+	park->shared = false;
+	svc_rx_region_extra_put(park);
+}
+
+/* xpo_rx_region_park_free: a parked READ is dropped before its replay. */
+VISIBLE_IF_KUNIT void svc_tcp_rx_region_park_free(struct svc_rx_region_park *park)
+{
+	svc_rx_region_park_drop(park);
 }
 
 /*
@@ -3915,11 +4117,9 @@ static const char *svc_rx_region_read_ineligible(struct svc_rqst *rqstp,
 	}
 	if (test_bit(XPT_TLS_SESSION, &rqstp->rq_xprt->xpt_flags))
 		return "tls";
-	/* Parking saves head-only calls: a loaned WRITE payload stays out. */
-	if (rqstp->rq_arg.page_len)
-		return "arg-pages";
-	if (pages > U16_MAX ||
-	    pages >= rqstp->rq_page_end - rqstp->rq_next_page)
+	/* pc_read_pages and the arg-pages clamp keep it inside (§2.5). */
+	if (WARN_ON_ONCE(pages > U16_MAX ||
+			 pages >= rqstp->rq_page_end - rqstp->rq_next_page))
 		return "reply-pages";
 	return NULL;
 }
@@ -3932,7 +4132,7 @@ static int svc_rx_region_conn_park(struct svc_rqst *rqstp,
 	struct svc_deferred_req *dr;
 	bool now = false;
 
-	dr = svc_defer_rx_region(rqstp);
+	dr = svc_rx_region_defer(rqstp);	/* no payload: nothing copied */
 	if (!dr)
 		return -ENOMEM;
 	park = &dr->rx_region;
@@ -3990,13 +4190,15 @@ static int svc_rx_region_read_park(struct svc_rqst *rqstp,
 	struct svc_rx_region_park *park;
 	struct svc_deferred_req *dr;
 
-	dr = svc_defer_rx_region(rqstp);
+	dr = svc_rx_region_defer(rqstp);
 	if (!dr)
 		return -ENOMEM;
 	park = &dr->rx_region;
 	*park = *w;
 	park->parked = true;
 	w->shared = false;	/* the park has the share now */
+	if (dr->arg_page_len)
+		svc_rx_region_extra_get(park);
 	park->w.ops = &svc_rx_region_park_ops;
 	rx_loan_park(c->lb, svc_tcp_rx_consumer(container_of(xprt, struct svc_sock,
 							       sk_xprt)), &park->w);
@@ -4004,30 +4206,126 @@ static int svc_rx_region_read_park(struct svc_rqst *rqstp,
 	return -EAGAIN;
 }
 
+/* The page FIFO served @w its @need pages (0: no span left, unserved). */
+static bool svc_rx_region_page_pin(struct rx_loan_tx_waiter *w)
+{
+	container_of(w, struct svc_rx_region_park, pw)->got = w->need;
+	return true;	/* the deferral holds the transport (m3) */
+}
+
+/* Replay a READ the page FIFO served; may free it. */
+static void svc_rx_region_page_wake(struct rx_loan_tx_waiter *w)
+{
+	svc_revisit_rx_region(container_of(w, struct svc_deferred_req,
+					   rx_region.pw));
+}
+
+static const struct rx_loan_tx_waiter_ops svc_rx_region_page_ops = {
+	.pin	= svc_rx_region_page_pin,
+	.wake	= svc_rx_region_page_wake,
+};
+
+/*
+ * Park @rqstp, holding @w's credit and share, until the page FIFO serves
+ * it @w->count pages (read_short: it waited).  @w is the caller's
+ * admission, or at a replay the park itself, which __svc_defer() reuses.
+ * Every park field is final before the join: from it on, a give on another
+ * CPU may serve and replay the park, which only the join's own take
+ * touches after it.
+ *
+ * Return: -EAGAIN, parked; or -ENOMEM, not parked (an rtc attempt, with
+ * RQ_RTC_MISS), @w still holding all of it for the caller to drop.
+ */
+static int svc_rx_region_page_park(struct svc_rqst *rqstp,
+				   struct svc_tcp_rx_budget *c,
+				   struct svc_rx_region_park *w)
+{
+	struct svc_rx_region_park *park;
+	struct svc_deferred_req *dr;
+	unsigned int got;
+
+	dr = svc_rx_region_defer(rqstp);
+	if (!dr)
+		return -ENOMEM;
+	park = &dr->rx_region;
+	if (park != w) {
+		*park = *w;
+		w->shared = false;	/* the park has them now */
+		w->granted = false;
+	}
+	if (dr->arg_page_len)
+		svc_rx_region_extra_get(park);
+	/* A replay that found no span dropped its wait before admitting. */
+	WARN_ON_ONCE(park->paged);
+	park->pages = kvmalloc_array(park->count, sizeof(*park->pages),
+				     GFP_KERNEL | __GFP_NOFAIL);
+	park->got = 0;
+	park->paged = true;
+	park->parked = true;
+	INIT_LIST_HEAD(&park->pw.node);
+	park->pw.need = park->count;
+	park->pw.kicked = false;
+	park->pw.pages = park->pages;
+	park->pw.ops = &svc_rx_region_page_ops;
+	atomic64_inc(&c->read_short);
+	trace_svcsock_tcp_rx_region_read(&park->svsk->sk_xprt, park->xid,
+					 park->count, "page-park", "-");
+	got = rx_loan_tx_wait(&park->pw, park->pages);
+	if (got) {
+		/* Taken at the join, never listed: replay holding them (n2). */
+		park->got = got;
+		svc_revisit_rx_region(dr);
+	}
+	return -EAGAIN;
+}
+
 /*
  * Pages for a READ that holds credit, by its own thread: all or none, into
- * rq_rx_region_pages.  False when the partition is short (device rings and
- * pool caches hold pages beyond the budget): the credit goes back, and the
- * caller returns the share and serves the READ unconfined (read_short, Q-D).
+ * rq_rx_region_pages, never ahead of an older page waiter; else it waits
+ * for them (svc_rx_region_page_park()), whose return this is.
  */
-static bool svc_rx_region_read_pages(struct svc_rqst *rqstp,
-				     struct svc_rx_region_park *w,
-				     const char *how)
+static int svc_rx_region_read_pages(struct svc_rqst *rqstp,
+				    struct svc_tcp_rx_budget *c,
+				    struct svc_rx_region_park *w,
+				    const char *how)
 {
-	struct svc_tcp_rx_budget *c = svc_tcp_rx_budget_of(w->w.budget);
-
-	if (rx_loan_tx_take_pages(rqstp->rq_rx_region_pages, w->count) !=
-	    w->count) {
-		atomic64_inc(&c->read_short);
-		svc_tcp_rx_budget_read_return(c, w->w.consumer, w->w.credit,
-					      w->w.reserve);
-		return false;
-	}
+	if (rx_loan_tx_waited() ||
+	    rx_loan_tx_take_pages(rqstp->rq_rx_region_pages, w->count) !=
+	    w->count)
+		return svc_rx_region_page_park(rqstp, c, w);
 	svc_rx_region_hold(rqstp, svc_rx_region_tx_make(w,
 						rqstp->rq_rx_region_pages));
 	trace_svcsock_tcp_rx_region_read(&w->svsk->sk_xprt, rqstp->rq_xid,
 					 w->count, how, "-");
-	return true;
+	return 0;
+}
+
+/*
+ * The replay of a READ the page FIFO served: it holds its pages.  A pass
+ * that found the span shrunk served fewer: the rest of the share goes
+ * back, the credit stays whole until the send returns it.
+ */
+static void svc_rx_region_read_served(struct svc_rqst *rqstp,
+				      struct svc_rx_region_park *park)
+{
+	unsigned int got = park->got;
+
+	if (got < park->count) {
+		if (park->shared)
+			svc_rx_region_share_put(park->svsk, park->count - got,
+						park->share);
+		park->count = got;
+	}
+	memcpy(rqstp->rq_rx_region_pages, park->pages,
+	       got * sizeof(*park->pages));
+	kvfree(park->pages);
+	park->pages = NULL;
+	park->got = 0;
+	park->paged = false;
+	svc_rx_region_hold(rqstp, svc_rx_region_tx_make(park,
+						rqstp->rq_rx_region_pages));
+	trace_svcsock_tcp_rx_region_read(&park->svsk->sk_xprt, rqstp->rq_xid,
+					 got, "served", "-");
 }
 
 /*
@@ -4047,6 +4345,7 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_region_read(struct svc_rqst *rqstp,
 		.svsk = svsk, .xid = rqstp->rq_xid, .count = pages,
 	};
 	unsigned long span = 0;
+	bool unbound = false;
 	const char *why;
 	int ret;
 
@@ -4055,76 +4354,136 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_region_read(struct svc_rqst *rqstp,
 	if (dr && dr->rx_region.parked) {
 		struct svc_rx_region_park *park = &dr->rx_region;
 
+		/* Its replaying thread owns it: send, wait again or drop. */
 		park->parked = false;
-		if (park->granted) {
-			/* The replay of a READ granted credit while parked. */
-			park->granted = false;
-			c = svc_tcp_rx_budget_of(park->w.budget);
-			if (svc_rx_region_read_pages(rqstp, park, "grant"))
-				return 0;
-			if (park->shared) {
-				park->shared = false;
-				svc_rx_region_share_put(svsk, park->count,
-							park->share);
-			}
-			why = "short";
-			goto unconfined;
-		}
+		/* The copy is in the thread's rq_pages now (§4). */
+		svc_rx_region_extra_put(park);
 		/*
-		 * It waited for its connection's share: the return that
-		 * replayed it reserved its pages (svc_rx_region_share_put()).
+		 * Granted, and the gate still bound and split: served, it
+		 * holds its pages; granted while parked for credit and still
+		 * within the span, it takes its pages or waits for them.
+		 * Else (the gate moved, the page FIFO served it nothing, or
+		 * the span shrank) drop it and admit again: never short.
 		 */
-		if (park->shared) {
+		if (park->granted) {
+			bool gate = rx_loan_tx_bind() &&
+				    rx_loan_region_read_pages();
+
+			if (gate && park->got) {
+				svc_rx_region_read_served(rqstp, park);
+				return 0;
+			}
+			if (gate && !park->paged &&
+			    park->count <= rx_loan_tx_span()) {
+				ret = svc_rx_region_read_pages(rqstp,
+					svc_tcp_rx_budget_of(park->w.budget),
+					park, "grant");
+				/* The replay's deferral is reused. */
+				if (!WARN_ON_ONCE(ret == -ENOMEM))
+					return ret;
+			}
+			svc_rx_region_park_drop(park);
+		} else if (park->shared) {
+			/*
+			 * It waited for its connection's share: the return
+			 * that replayed it reserved its pages
+			 * (svc_rx_region_share_put()).
+			 */
 			park->shared = false;
+			want.count = park->count;
 			want.share = park->share;
 			want.shared = true;
 		}
 	}
+	/*
+	 * An arg-pages call's READ is clamped to the reply room less one, a
+	 * short READ (§2.5).  Its payload is not in rq_respages (its own
+	 * array, svc.c), so the room is a head-only call's: never empty.
+	 */
+	if (rqstp->rq_arg.page_len) {
+		long room = rqstp->rq_page_end - rqstp->rq_next_page - 1;
+
+		if (WARN_ON_ONCE(room <= 0))
+			return 0;
+		pages = min_t(unsigned long, pages, room);
+	}
 	why = svc_rx_region_read_ineligible(rqstp, pages);
-	if (!why && !rx_loan_tx_bind())
+	if (!why && !rx_loan_tx_bind()) {
 		why = "unbound";
-	/* A READ larger than the partition could never be confined (1b). */
+		unbound = true;
+	}
 	if (!why) {
+		/*
+		 * Bound but unsplit (or no span left): READs are not region
+		 * READs, so the normal path serves them, uncounted, before any
+		 * share, credit or park.  Without a READ partition
+		 * rx_region_part() would hand out WRITE pages.
+		 */
 		span = rx_loan_tx_span();
+		if (!rx_loan_region_read_pages() || !span) {
+			if (want.shared)
+				svc_rx_region_share_put(svsk, want.count,
+							want.share);
+			trace_svcsock_tcp_rx_region_read(&svsk->sk_xprt,
+							 rqstp->rq_xid, pages,
+							 "normal", "unsplit");
+			return 0;
+		}
+		/* A READ larger than the partition gets the span (§2.4). */
 		if (pages > span)
-			why = "span";
+			pages = span;
 	}
 	if (why) {
 		if (want.shared)
-			svc_rx_region_share_put(svsk, pages, want.share);
+			svc_rx_region_share_put(svsk, want.count, want.share);
 		goto unconfined;
 	}
+	if (want.shared && want.count != pages) {
+		/* The span moved while it waited for its share: anew. */
+		svc_rx_region_share_put(svsk, want.count, want.share);
+		want.shared = false;
+	}
+	want.count = pages;
 	if (!want.shared) {
-		want.share = svc_rx_region_share(svsk, pages, span);
-		if (!svc_rx_region_share_get(svsk, pages, want.share,
-					     rqstp->rq_xid)) {
+		want.share = svc_rx_region_share(svsk, span);
+		if (rqstp->rq_arg.page_len) {
+			/*
+			 * A WRITE+READ never waits for its share: a share park
+			 * would need a copy that its own reservation could
+			 * never fit behind (§4).
+			 */
+			int cur = atomic_add_return(pages,
+						&svsk->sk_rx_region_inflight);
+
+			if (cur >= want.share)
+				svc_rx_region_share_stall(svsk, want.share,
+							  cur, rqstp->rq_xid);
+		} else if (!svc_rx_region_share_get(svsk, pages, want.share,
+						    rqstp->rq_xid)) {
 			ret = svc_rx_region_conn_park(rqstp, svsk, pages);
-			if (ret == -EAGAIN)
-				return ret;
-			why = "no-defer";
-			goto unconfined;
+			/* Not parked only as an rtc attempt (RQ_RTC_MISS). */
+			WARN_ON_ONCE(ret != -EAGAIN &&
+				     !test_bit(RQ_RTC_MISS, &rqstp->rq_flags));
+			return ret == -EAGAIN ? ret : 0;
 		}
 		want.shared = true;
 	}
 	want.w.need = pages;
 	ret = rx_loan_grant(c->lb, svc_tcp_rx_consumer(svsk), &want.w);
-	switch (ret) {
-	case 0:
-		if (svc_rx_region_read_pages(rqstp, &want, "admit"))
-			return 0;
-		why = "short";
-		break;
-	case -EAGAIN:
+	if (!ret) {
+		want.granted = true;
+		ret = svc_rx_region_read_pages(rqstp, c, &want, "admit");
+	} else {
+		/* rx_loan_grant() returns only 0 or -EAGAIN. */
+		WARN_ON_ONCE(ret != -EAGAIN);
 		ret = svc_rx_region_read_park(rqstp, c, &want);
-		if (ret == -EAGAIN)
-			return ret;
-		why = "no-defer";
-		break;
-	default:
-		why = "over-budget";
-		break;
 	}
-	svc_rx_region_share_put(svsk, pages, want.share);
+	if (ret != -ENOMEM)
+		return ret;
+	/* Not parked only as an rtc attempt (RQ_RTC_MISS): a thread reruns it. */
+	WARN_ON_ONCE(!test_bit(RQ_RTC_MISS, &rqstp->rq_flags));
+	svc_rx_region_park_drop(&want);
+	return 0;
 unconfined:
 	/*
 	 * An rtc attempt that missed is abandoned and a thread reruns the
@@ -4134,6 +4493,8 @@ unconfined:
 	if (test_bit(RQ_RTC_MISS, &rqstp->rq_flags))
 		return 0;
 	atomic64_inc(&c->read_unconfined);
+	if (unbound)
+		atomic64_inc(&c->read_unbound);
 	trace_svcsock_tcp_rx_region_read(&svsk->sk_xprt, rqstp->rq_xid, pages,
 					 "unconfined", why);
 	return 0;
@@ -4198,7 +4559,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_region_kunit_flush);
 
 void svc_tcp_rx_region_kunit_reads(bool on)
 {
-	WRITE_ONCE(svc_tcp_rx_region_reads, on);
+	svc_tcp_rx_region_reads_store(on);
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_region_kunit_reads);
 
@@ -5166,7 +5527,7 @@ static unsigned int svc_tcp_rx_held_pages(const struct svc_sock *svsk,
 {
 	if (state->mode == SVC_TCP_RX_MIXED && !state->lt.copied_bytes)
 		return 1;
-	return DIV_ROUND_UP(svsk->sk_datalen, PAGE_SIZE);
+	return DIV_ROUND_UP(state->pad + svsk->sk_datalen, PAGE_SIZE);
 }
 
 VISIBLE_IF_KUNIT int svc_tcp_restore_pages(struct svc_sock *svsk,
@@ -5373,7 +5734,8 @@ static void svc_tcp_flush_pages(struct svc_sock *svsk,
 		}
 		return;
 	}
-	svc_rqst_arg_flush(rqstp, svsk->sk_datalen);
+	/* a placed record starts at pad: svc_tcp_rx_place() */
+	svc_rqst_arg_flush(rqstp, state->pad + svsk->sk_datalen);
 }
 
 static int svc_tcp_rx_start(struct svc_sock *svsk, struct svc_rqst *rqstp)
@@ -5448,6 +5810,8 @@ static int svc_tcp_rx_copy_skb(struct svc_sock *svsk, struct svc_rqst *rqstp,
 	if (WARN_ON_ONCE(!len || state->mode == SVC_TCP_RX_EMPTY ||
 			 check_add_overflow(body_offset, len, &total)))
 		return -EINVAL;
+	/* body offset b lands at pad + b in rq_pages */
+	body_offset += state->pad;
 	if (state->mode == SVC_TCP_RX_MIXED &&
 	    svc_tcp_rx_copied_entries(rqstp, state, body_offset, len) >
 			state->lt.capacity - state->lt.count) {
@@ -5551,6 +5915,78 @@ static int svc_tcp_rx_finish_classify(struct svc_sock *svsk,
 	trace_svcsock_tcp_rx_lifetime(&svsk->sk_xprt, rqstp, state,
 				       SVC_TCP_RX_CLASSIFY);
 	return reason == SVC_TCP_RX_REASON_INVARIANT ? -EINVAL : 0;
+}
+
+/*
+ * Place a copied record so that its payload starts at the in-page offset
+ * of its file position: body offset b lands at pad + b in rq_pages, so a
+ * page-aligned WRITE's data is page aligned and each of its page joints is
+ * a file page boundary, which the direct-I/O split asks for.  Decided once,
+ * from the program's hook on the first bytes past the prefix (@len of them
+ * at @offset in @skb), before any of them is placed; the prefix moves to
+ * pad.  A record is placed only if the hook names its payload, pad is a
+ * whole number of XDR words (the published head stays __be32 aligned and
+ * a multiple of XDR_UNIT long), the header up to the payload lies whole in
+ * the head [pad, PAGE_SIZE), and the padded record fits the arena.  pad
+ * stays 0 for a loaned (MIXED) record, a record of more than one fragment,
+ * and a credential flavor other than AUTH_UNIX or AUTH_NULL (a wrapped
+ * body: its payload is not where the hook reads it).  A TLS session's
+ * records are copied (REASON_TLS) and are placed like any other: the
+ * socket hands up plaintext.  A header that ends in a later skb than the
+ * prefix, or a prefix that ends its skb (the hook cannot name the payload
+ * from the bytes so far, which are all header, and the record goes on)
+ * defers the decision: place_pending, and the walk asks again at each
+ * following skb, before copying it, with the header bytes already copied
+ * gathered in front of that skb's; the header moves to pad then.  A record
+ * whose head fills SVC_RX_TARGET_HEAD without the hook naming a payload is
+ * not placed: decoding is as before, only the payload's alignment is lost.
+ * A wrong place from a client only moves the record within its own pages:
+ * decoding reads rq_arg.
+ */
+static void svc_tcp_rx_place(struct svc_sock *svsk, struct svc_rqst *rqstp,
+			     struct sk_buff *skb, unsigned int offset,
+			     unsigned int len)
+{
+	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	u8 *page0 = page_address(rqstp->rq_pages[0]);
+	const __be32 *words = (const __be32 *)page0;
+	struct svc_rx_place place = {};
+	unsigned int pad, plen = state->lt.body_bytes;
+	svc_rx_target_fn fn;
+	u32 auth, key;
+
+	state->place_pending = false;
+	if (state->mode != SVC_TCP_RX_COPY || !svc_sock_final_rec(svsk) ||
+	    svsk->sk_datalen != svsk->sk_tcplen - sizeof(rpc_fraghdr) ||
+	    words[1] != rpc_call)
+		return;
+	auth = be32_to_cpu(words[6]);
+	if (auth != RPC_AUTH_UNIX && auth != RPC_AUTH_NULL)
+		return;
+	fn = svc_rx_target_hook(be32_to_cpu(words[3]));
+	if (!fn || !svc_tcp_rx_ask_hook(fn, page0, plen,
+					be32_to_cpu(words[4]),
+					be32_to_cpu(words[5]), skb, offset,
+					len, &place, &key))
+		return;
+	if (!place.payload) {
+		/* short: the bytes so far are header, decide at the next skb */
+		state->place_pending = plen + len < SVC_RX_TARGET_HEAD &&
+				       svc_sock_reclen(svsk) > plen + len;
+		return;
+	}
+	if (place.payload < plen)
+		return;	/* the prefix must stay within the head too */
+	/* state->pad is u16: pad < PAGE_SIZE must fit */
+	BUILD_BUG_ON(PAGE_SIZE - 1 > U16_MAX);
+	pad = (place.align - place.payload) & ~PAGE_MASK;
+	if (!pad || !IS_ALIGNED(pad, XDR_UNIT) ||
+	    pad + place.payload > PAGE_SIZE ||
+	    DIV_ROUND_UP(pad + svc_sock_reclen(svsk), PAGE_SIZE) >
+			state->arena_pages)
+		return;
+	memmove(page0 + pad, page0, plen);
+	state->pad = pad;
 }
 
 /*
@@ -5711,6 +6147,136 @@ static int svc_tcp_rx_borrow_segment(struct svc_tcp_rx_walk *walk,
 	return 0;
 }
 
+/*
+ * Where the loaned record's bvec stands, for svc_tcp_rx_loan_tiles(): the
+ * page its last entry ends in, the page offset it ends at, and the body
+ * offset of the next byte.
+ */
+struct svc_tcp_rx_tile {
+	struct page	*page;
+	u32		end;
+	u32		pos;
+};
+
+/*
+ * Will @len bytes at offset @off of @page, the record's next bytes, sit in
+ * the loan's bvec as the copy would put them, as far as a direct write can
+ * tell?  The copy lays the body out at its own offsets in page-tiled arena
+ * pages: every entry's page offset is its body offset's, and every joint
+ * between entries is at a page end and a page start.  NFSD knows the
+ * file's policy (nf_dio_*) only once the whole record is in and decoded,
+ * so this holds the loan to the copy's own layout, which any device's
+ * split takes: the memory alignment XDR guarantees every opaque payload
+ * (XDR_UNIT), and joints under the mask of an unknown segment boundary (a
+ * page).  That is stricter than a device with no segment boundary asks:
+ * a record whose segments end mid-page (an MSS that is not a page
+ * multiple) is copied for it too.  Bytes that run on in the page of the
+ * entry before them merge into it, and are no joint.  The joint after the
+ * fixed prefix is the RPC header's, never a payload's, so its gap is let
+ * be.
+ */
+static bool svc_tcp_rx_tile_bytes(struct svc_tcp_rx_tile *t,
+				  struct page *page, u32 off, u32 len)
+{
+	struct page *first = page + (off >> PAGE_SHIFT);
+	u32 start = offset_in_page(off);
+
+	if (first != t->page || start != t->end) {
+		if (t->pos != SVC_TCP_RX_FIXED_BYTES &&
+		    nfs_dio_joint_gap(t->end, start, nfs_dio_joint_mask(0)))
+			return false;
+		if (!nfs_dio_frag_mem_aligned(start - t->pos, 0, XDR_UNIT))
+			return false;
+	}
+	t->page = page + ((off + len - 1) >> PAGE_SHIFT);
+	t->end = offset_in_page(off + len - 1) + 1;
+	t->pos += len;
+	return true;
+}
+
+/* svc_tcp_rx_loan_tiles() for bytes [@first, @last) of @skb, at @base. */
+static bool svc_tcp_rx_tile_skb(struct svc_tcp_rx_tile *t,
+				struct svc_rqst *rqstp,
+				const struct sk_buff *skb, u32 base,
+				u32 first, u32 last)
+{
+	const struct sk_buff *frag_skb;
+	u32 cursor = base, lo, hi;
+	unsigned int index;
+
+	if (skb_headlen(skb)) {
+		lo = max(first, cursor);
+		hi = min(last, cursor + skb_headlen(skb));
+		if (lo < hi && skb_head_is_locked(skb)) {
+			/* Copied to the arena at its body offsets. */
+			while (lo < hi) {
+				u32 take = min(hi - lo, (u32)(PAGE_SIZE -
+						offset_in_page(t->pos)));
+
+				if (!svc_tcp_rx_tile_bytes(t,
+					rqstp->rq_pages[t->pos >> PAGE_SHIFT],
+					offset_in_page(t->pos), take))
+					return false;
+				lo += take;
+			}
+		} else if (lo < hi) {
+			const unsigned char *data = skb->data + lo - cursor;
+
+			if (!svc_tcp_rx_tile_bytes(t, virt_to_page(data),
+						   offset_in_page(data),
+						   hi - lo))
+				return false;
+		}
+		cursor += skb_headlen(skb);
+	}
+	for (index = 0; index < skb_shinfo(skb)->nr_frags; index++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[index];
+		struct page *page = skb_frag_page(frag);
+
+		lo = max(first, cursor);
+		hi = min(last, cursor + skb_frag_size(frag));
+		/* The walk fails a frag with no page; leave it to it. */
+		if (lo < hi && page &&
+		    !svc_tcp_rx_tile_bytes(t, page,
+					   skb_frag_off(frag) + lo - cursor,
+					   hi - lo))
+			return false;
+		cursor += skb_frag_size(frag);
+	}
+	skb_walk_frags(skb, frag_skb) {
+		if (!svc_tcp_rx_tile_skb(t, rqstp, frag_skb, cursor, first,
+					 last))
+			return false;
+		cursor += frag_skb->len;
+	}
+	return true;
+}
+
+/*
+ * Would loaning bytes [@first, @last) of @skb, the loaned record's next,
+ * give a direct write the same split as the copy?  When it would not, the
+ * record bounces a loaned write (svc_tcp_rx_bounce()) and the copy is the
+ * cheaper, and the run-to-completion path takes only the copy.  One pass
+ * over the skb's frags; nothing allocated, locked or counted.
+ */
+static bool svc_tcp_rx_loan_tiles(struct svc_rqst *rqstp,
+				  const struct sk_buff *skb, u32 first,
+				  u32 last)
+{
+	const struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
+	struct svc_tcp_rx_tile t = { .pos = state->lt.body_bytes };
+
+	if (!READ_ONCE(svc_tcp_rx_loan_tiled_only))
+		return true;
+	if (state->lt.count) {
+		const struct bio_vec *bv = &state->lt.bvec[state->lt.count - 1];
+
+		t.page = bv->bv_page;
+		t.end = bv->bv_offset + bv->bv_len;
+	}
+	return svc_tcp_rx_tile_skb(&t, rqstp, skb, 0, first, last);
+}
+
 static int svc_tcp_rx_walk_skb(struct svc_tcp_rx_walk *walk,
 			       struct sk_buff *skb, u32 base)
 {
@@ -5751,11 +6317,11 @@ static int svc_tcp_rx_walk_skb(struct svc_tcp_rx_walk *walk,
 			if (skb_head_is_locked(skb)) {
 				/*
 				 * A locked head's bytes are copied into the
-				 * arena as their own bvec, beside the loans
-				 * around them.  Whether that geometry can go
-				 * to the device in place is the queue's call
-				 * (nfsd splits on its real segment boundary),
-				 * not a reason to copy the neighbouring loans.
+				 * arena at their body offsets, as their own
+				 * bvec beside the loans around them; the gate
+				 * (svc_tcp_rx_loan_tiles()) has already
+				 * copied the record if that leaves a joint a
+				 * direct write would not take.
 				 */
 				ret = svc_tcp_rx_copy_segment(walk, lo, hi - lo,
 					SVC_TCP_RX_REASON_LOCKED_HEAD);
@@ -5981,6 +6547,12 @@ VISIBLE_IF_KUNIT int svc_tcp_rx_publish(struct svc_sock *svsk,
 		arg->bvec = NULL;
 		arg->bvec_count = 0;
 		arg->bvec_offset = 0;
+		if (state->pad) {
+			/* the record starts at pad: svc_tcp_rx_place() */
+			arg->head[0].iov_base =
+				page_address(rqstp->rq_pages[0]) + state->pad;
+			arg->head[0].iov_len = PAGE_SIZE - state->pad;
+		}
 		if (WARN_ON_ONCE(!svc_rqst_set_arg_len(rqstp, svsk->sk_datalen)))
 			return -EMSGSIZE;
 		if (svc_tcp_rx_release_refs(state))
@@ -6031,14 +6603,16 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 
 	/*
 	 * A transport holds its receive buffer to svc_tcp_rx_rcvbuf once it
-	 * receives region pages, if svc_tcp_init() did not already; a TLS
-	 * session never lends (svc_tcp_rx_hold_drop()).  svc_tcp_recvfrom()
-	 * applies it after the socket lock is released.
+	 * receives region pages while its budget lends, if svc_tcp_init() did
+	 * not already; one whose budget is 0 copies every record, and a TLS
+	 * session never lends (svc_tcp_rx_hold_drop()), so neither is held.
+	 * svc_tcp_recvfrom() applies it after the socket lock is released.
 	 */
 	if (!svsk->sk_rx_hold.held && !svsk->sk_rx_hold.pending &&
 	    svc_tcp_rx_rcvbuf_effective() &&
 	    svc_tcp_rx_skb_region_pages(skb, 0, offset, offset + len) &&
-	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags))
+	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags) &&
+	    !svc_tcp_rx_budget_none(svsk))
 		svsk->sk_rx_hold.pending = true;
 	else if (svsk->sk_rx_hold.held && svc_tcp_rx_hold_stale(svsk)) {
 		svsk->sk_rx_hold.held = false;
@@ -6110,7 +6684,31 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 				error = svc_tcp_rx_finish_classify(svsk, rqstp);
 				if (error)
 					goto fault;
+				svc_tcp_rx_place(svsk, rqstp, skb, body_offset,
+						 remaining);
 			}
+		} else if (state->place_pending && remaining) {
+			svc_tcp_rx_place(svsk, rqstp, skb, body_offset,
+					 remaining);
+		}
+		/*
+		 * A loan a direct write would bounce is copied instead, before
+		 * it is admitted: a record copied from its first loaned skb
+		 * draws no region credit.  One copied at a later skb keeps
+		 * the credit it holds until it is released, as one
+		 * materialized for capacity does.
+		 */
+		if (remaining && state->mode == SVC_TCP_RX_MIXED &&
+		    !svc_tcp_rx_loan_tiles(rqstp, skb, body_offset,
+					   body_offset + remaining)) {
+			state->reason = SVC_TCP_RX_REASON_UNALIGNED;
+			error = svc_tcp_rx_materialize(state, rqstp->rq_pages);
+			if (error)
+				goto fault;
+			this_cpu_inc(svc_tcp_rx_loan_skipped);
+			trace_svcsock_tcp_rx_lifetime(&svsk->sk_xprt, rqstp,
+						       state,
+						       SVC_TCP_RX_MATERIALIZE);
 		}
 		/*
 		 * Only region pages draw on region credit: a loaned record is
@@ -6171,6 +6769,9 @@ static int svc_tcp_recv_skb(read_descriptor_t *desc, struct sk_buff *skb,
 		 */
 		if (!paused && svc_tcp_rx_credit_waiting(svsk))
 			svc_tcp_rx_credit_forget(svsk);
+		/* Likewise a target place: a stale wait would hold off svc_data_ready(). */
+		if (!paused)
+			svc_tcp_rx_target_forget(svsk);
 		if (remaining) {
 			if (state->mode == SVC_TCP_RX_COPY) {
 				error = svc_tcp_rx_copy_skb(svsk, rqstp, skb,
@@ -6362,6 +6963,7 @@ VISIBLE_IF_KUNIT int svc_tcp_recvfrom(struct svc_rqst *rqstp)
 		.count		= serv->sv_max_mesg + sizeof(rpc_fraghdr),
 	};
 	struct socket *sock = svsk->sk_sock;
+	bool more = false;
 	ssize_t len;
 	__be32 *p;
 	__be32 calldir;
@@ -6389,6 +6991,14 @@ again:
 		desc.error = -EPROTO;
 	svc_tcp_rx_set_want(svsk, rqstp->rq_tcp_rx,
 			    !ctx.complete && !desc.error && desc.count);
+	/* Whatever follows the record is re-armed below. The socket lock
+	 * keeps rcv_nxt still, so what arrives from here on reaches
+	 * svc_data_ready(), which finds XPT_DATA clear and sets it. A TLS
+	 * session can hold plaintext outside TCP's sequence space.
+	 */
+	if (ctx.complete)
+		more = test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags) ||
+		       tcp_sk(sock->sk)->rcv_nxt != tcp_sk(sock->sk)->copied_seq;
 	release_sock(sock->sk);
 	if (svsk->sk_rx_hold.pending)
 		svc_tcp_rx_hold_buffer(svsk);
@@ -6445,9 +7055,11 @@ again:
 
 	/* Completing one message stops ->read_sock with whatever
 	 * follows still queued, and no path from here re-arms XPT_DATA.
-	 * The queued message would wait for unrelated traffic.
+	 * The queued message would wait for unrelated traffic, so re-arm
+	 * for it; an empty socket would only draw a pass that finds nothing.
 	 */
-	set_bit(XPT_DATA, &svsk->sk_xprt.xpt_flags);
+	if (more)
+		set_bit(XPT_DATA, &svsk->sk_xprt.xpt_flags);
 
 	p = (__be32 *)rqstp->rq_arg.head[0].iov_base;
 	calldir = p[1];
@@ -6577,6 +7189,22 @@ static int svc_tcp_sendmsg_rx_region(struct svc_sock *svsk,
 }
 
 /*
+ * A reply head up to this size is copied behind its record marker into
+ * one page fragment, so a reply reaches the device as two fragments
+ * (marker + head, data page), not three.  A driver that bounds the
+ * buffers of a TSO segment (idpf: every 6 fragments must hold gso_size)
+ * otherwise sends a jumbo-MSS skb of 4 KiB READ replies to software GSO.
+ */
+#define SVC_TCP_HEAD_COPY_MAX	512
+
+/* Can the head of @xdr go into the record marker's fragment? */
+static bool svc_tcp_head_copy_ok(const struct xdr_buf *xdr)
+{
+	return xdr->head[0].iov_len &&
+	       xdr->head[0].iov_len <= SVC_TCP_HEAD_COPY_MAX;
+}
+
+/*
  * Send one RPC record, @marker then @xdr, as a single sock_sendmsg().
  *
  * For a reply (@rqstp set), MSG_SPLICE_PAGES is used exclusively to
@@ -6591,29 +7219,46 @@ static int svc_tcp_sendmsg(struct svc_sock *svsk, struct svc_rqst *rqstp,
 	struct msghdr msg = {
 		.msg_flags	= rqstp ? MSG_SPLICE_PAGES : 0,
 	};
+	size_t hlen = 0;
 	int count;
 	void *buf;
 	int ret;
 
+	/*
+	 * A plain reply's head joins the marker (SVC_TCP_HEAD_COPY_MAX).
+	 * Not one with region pages (svc_rx_region_send_bvec() counts on
+	 * the marker and the head as separate entries), not under kTLS
+	 * and not a backchannel Call: those go as before.
+	 */
+	if (rqstp && svc_tcp_head_copy_ok(xdr) &&
+	    !svc_rqst_rx_region_used(rqstp) &&
+	    !test_bit(XPT_TLS_SESSION, &svsk->sk_xprt.xpt_flags))
+		hlen = xdr->head[0].iov_len;
+
 	/* The stream record marker is copied into a temporary page
 	 * fragment buffer so that it can be included in sk_bvec.
 	 */
-	buf = page_frag_alloc(&svsk->sk_frag_cache, sizeof(marker),
+	buf = page_frag_alloc(&svsk->sk_frag_cache, sizeof(marker) + hlen,
 			      GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	memcpy(buf, &marker, sizeof(marker));
-	bvec_set_virt(svsk->sk_bvec, buf, sizeof(marker));
 
 	if (rqstp)
 		svc_reply_tx_discard_mark(rqstp);
-	count = xdr_buf_to_bvec(svsk->sk_bvec + 1,
+	/* With the head copied, its entry (the first) becomes buf's. */
+	count = xdr_buf_to_bvec(svsk->sk_bvec + !hlen,
 				rqstp ? rqstp->rq_maxpages : svsk->sk_maxpages,
 				xdr);
 	if (count < 0) {
 		ret = count;
 		goto out;
 	}
+	if (hlen) {
+		memcpy(buf + sizeof(marker), xdr->head[0].iov_base, hlen);
+		count--;
+	}
+	bvec_set_virt(svsk->sk_bvec, buf, sizeof(marker) + hlen);
 
 	if (rqstp && svc_rqst_rx_region_used(rqstp)) {
 		ret = svc_tcp_sendmsg_rx_region(svsk, rqstp, 1 + count);
@@ -6858,6 +7503,18 @@ static void svc_tcp_send_handoff(struct svc_sock *svsk)
 }
 
 /*
+ * Unlock xpt_mutex and kick an rtc drain that missed it (S-0): the full
+ * barrier orders the unlock before svc_rtc_send_released()'s WANT test,
+ * against the drain's set of WANT before its second trylock.
+ */
+static void svc_tcp_mutex_release(struct svc_sock *svsk)
+{
+	mutex_unlock(&svsk->sk_xprt.xpt_mutex);
+	smp_mb();
+	svc_rtc_send_released(&svsk->sk_xprt);
+}
+
+/*
  * Release xpt_mutex without stranding a queued send, after sending up
  * to @budget more queued records, SVC_TCP_SEND_BATCH per hold.
  *
@@ -6883,7 +7540,7 @@ static void svc_tcp_send_unlock(struct svc_sock *svsk, unsigned int budget)
 		       !llist_empty(&svsk->sk_send_queue)) {
 			if (!budget) {
 				svc_tcp_send_handoff(svsk);
-				mutex_unlock(mutex);
+				svc_tcp_mutex_release(svsk);
 				return;
 			}
 			budget -= svc_tcp_combine_sends(svsk,
@@ -6893,16 +7550,17 @@ static void svc_tcp_send_unlock(struct svc_sock *svsk, unsigned int budget)
 					llist_empty(&svsk->sk_send_queue)))
 				continue;
 			/* Between batches: let mutex_lock() waiters in. */
-			mutex_unlock(mutex);
+			svc_tcp_mutex_release(svsk);
 			cond_resched();
 			mutex_lock(mutex);
 		}
 		mutex_unlock(mutex);
 		/* Order the unlock before the queue check; pairs with the
 		 * full barrier of llist_add()'s cmpxchg before a sender's
-		 * mutex_trylock().
+		 * mutex_trylock().  And before the WANT test (S-0).
 		 */
 		smp_mb();
+		svc_rtc_send_released(&svsk->sk_xprt);
 		if (llist_empty(&svsk->sk_send_queue))
 			return;
 		cond_resched();
@@ -6973,7 +7631,7 @@ VISIBLE_IF_KUNIT int __svc_tcp_send(struct svc_sock *svsk,
 		 * oldest queued sender (it may be us) and wait our turn.
 		 */
 		svc_tcp_send_handoff(svsk);
-		mutex_unlock(mutex);
+		svc_tcp_mutex_release(svsk);
 		locked = false;
 	}
 	/*
@@ -7093,20 +7751,17 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 	unsigned int cap = svsk->sk_maxpages + 1;
 	struct bio_vec *bv = svsk->sk_bvec;
 	unsigned int i, nb = 0, nvec = 0;
-	rpc_fraghdr *markers = NULL;
 	size_t total = 0, left;
 	int ret;
 
 	lockdep_assert_held(&xprt->xpt_mutex);
 	if (n < 2 || !bv || svc_xprt_is_dead(xprt))
 		goto one_by_one;
-	markers = page_frag_alloc_align(&svsk->sk_frag_cache,
-					n * sizeof(*markers), GFP_KERNEL,
-					sizeof(*markers));
-	if (!markers)
-		goto one_by_one;
 	for (; nb < n; nb++) {
 		struct svc_rqst *rqstp = rqstps[nb];
+		rpc_fraghdr marker;
+		size_t hlen = 0;
+		void *buf;
 		int count;
 
 		if (nvec + 1 >= cap || !svc_tcp_batch_ok(svsk, rqstp))
@@ -7120,16 +7775,37 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 		rqstp->rq_xprt_ctxt = NULL;
 		/* A reply that no longer fits ends the batch: no error. */
 		svc_reply_tx_discard_mark(rqstp);
-		count = xdr_buf_to_bvec_nowarn(bv + nvec + 1, cap - nvec - 1,
-					       &rqstp->rq_res);
+		if (svc_tcp_head_copy_ok(&rqstp->rq_res))
+			hlen = rqstp->rq_res.head[0].iov_len;
+		/* With the head copied, its entry (the first) becomes buf's. */
+		count = xdr_buf_to_bvec_nowarn(bv + nvec + !hlen,
+					       cap - nvec - 1, &rqstp->rq_res);
 		if (count < 0)
 			break;
-		markers[nb] = svc_tcp_reply_marker(rqstp);
-		bvec_set_virt(&bv[nvec], &markers[nb], sizeof(*markers));
+		/*
+		 * The record marker, and a small head behind it
+		 * (SVC_TCP_HEAD_COPY_MAX), in one fragment of the reply's
+		 * own; status[] keeps its entry until the send is done.
+		 */
+		buf = page_frag_alloc(&svsk->sk_frag_cache,
+				      sizeof(marker) + hlen, GFP_KERNEL);
+		if (!buf)
+			break;
+		marker = svc_tcp_reply_marker(rqstp);
+		memcpy(buf, &marker, sizeof(marker));
+		if (hlen) {
+			memcpy(buf + sizeof(marker),
+			       rqstp->rq_res.head[0].iov_base, hlen);
+			count--;
+		}
+		bvec_set_virt(&bv[nvec], buf, sizeof(marker) + hlen);
+		status[nb] = nvec;
 		nvec += 1 + count;
-		total += sizeof(*markers) + rqstp->rq_res.len;
+		total += sizeof(marker) + rqstp->rq_res.len;
 	}
 	if (nb < 2) {
+		for (i = 0; i < nb; i++)
+			page_frag_free(bvec_virt(&bv[status[i]]));
 		nb = 0;
 		goto one_by_one;
 	}
@@ -7143,8 +7819,10 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 
 	left = ret > 0 ? ret : 0;
 	for (i = 0; i < nb; i++) {
-		size_t len = sizeof(*markers) + rqstps[i]->rq_res.len;
+		size_t len = sizeof(rpc_fraghdr) + rqstps[i]->rq_res.len;
 
+		/* TCP holds its own references on what it took */
+		page_frag_free(bvec_virt(&bv[status[i]]));
 		if (left >= len) {
 			status[i] = len;
 			left -= len;
@@ -7164,8 +7842,6 @@ static void svc_tcp_sendto_batch(struct svc_xprt *xprt,
 	}
 
 one_by_one:
-	if (markers)
-		page_frag_free(markers);
 	for (i = nb; i < n; i++) {
 		struct svc_rqst *rqstp = rqstps[i];
 
@@ -7184,10 +7860,107 @@ static struct svc_xprt *svc_tcp_create(struct svc_serv *serv,
 	return svc_create_socket(serv, IPPROTO_TCP, net, sa, salen, flags);
 }
 
+/* Step over the XDR opaque at @*i; false when it does not end by @end. */
+static bool svc_tcp_peek_skip(const __be32 *w, unsigned int end,
+			      unsigned int *i, u32 max)
+{
+	u32 n;
+
+	if (*i >= end)
+		return false;
+	n = be32_to_cpu(w[*i]);
+	if (n > max)
+		return false;
+	*i += 1 + XDR_QUADLEN(n);
+	return *i <= end;
+}
+
+/**
+ * svc_tcp_peek_parse - Read a call's header from its first bytes
+ * @w: the bytes from the record marker on, @len of them
+ * @len: byte count
+ * @pk: the header (see struct svc_call_peek)
+ *
+ * A COMPOUND whose ops lie beyond SVC_TCP_PEEK_WORDS is classified
+ * without its opnums.
+ *
+ * Return values:
+ *   %0: @pk is filled in
+ *   %1: @pk has the header of an NFSv4 COMPOUND, and @len is only the
+ *       header's SVC_TCP_PEEK_HDR_WORDS: peek its opnums' window
+ *   %-EAGAIN: the bytes do not start a whole single-fragment call header
+ */
+int svc_tcp_peek_parse(const __be32 *w, unsigned int len,
+		       struct svc_call_peek *pk)
+{
+	unsigned int i = 8, end;
+	u32 marker;
+
+	/* record marker, xid, type, rpcvers, prog, vers, proc, cred flavor */
+	if (len < 8 * sizeof(*w))
+		return -EAGAIN;
+	marker = be32_to_cpu(w[0]);
+	if (!(marker & RPC_LAST_STREAM_FRAGMENT) ||
+	    (marker & RPC_FRAGMENT_SIZE_MASK) < 7 * sizeof(*w))
+		return -EAGAIN;
+	if (w[2] != rpc_call || be32_to_cpu(w[3]) != RPC_VERSION)
+		return -EAGAIN;
+	*pk = (struct svc_call_peek){
+		.prog	= be32_to_cpu(w[4]),
+		.vers	= be32_to_cpu(w[5]),
+		.proc	= be32_to_cpu(w[6]),
+		.flavor	= be32_to_cpu(w[7]),
+	};
+	if (pk->prog != NFS_PROGRAM || pk->vers != 4 ||
+	    pk->proc != NFSPROC4_COMPOUND)
+		return 0;
+	if (len == SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
+		return 1;
+
+	/* This record's words at hand: cred, verifier, tag, COMPOUND header */
+	end = min_t(unsigned int, len,
+		    (marker & RPC_FRAGMENT_SIZE_MASK) + sizeof(*w)) /
+	      sizeof(*w);
+	if (!svc_tcp_peek_skip(w, end, &i, RPC_MAX_AUTH_SIZE))
+		return 0;
+	i++;	/* verifier flavor */
+	if (!svc_tcp_peek_skip(w, end, &i, RPC_MAX_AUTH_SIZE) ||
+	    !svc_tcp_peek_skip(w, end, &i, SVC_TCP_PEEK_WORDS * sizeof(*w)) ||
+	    i + 3 > end)
+		return 0;
+	pk->minorversion = be32_to_cpu(w[i++]);
+	pk->opcnt = be32_to_cpu(w[i++]);
+	pk->ops[0] = be32_to_cpu(w[i++]);
+	/* SEQUENCE4args: sessionid, seqid, slotid, highest_slotid, cachethis */
+	if (pk->ops[0] != OP_SEQUENCE ||
+	    i + XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4 >= end)
+		return 0;
+	i += XDR_QUADLEN(NFS4_MAX_SESSIONID_LEN) + 4;
+	pk->ops[1] = be32_to_cpu(w[i++]);
+	if (pk->ops[1] != OP_PUTFH ||
+	    !svc_tcp_peek_skip(w, end, &i, NFS4_FHSIZE) || i >= end)
+		return 0;
+	pk->ops[2] = be32_to_cpu(w[i]);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(svc_tcp_peek_parse);
+
+/* Copy up to @n bytes of the socket's receive queue, consuming nothing. */
+static int svc_tcp_peek_bytes(struct svc_sock *svsk, __be32 *w, size_t n)
+{
+	struct kvec iov = { .iov_base = w, .iov_len = n };
+	struct msghdr msg = { .msg_flags = MSG_PEEK | MSG_DONTWAIT };
+
+	return kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, n,
+			      MSG_PEEK | MSG_DONTWAIT);
+}
+
 /*
  * Peek at the next call's header without consuming it.  Only a call that
  * starts a fresh, single-fragment record with nothing buffered is peeked;
- * anything else is left to the thread path's receive.
+ * anything else is left to the thread path's receive.  Every call copies
+ * the header's SVC_TCP_PEEK_HDR_WORDS; only an NFSv4 COMPOUND is peeked
+ * again, for its opnums, and classified without them if they are not in.
  *
  * A fresh record whose header is not all in yet is waited for: XPT_DATA
  * is cleared and the socket peeked again, so that the rest, arriving
@@ -7195,44 +7968,37 @@ static struct svc_xprt *svc_tcp_create(struct svc_serv *serv,
  * XPT_DATA again), enqueues the transport once its holder releases it.
  * A thread would only find the same partial header.
  */
-static int svc_tcp_peek_call(struct svc_xprt *xprt, u32 *prog, u32 *vers,
-			     u32 *proc, u32 *flavor)
+static int svc_tcp_peek_call(struct svc_xprt *xprt, struct svc_call_peek *pk)
 {
 	struct svc_sock *svsk = container_of(xprt, struct svc_sock, sk_xprt);
-	/* record marker, xid, type, rpcvers, prog, vers, proc, cred flavor */
-	__be32 w[8];
-	struct kvec iov = { .iov_base = w, .iov_len = sizeof(w) };
-	struct msghdr msg = { .msg_flags = MSG_PEEK | MSG_DONTWAIT };
-	u32 marker;
-	int len;
+	__be32 w[SVC_TCP_PEEK_WORDS];
+	int len, ret;
 
 	if (svsk->sk_tcplen || svsk->sk_datalen || svsk->sk_rx_want ||
 	    test_bit(XPT_TLS_SESSION, &xprt->xpt_flags))
 		return -EAGAIN;
-	len = kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, sizeof(w),
-			     MSG_PEEK | MSG_DONTWAIT);
-	if (len == -EAGAIN || (len > 0 && len < (int)sizeof(w))) {
+	len = svc_tcp_peek_bytes(svsk, w, SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
+	if (len == -EAGAIN ||
+	    (len > 0 && len < SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))) {
 		clear_bit(XPT_DATA, &xprt->xpt_flags);
 		smp_mb__after_atomic();
-		len = kernel_recvmsg(svsk->sk_sock, &msg, &iov, 1, sizeof(w),
-				     MSG_PEEK | MSG_DONTWAIT);
-		if (len == sizeof(w))
+		len = svc_tcp_peek_bytes(svsk, w,
+					 SVC_TCP_PEEK_HDR_WORDS * sizeof(*w));
+		if (len == SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 			set_bit(XPT_DATA, &xprt->xpt_flags);
-		return -ENODATA;
+		return len == -EAGAIN ? -ENODATA : -EINPROGRESS;
 	}
-	if (len != sizeof(w))
+	if (len != SVC_TCP_PEEK_HDR_WORDS * sizeof(*w))
 		return -EAGAIN;
-	marker = be32_to_cpu(w[0]);
-	if (!(marker & RPC_LAST_STREAM_FRAGMENT) ||
-	    (marker & RPC_FRAGMENT_SIZE_MASK) < sizeof(w) - sizeof(w[0]))
+	ret = svc_tcp_peek_parse(w, len, pk);
+	if (ret <= 0)
+		return ret;
+	len = svc_tcp_peek_bytes(svsk, w, sizeof(w));
+	if (len < 0)
 		return -EAGAIN;
-	if (w[2] != rpc_call || be32_to_cpu(w[3]) != RPC_VERSION)
-		return -EAGAIN;
-	*prog = be32_to_cpu(w[4]);
-	*vers = be32_to_cpu(w[5]);
-	*proc = be32_to_cpu(w[6]);
-	*flavor = be32_to_cpu(w[7]);
-	return 0;
+	/* Still only the header at hand: classified without opnums */
+	ret = svc_tcp_peek_parse(w, len, pk);
+	return ret > 0 ? 0 : ret;
 }
 
 /*
@@ -7432,7 +8198,7 @@ EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_hold_buffer);
  * first window with (rx_loan_hold_listen()).  A lock or a window clamp
  * here would also fix a small window scale on every connection at its
  * SYN, for life, lending or not.  svc_tcp_init() holds each connection
- * fully before its first read.
+ * that may lend fully before its first read (svc_tcp_rx_hold_conn()).
  */
 VISIBLE_IF_KUNIT void svc_tcp_rx_hold_listener(struct svc_sock *svsk)
 {
@@ -7461,15 +8227,45 @@ VISIBLE_IF_KUNIT void svc_tcp_rx_hold_drop(struct svc_sock *svsk)
 EXPORT_SYMBOL_IF_KUNIT(svc_tcp_rx_hold_drop);
 
 /*
+ * Can @sk's ingress device deliver region pages: is the device its
+ * segments arrive on (sk_rx_dst_ifindex) listed for the region
+ * (page_pool_rx_region_dev_listed())?  A device not known yet, or gone,
+ * may, and so may one stacked on a NIC (a VLAN, bond, bridge, VRF or
+ * tunnel: no parent bus device, not loopback), whose NIC the listing
+ * cannot name: the caller holds rather than under-hold.
+ */
+static bool svc_tcp_rx_region_ingress(struct sock *sk)
+{
+	int ifindex = READ_ONCE(sk->sk_rx_dst_ifindex);
+	struct net_device *dev;
+	bool listed = true;
+
+	if (!ifindex)
+		return true;
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(sock_net(sk), ifindex);
+	if (dev)
+		listed = (!dev->dev.parent && !(dev->flags & IFF_LOOPBACK)) ||
+			 page_pool_rx_region_dev_listed(dev);
+	rcu_read_unlock();
+	return listed;
+}
+
+/*
  * A new connection: whether it lends is known only after its first RPC
  * (TLS), and its first burst must not overflow the buffer it is held to,
- * so hold it before it is read when its budget lends at all.  One whose
- * budget is 0 copies every record: it gets back TCP's own buffer, from
- * the first window a held listener gave it.
+ * so hold it before it is read when its budget lends and its ingress
+ * device can deliver region pages.  One whose budget is 0 copies every
+ * record, and one whose device cannot deliver region pages (loopback, a
+ * NIC not listed for the region) never lends: each gets back TCP's own
+ * buffer, from the first window a held listener gave it.  If it later
+ * receives a region page while its budget lends, svc_tcp_recv_skb() holds
+ * it before its next read; while its budget is 0 it stays unheld.
  */
 VISIBLE_IF_KUNIT void svc_tcp_rx_hold_conn(struct svc_sock *svsk)
 {
-	if (svc_tcp_rx_budget_none(svsk))
+	if (svc_tcp_rx_budget_none(svsk) ||
+	    !svc_tcp_rx_region_ingress(svsk->sk_sk))
 		svc_tcp_rx_hold_drop(svsk);
 	else
 		svc_tcp_rx_hold_buffer(svsk);

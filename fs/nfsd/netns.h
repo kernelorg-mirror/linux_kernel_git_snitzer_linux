@@ -110,7 +110,7 @@ struct nfsd_net {
 	struct rb_root conf_name_tree;
 	struct list_head *unconf_id_hashtbl;
 	struct rb_root unconf_name_tree;
-	struct list_head *sessionid_hashtbl;
+	struct hlist_head *sessionid_hashtbl;
 	/*
 	 * client_lru holds client queue ordered by nfs4_client.cl_time
 	 * for lease renewal.
@@ -197,9 +197,11 @@ struct nfsd_net {
 	bool nfsd4_minorversions[NFSD_SUPPORTED_MINOR_VERSION + 1];
 
 	/*
-	 * Duplicate reply cache
+	 * Duplicate reply cache.  These fields are read on every call and
+	 * written only at init and shutdown, so they get their own cacheline:
+	 * no per-call write may share it.
 	 */
-	struct nfsd_drc_bucket   *drc_hashtbl;
+	struct nfsd_drc_bucket   *drc_hashtbl ____cacheline_aligned_in_smp;
 
 	/* max number of entries allowed in the cache */
 	unsigned int             max_drc_entries;
@@ -208,6 +210,9 @@ struct nfsd_net {
 	unsigned int             maskbits;
 	unsigned int             drc_hashsize;
 
+	/* per-CPU fold batch of num_drc_entries */
+	s32                      drc_count_batch;
+
 	/*
 	 * Stats and other tracking of on the duplicate reply cache.
 	 * The longest_chain* fields are modified with only the per-bucket
@@ -215,8 +220,12 @@ struct nfsd_net {
 	 * these statistics to be completely accurate.
 	 */
 
-	/* total number of entries */
-	atomic_t                 num_drc_entries;
+	/*
+	 * Total number of entries.  Per CPU, so that insert and unlink do not
+	 * write one line shared by every CPU; a read is off by at most
+	 * num_online_cpus() * drc_count_batch.
+	 */
+	struct percpu_counter    num_drc_entries ____cacheline_aligned_in_smp;
 
 	/* Per-netns stats counters */
 	struct percpu_counter    counter[NFSD_STATS_COUNTERS_NUM];

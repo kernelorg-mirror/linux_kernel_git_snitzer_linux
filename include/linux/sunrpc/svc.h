@@ -13,6 +13,7 @@
 
 #include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/percpu-refcount.h>
 #include <linux/sunrpc/types.h>
 #include <linux/sunrpc/xdr.h>
 #include <linux/sunrpc/auth.h>
@@ -193,6 +194,7 @@ struct svc_serv {
 	spinlock_t		sv_lock;
 	unsigned int		sv_nprogs;	/* Number of sv_programs */
 	unsigned int		sv_nrthreads;	/* # of running server threads */
+	unsigned int		sv_maxthreads;	/* sum of pools' sp_nrthrmax */
 	unsigned int		sv_max_payload;	/* datagram payload size */
 	unsigned int		sv_max_mesg;	/* max_payload + 1 page for overheads */
 	unsigned int		sv_xdrsize;	/* XDR buffer size */
@@ -207,9 +209,14 @@ struct svc_serv {
 	bool			sv_is_pooled;	/* is this a pooled service? */
 	/* Run-to-completion offer hook (svc_rtc_register()), RCU. */
 	const struct svc_rtc_ops __rcu *sv_rtc;
-	atomic_t		sv_rtc_active;	/* rtc runs and pool rqsts in use */
+	/*
+	 * rtc runs and pool rqsts in use: per-CPU until svc_rtc_unregister()
+	 * kills it, then exact.  Initialised with sv_rtc_wq, exited with it.
+	 */
+	struct percpu_ref	sv_rtc_ref;
+	bool			sv_rtc_ref_released;	/* its release ran */
+	atomic_t		sv_rtc_active;	/* KUnit builds: sv_rtc_ref's count */
 	struct workqueue_struct	*sv_rtc_wq;	/* rtc work items; WQ_MEM_RECLAIM */
-	cpumask_var_t		sv_rtc_rxcpus;	/* CPUs that took an rtc receive */
 	struct svc_rtc_pool	*sv_rtc_pool;	/* preallocated rtc rqsts */
 	unsigned int		sv_rtc_nr;	/* rqsts in sv_rtc_pool */
 	/* Caller registers with rpcbind itself. Set before svc_bind(). */
@@ -235,6 +242,27 @@ struct svc_info {
 };
 
 void svc_destroy(struct svc_serv **svcp);
+
+/**
+ * svc_serv_maxthreads - report a service's configured thread ceiling
+ * @serv: RPC service to query
+ *
+ * A pooled service sizes its threads dynamically, so the number of
+ * threads running at any moment tracks recent load rather than the
+ * service's capacity.  The sum of the per-pool maxima is the stable
+ * figure a consumer should size against; svc_pools_publish_threads() and
+ * svc_set_pool_threads(), the two writers of a pool's maximum, keep it in
+ * @serv->sv_maxthreads, so this is one load on the per-call paths that
+ * read it.
+ *
+ * The caller must keep @serv valid for the duration of the call.
+ *
+ * Return: the sum of every pool's maximum thread count.
+ */
+static inline unsigned int svc_serv_maxthreads(const struct svc_serv *serv)
+{
+	return READ_ONCE(serv->sv_maxthreads);
+}
 
 /*
  * Maximum payload size supported by a kernel RPC server.
@@ -372,19 +400,29 @@ struct svc_sock;
 
 /*
  * A READ parked by svc_defer_rx_region() (svcsock.c): for region credit,
- * oldest ticket first, or for room in its connection's share.
+ * oldest ticket first, for room in its connection's share, or, holding
+ * credit, for READ-partition pages.  The one owner of its credit, share
+ * and pages until its send takes them or svc_rx_region_park_drop()
+ * returns them.
  */
 struct svc_rx_region_park {
 	struct list_head	node;	/* on its connection's share waiters */
 	/* on the budget's FIFO: its ticket, and once granted, its credit */
 	struct rx_loan_waiter	w;
+	/* on the page FIFO (@paged), served into @pages at a give */
+	struct rx_loan_tx_waiter pw;
+	struct page		**pages;
 	struct svc_sock		*svsk;
 	__be32			xid;
 	unsigned int		count;	/* region pages */
 	unsigned int		share;	/* the connection's, at admission */
+	unsigned int		got;	/* pages held in @pages */
+	/* share bias held while a copied WRITE payload is parked (§4) */
+	unsigned int		extra;
 	bool			parked;
 	bool			shared;	/* @count reserved in the share */
 	bool			granted;
+	bool			paged;	/* @pw is or was on the page FIFO */
 };
 
 /*
@@ -437,6 +475,7 @@ struct svc_rqst {
 	struct page		**rq_rx_region_pages; /* region pages held, in order */
 	unsigned int		rq_rx_region_count;
 	unsigned int		rq_rx_region_used;    /* installed so far */
+	unsigned int		rq_rx_region_reads;   /* non-empty READs still to run */
 	unsigned long		*rq_rx_region_map;    /* rq_respages slots holding them */
 	struct page		**rq_rx_region_saved; /* displaced, by slot */
 
@@ -508,6 +547,7 @@ enum {
 	RQ_RTC_COUNT,		/* rtc attempt owes its vs_count bump */
 	RQ_PAYLOAD_SHARED,	/* a later operation still reads the payload */
 	RQ_WAKING,		/* a wake of this idle thread is in flight */
+	RQ_WAKING_SIB,		/* ... for another pool's work */
 	RQ_HANDOFF,		/* the wake brings a transport in rq_handoff */
 	RQ_SEND_MORE,		/* the rtc FIFO sends another reply after it */
 };
@@ -604,6 +644,10 @@ struct svc_deferred_req {
 	void			*xprt_ctxt;
 	struct cache_deferred_req handle;
 	struct svc_rx_region_park rx_region;	/* parked for region pages */
+	/* a region park's copied WRITE payload, on page->lru (§4) */
+	struct list_head	arg_pages;
+	unsigned int		arg_page_len;
+	unsigned int		arg_head_len;	/* of @args; the tail follows */
 	int			argslen;
 	__be32			args[];
 };
@@ -758,9 +802,11 @@ struct svc_serv *  svc_create_pooled(struct svc_program *prog,
 				     int (*threadfn)(void *data));
 int		   svc_set_pool_threads(struct svc_serv *serv, struct svc_pool *pool,
 					unsigned int min_threads, unsigned int max_threads);
+void		   svc_pools_publish_threads(struct svc_serv *serv, unsigned int min_threads,
+					     const int *nthreads, unsigned int n,
+					     bool running);
 int		   svc_set_num_threads(struct svc_serv *serv, unsigned int min_threads,
 				       unsigned int nrservs);
-unsigned int	   svc_serv_maxthreads(const struct svc_serv *serv);
 int		   svc_pool_stats_open(struct svc_info *si, struct file *file);
 void		   svc_process(struct svc_rqst *rqstp);
 void		   svc_rtc_process_resume(struct svc_rqst *rqstp, int rc);
@@ -773,6 +819,8 @@ int		   svc_register(struct svc_serv *serv, struct net *net,
 void		   svc_wake_up(struct svc_serv *);
 void		   svc_reserve(struct svc_rqst *rqstp, int space);
 bool		   svc_pool_wake_idle_thread(struct svc_pool *pool);
+bool		   svc_pool_claim_idle_thread(struct svc_pool *pool,
+					      bool sibling);
 bool		   svc_pool_hand_idle_thread(struct svc_pool *pool,
 					     struct svc_xprt *xprt);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -807,7 +855,10 @@ struct svc_xprt *svc_xprt_steal(struct svc_pool *pools,
 				const struct svc_pool_ext *ext,
 				unsigned int self, unsigned int *from);
 bool svc_thread_idle_spin(struct svc_rqst *rqstp, unsigned int max_us);
-void svc_thread_pass_claim(struct svc_rqst *rqstp);
+void svc_thread_pass_claim(struct svc_rqst *rqstp, bool sib);
+struct svc_steal_cycle;
+bool svc_thread_sibling_work(struct svc_rqst *rqstp,
+			     struct svc_steal_cycle *cyc);
 void svc_pool_enqueue_xprt(struct svc_serv *serv, struct svc_pool *pool,
 			   struct svc_xprt *xprt);
 #endif

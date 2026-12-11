@@ -462,6 +462,7 @@ static void nfs_inode_init_regular(struct nfs_inode *nfsi)
 {
 	atomic_long_set(&nfsi->nrequests, 0);
 	atomic_long_set(&nfsi->redirtied_pages, 0);
+	nfs_inode_init_unstable(nfsi);
 	INIT_LIST_HEAD(&nfsi->commit_info.list);
 	atomic_long_set(&nfsi->commit_info.ncommit, 0);
 	atomic_set(&nfsi->commit_info.rpcs_out, 0);
@@ -1331,7 +1332,7 @@ struct nfs_lock_context *nfs_get_lock_context(struct nfs_open_context *ctx)
 }
 EXPORT_SYMBOL_GPL(nfs_get_lock_context);
 
-void nfs_put_lock_context(struct nfs_lock_context *l_ctx)
+static void __nfs_put_lock_context(struct nfs_lock_context *l_ctx, bool async)
 {
 	struct nfs_open_context *ctx = l_ctx->open_context;
 	struct inode *inode;
@@ -1340,19 +1341,31 @@ void nfs_put_lock_context(struct nfs_lock_context *l_ctx)
 	 * The embedded lock context is not on the list and is not freed on
 	 * its own: its count is the open context's reference count.
 	 */
-	if (l_ctx == &ctx->lock_context) {
-		put_nfs_open_context(ctx);
-		return;
+	if (l_ctx != &ctx->lock_context) {
+		inode = d_inode(ctx->dentry);
+		if (!refcount_dec_and_lock(&l_ctx->count, &inode->i_lock))
+			return;
+		list_del_rcu(&l_ctx->list);
+		spin_unlock(&inode->i_lock);
+		kfree_rcu(l_ctx, rcu_head);
 	}
-	inode = d_inode(ctx->dentry);
-	if (!refcount_dec_and_lock(&l_ctx->count, &inode->i_lock))
-		return;
-	list_del_rcu(&l_ctx->list);
-	spin_unlock(&inode->i_lock);
-	put_nfs_open_context(ctx);
-	kfree_rcu(l_ctx, rcu_head);
+	if (async)
+		put_nfs_open_context_async(ctx);
+	else
+		put_nfs_open_context(ctx);
+}
+
+void nfs_put_lock_context(struct nfs_lock_context *l_ctx)
+{
+	__nfs_put_lock_context(l_ctx, false);
 }
 EXPORT_SYMBOL_GPL(nfs_put_lock_context);
+
+/* As put_nfs_open_context_async(), for a request or dreq lock context. */
+void nfs_put_lock_context_async(struct nfs_lock_context *l_ctx)
+{
+	__nfs_put_lock_context(l_ctx, true);
+}
 
 /**
  * nfs_close_context - Common close_context() routine NFSv2/v3
@@ -1478,8 +1491,11 @@ static void nfs_free_open_context_work(struct work_struct *work)
  * Releasing an open context closes NFSv4 state and drops what may be the
  * last reference to the dentry, the inode and the superblock. None of that
  * is allowed in writeback, which holds sb->s_umount and has set I_SYNC on
- * the inode. If this is the last reference, release the context from nfsiod,
- * which is where the completion of a write releases it.
+ * the inode, nor in an RPC calldata release, which may run in the transport's
+ * receive worker (an INLINE_OK task freed in its receive pass): the NFSv4
+ * DELEGRETURN of a final iput or a silly-renamed unlink would wait for a
+ * reply that only that worker can receive. If this is the last reference,
+ * release the context from nfsiod.
  */
 void put_nfs_open_context_async(struct nfs_open_context *ctx)
 {
@@ -2887,14 +2903,34 @@ static void nfsiod_stop(void)
  */
 static int nfsiod_start(void)
 {
+	struct workqueue_attrs *attrs;
+	int ret;
+
 	dprintk("RPC:       creating workqueue nfsiod\n");
 	nfsiod_workqueue = alloc_workqueue("nfsiod",
 				WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_SYSFS, 0);
 	if (nfsiod_workqueue == NULL)
 		return -ENOMEM;
 	/*
-	 * The issue of a NOWAIT direct write over RPC (see
-	 * nfs_direct_write_nowait_issue()) may wait for a page cache folio
+	 * The cpu affinity scope gives each CPU its own worker pool, so a work
+	 * item is woken on the CPU that queued it rather than anywhere in that
+	 * CPU's cache shard (the default scope).
+	 */
+	attrs = alloc_workqueue_attrs();
+	if (!attrs) {
+		nfsiod_stop();
+		return -ENOMEM;
+	}
+	attrs->affn_scope = WQ_AFFN_CPU;
+	ret = apply_workqueue_attrs(nfsiod_workqueue, attrs);
+	free_workqueue_attrs(attrs);
+	if (ret) {
+		nfsiod_stop();
+		return ret;
+	}
+	/*
+	 * The page cache invalidation of a NOWAIT direct write (see
+	 * nfs_direct_write_nowait_invalidate()) may wait for a page cache folio
 	 * that only an nfsiod work item (an RPC's release) unlocks, so it
 	 * needs a workqueue, and a rescuer, of its own.
 	 */
@@ -3175,6 +3211,7 @@ static void __exit exit_nfs_fs(void)
 	if (IS_ENABLED(CONFIG_NFS_LOCALIO))
 		synchronize_rcu_tasks();
 	nfs_destroy_directcache();
+	rpc_free_nodes_sync();	/* no held header free pending on a node */
 	nfs_destroy_writepagecache();
 	nfs_destroy_readpagecache();
 	nfs_destroy_inodecache();

@@ -1781,7 +1781,7 @@ DECLARE_EVENT_CLASS(nfsd_cb_class,
 		__sockaddr(addr, clp->cl_cb_conn.cb_addrlen)
 	),
 	TP_fast_assign(
-		__entry->state = clp->cl_cb_state;
+		__entry->state = READ_ONCE(clp->cl_cb_state);
 		__entry->cl_boot = clp->cl_clientid.cl_boot;
 		__entry->cl_id = clp->cl_clientid.cl_id;
 		__assign_sockaddr(addr, &clp->cl_cb_conn.cb_addr,

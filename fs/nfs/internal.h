@@ -246,6 +246,14 @@ static inline fmode_t flags_to_mode(int flags)
 #define NFS_MAX_CONNECTIONS 128
 
 /*
+ * Server addresses of one NFSv3 mount: addr= and up to NFS_MAX_TRUNK_ADDRS - 1
+ * trunkaddr= options.  The unique-address accounting and the grow sampler are
+ * sized by NFS_MAX_TRANSPORTS.
+ */
+#define NFS_MAX_TRUNK_ADDRS 8
+static_assert(NFS_MAX_TRUNK_ADDRS <= NFS_MAX_TRANSPORTS);
+
+/*
  * Number of transports to open to a pNFS data server.
  *
  * The dataserver_nconnect module parameter overrides the value inherited
@@ -276,6 +284,8 @@ struct nfs_client_initdata {
 	u32 minorversion;
 	unsigned int nconnect;
 	unsigned int max_connect;
+	const struct sockaddr_storage *trunk;	/* trunkaddr= set, NFSv3 only */
+	unsigned int ntrunk;
 	struct net *net;
 	const struct rpc_timeout *timeparms;
 	const struct cred *cred;
@@ -338,6 +348,9 @@ struct nfs_fs_context {
 		unsigned short		nconnect;
 		unsigned short		max_connect;
 		unsigned short		export_path_len;
+		/* trunkaddr= in written order, after addr= (address 0) */
+		struct sockaddr_storage	trunk[NFS_MAX_TRUNK_ADDRS - 1];
+		unsigned char		ntrunk;
 	} nfs_server;
 
 	struct nfs_fh		*mntfh;
@@ -409,6 +422,34 @@ extern const struct rpc_program nfs_program;
 extern void nfs_clients_init(struct net *net);
 extern void nfs_clients_exit(struct net *net);
 extern struct nfs_client *nfs_alloc_client(const struct nfs_client_initdata *);
+extern unsigned int nfs_client_max_connect(const struct nfs_client *clp);
+extern int nfs_client_trunk_room(struct nfs_client *clp,
+				 const struct sockaddr *sap);
+void nfs_client_start_grow(struct nfs_client *clp);
+/*
+ * The server address of transport @i of @clp: address i % k of the k-address
+ * set, address 0 being cl_addr and address a > 0 cl_trunk[a - 1].
+ */
+static inline struct sockaddr *nfs_trunk_member(struct nfs_client *clp,
+						unsigned int i)
+{
+	unsigned int a = i % (clp->cl_ntrunk + 1);
+
+	return a ? (struct sockaddr *)&clp->cl_trunk[a - 1] :
+		   (struct sockaddr *)&clp->cl_addr;
+}
+#if IS_ENABLED(CONFIG_KUNIT)
+void nfs_server_discover_trunking(struct nfs_server *server, struct nfs_fh *mntfh);
+bool nfs_trunk_same_set(const struct nfs_client *clp,
+			const struct nfs_client_initdata *data);
+bool nfs_client_addr_match(const struct nfs_client *clp,
+			   const struct nfs_client_initdata *data);
+int nfs_compare_remount_data(struct nfs_server *nfss, struct nfs_fs_context *ctx);
+int nfs_validate_trunk_addrs(struct fs_context *fc, struct nfs_fs_context *ctx);
+int nfs_request_mount(struct fs_context *fc, struct nfs_fh *root_fh,
+		      rpc_authflavor_t *server_authlist,
+		      unsigned int *server_authlist_len);
+#endif
 int nfs_create_rpc_client(struct nfs_client *, const struct nfs_client_initdata *, rpc_authflavor_t);
 struct nfs_client *nfs_get_client(const struct nfs_client_initdata *);
 int nfs_probe_server(struct nfs_server *, struct nfs_fh *);
@@ -669,6 +710,7 @@ ssize_t nfs_file_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_in
 			     size_t len, unsigned int flags);
 int nfs_file_mmap_prepare(struct vm_area_desc *);
 ssize_t nfs_file_write(struct kiocb *, struct iov_iter *);
+void nfs_file_open_nowait(struct file *filp);
 int nfs_file_release(struct inode *, struct file *);
 int nfs_lock(struct file *, int, struct file_lock *);
 int nfs_flock(struct file *, int, struct file_lock *);
@@ -989,6 +1031,83 @@ static inline bool nfs_local_dsync_enabled(void)
 }
 #endif /* CONFIG_NFS_LOCALIO */
 
+/* Whether a direct write to @server may go to LOCALIO. */
+static inline bool nfs_direct_write_may_go_local(struct nfs_open_context *ctx,
+						 struct nfs_server *server)
+{
+	return nfs_server_is_local(server->nfs_client) ||
+	       (IS_ENABLED(CONFIG_NFS_LOCALIO) &&
+		rcu_access_pointer(ctx->nfl.nfs_uuid));
+}
+
+/*
+ * nfs.nowait_writable: N never sets FMODE_NOWAIT on a writable open that can
+ * take NOWAIT direct writes (nfs_nowait_write_capable()), Y always does, auto
+ * does and also sends a NOWAIT direct write that LOCALIO may serve to io-wq
+ * (-EAGAIN), so only RPC-path writes stay inline.
+ */
+enum { NFS_NOWAIT_WRITABLE_N, NFS_NOWAIT_WRITABLE_Y, NFS_NOWAIT_WRITABLE_AUTO };
+
+/*
+ * NOWAIT direct writes: NFSv3, and NFSv4 without a layout driver (a layout
+ * driver's pg_init, pnfs_update_layout(), may sleep in the submitter).
+ * NFSv4 issues the WRITE as a NOWAIT read does
+ * (rpc_inline_ok(RPC_INLINE_NOWAIT)).  The pnfs_curr_ld test is advisory:
+ * nfs_file_direct_write() passes the nowait flag as force_mds, so a layout
+ * driver set after the test is not used for this write.
+ */
+static inline bool nfs_nowait_write_capable(const struct nfs_server *server,
+					    u32 version)
+{
+	if (version == 3)
+		return true;
+#if IS_ENABLED(CONFIG_NFS_V4)
+	return version == 4 && !server->pnfs_curr_ld;
+#else
+	return false;
+#endif
+}
+
+static inline bool nfs_nowait_open_sets_fmode(int mode, bool write_capable,
+					      bool writable)
+{
+	return !writable || (write_capable && mode != NFS_NOWAIT_WRITABLE_N);
+}
+
+/* Refuse a NOWAIT direct write: opened under auto and LOCALIO may serve it. */
+static inline bool nfs_nowait_write_refuse_local(struct nfs_open_context *ctx,
+						 struct nfs_server *server)
+{
+	return test_bit(NFS_CONTEXT_NOWAIT_AUTO, &ctx->flags) &&
+	       nfs_direct_write_may_go_local(ctx, server);
+}
+
+/* The old bool spellings keep their meaning; no value is Y, as for a bool. */
+static inline int nfs_nowait_writable_parse(const char *val, int *mode)
+{
+	bool b;
+	int ret;
+
+	if (val && sysfs_streq(val, "auto")) {
+		*mode = NFS_NOWAIT_WRITABLE_AUTO;
+		return 0;
+	}
+	if (!val) {
+		*mode = NFS_NOWAIT_WRITABLE_Y;
+		return 0;
+	}
+	ret = kstrtobool(val, &b);
+	if (!ret)
+		*mode = b ? NFS_NOWAIT_WRITABLE_Y : NFS_NOWAIT_WRITABLE_N;
+	return ret;
+}
+
+static inline const char *nfs_nowait_writable_name(int mode)
+{
+	return mode == NFS_NOWAIT_WRITABLE_AUTO ? "auto" :
+	       mode == NFS_NOWAIT_WRITABLE_Y ? "Y" : "N";
+}
+
 /* super.c */
 extern const struct super_operations nfs_sops;
 bool nfs_auth_info_match(const struct nfs_auth_info *, rpc_authflavor_t);
@@ -1001,6 +1120,8 @@ extern void __exit unregister_nfs_fs(void);
 extern bool nfs_sb_active(struct super_block *sb);
 extern void nfs_sb_deactive(struct super_block *sb);
 void put_nfs_open_context_async(struct nfs_open_context *ctx);
+void nfs_put_lock_context_async(struct nfs_lock_context *l_ctx);
+extern void nfs_sb_deactive_workfn(struct work_struct *work);
 extern int nfs_client_for_each_server(struct nfs_client *clp,
 				      int (*fn)(struct nfs_server *, void *),
 				      void *data);
@@ -1153,6 +1274,167 @@ int  nfs_show_stats(struct seq_file *, struct dentry *);
 int  nfs_reconfigure(struct fs_context *);
 
 /* write.c */
+/*
+ * nfs_open_context::flags, private to fs/nfs (the public bits 2-6 are in
+ * linux/nfs_fs.h): a whole-file COMMIT to the MDS for this context's
+ * requests has been sent since nfs_file_fsync() last cleared the bit.
+ */
+#define NFS_CONTEXT_COMMIT_SENT		(31)
+
+/* A COMMIT is about to be sent: count it, unless it is a direct-I/O one. */
+static inline void nfs_commit_note_sent(struct nfs_commit_data *data)
+{
+	/*
+	 * A direct-I/O COMMIT reports its errors to the dreq, not to the
+	 * mapping fsync checks: not counted.
+	 */
+	if (data->dreq)
+		return;
+	/*
+	 * rpcs_out was raised (nfs_commit_begin(), atomic_inc, unordered)
+	 * before this call.  Make it visible before the bit, so a waiter that
+	 * reads the bit set and then rpcs_out (acquire, below) cannot see 0.
+	 */
+	smp_mb__before_atomic();
+	set_bit(NFS_CONTEXT_COMMIT_SENT, &data->context->flags);
+}
+
+/* Start of an fsync pass, after the direct writes are drained. */
+static inline void nfs_fsync_pass_begin(struct nfs_open_context *ctx)
+{
+	clear_bit(NFS_CONTEXT_COMMIT_SENT, &ctx->flags);
+}
+
+/* Does fsync owe a metadata COMMIT for earlier DATA_SYNC writes at all? */
+static inline bool nfs_fsync_dsync_applies(int datasync, bool dsync_policy)
+{
+	return !datasync && dsync_policy;
+}
+
+/*
+ * Was a whole-file COMMIT sent since the pass began?  Then fsync waits for it
+ * (nfs_commit_inode(FLUSH_SYNC) waits for rpcs_out == 0) instead of sending a
+ * second.  Acquire: the wait's read of rpcs_out is ordered after this read.
+ */
+static inline bool nfs_fsync_commit_counted(const struct nfs_open_context *ctx)
+{
+	return test_bit_acquire(NFS_CONTEXT_COMMIT_SENT, &ctx->flags);
+}
+
+/*
+ * Is a WRITE reply below FILE_SYNC (DATA_SYNC or UNSTABLE) outstanding on the
+ * inode, not covered by a successful whole-file COMMIT?  Two counters in the
+ * nfs_inode: ->unstable_replies counts those replies, ->unstable_committed is
+ * the highest ->unstable_replies value read before sending a whole-file COMMIT
+ * that then succeeded with no verifier mismatch.  Only such a COMMIT advances
+ * it, and only to the count it read, so a COMMIT sent before a reply, a failed
+ * COMMIT or a mismatched one never covers that reply.
+ *
+ * Ordering needs no barrier of its own; three call-site rules carry it:
+ *  - a reply is counted in ->rpc_call_done, before the ->rpc_release that
+ *    completes the write to its caller (inode_dio_end(), the completion
+ *    wake-up, folio writeback end: each an ordered atomic or a lock that the
+ *    caller's wait pairs with), so an fsync that saw the write complete
+ *    reads a count that includes it;
+ *  - the count is read before the COMMIT is sent, in the sending thread, so
+ *    every reply it includes was answered before the server saw the COMMIT;
+ *  - the covered value advances before nfs_commit_end() drops rpcs_out with
+ *    a fully ordered atomic_dec_and_test(), so an fsync woken from
+ *    wait_on_commit() by that COMMIT reads the advance.
+ * Any other stale read can only find the counters unequal and send a
+ * redundant COMMIT, never skip one that is owed.
+ *
+ * Coverage is per client inode: a page-less COMMIT goes to the MDS, so under
+ * pNFS it also marks DS replies covered that it never reached, as the single
+ * page-less MDS COMMIT before this change did; DS stability stays with the
+ * layout driver's own COMMITs.
+ *
+ * nfs_commit_data::flags, private to fs/nfs (the NFS_IOHDR_* bits are in
+ * linux/nfs_xdr.h): ->unstable_seq holds the count this COMMIT covers.
+ */
+#define NFS_COMMIT_UNSTABLE_SEQ		(31)
+
+/*
+ * A freshly instantiated inode cannot know what replies an earlier instance
+ * (evicted, or on another superblock of the export) left uncovered, so it
+ * starts with one outstanding: its first full fsync sends the COMMIT, as
+ * before this change, and later ones skip it once that COMMIT succeeds.
+ */
+static inline void nfs_inode_init_unstable(struct nfs_inode *nfsi)
+{
+	atomic_long_set(&nfsi->unstable_replies, 1);
+	atomic_long_set(&nfsi->unstable_committed, 0);
+}
+
+/* A WRITE reply, judged by the stability the server reported, not asked for. */
+static inline void nfs_write_note_reply(const struct nfs_pgio_header *hdr)
+{
+	if (hdr->res.verf->committed == NFS_FILE_SYNC)
+		return;
+	atomic_long_inc(&NFS_I(hdr->inode)->unstable_replies);
+}
+
+/* A whole-file COMMIT is about to be sent: the replies it covers. */
+static inline void nfs_commit_note_unstable_seq(struct nfs_commit_data *data)
+{
+	/* A direct-I/O COMMIT completes through the dreq: never counted. */
+	if (data->dreq)
+		return;
+	data->unstable_seq =
+		atomic_long_read(&NFS_I(data->inode)->unstable_replies);
+	__set_bit(NFS_COMMIT_UNSTABLE_SEQ, &data->flags);
+}
+
+/* A COMMIT completed: a successful, matched counted one covers its count. */
+static inline void nfs_commit_note_done(struct nfs_commit_data *data,
+					bool mismatch)
+{
+	atomic_long_t *covered = &NFS_I(data->inode)->unstable_committed;
+	long old;
+
+	if (!test_bit(NFS_COMMIT_UNSTABLE_SEQ, &data->flags) ||
+	    data->task.tk_status < 0 || mismatch)
+		return;
+	old = atomic_long_read(covered);
+	do {
+		/* Concurrent COMMITs: never move it back (wrap-safe). */
+		if ((long)(data->unstable_seq - old) <= 0)
+			return;
+	} while (!atomic_long_try_cmpxchg(covered, &old, data->unstable_seq));
+}
+
+static inline bool nfs_fsync_unstable_outstanding(struct nfs_inode *nfsi)
+{
+	return atomic_long_read(&nfsi->unstable_replies) !=
+	       atomic_long_read(&nfsi->unstable_committed);
+}
+
+/* What the metadata COMMIT step of an fsync pass does. */
+enum nfs_fsync_metadata_commit {
+	NFS_FSYNC_METADATA_NONE,	/* nothing owed */
+	NFS_FSYNC_METADATA_WAIT,	/* wait for the pass's counted COMMIT */
+	NFS_FSYNC_METADATA_SEND,	/* send the page-less COMMIT */
+};
+
+/*
+ * nfs_file_fsync_commit()'s decision.  The page-less COMMIT is owed only when
+ * a reply below FILE_SYNC is outstanding: a FILE_SYNC reply already put data
+ * and all file metadata on stable storage (RFC 1813 s3.3.7, RFC 8881 s18.32).
+ */
+static inline enum nfs_fsync_metadata_commit
+nfs_fsync_metadata_commit(int datasync, bool dsync_policy,
+			  const struct nfs_open_context *ctx,
+			  struct nfs_inode *nfsi)
+{
+	if (!nfs_fsync_dsync_applies(datasync, dsync_policy))
+		return NFS_FSYNC_METADATA_NONE;
+	if (nfs_fsync_commit_counted(ctx))
+		return NFS_FSYNC_METADATA_WAIT;
+	if (nfs_fsync_unstable_outstanding(nfsi))
+		return NFS_FSYNC_METADATA_SEND;
+	return NFS_FSYNC_METADATA_NONE;
+}
+
 int nfs_commit_file(struct file *file);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,
@@ -1172,7 +1454,10 @@ extern void nfs_init_commit(struct nfs_commit_data *data,
 			    struct nfs_commit_info *cinfo);
 int nfs_scan_commit_list(struct list_head *src, struct list_head *dst,
 			 struct nfs_commit_info *cinfo, int max);
-unsigned long nfs_reqs_to_commit(struct nfs_commit_info *);
+static inline unsigned long nfs_reqs_to_commit(struct nfs_commit_info *cinfo)
+{
+	return atomic_long_read(&cinfo->mds->ncommit);
+}
 int nfs_scan_commit(struct inode *inode, struct list_head *dst,
 		    struct nfs_commit_info *cinfo);
 void nfs_mark_request_commit(struct nfs_page *req,
@@ -1593,19 +1878,52 @@ struct nfs_direct_req {
 	struct pnfs_ds_commit_info ds_cinfo;	/* Storage for cinfo */
 	struct work_struct	work;
 	int			flags;
-	/*
-	 * NOWAIT write the submitter routed to RPC: the requests it built,
-	 * which nfsiod_nowait_workqueue issues.
-	 */
-	bool			nowait_rpc;
-	struct list_head	nowait_reqs;
-	struct work_struct	nowait_work;
+	struct work_struct	nowait_work;	/* NOWAIT write's invalidation */
+	pgoff_t			nowait_last;	/* its last page, set at submit */
 	/* Batched WRITEs by RPC, kept until the write finishes. */
 	struct list_head	write_batches;
 	/* for write */
+	bool			datasync;	/* O_DSYNC without __O_SYNC */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
 #define NFS_ODIRECT_RESCHED_WRITES	(2)	/* write verification failed */
 	/* for read */
 #define NFS_ODIRECT_SHOULD_DIRTY	(3)	/* dirty user-space page after read */
 #define NFS_ODIRECT_DONE		INT_MAX	/* write verification failed */
 };
+
+/* O_DSYNC without __O_SYNC asks for data integrity only (RFC 1813 3.3.7). */
+#if IS_ENABLED(CONFIG_KUNIT)
+/* direct.c, visible to the KUnit suite only */
+void nfs_direct_write_complete(struct nfs_direct_req *dreq);
+void nfs_direct_write_schedule_work(struct work_struct *work);
+#endif
+
+static inline bool nfs_direct_iocb_datasync(int ki_flags)
+{
+	return (ki_flags & (IOCB_DSYNC | IOCB_SYNC)) == IOCB_DSYNC;
+}
+
+/*
+ * The stable_how of a WRITE: UNSTABLE unless @how asks for a stable one (a
+ * lone request under FLUSH_COND_STABLE with nothing to commit counts), then
+ * NFS_DATA_SYNC for an O_DSYNC direct write and NFS_FILE_SYNC for the rest.
+ * A pNFS data-server write (hdr->lseg set) stays NFS_FILE_SYNC: a DATA_SYNC
+ * reply from a files-layout DS needs a LAYOUTCOMMIT for the new size, which
+ * the O_DSYNC path never sends (pnfs_nfs_generic_sync() stops at datasync).
+ */
+static inline enum nfs3_stable_how
+nfs_pgio_stable_how(const struct nfs_pgio_header *hdr, int how,
+		    struct nfs_commit_info *cinfo)
+{
+	switch (how & (FLUSH_STABLE | FLUSH_COND_STABLE)) {
+	case 0:
+		return NFS_UNSTABLE;
+	case FLUSH_COND_STABLE:
+		if (nfs_reqs_to_commit(cinfo))
+			return NFS_UNSTABLE;
+		fallthrough;
+	default:
+		return hdr->dreq && hdr->dreq->datasync && !hdr->lseg ?
+			NFS_DATA_SYNC : NFS_FILE_SYNC;
+	}
+}

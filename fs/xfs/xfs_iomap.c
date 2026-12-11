@@ -166,12 +166,14 @@ xfs_bmbt_to_iomap(
 	if (!(mapping_flags & (IOMAP_WRITE | IOMAP_REPORT)))
 		goto out;
 	iip = smp_load_acquire(&ip->i_itemp);
-	if (iip) {
-		spin_lock(&iip->ili_lock);
-		if (iip->ili_datasync_seq)
-			iomap->flags |= IOMAP_F_DIRTY;
-		spin_unlock(&iip->ili_lock);
-	}
+	/*
+	 * Lockless: the caller has dropped the ILOCK by now, so the locked
+	 * read was only ever a snapshot, and the field is a naturally aligned
+	 * word.  The lock only serialises writers, and taking it here bounced
+	 * the log item cacheline between every nfsd thread writing one file.
+	 */
+	if (iip && READ_ONCE(iip->ili_datasync_seq))
+		iomap->flags |= IOMAP_F_DIRTY;
 out:
 	iomap->validity_cookie = sequence_cookie;
 	return 0;
@@ -922,6 +924,79 @@ xfs_bmap_hw_atomic_write_possible(
 	return len <= xfs_inode_buftarg(ip)->bt_awu_max;
 }
 
+/*
+ * One-entry written-extent cache for NOWAIT direct overwrites; see the
+ * i_dw_* fields in xfs_inode.h.  The cookie returned to iomap is the if_seq
+ * the entry was filled under.
+ */
+static bool
+xfs_dw_cache_lookup(
+	struct xfs_inode	*ip,
+	xfs_fileoff_t		offset_fsb,
+	xfs_fileoff_t		end_fsb,
+	struct xfs_bmbt_irec	*imap,
+	u64			*seq)
+{
+	unsigned int		s, dfseq;
+	xfs_extlen_t		len;
+	xfs_fileoff_t		off;
+	xfs_fsblock_t		blk;
+
+	do {
+		s = read_seqcount_begin(&ip->i_dw_seq);
+		len = ip->i_dw_len;
+		off = ip->i_dw_off;
+		blk = ip->i_dw_blk;
+		dfseq = ip->i_dw_dfseq;
+	} while (read_seqcount_retry(&ip->i_dw_seq, s));
+
+	if (!len || off > offset_fsb || off + len < end_fsb)
+		return false;
+	if (dfseq != READ_ONCE(ip->i_df.if_seq))
+		return false;
+	imap->br_startoff = off;
+	imap->br_blockcount = len;
+	imap->br_startblock = blk;
+	imap->br_state = XFS_EXT_NORM;
+	*seq = dfseq;
+	return true;
+}
+
+/*
+ * Called with the ILOCK held after a miss.  Caches the whole extent containing
+ * @offset_fsb, not the mapping xfs_bmapi_read() trimmed to this request, so
+ * later overwrites elsewhere in it hit.  Replaces a valid entry for another
+ * extent, so a multi-extent file follows the extent being written; it skips
+ * only when a racing filler already cached this extent.
+ */
+static void
+xfs_dw_cache_fill(
+	struct xfs_inode	*ip,
+	xfs_fileoff_t		offset_fsb)
+{
+	unsigned int		dfseq = READ_ONCE(ip->i_df.if_seq);
+	struct xfs_iext_cursor	icur;
+	struct xfs_bmbt_irec	got;
+
+	if (ip->i_dw_len && ip->i_dw_dfseq == dfseq &&
+	    ip->i_dw_off <= offset_fsb && offset_fsb < ip->i_dw_off + ip->i_dw_len)
+		return;
+	if (!xfs_iext_lookup_extent(ip, &ip->i_df, offset_fsb, &icur, &got) ||
+	    got.br_startoff > offset_fsb ||
+	    got.br_state != XFS_EXT_NORM ||
+	    isnullstartblock(got.br_startblock))
+		return;
+	if (!spin_trylock(&ip->i_dw_lock))
+		return;
+	write_seqcount_begin(&ip->i_dw_seq);
+	ip->i_dw_dfseq = dfseq;
+	ip->i_dw_off = got.br_startoff;
+	ip->i_dw_len = got.br_blockcount;
+	ip->i_dw_blk = got.br_startblock;
+	write_seqcount_end(&ip->i_dw_seq);
+	spin_unlock(&ip->i_dw_lock);
+}
+
 static int
 xfs_direct_write_iomap_begin(
 	struct inode		*inode,
@@ -969,6 +1044,20 @@ xfs_direct_write_iomap_begin(
 		lockmode = XFS_ILOCK_EXCL;
 	else
 		lockmode = XFS_ILOCK_SHARED;
+
+	/*
+	 * NOWAIT overwrite of a plain written extent seen by an earlier call
+	 * and unchanged since: skip the ILOCK round trip.  The caller holds
+	 * the IOLOCK, which already excludes everything that can remove or
+	 * unwritten-ise the blocks; if_seq catches the rest.
+	 */
+	if ((flags & IOMAP_NOWAIT) && !(flags & IOMAP_ATOMIC) &&
+	    lockmode == XFS_ILOCK_SHARED &&
+	    xfs_dw_cache_lookup(ip, offset_fsb, end_fsb, &imap, &seq)) {
+		trace_xfs_iomap_found(ip, offset, length, XFS_DATA_FORK, &imap);
+		return xfs_bmbt_to_iomap(ip, iomap, &imap, flags, iomap_flags,
+				seq);
+	}
 
 relock:
 	error = xfs_ilock_for_iomap(ip, flags, &lockmode);
@@ -1089,6 +1178,9 @@ relock:
 	}
 
 	seq = xfs_iomap_inode_sequence(ip, iomap_flags);
+	if ((flags & IOMAP_NOWAIT) && lockmode == XFS_ILOCK_SHARED &&
+	    !(flags & IOMAP_ATOMIC))
+		xfs_dw_cache_fill(ip, offset_fsb);
 	xfs_iunlock(ip, lockmode);
 	trace_xfs_iomap_found(ip, offset, length, XFS_DATA_FORK, &imap);
 	return xfs_bmbt_to_iomap(ip, iomap, &imap, flags, iomap_flags, seq);

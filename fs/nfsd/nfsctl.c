@@ -2940,6 +2940,8 @@ int nfsd_nl_unlock_export_doit(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&nn->nfsd_mutex);
 	if (test_bit(NFSD_NET_UP, &nn->flags)) {
 		nfsd_file_close_export(net, &path);
+		/* drop what idle nfsd threads cache of the export */
+		nfsd_exp_slots_drain();
 		nfsd4_revoke_export_states(nn, &path);
 	} else
 		error = -EINVAL;

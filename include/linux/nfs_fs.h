@@ -122,6 +122,7 @@ struct nfs_open_context {
 #define NFS_CONTEXT_FILE_OPEN		(4)
 #define NFS_CONTEXT_WRITE_SYNC		(5)
 #define NFS_CONTEXT_O_DIRECT		(6)
+#define NFS_CONTEXT_NOWAIT_AUTO	(7)	/* opened under nfs.nowait_writable=auto */
 
 	struct nfs4_threshold	*mdsthreshold;
 	struct list_head list;
@@ -231,6 +232,13 @@ struct nfs_inode {
 		struct {
 			atomic_long_t	nrequests;
 			atomic_long_t	redirtied_pages;
+			/*
+			 * WRITE replies below FILE_SYNC, and how many of
+			 * them a successful whole-file COMMIT covered; see
+			 * fs/nfs/internal.h.
+			 */
+			atomic_long_t	unstable_replies;
+			atomic_long_t	unstable_committed;
 			struct nfs_mds_commit_info commit_info;
 			struct mutex	commit_mutex;
 		};

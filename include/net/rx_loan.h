@@ -450,6 +450,8 @@ struct rx_loan_waiter {
 	bool			exact;	/* granted under the lock, not retried */
 	/* refused by its consumer's share alone: rx_loan_share_waits() */
 	bool			share;
+	/* granted from this CPU's stock: its return goes back there */
+	u16			cpu;
 	struct rx_loan_budget	*budget;	/* waited on, or granted by */
 	/* an exact request's consumer (rx_loan_grant(), rx_loan_park()) */
 	struct rx_loan_consumer	*consumer;
@@ -496,6 +498,7 @@ unsigned int rx_loan_read_pool_pages(unsigned long used);
 void rx_loan_kunit_region_set_aside(bool aside);
 void rx_loan_kunit_region(unsigned long pages, unsigned long read_pages);
 long rx_loan_kunit_region_denied(void);
+int rx_loan_kunit_region_flags(void);
 #endif
 /*
  * A user of region loans (sunrpc's server, nvmet-tcp's port): registered
@@ -584,6 +587,33 @@ void rx_loan_consumer_set_floor(struct rx_loan_consumer *c,
 				unsigned long floor);
 void rx_loan_consumer_set_read_floor(struct rx_loan_consumer *c,
 				     unsigned long read_floor);
+/*
+ * The listed devices' pools the headroom is sized for: 16 receive queues,
+ * the queues of one ENA i8g.48xlarge device.
+ */
+#define RX_LOAN_REGION_POOLS	16
+/*
+ * Write-partition pages that bound pools hold with no credit charged, beyond
+ * their NIC rings (page_pool_rx_region_ring_pages()): each pool's recycle
+ * ring and alloc cache, and received data in TCP receive queues that a
+ * consumer has not yet charged, one maximum payload
+ * (PAGE_POOL_RX_REGION_READ_MIN).  2561 pages with 4K pages, 1217 with 64K.
+ *
+ * Its bounds: it is sized for RX_LOAN_REGION_POOLS bound pools, so with
+ * more (a device with more queues, or two listed devices) each further
+ * pool parks up to RX_REGION_POOL_RING + RX_REGION_POOL_CACHE pages it
+ * does not count; and it takes a pool's stack as RX_REGION_POOL_RING
+ * entries, so with the rx_region_stack override set larger it under-counts
+ * each pool by the difference.
+ *
+ * While a device is listed the computed region size adds it to the
+ * consumers' demand (rx_region_write_headroom() in net/core/page_pool.c), so
+ * at that size the default write budget is at least the demand.
+ */
+#define RX_LOAN_REGION_WRITE_HEADROOM					\
+	(RX_LOAN_REGION_POOLS * (RX_REGION_POOL_RING + RX_REGION_POOL_CACHE) + \
+	 PAGE_POOL_RX_REGION_READ_MIN)
+
 void rx_loan_region_carve(void);
 bool rx_loan_region_lends(void);
 bool rx_loan_region_reads_on(void);
@@ -633,10 +663,19 @@ int rx_loan_grant(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 		  struct rx_loan_waiter *w);
 void rx_loan_park(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 		  struct rx_loan_waiter *w);
-void rx_loan_grant_return(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
-			  long credit, long reserve);
+void rx_loan_grant_return_cpu(struct rx_loan_budget *lb,
+			      struct rx_loan_consumer *c, long credit,
+			      long reserve, unsigned int cpu);
 void rx_loan_grant_drop(struct rx_loan_budget *lb, struct rx_loan_consumer *c,
 			long credit, long reserve);
+
+/* Return an exact grant's credit to the stock of the CPU returning it. */
+static inline void rx_loan_grant_return(struct rx_loan_budget *lb,
+					struct rx_loan_consumer *c,
+					long credit, long reserve)
+{
+	rx_loan_grant_return_cpu(lb, c, credit, reserve, raw_smp_processor_id());
+}
 
 /* Wake the waiter a kick pinned, if any; no lock held. */
 static inline void rx_loan_wake(struct rx_loan_waiter *w)
@@ -695,11 +734,23 @@ static inline void rx_loan_region_retire(void)
 #endif
 
 /*
+ * Whether @lb's stocks hold region-charged credit.  A READ budget's do: a
+ * refill charges the region for its batch and a drain or a spill refunds
+ * it, so a READ's take and return touch no region-wide line.  A write
+ * budget's hold budget credit only: each record is charged as it takes,
+ * and labelled with the region it charged (rx_loan_credit.region_gen).
+ */
+static inline bool rx_loan_stock_charged(const struct rx_loan_budget *lb)
+{
+	return lb->read;
+}
+
+/*
  * Take @n pages of credit from this CPU's stock, with no lock.  The caller
- * has counted itself as a holder (records or read_inflight) first.  A stock
- * is budget credit, not region pages: what is taken is charged to the
- * region here, one atomic per record, and goes back to the stock if the
- * region has not got it.  @carved, if not NULL: whether a region was in
+ * has counted itself as a holder (records or read_inflight) first.  Unless
+ * the stock is charged (rx_loan_stock_charged()), what is taken is charged
+ * to the region here, one atomic per record, and goes back to the stock if
+ * the region has not got it.  @carved, if not NULL: whether a region was in
  * place to charge.
  */
 static inline bool __rx_loan_stock_take(struct rx_loan_budget *lb, long n,
@@ -715,7 +766,8 @@ static inline bool __rx_loan_stock_take(struct rx_loan_budget *lb, long n,
 		if (v < n)
 			return false;
 	} while (!atomic_long_try_cmpxchg(pages, &v, v - n));
-	if (likely(rx_loan_region_take(n, lb, carved)))
+	if (rx_loan_stock_charged(lb) ||
+	    likely(rx_loan_region_take(n, lb, carved)))
 		return true;
 	atomic_long_add(n, pages);
 	return false;
@@ -727,20 +779,26 @@ static inline bool rx_loan_stock_take(struct rx_loan_budget *lb, long n)
 }
 
 /*
- * Return @n pages of credit to this CPU's stock, and @region pages to the
- * region, what of them it charged.  Returns what must go to @lb's avail
+ * Return @n pages of credit to stock @st of @lb, and @region pages to the
+ * region, what of them it charged; a charged stock keeps the charge of what
+ * it keeps and refunds the rest.  Returns what must go to @lb's avail
  * under its lock instead (already refunded to the region): all of it while
  * @lb is contended, else what a full stock spills (all but a batch).
  */
-static inline long __rx_loan_stock_put(struct rx_loan_budget *lb, long n,
-				       long region)
+static inline long __rx_loan_stock_put_to(struct rx_loan_budget *lb,
+					  struct rx_loan_stock *st, long n,
+					  long region)
 {
-	atomic_long_t *pages = &raw_cpu_ptr(lb->stock)->pages;
-	long v, keep;
+	atomic_long_t *pages = &st->pages;
+	bool charged = rx_loan_stock_charged(lb);
+	long v, keep, back = 0;
 
-	rx_loan_region_put(region, lb->read);
-	if (READ_ONCE(lb->contended))
-		return n;
+	if (!charged)
+		rx_loan_region_put(region, lb->read);
+	if (READ_ONCE(lb->contended)) {
+		back = n;
+		goto out;
+	}
 	v = atomic_long_add_return(n, pages);
 	/* Pairs with rx_loan_stock_drain_locked(): see there. */
 	smp_mb__after_atomic();
@@ -749,11 +807,21 @@ static inline long __rx_loan_stock_put(struct rx_loan_budget *lb, long n,
 		v = atomic_long_read(pages);
 		do {
 			if (v <= keep)
-				return 0;
+				goto out;
 		} while (!atomic_long_try_cmpxchg(pages, &v, keep));
-		return v - keep;
+		back = v - keep;
 	}
-	return 0;
+out:
+	if (charged)
+		rx_loan_region_put(back, true);
+	return back;
+}
+
+/* As __rx_loan_stock_put_to(), to this CPU's stock. */
+static inline long __rx_loan_stock_put(struct rx_loan_budget *lb, long n,
+				       long region)
+{
+	return __rx_loan_stock_put_to(lb, raw_cpu_ptr(lb->stock), n, region);
 }
 
 /* Return @n pages rx_loan_stock_take() took: to the stock and the region. */
@@ -823,8 +891,43 @@ struct rx_loan_tx_ops {
 	bool			highpri;
 };
 
+struct rx_loan_tx_waiter;
+
+struct rx_loan_tx_waiter_ops {
+	/* atomic, the list's lock held: hold @w for its wake; false: drop @w */
+	bool (*pin)(struct rx_loan_tx_waiter *w);
+	/* every lock dropped, must not sleep: the last touch of @w */
+	void (*wake)(struct rx_loan_tx_waiter *w);
+};
+
+/*
+ * A READ waiting for @need of the READ partition's pages on the one list of
+ * them all, oldest first, holding none.  A served-type waiter (@pages set)
+ * is served at a give: @need pages taken into @pages, @w unlinked, then
+ * woken.  A kick-type one is woken only as the oldest and, once woken, must
+ * retry (rx_loan_tx_retry()) or leave (rx_loan_tx_unwait()).  @need must be
+ * within rx_loan_tx_span() (a pass lowers it if the span shrank, to 0 if
+ * none is left).  The owner serialises its calls and unwaits before it
+ * frees @w.
+ */
+struct rx_loan_tx_waiter {
+	struct list_head	node;	/* initialised by the owner */
+	unsigned int		need;	/* pages */
+	bool			kicked;	/* woken, not yet retried */
+	/*
+	 * NULL: kicked, answers by rx_loan_tx_retry() (nvmet).  Else the
+	 * serve pass takes @need pages into it at the kick (kNFSd).
+	 */
+	struct page		**pages;
+	const struct rx_loan_tx_waiter_ops *ops;
+};
+
 bool rx_loan_tx_bind(void);
 unsigned long rx_loan_tx_span(void);
+bool rx_loan_tx_waited(void);
+unsigned int rx_loan_tx_wait(struct rx_loan_tx_waiter *w, struct page **pages);
+unsigned int rx_loan_tx_retry(struct rx_loan_tx_waiter *w, struct page **pages);
+void rx_loan_tx_unwait(struct rx_loan_tx_waiter *w);
 unsigned int rx_loan_tx_take_pages(struct page **pages, unsigned int n);
 struct rx_loan_tx *rx_loan_tx_make(struct page **pages, unsigned int n,
 				   const struct rx_loan_tx_ops *ops);
@@ -839,7 +942,16 @@ int rx_loan_tx_sg_from_iter(struct sk_buff *skb, struct iov_iter *from,
 void rx_loan_kunit_tx_region(struct page **pages, unsigned int n);
 unsigned int rx_loan_kunit_tx_free(void);
 void rx_loan_kunit_tx_escape(unsigned int n);
+void rx_loan_kunit_tx_give_in_window(struct page **pages, unsigned int n);
+bool rx_loan_kunit_tx_window_finish(void);
+unsigned int rx_loan_kunit_tx_depth_take(void);
 void rx_loan_kunit_tx_age(struct rx_loan_tx *tx);
+struct rx_loan_tx_chain;
+bool rx_loan_txs_alloc(unsigned long nr, void **txs, u32 **links,
+		       struct rx_loan_tx_chain **chains);
+unsigned long rx_loan_kunit_txs_failures(void);
+void rx_loan_kunit_txs_retry_now(void);
+void rx_loan_kunit_txs_reset(void);
 /* The most sends one chain holds (rx_loan_tx_link_skb()). */
 #define RX_LOAN_KUNIT_TX_CHAIN_MAX	32
 void rx_loan_kunit_unlist_locked(struct rx_loan_waiter *w);

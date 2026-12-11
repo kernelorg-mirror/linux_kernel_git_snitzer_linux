@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Completion CPU choice for optimized LOCALIO completion.
+ * Completion CPU choice for optimized LOCALIO completion, and the kiocb
+ * flags a LOCALIO write's stable_how maps to.
  */
 #ifndef _FS_NFS_LOCALIO_CPU_H
 #define _FS_NFS_LOCALIO_CPU_H
 
 #include <linux/cpumask.h>
+#include <linux/fs.h>
+#include <linux/nfs.h>
 
 /**
  * nfs_local_completion_cpu - pick the CPU that finishes a LOCALIO I/O
@@ -44,6 +47,38 @@ nfs_local_completion_cpu(unsigned int origin, const struct cpumask *node,
 		origin_fallback = cpu;
 	}
 	return origin_fallback;
+}
+
+/*
+ * The stable_how a LOCALIO write runs with: an O_DIRECT write that asked for
+ * none is given NFS_DATA_SYNC when @odirect_dsync (the DSYNC policy).
+ */
+static inline enum nfs3_stable_how
+nfs_local_write_stable(enum nfs3_stable_how stable, bool odirect_dsync)
+{
+	return odirect_dsync && stable == NFS_UNSTABLE ? NFS_DATA_SYNC : stable;
+}
+
+/*
+ * The kiocb flags of a LOCALIO write of @stable: NFS_DATA_SYNC is data
+ * integrity only (O_DSYNC), NFS_FILE_SYNC adds the metadata (O_SYNC).
+ */
+static inline int nfs_local_stable_iocb_flags(enum nfs3_stable_how stable)
+{
+	switch (stable) {
+	default:
+		return 0;
+	case NFS_DATA_SYNC:
+		return IOCB_DSYNC;
+	case NFS_FILE_SYNC:
+		return IOCB_DSYNC | IOCB_SYNC;
+	}
+}
+
+/* The once-after-segments sync of a split write is an fdatasync unless O_SYNC. */
+static inline bool nfs_local_stable_datasync(int iocb_flags)
+{
+	return !(iocb_flags & IOCB_SYNC);
 }
 
 #endif /* _FS_NFS_LOCALIO_CPU_H */

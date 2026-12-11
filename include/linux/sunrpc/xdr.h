@@ -11,6 +11,7 @@
 #ifndef _SUNRPC_XDR_H_
 #define _SUNRPC_XDR_H_
 
+#include <linux/bvec.h>
 #include <linux/uio.h>
 #include <asm/byteorder.h>
 #include <linux/unaligned.h>
@@ -64,8 +65,11 @@ struct xdr_buf {
 
 	/*
 	 * In XDRBUF_PAGE_ARRAY mode, @bvec is an optional allocation-owned
-	 * shadow of @pages. In XDRBUF_PAGE_BVECS mode, it is an immutable,
-	 * borrowed array that must outlive every user of this xdr_buf.
+	 * shadow of @pages. It must come from xdr_alloc_bvec() or, with
+	 * the spare slot -1 that xdr_buf_head_bvec() returns, from
+	 * xdr_alloc_bvec_head(), and is freed by the matching free. In
+	 * XDRBUF_PAGE_BVECS mode, it is an immutable, borrowed array that
+	 * must outlive every user of this xdr_buf.
 	 */
 	struct bio_vec	*bvec;
 	struct page **	pages;		/* Array of pages */
@@ -160,6 +164,19 @@ void	xdr_terminate_string(const struct xdr_buf *, const u32);
 size_t	xdr_buf_pagecount(const struct xdr_buf *buf);
 int	xdr_alloc_bvec(struct xdr_buf *buf, gfp_t gfp);
 void	xdr_free_bvec(struct xdr_buf *buf);
+int	xdr_alloc_bvec_head(struct xdr_buf *buf, gfp_t gfp);
+void	xdr_free_bvec_head(struct xdr_buf *buf);
+
+/*
+ * xdr_alloc_bvec_head() allocates one bio_vec in front of @buf->bvec, so
+ * a receiver can describe the head and the pages with one iterator.
+ * Only for an XDRBUF_PAGE_ARRAY buf whose @bvec came from
+ * xdr_alloc_bvec_head().
+ */
+static inline struct bio_vec *xdr_buf_head_bvec(const struct xdr_buf *buf)
+{
+	return buf->bvec - 1;
+}
 int xdr_buf_to_bvec(struct bio_vec *bvec, unsigned int bvec_size,
 		    const struct xdr_buf *xdr);
 int xdr_buf_to_bvec_nowarn(struct bio_vec *bvec, unsigned int bvec_size,

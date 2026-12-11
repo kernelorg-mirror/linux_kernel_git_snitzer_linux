@@ -45,6 +45,8 @@
 #include <linux/vmalloc.h>
 #include <linux/nfsacl.h>
 #include <uapi/linux/nfsacl.h>
+#include <linux/inetdevice.h>
+#include <net/addrconf.h>
 #include <kunit/visibility.h>
 
 #include <uapi/linux/xattr.h>
@@ -122,6 +124,14 @@ svcxdr_tmpalloc_release(struct nfsd4_compoundargs *argp, size_t len,
 {
 	struct svcxdr_tmpbuf *tb;
 
+	/*
+	 * An rtc work item must not sleep in an allocation, and a call
+	 * whose decode needs one is not a fast shape: a thread decodes it.
+	 */
+	if (test_bit(RQ_RTC_TRY, &argp->rqstp->rq_flags)) {
+		svc_rtc_miss(argp->rqstp, SVC_RTC_FB_V4_SHAPE);
+		return NULL;
+	}
 	tb = kmalloc_flex(*tb, buf, len);
 	if (!tb)
 		return NULL;
@@ -185,6 +195,29 @@ void *nfsd4_kunit_savemem(struct nfsd4_compoundargs *argp, __be32 *p,
 }
 EXPORT_SYMBOL_IF_KUNIT(nfsd4_kunit_savemem);
 #endif
+
+/*
+ * Whether an rtc attempt decodes op @i (@opnum) of @argp: only the ops of
+ * the compounds the fast path serves, SEQUENCE, PUTFH, READ[_PLUS] or
+ * SEQUENCE, PUTFH, WRITE[, GETATTR] (nfsd4_rtc_shape() checks the rest).  Another
+ * op's decoder may allocate and sleep, so the attempt misses before it.
+ */
+static bool nfsd4_rtc_decode_op(const struct nfsd4_compoundargs *argp,
+				u32 i, u32 opnum)
+{
+	switch (i) {
+	case 0:
+		return opnum == OP_SEQUENCE;
+	case 1:
+		return opnum == OP_PUTFH;
+	case 2:
+		return opnum == OP_WRITE ||
+		       ((opnum == OP_READ || opnum == OP_READ_PLUS) &&
+			argp->client_opcnt == 3);
+	default:
+		return opnum == OP_GETATTR && argp->ops[2].opnum == OP_WRITE;
+	}
+}
 
 /*
  * NFSv4 basic data type decoders
@@ -2732,6 +2765,7 @@ static bool
 nfsd4_decode_compound(struct nfsd4_compoundargs *argp)
 {
 	struct nfsd_thread_local_info *ntli = argp->rqstp->rq_private;
+	bool rtc_try = test_bit(RQ_RTC_TRY, &argp->rqstp->rq_flags);
 	struct nfsd4_op *op;
 	bool cachethis = false;
 	int auth_slack= argp->rqstp->rq_auth_slack;
@@ -2763,6 +2797,13 @@ nfsd4_decode_compound(struct nfsd4_compoundargs *argp)
 		return false;
 	argp->opcnt = min_t(u32, argp->client_opcnt,
 			    NFSD_MAX_OPS_PER_COMPOUND);
+	/* An rtc attempt decodes 3 or 4 ops, so never allocates ops[]. */
+	if (unlikely(rtc_try) &&
+	    (argp->client_opcnt < 3 || argp->client_opcnt > 4)) {
+		svc_rtc_miss(argp->rqstp, SVC_RTC_FB_V4_SHAPE);
+		argp->opcnt = 0;
+		return true;
+	}
 
 	if (argp->opcnt > ARRAY_SIZE(argp->iops)) {
 		argp->ops = vcalloc(argp->opcnt, sizeof(*argp->ops));
@@ -2782,6 +2823,12 @@ nfsd4_decode_compound(struct nfsd4_compoundargs *argp)
 
 		if (xdr_stream_decode_u32(argp->xdr, &op->opnum) < 0)
 			return false;
+		if (unlikely(rtc_try) &&
+		    !nfsd4_rtc_decode_op(argp, i, op->opnum)) {
+			svc_rtc_miss(argp->rqstp, SVC_RTC_FB_V4_SHAPE);
+			argp->opcnt = i;
+			return true;
+		}
 		if (nfsd4_opnum_in_range(argp, op)) {
 			op->opdesc = OPDESC(op);
 			op->status = nfsd4_dec_ops[op->opnum](argp, &op->u);
@@ -3114,25 +3161,211 @@ out_free:
 	return err;
 }
 
-static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
-					 struct svc_rqst *rqstp,
-					 struct svc_export *exp)
+/*
+ * fs/nfs: one-page fs_locations decode, keeps NFS4_FS_LOCATION_MAXSERVERS
+ * (10).  This many full-length IPv6 entries are under 800 bytes.
+ */
+VISIBLE_IF_KUNIT const u32 nfsd4_fs_locations_self_max = 16;
+
+/*
+ * Append @addr to the server<> list at @start, which is not full, unless it
+ * is a loopback or link-local address or the list already names it.
+ */
+static __be32 nfsd4_encode_server_addr(struct xdr_stream *xdr, int family,
+				       const void *addr, unsigned int start,
+				       u32 *count)
 {
-	struct nfsd4_fs_locations *fslocs = &exp->ex_fslocs;
-	struct svc_export *exp_ps;
+	char name[INET6_ADDRSTRLEN], seen[INET6_ADDRSTRLEN];
+	unsigned int offset = start + XDR_UNIT;
+	__be32 len;
+	u32 i;
+	int n;
+
+	if (family == AF_INET) {
+		__be32 a = *(const __be32 *)addr;
+
+		if (ipv4_is_loopback(a) || ipv4_is_linklocal_169(a))
+			return nfs_ok;
+		n = snprintf(name, sizeof(name), "%pI4", addr);
+	} else {
+		if (ipv6_addr_type(addr) &
+		    (IPV6_ADDR_LOOPBACK | IPV6_ADDR_LINKLOCAL))
+			return nfs_ok;
+		n = snprintf(name, sizeof(name), "%pI6c", addr);
+	}
+
+	/* The list is its own record of what it holds. */
+	xdr_commit_encode(xdr);
+	for (i = 0; i < *count; i++) {
+		if (read_bytes_from_xdr_buf(xdr->buf, offset, &len, XDR_UNIT))
+			return nfserr_resource;
+		if (be32_to_cpu(len) == n &&
+		    !read_bytes_from_xdr_buf(xdr->buf, offset + XDR_UNIT,
+					     seen, n) &&
+		    !memcmp(seen, name, n))
+			return nfs_ok;
+		offset += XDR_UNIT + xdr_align_size(be32_to_cpu(len));
+	}
+	if (xdr_stream_encode_opaque(xdr, name, n) < 0)
+		return nfserr_resource;
+	(*count)++;
+	return nfs_ok;
+}
+
+static int nfsd4_netdev_has_parent(struct net_device *dev,
+				   struct netdev_nested_priv *priv)
+{
+	return dev->dev.parent != NULL;
+}
+
+/*
+ * The addresses of @family on @net's up, non-loopback, non-virtual
+ * interfaces, until the list is full.  An interface is not virtual if it
+ * has a bus device, or sits on one that does: a bond, VLAN, macvlan or
+ * bridge over a NIC qualifies, a dummy, veth, tun or portless bridge does
+ * not.  An IPv6 address that is tentative or failed DAD is not reachable,
+ * so it is left out.
+ */
+static __be32 nfsd4_encode_netdev_addrs(struct xdr_stream *xdr,
+					struct net *net, int family,
+					unsigned int start, u32 *count)
+{
+	struct net_device *dev;
+	__be32 status = nfs_ok;
+
+	rcu_read_lock();
+	for_each_netdev_rcu(net, dev) {
+		if (!(dev->flags & IFF_UP) || (dev->flags & IFF_LOOPBACK))
+			continue;
+		if (!dev->dev.parent &&
+		    !netdev_walk_all_lower_dev_rcu(dev, nfsd4_netdev_has_parent,
+						   NULL))
+			continue;
+		if (family == AF_INET) {
+			struct in_device *in_dev = __in_dev_get_rcu(dev);
+			const struct in_ifaddr *ifa;
+
+			if (!in_dev)
+				continue;
+			in_dev_for_each_ifa_rcu(ifa, in_dev) {
+				status = nfsd4_encode_server_addr(xdr, family,
+						&ifa->ifa_local, start, count);
+				if (status != nfs_ok ||
+				    *count == nfsd4_fs_locations_self_max)
+					goto out;
+			}
+		} else if (IS_ENABLED(CONFIG_IPV6)) {
+			struct inet6_dev *idev = __in6_dev_get(dev);
+			const struct inet6_ifaddr *ifa;
+
+			if (!idev)
+				continue;
+			list_for_each_entry_rcu(ifa, &idev->addr_list, if_list) {
+				if (ifa->flags &
+				    (IFA_F_TENTATIVE | IFA_F_DADFAILED))
+					continue;
+				status = nfsd4_encode_server_addr(xdr, family,
+						&ifa->addr, start, count);
+				if (status != nfs_ok ||
+				    *count == nfsd4_fs_locations_self_max)
+					goto out;
+			}
+		}
+	}
+out:
+	rcu_read_unlock();
+	return status;
+}
+
+/*
+ * server<> for an export with no refer= or replicas=: this server's own
+ * addresses of @family, the request's, so that a client can find them for
+ * session trunking.  They are the addresses of @serv's TCP listeners, or
+ * for a wildcard listener the addresses of its net's interfaces, at most
+ * nfsd4_fs_locations_self_max.  *@count is how many were listed.
+ */
+static __be32 nfsd4_encode_self_servers(struct xdr_stream *xdr,
+					struct svc_serv *serv, int family,
+					u32 *count)
+{
+	unsigned int start = xdr->buf->len;
+	struct svc_xprt *xprt;
+	__be32 status = nfs_ok;
+	__be32 n;
+
+	if (!xdr_reserve_space(xdr, XDR_UNIT))
+		return nfserr_resource;
+	spin_lock_bh(&serv->sv_lock);
+	list_for_each_entry(xprt, &serv->sv_permsocks, xpt_list) {
+		const struct sockaddr *sa =
+			(const struct sockaddr *)&xprt->xpt_local;
+		const struct sockaddr_in *sin = (const void *)sa;
+		const struct sockaddr_in6 *sin6 = (const void *)sa;
+		const void *addr;
+		bool any;
+
+		if (xprt->xpt_class->xcl_ident != XPRT_TRANSPORT_TCP ||
+		    sa->sa_family != family)
+			continue;
+		if (family == AF_INET) {
+			addr = &sin->sin_addr;
+			any = sin->sin_addr.s_addr == htonl(INADDR_ANY);
+		} else {
+			addr = &sin6->sin6_addr;
+			any = ipv6_addr_any(&sin6->sin6_addr);
+		}
+		if (any)
+			status = nfsd4_encode_netdev_addrs(xdr, xprt->xpt_net,
+							   family, start,
+							   count);
+		else
+			status = nfsd4_encode_server_addr(xdr, family, addr,
+							  start, count);
+		if (status != nfs_ok || *count == nfsd4_fs_locations_self_max)
+			break;
+	}
+	spin_unlock_bh(&serv->sv_lock);
+	n = cpu_to_be32(*count);
+	write_bytes_to_xdr_buf(xdr->buf, start, &n, XDR_UNIT);
+	return status;
+}
+
+/*
+ * fs_locations4 for @path under the fsid=0 export @root.  With no refer=
+ * or replicas=, a v4.1+ reply names this server, by @serv's addresses of
+ * the request's @family, as the one location; a v4.0 reply, or one with no
+ * address to name, has no location, as it always had.
+ */
+VISIBLE_IF_KUNIT __be32
+nfsd4_encode_fs_locations_at(struct xdr_stream *xdr, struct svc_serv *serv,
+			     u32 minorversion, int family,
+			     const struct path *root,
+			     const struct path *path,
+			     struct nfsd4_fs_locations *fslocs)
+{
 	unsigned int i;
 	__be32 status;
 
 	/* fs_root */
-	exp_ps = rqst_find_fsidzero_export(rqstp);
-	if (IS_ERR(exp_ps))
-		return nfserrno(PTR_ERR(exp_ps));
-	status = nfsd4_encode_pathname4(xdr, &exp_ps->ex_path, &exp->ex_path);
-	exp_put(exp_ps);
+	status = nfsd4_encode_pathname4(xdr, root, path);
 	if (status != nfs_ok)
 		return status;
 
 	/* locations<> */
+	if (!fslocs->locations_count && minorversion) {
+		unsigned int locations = xdr->buf->len;
+		u32 count = 0;
+
+		/* one fs_location4: this server, at fs_root */
+		if (xdr_stream_encode_u32(xdr, 1) != XDR_UNIT)
+			return nfserr_resource;
+		status = nfsd4_encode_self_servers(xdr, serv, family, &count);
+		if (status != nfs_ok)
+			return status;
+		if (count)
+			return nfsd4_encode_pathname4(xdr, root, path);
+		xdr_truncate_encode(xdr, locations);
+	}
 	if (xdr_stream_encode_u32(xdr, fslocs->locations_count) != XDR_UNIT)
 		return nfserr_resource;
 	for (i = 0; i < fslocs->locations_count; i++) {
@@ -3142,6 +3375,34 @@ static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
 	}
 
 	return nfs_ok;
+}
+
+static __be32 nfsd4_encode_fs_locations4(struct xdr_stream *xdr,
+					 struct svc_rqst *rqstp,
+					 struct svc_export *exp)
+{
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	int family = svc_addr(rqstp)->sa_family;
+	struct svc_export *exp_ps;
+	__be32 status;
+
+	/*
+	 * nfsd's own IPv6 listeners are v6-only (svc_create_socket()), so
+	 * only a socket handed in through svc_addsock() can carry an IPv4
+	 * client as a v4-mapped address; that client reaches IPv4.
+	 */
+	if (family == AF_INET6 &&
+	    ipv6_addr_v4mapped(&svc_addr_in6(rqstp)->sin6_addr))
+		family = AF_INET;
+	exp_ps = rqst_find_fsidzero_export(rqstp);
+	if (IS_ERR(exp_ps))
+		return nfserrno(PTR_ERR(exp_ps));
+	status = nfsd4_encode_fs_locations_at(xdr, rqstp->rq_server,
+					      resp->cstate.minorversion, family,
+					      &exp_ps->ex_path, &exp->ex_path,
+					      &exp->ex_fslocs);
+	exp_put(exp_ps);
+	return status;
 }
 
 static __be32 nfsd4_encode_nfsace4(struct xdr_stream *xdr, struct svc_rqst *rqstp,
@@ -5535,13 +5796,16 @@ static bool nfsd4_direct_read_fits(struct nfsd4_compoundres *resp,
 	return true;
 }
 
+static __be32 nfsd4_encode_readv_tail(struct nfsd4_compoundres *resp,
+				      unsigned int starting_len,
+				      unsigned long maxcount);
+
 static __be32 nfsd4_encode_readv(struct nfsd4_compoundres *resp,
 				 struct nfsd4_read *read,
 				 unsigned long maxcount)
 {
 	struct xdr_stream *xdr = resp->xdr;
 	unsigned int starting_len = xdr->buf->len;
-	__be32 zero = xdr_zero;
 	__be32 nfserr;
 
 	nfserr = nfsd_iter_read(resp->rqstp, read->rd_fhp, read->rd_nf,
@@ -5550,6 +5814,16 @@ static __be32 nfsd4_encode_readv(struct nfsd4_compoundres *resp,
 	read->rd_length = maxcount;
 	if (nfserr)
 		return nfserr;
+	return nfsd4_encode_readv_tail(resp, starting_len, maxcount);
+}
+
+/* What nfsd4_encode_readv() encodes after the data was read into pages. */
+static __be32 nfsd4_encode_readv_tail(struct nfsd4_compoundres *resp,
+				      unsigned int starting_len,
+				      unsigned long maxcount)
+{
+	struct xdr_stream *xdr = resp->xdr;
+	__be32 zero = xdr_zero;
 
 	/*
 	 * When page_base is not a multiple of XDR_UNIT, no word-aligned stream
@@ -5592,6 +5866,104 @@ static __be32 nfsd4_encode_readv(struct nfsd4_compoundres *resp,
 	return nfs_ok;
 }
 
+/* The eof flag and count of a READ4resok, or the encode undone on error */
+static __be32 nfsd4_encode_read_eof(struct nfsd4_compoundres *resp,
+				    struct nfsd4_read *read,
+				    unsigned int eof_offset, __be32 nfserr)
+{
+	__be32 wire_data[2];
+
+	if (nfserr) {
+		xdr_truncate_encode(resp->xdr, eof_offset);
+		return nfserr;
+	}
+	wire_data[0] = read->rd_eof ? xdr_one : xdr_zero;
+	wire_data[1] = cpu_to_be32(read->rd_length);
+	write_bytes_to_xdr_buf(resp->xdr->buf, eof_offset, &wire_data,
+			       XDR_UNIT * 2);
+	return nfs_ok;
+}
+
+/*
+ * A READ_PLUS4resok of one data segment: eof, segment count, NFS4_CONTENT_DATA,
+ * offset, count, then the data.  The words before the data.
+ */
+#define NFSD4_READ_PLUS_DATA_WORDS	6
+
+/**
+ * nfsd4_encode_read_end - Encode a READ or READ_PLUS once its read finished
+ * @resp: the COMPOUND's reply
+ * @read: the READ, whose data nfsd_rtc_read_file() read into rq_pages
+ * @eof_offset: where nfsd4_encode_read() reserved the eof and count words,
+ *	or nfsd4_encode_read_plus() the NFSD4_READ_PLUS_DATA_WORDS
+ * @maxcount: bytes read
+ * @nfserr: the read's status
+ * @plus: a READ_PLUS
+ *
+ * The thread path's nfsd4_encode_readv() and nfsd4_encode_read(), or
+ * nfsd4_encode_read_plus_data() and nfsd4_encode_read_plus(), after
+ * nfsd_iter_read(), so both paths encode the same bytes.
+ */
+__be32 nfsd4_encode_read_end(struct nfsd4_compoundres *resp,
+			     struct nfsd4_read *read, unsigned int eof_offset,
+			     unsigned long maxcount, __be32 nfserr, bool plus)
+{
+	__be32 wire[NFSD4_READ_PLUS_DATA_WORDS];
+
+	read->rd_length = maxcount;
+	if (!plus) {
+		if (!nfserr)
+			nfserr = nfsd4_encode_readv_tail(resp,
+					eof_offset + XDR_UNIT * 2, maxcount);
+		return nfsd4_encode_read_eof(resp, read, eof_offset, nfserr);
+	}
+	if (!nfserr)
+		nfserr = nfsd4_encode_readv_tail(resp, eof_offset +
+				XDR_UNIT * NFSD4_READ_PLUS_DATA_WORDS, maxcount);
+	if (nfserr) {
+		xdr_truncate_encode(resp->xdr, eof_offset);
+		return nfserr;
+	}
+	wire[0] = read->rd_eof ? xdr_one : xdr_zero;
+	wire[1] = xdr_one;
+	wire[2] = cpu_to_be32(NFS4_CONTENT_DATA);
+	put_unaligned_be64(read->rd_offset, &wire[3]);
+	wire[5] = cpu_to_be32(maxcount);
+	write_bytes_to_xdr_buf(resp->xdr->buf, eof_offset, wire, sizeof(wire));
+	return nfs_ok;
+}
+
+/*
+ * An rtc attempt's READ or READ_PLUS (the last op; nfsd4_read() checked the
+ * rest): the thread path's direct read, nfsd_iter_read() ->
+ * nfsd_direct_read(), submitted IOCB_NOWAIT on the stateid's file.  With
+ * RQ_RTC_ASYNC set its completion encodes the rest (nfsd4_rtc_complete());
+ * with RQ_RTC_MISS set a thread reruns the call.
+ */
+static __be32 nfsd4_rtc_encode_read(struct nfsd4_compoundres *resp,
+				    struct nfsd4_read *read,
+				    unsigned int eof_offset,
+				    unsigned long maxcount, bool plus)
+{
+	struct svc_rqst *rqstp = resp->rqstp;
+	struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+	struct nfsd_file *nf = read->rd_nf;
+	__be32 nfserr;
+
+	/* nfsd_rtc_read_file() consumes the op's reference. */
+	read->rd_nf = NULL;
+	c->v4_eof_offset = eof_offset;
+	nfserr = nfsd_rtc_read_file(rqstp, read->rd_fhp, nf, read->rd_offset,
+				    &maxcount, &read->rd_eof);
+	if (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+	    test_bit(RQ_RTC_MISS, &rqstp->rq_flags)) {
+		read->rd_length = maxcount;	/* the count to finish */
+		return nfs_ok;
+	}
+	return nfsd4_encode_read_end(resp, read, eof_offset, maxcount, nfserr,
+				     plus);
+}
+
 static __be32
 nfsd4_encode_read(struct nfsd4_compoundres *resp, __be32 nfserr,
 		  union nfsd4_op_u *u)
@@ -5602,7 +5974,6 @@ nfsd4_encode_read(struct nfsd4_compoundres *resp, __be32 nfserr,
 	bool splice_ok = argp->splice_ok;
 	unsigned int eof_offset;
 	unsigned long maxcount;
-	__be32 wire_data[2];
 	struct file *file;
 
 	if (nfserr)
@@ -5621,20 +5992,15 @@ nfsd4_encode_read(struct nfsd4_compoundres *resp, __be32 nfserr,
 	maxcount = min_t(unsigned long, read->rd_length,
 			 (xdr->buf->buflen - xdr->buf->len));
 
+	if (test_bit(RQ_RTC_TRY, &resp->rqstp->rq_flags))
+		return nfsd4_rtc_encode_read(resp, read, eof_offset, maxcount,
+					     false);
 	if (file->f_op->splice_read && splice_ok &&
 	    nfsd_read_io_mode(read->rd_fhp->fh_export) == NFSD_IO_BUFFERED)
 		nfserr = nfsd4_encode_splice_read(resp, read, file, maxcount);
 	else
 		nfserr = nfsd4_encode_readv(resp, read, maxcount);
-	if (nfserr) {
-		xdr_truncate_encode(xdr, eof_offset);
-		return nfserr;
-	}
-
-	wire_data[0] = read->rd_eof ? xdr_one : xdr_zero;
-	wire_data[1] = cpu_to_be32(read->rd_length);
-	write_bytes_to_xdr_buf(xdr->buf, eof_offset, &wire_data, XDR_UNIT * 2);
-	return nfs_ok;
+	return nfsd4_encode_read_eof(resp, read, eof_offset, nfserr);
 }
 
 static __be32
@@ -6562,6 +6928,22 @@ nfsd4_encode_read_plus(struct nfsd4_compoundres *resp, __be32 nfserr,
 	if (read->rd_eof)
 		goto out;
 
+	if (test_bit(RQ_RTC_TRY, &resp->rqstp->rq_flags)) {
+		unsigned long maxcount;
+
+		/* The rest of a one-data-segment reply: nfsd4_encode_read_end() */
+		if (unlikely(!xdr_reserve_space(xdr, XDR_UNIT *
+				(NFSD4_READ_PLUS_DATA_WORDS - 2)))) {
+			xdr_truncate_encode(xdr, eof_offset);
+			return nfserr_io;
+		}
+		xdr_commit_encode(xdr);
+		maxcount = min_t(unsigned long, read->rd_length,
+				 xdr->buf->buflen - xdr->buf->len);
+		return nfsd4_rtc_encode_read(resp, read, eof_offset, maxcount,
+					     true);
+	}
+
 	nfserr = nfsd4_encode_read_plus_data(resp, read);
 	if (nfserr) {
 		xdr_truncate_encode(xdr, eof_offset);
@@ -6962,8 +7344,13 @@ static __be32 nfsd4_map_status(__be32 status, u32 minor)
 	return status;
 }
 
-void
-nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
+/*
+ * @resume: 0, or an rtc completion's: the op status offset of an op whose
+ * encoder submitted its I/O and returned (nfsd4_rtc_encode_read()).
+ */
+static void
+__nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op,
+			 unsigned int resume)
 {
 	struct xdr_stream *xdr = resp->xdr;
 	struct nfs4_stateowner *so = resp->cstate.replay_owner;
@@ -6974,6 +7361,13 @@ nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
 	nfsd4_enc encoder;
 	__be32 nfserr;
 	bool overflow;
+
+	if (resume) {
+		op_status_offset = resume;
+		/* An rtc op entered its encoder with nfs_ok */
+		nfserr = nfs_ok;
+		goto encoded;
+	}
 
 	/*
 	 * nfsd4_proc_compound() stops the COMPOUND early only
@@ -7000,6 +7394,21 @@ nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
 	encoder = nfsd4_enc_ops[op->opnum];
 	nfserr = op->status;
 	op->status = encoder(resp, nfserr, &op->u);
+#if IS_ENABLED(CONFIG_NFSD_RTC_KUNIT_TEST)
+	if (nfsd4_rtc_kunit_encode_miss && op->opnum == OP_GETATTR &&
+	    test_bit(RQ_RTC_TRY, &rqstp->rq_flags))
+		svc_rtc_miss(rqstp, SVC_RTC_FB_V4_SHAPE);
+#endif
+	/* An rtc READ in flight, or missed: no status, no reply here. */
+	if (unlikely(test_bit(RQ_RTC_TRY, &rqstp->rq_flags)) &&
+	    (test_bit(RQ_RTC_ASYNC, &rqstp->rq_flags) ||
+	     test_bit(RQ_RTC_MISS, &rqstp->rq_flags))) {
+		struct nfsd_rtc_ctx *c = rqstp->rq_rtc_priv;
+
+		c->v4_status_offset = op_status_offset;
+		return;
+	}
+encoded:
 	if (op->status)
 		trace_nfsd_compound_encode_err(rqstp, op->opnum, op->status);
 	xdr_commit_encode(xdr);
@@ -7081,6 +7490,25 @@ release:
 	 */
 	if (!op->status || next_page > rqstp->rq_next_page)
 		rqstp->rq_next_page = next_page;
+}
+
+void
+nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
+{
+	__nfsd4_encode_operation(resp, op, 0);
+}
+
+/**
+ * nfsd4_encode_operation_resume - Finish encoding an rtc op after its I/O
+ * @resp: the COMPOUND's reply
+ * @op: the op, its status set from its completed I/O
+ * @op_status_offset: where its status goes (nonzero: after the opnum)
+ */
+void nfsd4_encode_operation_resume(struct nfsd4_compoundres *resp,
+				   struct nfsd4_op *op,
+				   unsigned int op_status_offset)
+{
+	__nfsd4_encode_operation(resp, op, op_status_offset);
 }
 
 /**

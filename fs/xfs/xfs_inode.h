@@ -35,6 +35,21 @@ typedef struct xfs_inode {
 	/* Extent information. */
 	struct xfs_ifork	*i_cowfp;	/* copy on write extents */
 	struct xfs_ifork	i_df;		/* data fork */
+	/*
+	 * One-entry cache of a written data fork extent for NOWAIT direct
+	 * overwrites.  Valid only while i_dw_dfseq == i_df.if_seq, which every
+	 * extent tree change bumps under the ILOCK.  Code that replaces the
+	 * whole fork (and with it if_seq) clears the entry with
+	 * xfs_dw_cache_clear().  Written under i_dw_lock, read locklessly with
+	 * i_dw_seq.  i_dw_len == 0 means empty.  Kept beside i_df, which the
+	 * hit path reads too, and away from the write-hot pin and DIO counters.
+	 */
+	spinlock_t		i_dw_lock;
+	seqcount_spinlock_t	i_dw_seq;
+	unsigned int		i_dw_dfseq;
+	xfs_extlen_t		i_dw_len;
+	xfs_fileoff_t		i_dw_off;
+	xfs_fsblock_t		i_dw_blk;
 	struct xfs_ifork	i_af;		/* attribute fork */
 
 	/* Transaction and locking information. */
@@ -286,6 +301,21 @@ xfs_iflags_test_and_clear(xfs_inode_t *ip, unsigned long flags)
 		ip->i_flags &= ~flags;
 	spin_unlock(&ip->i_flags_lock);
 	return ret;
+}
+
+/*
+ * Drop the NOWAIT written-extent entry.  Called under ILOCK_EXCL by code that
+ * replaces the whole data fork: the new fork's if_seq says nothing about the
+ * old one, so a stale entry could otherwise carry a matching tag.
+ */
+static inline void
+xfs_dw_cache_clear(struct xfs_inode *ip)
+{
+	spin_lock(&ip->i_dw_lock);
+	write_seqcount_begin(&ip->i_dw_seq);
+	ip->i_dw_len = 0;
+	write_seqcount_end(&ip->i_dw_seq);
+	spin_unlock(&ip->i_dw_lock);
 }
 
 static inline int

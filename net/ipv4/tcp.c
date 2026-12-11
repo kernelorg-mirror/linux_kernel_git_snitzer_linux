@@ -3667,6 +3667,7 @@ void __tcp_sock_set_cork(struct sock *sk, bool on)
 		tcp_push_pending_frames(sk);
 	}
 }
+EXPORT_SYMBOL_GPL(__tcp_sock_set_cork);
 
 void tcp_sock_set_cork(struct sock *sk, bool on)
 {
