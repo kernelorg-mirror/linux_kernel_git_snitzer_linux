@@ -756,3 +756,19 @@ nfs4-slot-table 159/159, nfs4-slot-table-stress skipped (no
 `slot_stress_seconds`), no "Test should be marked slow".  The longest
 cases, all `KUNIT_CASE_SLOW()`: `slot_k17_lockdep_max_stripes_test`
 99.5 s, the two `slot_k13_*_crossing` cases 15 s each.
+
+### Next boot: c10m from `777281dd09d40`, every fix in (11 December)
+
+Mike: "build a new c10m kernel with all the fixes, enable new Kconfig
+knob".  Built in `main73-dcv12` at `kernel-7.3/canary` `777281dd09d40`
+with the session's config plus `CONFIG_NFS_V4_SLOT_KUNIT_TEST=m`:
+`7.3.8-24.hs.474.c10m.el9.aarch64+` again, no warnings (log
+`/root/kernel/build-474-c10m-2.log`).  nfsd srcversion
+`CD328E5C62F7C3DB571AEB6` (`NFSD_NET_UP` in the KUnit state helpers);
+sunrpc `032E8DAA94775C3556FAF44`, the same as the c10m it replaces,
+built after the last sunrpc change.  Installed with stripped modules
+over the running kernel's: load nothing on the old boot.  dcv11 stays
+the GRUB default, c10m boots once (`grub2-reboot 0`).
+
+After the boot: run 4, the whole `run.sh` (now with `nfs4_slot_kunit`),
+then `dsync-real.sh`.
