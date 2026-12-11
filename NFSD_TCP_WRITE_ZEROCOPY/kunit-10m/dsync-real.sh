@@ -59,6 +59,10 @@ exportfs -o rw,sync,no_root_squash,insecure,fsid=7317 "127.0.0.1:$EXP" || exit 1
 mount -t nfs -o vers=3,proto=tcp 127.0.0.1:"$EXP" "$MNT" || exit 1
 say "mounted $(findmnt -n -o OPTIONS "$MNT")"
 
+# A server that rejects every record leaves the hard mount retrying for
+# ever: after HANG_SECS, force the mount off so the test fails and ends.
+( sleep "${HANG_SECS:-120}"; say "no result after ${HANG_SECS:-120} s: umount -f";
+  umount -f "$MNT" ) & WD=$!
 python3 - "$MNT/f" "$EXP" > "$O/test.txt" 2>&1 <<'PY'
 import errno, mmap, os, sys
 
@@ -151,6 +155,7 @@ print("RESULT %s" % ("PASS" if not fails else "FAIL (%d)" % fails), flush=True)
 sys.exit(1 if fails else 0)
 PY
 rc=$?
+kill $WD 2> /dev/null
 cat "$O/test.txt" | tee -a "$L"
 dmesg | tail -n 50 | grep -E 'WARNING|BUG|Oops' >> "$L"
 say "done rc=$rc"

@@ -295,3 +295,38 @@ through every suite, so whether this is the code or state the svcsock and
 rx_loan suites left behind is open: `dsync-real.sh` alone on a fresh boot
 tells.  The check now warns once: "SUNRPC: warn once when a receive record
 cannot be exchanged".
+
+### Next boot (c10m from `d530cc9ba2389`): the receive failure first
+
+Installed, the next boot only (dcv11 stays the default): sunrpc
+`5DB373B2F3F93B500DD722A` with "SUNRPC: warn once when a receive record
+cannot be exchanged", the slow cases marked, and the localio test fixed
+(`localio_cpu_kunit` `E417FCCAE8729EECD6ADFDD`).  Build log
+`/root/kernel/build-474-c10m-3.log`, no warnings.
+
+Mike, on the `-EINVAL`: "what is the fix for whatever was causing that
+failure?"  It is a failure, not an expected path made loud.  When a
+record has not fully arrived after one receive pass, `svc_tcp_recvfrom()`
+saves its state to the socket (`svc_tcp_save_pages()` ->
+`svc_tcp_rx_exchange()`).  If that check fails, the record is aborted
+and the connection closed.  A 1 MiB WRITE never arrives in one pass, so
+each one takes this path: the client reconnects and resends, for ever.
+The check joins seven conditions in one warning; which one failed is not
+known.
+
+1. **Before any KUnit**, `dsync-real.sh` alone, with `rx-exchange.bt`
+   printing both states on each failure (their capacities, `arena_pages`,
+   modes, counts and the stack):
+
+       cd /root/kernel/linux/NFSD_TCP_WRITE_ZEROCOPY/kunit-10m
+       O=/var/tmp/dsync-real-fresh; mkdir -p $O
+       bpftrace rx-exchange.bt > $O/probe.txt 2>&1 & BP=$!; sleep 5
+       ./dsync-real.sh $O; kill -INT $BP; wait $BP
+
+   `dsync-real.sh` forces the mount off after `HANG_SECS` (120) if the
+   server keeps rejecting the record.
+2. It reproduces: a bug in the canary's receive path; the probe names
+   the condition, and the fix follows from it.  It does not: the suites
+   leave the server broken, also a bug; then `run.sh` and `dsync-real.sh`
+   again in turn.
+3. Then run 3: `run.sh` (with `rmmod` unloads now) and `dsync-real.sh`.

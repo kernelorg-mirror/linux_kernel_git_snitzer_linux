@@ -1,0 +1,29 @@
+/*
+ * rx-exchange.bt: when svc_tcp_rx_exchange() returns an error, print both
+ * states the check compares, so the failing condition can be named.  On a
+ * failure the function returns before its swap: *active and *empty are
+ * what the check saw.  Also counts the calls, by caller.
+ */
+fentry:sunrpc:svc_tcp_rx_exchange { @calls = count(); }
+
+fexit:sunrpc:svc_tcp_rx_exchange /retval != 0/
+{
+	$a = *args.active;
+	$e = *args.empty;
+	time("%H:%M:%S ");
+	printf("rx_exchange %d  active %p empty %p  %s\n", retval, $a, $e, comm);
+	if ($a != 0) {
+		printf("  active: cap %u arena %u mode %u term %d count %u body %u borrowed %u refs %u/%u\n",
+		       $a->lt.capacity, $a->arena_pages, $a->mode, $a->terminal,
+		       $a->lt.count, $a->lt.body_bytes, $a->lt.borrowed_count,
+		       $a->lt.refs_acquired, $a->lt.refs_released);
+	}
+	if ($e != 0) {
+		printf("  empty:  cap %u arena %u mode %u term %d count %u body %u borrowed %u refs %u/%u\n",
+		       $e->lt.capacity, $e->arena_pages, $e->mode, $e->terminal,
+		       $e->lt.count, $e->lt.body_bytes, $e->lt.borrowed_count,
+		       $e->lt.refs_acquired, $e->lt.refs_released);
+	}
+	print(kstack(6));
+	@fails = count();
+}
