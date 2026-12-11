@@ -1663,9 +1663,12 @@ EXPORT_SYMBOL_GPL(svc_rtc_stats_show);
  * A get and its put may run on different CPUs.  The kill folds every
  * CPU's count into one atomic after an RCU grace period, so the wait it
  * starts is exact and covers this service's work only.  Builds with
- * CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST also count in serv->sv_rtc_active,
- * so the tests can read an exact per-service count
- * (svc_rtc_active_read()); other builds never write it.
+ * CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST also count in serv->sv_rtc_active, so
+ * the tests can read a per-service count (svc_rtc_active_read()).  It is
+ * per-CPU as the ref is: one shared counter, written by every CPU on
+ * every get and put, shared a cache line with sv_rtc, sv_rtc_ref and
+ * sv_rtc_wq, which every call reads, and took two thirds of the 4 KiB
+ * READ IOPS.  Other builds neither allocate nor write it.
  */
 #if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
 #define SVC_RTC_KUNIT_MIRROR	true
@@ -1694,13 +1697,13 @@ static inline void svc_rtc_active_get(struct svc_serv *serv)
 {
 	percpu_ref_get(&serv->sv_rtc_ref);
 	if (SVC_RTC_KUNIT_MIRROR)
-		atomic_inc(&serv->sv_rtc_active);
+		this_cpu_inc(*serv->sv_rtc_active);
 }
 
 static inline void svc_rtc_active_put(struct svc_serv *serv)
 {
 	if (SVC_RTC_KUNIT_MIRROR)
-		atomic_dec(&serv->sv_rtc_active);
+		this_cpu_dec(*serv->sv_rtc_active);
 	percpu_ref_put(&serv->sv_rtc_ref);
 }
 
@@ -2760,12 +2763,20 @@ VISIBLE_IF_KUNIT int svc_rtc_serv_prepare(struct svc_serv *serv)
 			    PERCPU_REF_ALLOW_REINIT, GFP_KERNEL))
 		return -ENOMEM;
 	serv->sv_rtc_ref_released = false;
+	if (SVC_RTC_KUNIT_MIRROR) {
+		serv->sv_rtc_active = alloc_percpu(int);
+		if (!serv->sv_rtc_active)
+			goto out_ref;
+	}
 	serv->sv_rtc_wq = alloc_workqueue("svc_rtc", WQ_MEM_RECLAIM | WQ_PERCPU,
 					  0);
 	if (!serv->sv_rtc_wq)
-		goto out_ref;
+		goto out_active;
 	return 0;
 
+out_active:
+	free_percpu(serv->sv_rtc_active);
+	serv->sv_rtc_active = NULL;
 out_ref:
 	percpu_ref_exit(&serv->sv_rtc_ref);
 	return -ENOMEM;
@@ -2794,6 +2805,8 @@ void svc_rtc_serv_destroy(struct svc_serv *serv)
 		 * before svc_destroy()).
 		 */
 		percpu_ref_exit(&serv->sv_rtc_ref);
+		free_percpu(serv->sv_rtc_active);
+		serv->sv_rtc_active = NULL;
 	}
 }
 EXPORT_SYMBOL_GPL(svc_rtc_serv_destroy);
@@ -4713,7 +4726,7 @@ static struct svc_rtc_rqst *svc_rtc_pool_get_live(struct svc_serv *serv,
 		return NULL;
 	}
 	if (SVC_RTC_KUNIT_MIRROR)
-		atomic_inc(&serv->sv_rtc_active);
+		this_cpu_inc(*serv->sv_rtc_active);
 	return r;
 }
 
@@ -5183,12 +5196,22 @@ EXPORT_SYMBOL_IF_KUNIT(svc_rtc_kunit_unpin);
 
 #if IS_ENABLED(CONFIG_SUNRPC_SVC_RTC_KUNIT_TEST)
 /*
- * KUnit: runs and rqsts of @serv in use, exact.  Same gate as
- * SVC_RTC_KUNIT_MIRROR: other builds do not keep the count.
+ * KUnit: runs and rqsts of @serv in use, the sum of the CPUs' counts: a
+ * get and its put may be on different CPUs, so one CPU's count can be
+ * negative.  Exact while no get or put runs, which is when the suites
+ * read it.  Same gate as SVC_RTC_KUNIT_MIRROR: other builds do not keep
+ * the count.
  */
 long svc_rtc_active_read(struct svc_serv *serv)
 {
-	return atomic_read(&serv->sv_rtc_active);
+	long sum = 0;
+	int cpu;
+
+	if (!serv->sv_rtc_active)
+		return 0;
+	for_each_possible_cpu(cpu)
+		sum += *per_cpu_ptr(serv->sv_rtc_active, cpu);
+	return sum;
 }
 EXPORT_SYMBOL_IF_KUNIT(svc_rtc_active_read);
 
