@@ -366,3 +366,14 @@ path's bookkeeping is a follow-up.
 
 The KUnit suites did not catch the mismatch: their fixtures size both
 states alike.
+
+### Next boot (c10m from `df7de21c4ca78`): check the fix, then run 3
+
+Installed for the next boot only (dcv11 stays the default): sunrpc
+`2A7CC6C0C5444303C555FB3`, with the fix.
+
+1. `dsync-real.sh` with `rx-exchange.bt`, as above, into
+   `/var/tmp/dsync-real-fixed`: expect no failed exchange, no warning and
+   all four checks passing.
+2. Run 3: `run.sh` (with `rmmod` unloads), then `dsync-real.sh` again,
+   on the same boot.
