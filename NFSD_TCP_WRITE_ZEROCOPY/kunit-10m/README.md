@@ -545,3 +545,24 @@ scanned through all its helpers, at any depth: this was the only one.
 Fix: "SUNRPC: keep the outer-close fault case on the hand-built
 svc_rqst".  It joins the rework list: the outer-receive helpers should use
 the real service's own pool, not replace it.
+
+### Batch C, third crash (11 December 01:01): back to batch B's state
+
+With "SUNRPC: keep the outer-close fault case on the hand-built svc_rqst",
+batch C went down again (`/var/crash/127.0.0.1-2026-12-11-01:01:40/`, kernel
+log kept as `/var/tmp/batchC2-vmcore-dmesg.txt`):
+`svcsock_rx_append_fault_outer_close_test`, on the hand-built request,
+failed its `after-2` parameter (no `XPT_CLOSE`, nothing queued, the loan
+counts off by 2), and the next case's `percpu_counter_init()` found the
+global counter list corrupt: "list_add corruption", the entry at offset
+152 of a `kmalloc-256` object, which is `svc_pool.sp_sockets_queued`
+(pahole: `svc_pool` is 256 bytes, the counter at 136, its list at +16).
+Batch C's first dump had offset 208, `svc_pool.sp_threads_woken`.
+
+The same case passed after batch B.  So one of batch C's four other
+cases (`actor_split`, `prefix_only_then_loan`, `socket_owned_clear`,
+`gate_midpage_joint_copied`) leaves state that changes the outer-close
+path; which one, the dump does not tell.  "SUNRPC: move the third svcsock batch
+back to the hand-built rqst" puts the file back as it was
+after batch B (identical to `df62dbd964d38`), which ran clean.  Next: that
+state run again to confirm it, then the four moved one per run.
