@@ -7898,7 +7898,7 @@ static void slot_top_lowest_tend_test(struct kunit *test)
 {
 	struct nfs4_slot_table *tbl;
 	struct nfs4_slot *got[64];
-	u32 k, r, n = 0;
+	u32 k, r, t, n = 0;
 
 	migrate_disable();				/* one stripe, one hint slot */
 	tbl = slot_top_table(test, SLOT_TEST_TOP_SLOTS - 1, 512, NULL);
@@ -7911,10 +7911,15 @@ static void slot_top_lowest_tend_test(struct kunit *test)
 		slot_test_free(tbl, k);
 	for (r = 0; r < 2; r++) {
 		for (k = 0; k < 64; k++) {
+			/*
+			 * T as the pick reads it: the take's own counter step
+			 * can flush the frees' drift and lower T after the pick.
+			 */
+			t = READ_ONCE(tbl->tb_t);
 			got[k] = nfs4_slot_claim(tbl, false);		/* FAST: hint, probes, window */
 			KUNIT_ASSERT_NOT_NULL(test, got[k]);
 			/* TB: in range [0, T] (T = roundup(count + K, Q) >= 512), not the lowest */
-			KUNIT_EXPECT_LE(test, got[k]->slot_nr, READ_ONCE(tbl->tb_t));
+			KUNIT_EXPECT_LE(test, got[k]->slot_nr, t);
 		}
 		for (k = 0; k < 64; k++)
 			slot_test_free(tbl, got[k]->slot_nr);
