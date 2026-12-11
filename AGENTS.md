@@ -679,6 +679,15 @@ replaced by real loopback TCP connections (`kernel-7.3/canary` through
 `d779b259ddb9`).  It is built but not yet run: the run, its fixes and
 its results are that round's.
 
+**The latest FLAMEGRAPH round (11 December) is 267: build 573's IOPS
+drop and its fix, in
+[`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/267-rtc-active-percpu/README.md`](NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/267-rtc-active-percpu/README.md).**
+Build 573 read 1.56 M IOPS (t2-r2263), against build 565's 4.56 to
+4.64 M.  The cause was the rtc KUnit counter `sv_rtc_active`: one
+shared atomic, in any kernel built with the KUnit suites as modules.
+Made per-CPU (`682c0b2ade13`), the two-port run read 4.59 M.  The next
+FLAMEGRAPH round is 268.
+
 **After tardis2's boot into build 558 (1 December, evening; Mike: "ok,
 going to reboot tardis2 in new kernel now"), the gitlab build rebased
 onto upstream 7.3-stable v7.3.7, the same source as the client's 559:**
