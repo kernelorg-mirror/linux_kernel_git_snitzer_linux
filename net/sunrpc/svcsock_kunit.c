@@ -9103,6 +9103,18 @@ static void svcsock_rx_region_join_shrunk_test(struct kunit *test)
  * The share-wait row is cases 3 and share_park's; the suite is WARNING-free
  * before this case (any earlier taint fails it).
  */
+/* The kernel warned before the suite ran: TAINT_WARN says nothing of it. */
+static bool svcsock_rx_tainted_before;
+
+/* No case of the suite has warned so far. */
+static void svcsock_rx_expect_no_warning(struct kunit *test)
+{
+	if (svcsock_rx_tainted_before)
+		kunit_info(test, "TAINT_WARN set before the suite: not checked");
+	else
+		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+}
+
 static void svcsock_rx_region_over_budget_test(struct kunit *test)
 {
 	struct svcsock_region *r = svcsock_region_alloc(test, 8, 4);
@@ -9114,7 +9126,7 @@ static void svcsock_rx_region_over_budget_test(struct kunit *test)
 	struct page *pay;
 
 	/* Every earlier case is WARNING-free: an existing taint is a failure. */
-	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	svcsock_rx_expect_no_warning(test);
 	KUNIT_ASSERT_EQ(test, svc_tcp_rx_region_read(rqstp, 3), 0);
 	svcsock_region_read(test, rqstp, 3);
 	ubuf = svcsock_region_send(r, 1);
@@ -9133,7 +9145,7 @@ static void svcsock_rx_region_over_budget_test(struct kunit *test)
 			parked + 1);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
 			unconfined);
-	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	svcsock_rx_expect_no_warning(test);
 	ubuf->ops->complete(NULL, ubuf, true);
 	svc_tcp_rx_region_kunit_flush();
 	dr = svcsock_region_replay(test, r);
@@ -9169,7 +9181,7 @@ static void svcsock_rx_region_over_budget_test(struct kunit *test)
 	svcsock_region_free_dr(r, dr);
 	KUNIT_EXPECT_EQ(test, svcsock_region_stat(test, r, "read_unconfined"),
 			unconfined);
-	KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
+	svcsock_rx_expect_no_warning(test);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 8U);
 	KUNIT_EXPECT_EQ(test, svcsock_region_credit(test, r), 4);
 }
@@ -12772,6 +12784,7 @@ static void svcsock_rx_test_exit(struct kunit *test)
 
 static int svcsock_rx_suite_init(struct kunit_suite *suite)
 {
+	svcsock_rx_tainted_before = test_taint(TAINT_WARN);
 	svc_tcp_rx_kunit_save();
 	svcsock_rx_boot_reads = svc_tcp_rx_region_kunit_reads_on();
 	svc_tcp_rx_region_kunit_reads(false);
