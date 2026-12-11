@@ -1,3 +1,315 @@
+* Fri Dec 11 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.3]
+- Update 10M-IOPS-canary: the NFSv4.1 trunk KUnit suite frees its
+  iostats through its nfs_server, so the x86_64 EL10 build, where
+  __percpu is a named address space, no longer fails on its pointer
+  conversions
+
+* Fri Dec 11 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.2]
+- Update 10M-IOPS-canary: an rqst's TCP receive table is sized as its
+  connection's, so a record that does not arrive in one receive pass is
+  saved to its connection again; before, the save failed, the record was
+  aborted and the connection closed, and an NFSv3 WRITE larger than one
+  receive pass, the first 1 MiB WRITE over loopback, never completed.  A
+  record that cannot be exchanged warns once.  The NFSv4.1 slot table's
+  KUnit suites move to a module of their own, built by the new
+  NFS_V4_SLOT_KUNIT_TEST, which depends on NFS_V4 only and is enabled as
+  a module.  The svcsock receive KUnit cases run on a real service and
+  svc_rqst, and the topic's KUnit suites pass
+
+* Thu Dec 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.1]
+- Add 10M-IOPS-canary, built on NFS-NFSD-XFS-IO500-ior-hard-canary: the
+  SUNRPC, NFS and NFSD patches of David Flynn's
+  mike-canary-overlays-20261209 overlay and what they depend on, each
+  cherry-picked and adapted to this canary where it changed under them,
+  each such commit saying so; the overlay's other patches are left out
+  (from David Flynn).  NFSD keeps READ and WRITE off the page cache LRU
+  by default (io_cache_read and io_cache_write default to 2, direct),
+  runs NFSv3 WRITE to completion by default, and serves NFSv4.1
+  SEQUENCE, PUTFH and READ or WRITE, stable WRITEs and NFSv4.2 READ_PLUS
+  on the run-to-completion work item.  SEQUENCE, the session slots and
+  the READ and WRITE stateid lookups take no nn->client_lock, cl_lock or
+  fi_lock, a session may grow to 65536 slots, each thread keeps the file
+  handles it decoded last in a 4-way set-associative cache
+  (fh_borrow_slots, default 1024), fs_locations lists the server's own
+  addresses when none are configured, and a WRITE's c/mtime stay in core
+  where XFS honours the new IOCB_LAZYTIME.  The NFS client's NFSv4.1
+  slot table claims slots lock-free from a table-wide bitmap and asks
+  for 16384 of them (nfs.max_session_slots); v4.1+ trunk discovery runs
+  under SP4_MACH_CRED, and an NFSv3 mount can name a set of server
+  addresses (trunkaddr=).  An O_DSYNC direct write asks for
+  NFS_DATA_SYNC and returns its sync error, fsync sends the delegated
+  mtime and no COMMIT it does not need, and nfs.nowait_writable defaults
+  to auto.  SUNRPC splits a client's per-task state into per-CPU shards,
+  runs the first RPC leg inline with MSG_MORE batched sends and the
+  reply leg in the receive worker, reuses request slots and per-CPU
+  AUTH_UNIX creds, and allocates rpciod unbound by default
+  (rpciod_per_cpu=N); the server places run-to-completion connections on
+  the least-loaded CPU and keeps 4 MiB of reply pages per CPU for
+  recycling (svc_reply_recycle) by default.  XFS serves NOWAIT direct
+  overwrites of a written extent without the ILOCK and skips the IOLOCK
+  for async single-block kernel direct reads.  The topic's 13 KUnit
+  suites are enabled as modules
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary]
+- Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
+  built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
+  middle of a split WRITE as an async kiocb, LOCALIO lets a direct
+  segment that is not last release the IOLOCK while in flight, and the
+  new IOCB_NOSERIAL lets XFS take the IOLOCK shared for a buffered write
+  within one folio, with nfs_common marking a split write's misaligned
+  ends IOCB_NOSERIAL; a direct segment that ends beyond EOF stays
+  synchronous in NFSD and LOCALIO, since its completion moves i_size
+  (from Jonathan Flynn).  A per-inode mutex in XFS serialises
+  IOCB_NOSERIAL buffered writes with each other and with synchronous
+  direct writes, as the exclusive IOLOCK did: a synchronous direct write
+  waits out a buffered write in progress, and a buffered write that finds
+  one in flight takes the IOLOCK exclusive
+- Add nfs-localio-performance-canary, built on that topic as merged
+  into 7.3.8-24: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  series.  LOCALIO admits each I/O through a per-CPU reference instead of
+  shared locks, completes I/O on the waiting task or a NUMA-local CPU
+  without the nfsiod hop (nfs.localio_optimized_completion, default Y),
+  re-issues a short read or write from the workqueue, holds freeze
+  protection until an async write completes, and gets a direct-write
+  durability policy (nfs.localio_direct_write_policy, default 1, dsync)
+  and default-off O_DIRECT request batching
+  (nfs.localio_direct_request_batching).  NFSv3 O_DIRECT takes io_uring
+  NOWAIT admission (nfs.nowait_writable, default N), NFS waits for direct
+  I/O before fsync, and NFSv3 caches only a nonzero READ reply header
+  size (from David Flynn)
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary, built on
+  nfs-localio-performance-canary: hs-gitlab's
+  kernel-7.3/main.NFSD_TCP_WRITE_ZEROCOPY (e999ccf776a9, on 7.3-11) as
+  of the base the hammerspace-7.3-performance series was made on (its
+  code commits authored after 2026-10-25 come in
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part2), the NFSD TCP receive page loans
+  and the rest of the zero-copy WRITE line, plus LOCALIO caching the
+  device's segment boundary for NOWAIT direct I/O, as blocking direct
+  I/O uses it (from David Flynn)
+- Add nfs-and-nfsd-performance-canary, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary: the rest of the
+  hammerspace-7.3-performance series.  SUNRPC gets one svc pool per CPU
+  with sibling wake and steal and an adaptive idle spin
+  (sunrpc.pool_mode, default auto), a per-CPU rpciod and nconnect up to
+  128.  NFSD runs NFSv3 READ, and on request WRITE, to completion on a
+  per-connection work item (debugfs rtc_read, default Y; rtc_write,
+  default N).  The receive region gets a read partition
+  (page_pool.rx_region_read_pages), per-CPU caches and shards, and moves
+  with the page loans into net/core/rx_loan.c, sized from its users with
+  per-namespace budgets; nvmet-tcp receives WRITE data into region
+  loans.  NFSD writes a direct segment the device refuses on geometry
+  buffered, and reads buffered a direct READ window that would pass
+  OFFSET_MAX.  Also NOWAIT direct writes over RPC, a local hand-off for
+  unbound workqueues' nr_active, flat-combined TCP reply sends and KCSAN
+  annotations (from David Flynn)
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part2, built on
+  nfs-and-nfsd-performance-canary: the code of
+  kernel-7.3/main.NFSD_TCP_WRITE_ZEROCOPY authored after that base,
+  ported onto the series.  A receive region page stays mapped for its
+  device, with a slot for each device, so that two NICs share the region
+  and each keeps its mappings.  A loaned record's release drops a page's
+  neighbouring buffers at once and prefetches its pages ahead, takes
+  over the skb's page-pool references, trades only the pages it holds
+  when parked, and has its bvec table checked once.  The share of the
+  window a parked record waits for is the new sunrpc parameter
+  svc_tcp_rx_want_eighths (default 4), and an idle thread its pool
+  cannot lose sleeps without a timer
+- Add jflynn-io500-canary, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part2: Jonathan Flynn's commits of the
+  v7.3.0-10.io500.nfs3.el10 tag after v7.3-10.canary and of the
+  v7.3.0-11.io500.nfs6.el10 tag after v7.3-11.canary.  NeilBrown's VFS
+  lookup series and the NFS client's preparation for it let NFSv4 take
+  the parent directory lock shared for O_CREAT and for unlink, so that
+  creates and removals in one directory run concurrently
+  (nfsv4.parallel_create and nfsv4.parallel_unlink, lab only, default
+  Y).  NFSv4.1 honours nconnect on session-trunked server addresses,
+  nfs_layout_flexfiles.dataserver_nconnect sets the transports per data
+  server instead of capping them, a server's capabilities are updated in
+  one step, and silly-delete is guarded against blocked and
+  removal-target dentries.  The rpc_clnt task list is sharded to remove
+  cl_lock contention; svcrdma spreads each device's connections one per
+  core of its NUMA node and each client's connections on distinct cores,
+  releasing a core when its client disconnects (rpcrdma.svc_cq_per_core,
+  default Y), and a placed transport's work is queued on its home CPU's
+  pool, kept on that pool's own threads under the LAB ONLY
+  sunrpc.svc_pool_siblings=N.  NFS no longer reverts the iov_iter of a
+  queued async O_DIRECT request and traces O_DIRECT read completion, and
+  the last close's LAYOUTCOMMIT is sent in the CLOSE compound (from
+  Keith Mannthey), settable at run time with the LAB ONLY
+  nfsv4.close_layoutcommit (default Y)
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part3, built on
+  jflynn-io500-canary: hs-gitlab's kernel-7.3/canary after
+  v7.3-11.canary and its canary-WIP after that.  The receive region
+  counts the pages each partition holds and their peak since its debugfs
+  file was last written, shown there as held and max_held, behind a
+  static key and the new parameter page_pool.rx_region_held_mark
+  (default off).  SUNRPC hands an enqueued transport to the idle thread
+  claimed for it, prefetches a pool's transport queue at the start of
+  svc_recv(), reads a pool's flags before clearing them on each wakeup,
+  keeps each of struct svc_pool's counters within one cache line and the
+  fault hook's flag for the KUnit suites off hot lines, and prefetches a
+  loaned record's table lines ahead of its appends.  SUNRPC also bounds
+  the loaned records in flight for each target, an export's filesystem
+  as nfsd names it from an NFSv3 WRITE's file handle, at the new
+  parameter svc_tcp_rx_target_window (default 0, none), each target in
+  its own slot of the budget's table, a record past the window pausing
+  at its first region skb until a place frees.  With them come the
+  project's notes and rig scripts
+- Add NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part3: the rest of hs-gitlab's
+  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP10, the NFSv3
+  4 KiB IOPS work, each commit cherry-picked, its NFS client and client
+  SUNRPC commits at its front in
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS-client.  NFSD lends each
+  thread's cached exports to NFSv3 file handles with no lookup and no
+  refcount write (export_borrow_slots, default 16) and keeps the
+  dentries of the file handles each thread decoded last
+  (fh_borrow_slots, default 16); SUNRPC caches AUTH_SYS ip_maps and gids
+  in each svc_rqst and takes no module reference on its own auth
+  flavors.  With svc_rtc_rebalance_ms (default 0, off) the rtc balance
+  moves a connection off the busiest of svc_rtc_cpus as it runs, and
+  with svc_rtc_rebalance_count (default N) first off the CPU holding the
+  most connections while busyness cannot tell them apart; a moved
+  connection's work item runs on its new CPU, and a connection whose
+  receives all arrive while its work item holds the socket is placed
+  too; the rtc send FIFO can batch replies with MSG_MORE
+  (svc_rtc_send_more, default N), and the rtc work item waits for the
+  rest of a call header itself.  An rtc pass takes its connection's next
+  calls itself, up to SVC_RTC_RECV_BUDGET, instead of queueing its work
+  item again for each; a synchronous call's reply counts against
+  svc_rtc_send_max from when it is queued, and a pass that finds the
+  rqst pool empty sends its queued replies before it hands a call to a
+  thread.  An rtc drain hands its pass's replies to the new
+  ->xpo_sendto_batch, which over TCP sends them in one sock_sendmsg(),
+  so they leave as one multi-segment skb pushed once; a reply holding
+  receive region pages, or under kTLS, still goes on its own.  On arm64
+  CPUs whose I and D caches are coherent (CTR_EL0.IDC and DIC),
+  flush_dcache_page() and flush_dcache_folio() make no call at all, and
+  the receive loops of the server and the client that only flush are
+  skipped through the new flush_dcache_needed().  With svc_reply_recycle
+  (the pages each CPU may keep, default 0, none) a reply's pages stay on
+  a FIFO of the CPU that releases them, for that CPU's next replies,
+  instead of going back to the page allocator, and a shrinker lets them
+  go under memory pressure (svc_reply_recycle_stats counts them), and a
+  fill prefetches the pages it can take before it tests the first.  With
+  svc_reply_tx_volatile (default N, needs svc_reply_recycle) a
+  connection's socket is made volatile, through the new
+  tcp_sock_set_tx_volatile(): TCP lets its owner reuse the pages of data
+  the device has sent, resetting the connection rather than
+  retransmitting them (counted as TCPTxVolatileLost), and a reply's
+  pages are filled newest first from a LIFO of the pages the device has
+  let go of, ahead of the FIFO (svc_reply_tx_volatile_stats counts
+  them).  Two prototypes of round 205, to be dropped, are carried off by
+  default: svc_reply_tx_discard marks a volatile connection's reply
+  pages for a device that drops their cache lines as it reads them, on a
+  socket that never retransmits (tcp_sock_set_tx_read_once()), and
+  svc_reply_tx_min_age_us holds a sent page that long before its reuse.
+  The rtc counters also report the rtc pools' size and the drain passes
+  by replies sent, over the server and per connection.  The rtc pool
+  keeps half again as many rqsts as nfsd threads as its floor, so that
+  its CPUs' free lists still hold their own rqsts under load, and its
+  parked count and the server's per-call statistics become per CPU, a
+  reply's post-op attributes no longer ask for direct I/O alignment, and
+  IDs in the initial user namespace are encoded without an ID-map
+  lookup.  The file handle borrow's sweep hands an unlinked file's
+  dentry to the nfsd threads to release, as the open file cache hands
+  them its closes, through dispose list helpers the two now share
+  (export_borrow counts them as fh_handed), and a decode raises a
+  kworker's real cred once rather than once per kworker.  A borrowed
+  file handle's kept dentry, and for a READ the open file kept with it,
+  are lent with no reference taken or dropped, and nfsd_file_put() sets
+  an nfsd_file's LRU flags only when they are clear.  XFS no longer
+  takes the inode log item's lock to map a read.  On the client, call
+  counts become per CPU, rpciod_per_cpu=N allocates rpciod unbound
+  again, AUTH_UNIX's reply sizes are stored only when they change, the
+  attribute generation is read from CLOCK_MONOTONIC where a long is 64
+  bits, writing nothing shared, and elsewhere stays a counter on a cache
+  line of its own, the nconnect round-robin finds its cursor's place in
+  an array of the switch's transports, a transport's idle timer is
+  stopped only when it is pending, a new pgio header's flags are set
+  without atomic operations, an O_DIRECT READ by RPC can be sent as one
+  header of its buffer's pages, as LOCALIO's batching sends its direct
+  I/O (nfs.direct_read_batching, default N), and an O_DIRECT WRITE by
+  RPC likewise (nfs.direct_write_batching, default N), a batch sent
+  again whole as FILE_SYNC when a COMMIT finds the server's write
+  verifier changed, both batch paths also take a NOWAIT READ from a
+  bvec, gather a bvec's pages across its segments, take a bvec's or
+  kvec's pages without a reference, their issuer holding them, and leave
+  an I/O of one page to the usual path, an O_DIRECT READ, from the MDS
+  or a flexfiles data server, completes without a trip to nfsiod, and a
+  request awaiting its reply is found by its XID's low bits in a table
+  of 256 slots before the rb-tree.  With them come the project's notes
+  and rig scripts
+- Add nfs-client-transport-percpu-with-nconnect, built on
+  NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS: the per-CPU nconnect
+  transports of hs-gitlab's kernel-7.3/canary-WIP, from David Flynn,
+  with Jonathan Flynn's NUMA and core homing.  Under
+  sunrpc.nconnect_percpu=Y an nconnect switch gives each online CPU its
+  own active transport, each NUMA node a share of them in proportion to
+  its online CPUs, and queues a transport's socket receive work on its
+  home CPU; a CPU whose transport holds 64 tasks takes the round-robin
+  choice when that holds fewer than half as many.  N, the default, keeps
+  the balanced round-robin.  The LAB ONLY sunrpc.xprt_numa_map=Y
+  (default N, set at load), which needs nconnect_percpu=Y, homes each
+  transport on a core of the NUMA node of the NIC its route leaves by, a
+  switch's transports on distinct cores, and xprtrdma interrupts a homed
+  transport's completions on its home core
+- Add xfs-IOLOCK-NFSD_DIRECT-canary, built on
+  nfs-client-transport-percpu-with-nconnect: the code commits at the end
+  of hs-gitlab's kernel-7.3/canary-WIP10.  XFS lets IOCB_NOSERIAL
+  buffered writes to a file run beside each other: it tracks the ranges
+  of those in progress and of the synchronous direct writes in flight
+  under a spinlock, a buffered write takes the IOLOCK exclusive only if
+  its range overlaps a direct write's, and a synchronous direct write
+  waits only for the buffered writes that overlap it, or returns -EAGAIN
+  if it is NOWAIT.  The test-only xfs.noserial_mode (0 serial, 1
+  file-wide, 2 range, the default) selects the earlier behaviours for
+  A/B runs.  nfs_common treats an end of a direct write as aligned only
+  if it is a multiple of both offset_align and the file system block
+  size, so the direct middle covers whole blocks, and XFS with blocks
+  larger than the device's sectors no longer reads a block back to zero
+  its tail
+- Add NFS-NFSD-XFS-IO500-ior-hard-canary, built on
+  xfs-IOLOCK-NFSD_DIRECT-canary: hs-gitlab's kernel-7.3/canary-WIP10
+  from "mm, iomap: queue the DONTCACHE pass and trim work on
+  system_dfl_wq" on, the work for IO500's ior-hard, where many writers
+  extend one file at once; that commit and "nfsd: make every DONTCACHE
+  WRITE IOCB_DONTCACHE_DELAYED" are left out, 7.3.8-24 and the topics
+  already carrying their changes.  An O_DSYNC O_DIRECT write by NFS no
+  longer waits for the other direct I/O on the file.  XFS lets an
+  IOCB_NOSERIAL buffered write past EOF take the IOLOCK shared, so the
+  misaligned ends of NFSD's split WRITEs to a file many writers extend
+  no longer wait for every synchronous direct write in flight on it: one
+  that starts within EOF and ends past it holds the new i_noserial_eof
+  across the write, which a direct write's completion also takes to move
+  i_size, so i_size only grows, and one that starts past EOF skips
+  zeroing the gap from EOF, which holds nothing to zero, taking the
+  IOLOCK exclusive only when the file has a shared writable mapping.
+  XFS also logs lazy timestamps and a lazytime iversion bump under the
+  shared ILOCK, and lists an IOCB_NOSERIAL buffered write's own folio
+  rather than the largest the mapping allows.  Two TEST commits, off by
+  default, allocate zeroed written extents for direct-write holes
+  (xfs.extsz_zero_alloc) and zero ahead of the writes to a file with an
+  extent size hint (xfs.zero_ahead_mb).  With them come round 266's
+  notes
+- The topics are adapted to 7.3.8-24 where it changed under them, each
+  such commit saying so.  The TCP receive loans map a copy with
+  svc_rqst_arg_iter_init() and trim a copied record with
+  svc_rqst_set_arg_len(), keep their own flush of the pages they do not
+  borrow, and release a loan in TCP's own svc_tcp_release_ctxt(), UDP
+  keeping the release's empty one; rq_bvec also counts the release's
+  leading slot.  The flat-combined TCP sends lay every record out in the
+  connection's sk_bvec, which a TCP connection gets back,
+  svc_serv_maxpages() + 1 entries, since a combiner sends records of
+  other senders and backchannel Calls; the rtc send FIFO and region
+  sends go the same way.  nfsd-next's new nfsd_setuser() callers pass
+  their rqstp, nvmet's file backend keeps v7.3.8's short-transfer and
+  overflow-safe range checks, and every DONTCACHE write NFSD issues, the
+  geometry refusal's buffered retry and the buffered path included,
+  takes its flags from nfs_dio_dontcache_flags(), a stable buffered
+  WRITE with IOCB_DONTCACHE_NOKICK.  The SUNRPC XDR KUnit suite builds
+  beside nfsd-next's own
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24]
 - Rebase all branches on kernel-7.3.8-0
 - baseline-reverts also reverts 7 of v7.3.8's stable backports: 4 whose
