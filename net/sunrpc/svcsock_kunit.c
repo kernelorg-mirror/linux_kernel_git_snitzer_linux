@@ -282,6 +282,19 @@ static void svcsock_rx_real_destroy(void *data)
 	svc_destroy(&serv);
 }
 
+/*
+ * Saves and restores swap the connection's receive state with a request's,
+ * and svc_rqst_free() frees whichever state its request holds at the end:
+ * free the state the connection holds then, not the one it started with.
+ */
+static void svcsock_rx_real_sk_rx_free(void *data)
+{
+	struct svc_sock *svsk = data;
+
+	svcsock_rx_free_state(svsk->sk_rx);
+	svsk->sk_rx = NULL;
+}
+
 static void svcsock_rx_real_rqst_free(void *data)
 {
 	struct svc_rqst *rqstp = data;
@@ -334,8 +347,8 @@ svcsock_rx_real_fixture(struct kunit *test, unsigned int bufsize)
 					       GFP_KERNEL, NUMA_NO_NODE);
 	KUNIT_ASSERT_NOT_NULL(test, fixture->svsk->sk_rx);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-				svcsock_rx_free_state,
-				fixture->svsk->sk_rx), 0);
+				svcsock_rx_real_sk_rx_free,
+				fixture->svsk), 0);
 	fixture->svsk->sk_maxpages = pages;
 	fixture->svsk->sk_xprt.xpt_server = serv;
 	/* Classification looks up the budget of the transport's namespace. */
