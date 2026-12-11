@@ -698,7 +698,29 @@ export-borrow 52/52, rtc 51/51, rtc-lru 9/9, rtc-v4 4/4, rtc-v4-slot
 92/92, threads 9/9.
 
 Left from run 3: `slot_top_lowest_tend_test` in nfs4-slot-table (failed in
-run 3 only, passed in run 2).
+run 3 only, passed in run 2); next section.
+
+### `slot_top_lowest_tend_test`: the check read T too late (11 December)
+
+Run 3: a FAST take got id 704 with `tb_t` 640 after it.  The pick is
+right; the test read T after the claim.  `slot_test_free()` takes the
+stripe's drift down by one a free and never flushes, so after the
+test's 512 frees the drift is about -511.  The first claim of round 0
+picks under the old, high T; its own counter step (`nfs4_slot_tb_cnt()`,
++1) then sees the drift at or below -BN, flushes it, and
+`nfs4_slot_tb_store_t()` lowers T to the formula of the count, the
+take itself and little more: roundup(1 + K 512, Q 128) = 640.  A probe
+that took an id in (640, old T] fails the check; one in [0, 640] (most
+of them) passes, so it is intermittent.  Fix: read T before each claim, the T the pick reads (the
+table has no other user) ("NFSv4.1: check a FAST take against the T it
+picked under", `Fixes:` David's commit that added the case).  No code
+change.
+
+Run alone with `kunit-one.sh` on c10m (`/var/tmp/localio-tend-1`): no
+crash, no warning; nfs4-slot-table 159/159, nfs-client-grow 18/18,
+nfs-localio-completion-cpu 7/7, nfs-localio-copies 21/21,
+nfs-localio-write-stable 3/3.  One pass does not prove an intermittent
+failure gone; the cause above does.
 
 These changes are in test modules and nfsd.ko only; the installed c10m
 still has the old ones until the next kernel build.
