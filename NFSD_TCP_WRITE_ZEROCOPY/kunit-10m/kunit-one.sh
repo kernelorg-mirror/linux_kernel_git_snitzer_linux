@@ -19,11 +19,14 @@ cp "$M/$F" "$B/$F"
 [ $brc = 0 ] || { echo "build failed"; exit 1; }
 dmesg | wc -l > $O/dmesg0
 echo "kunit10m kunit-one $MOD $O: start" > /dev/kmsg; sync
-modprobe kunit enable=1 filter_glob='*' || exit 1
+# Dependencies (nfsd, say) load under a filter that matches nothing, so
+# only the module's own suites run.
+modprobe kunit enable=1 filter_glob=kunit10m-no-suite || exit 1
 for m in $(modprobe --show-depends "$MOD" 2>/dev/null | awk '/^insmod/ {print $2}'); do
 	n=$(basename "$m"); n=${n%%.ko*}
 	[ "$n" = "$MOD" ] || modprobe "$n"
 done
+printf %s '*' > /sys/module/kunit/parameters/filter_glob || exit 1
 insmod "$B/$D/$MOD.ko" || { echo "insmod failed"; modprobe -r kunit; exit 1; }
 for d in /sys/kernel/debug/kunit/*/; do
 	[ -f $d/results ] && cp $d/results $O/$(basename $d)
