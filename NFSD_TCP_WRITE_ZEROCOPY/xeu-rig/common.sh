@@ -27,9 +27,34 @@ declare -A PFS=([a]="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" [b]="/hs/nvme4 /hs
 # 16 and 384 KiB, with 48 to 49 MiB of the region in use against 55 and nfsd
 # 272k to 279k cycles a WRITE against 282k.  tardis1 keeps 16 at 384 KiB,
 # measured in copy mode, until it is measured there.
+# TWO_WRITES is the two-port loan budget in 1 MiB WRITEs (twoport.sh's
+# WRITES=): 64 on tardis2 since 12 November (Mike), from 128, after round
+# 94's sweep found 64 halves the region's peak (7,362 pages against
+# 11,511) at the same rate and working set; a full budget pauses a
+# record's reading, it does not copy.
+# TWO_WINDOW is the two-port loan's window of loaned WRITEs in flight for
+# each export (svc_tcp_rx_target_window, twoport.sh's TARGET_WINDOW=): 7 on
+# tardis2 since 12 November (Mike), after FLAMEGRAPH round 99 found it
+# costs no rate with the client splicing (75.0 to 75.2 GB/s over four
+# runs against 75.0 to 75.3 off), holds 6 to 7 MiB less at the median,
+# the peak about 4,300 pages against 7,250, 1.76 bytes through memory a
+# payload byte against 1.87, and ends the budget's denials (seven a
+# drive is 56 of 64).  10 on tardis2 since 12 November (Mike), with
+# TWO_WSIZE: round 99's 512 KiB WRITEs at window 10 carry 77.9 to 78.1
+# GB/s against 1 MiB's 74.8 to 75.0 at 7, on 48 MiB held at the median
+# against 55, a drive empty 3.0% of the time against 6.7% (window 14 is
+# 0.5% faster on 54 MiB, 7 2% slower on 40).  0 elsewhere: tardis1's
+# kernel has no window.
+# TWO_WSIZE is the two-port client mounts' wsize (twoport.sh's WSIZE=),
+# their rsize staying 1 MiB: 512 KiB on tardis2 since 12 November
+# (Mike), a WRITE's record read off its connection in half the time.
+# The client's mount option and not nfsd's max_block_size, which caps
+# a READ too and cost reads 12% (48.5 GB/s against 55.2, t2-r593..r596).
+# TWO_NCONN is 16 on tardis2 since 17 November (Mike; FLAMEGRAPH round
+# 105's base, settled with the send bound), 12 from 3 November to then.
 case $HOST in
-tardis2) TWO_RCVBUF=524288; TWO_NCONN=12 ;;
-*)       TWO_RCVBUF=393216; TWO_NCONN=16 ;;
+tardis2) TWO_RCVBUF=524288; TWO_NCONN=16; TWO_WRITES=64; TWO_WINDOW=10; TWO_WSIZE=524288 ;;
+*)       TWO_RCVBUF=393216; TWO_NCONN=16; TWO_WRITES=128; TWO_WINDOW=0; TWO_WSIZE=1048576 ;;
 esac
 DEFWHICH=$(tr -d ' ' <<< "$PORTS")	# a script's default ports: "ab" or "a"
 # which_ok <a|b|ab>: the ports asked for are this host's
