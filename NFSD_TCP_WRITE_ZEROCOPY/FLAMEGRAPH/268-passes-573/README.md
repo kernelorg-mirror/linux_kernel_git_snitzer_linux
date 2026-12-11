@@ -92,3 +92,41 @@ t2-r2269's 77.00 is the drives' spread or a lower level.
 ### Results (second part)
 
 (running)
+
+## Third part: READ framed, then READ profiled
+
+Mike, 11 December: "to be clear, READ is meant to hold at 81.. we're
+now at 77.. very concerning trend in the wrong direction".  The code
+has changed a lot since the earlier passes, so their trend does not
+locate the cost: this part measures the current code.  Then: "yes, run
+prof-read.sh after the passes finish.  But recall we had a nice win
+recently … please reference that as a key finding and compare with
+this READ run's byte-per-byte read".
+
+**The key finding to compare against: round 266, pages reused early
+(`svc_reply_tx_volatile=Y`).**  On build 565 it took the server's
+memory traffic to **0.98 and 1.00 bytes per byte sent** (t2-r2252,
+t2-r2254; iperf3 `-Z` reads 0.99), against 1.16 and 1.18 at N, 13 GB/s
+less memory, and READ 1.2 GB/s faster.  `settled.sh` holds it at Y on
+tardis2 since 10 December (`3befe0b758b5`); it reads Y on this boot.
+
+What runs, once part two has ended:
+
+1. **t2-r2272, round 186's `frame.sh`:** an unprofiled READ pass with
+   round 266's columns.  These are the mesh's memory requests and cache
+   fills (memory bytes per byte sent), DMA, the server sockets' Send-Q,
+   and the drives' reads in flight.  `read-check.sh` does not count
+   these, so t2-r2269 and t2-r2271 have no memory figure.
+2. **t2-r2273, `xeu-rig/prof-read.sh`:** a READ pass profiled on both
+   hosts by counted cycles.  It gives cycles per READ by stage, leaf
+   functions and flame graphs, set beside round 260's t2-r2189 (84.32
+   GB/s; nfsd 69.48 k and rings 51.73 k cycles a READ).
+
+What would decide it:
+- **Memory per byte near 1.00, as in round 266:** the reuse still holds
+  on 573, and the 4 GB/s lost to 81 is elsewhere.  The drives (98 to
+  99% busy at 9.6 to 9.9 GB/s each, against about 13 alone) and the
+  profile's stages say where.
+- **Memory per byte back near 1.16 to 1.18:** the reuse is not taking
+  effect on this kernel, through the switch's stats (pages reused,
+  evicted) or a path that now copies.  The profile says which.
