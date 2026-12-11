@@ -1,3 +1,15 @@
+* Fri Dec 11 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.2]
+- Update 10M-IOPS-canary: an rqst's TCP receive table is sized as its
+  connection's, so a record that does not arrive in one receive pass is
+  saved to its connection again; before, the save failed, the record was
+  aborted and the connection closed, and an NFSv3 WRITE larger than one
+  receive pass, the first 1 MiB WRITE over loopback, never completed.  A
+  record that cannot be exchanged warns once.  The NFSv4.1 slot table's
+  KUnit suites move to a module of their own, built by the new
+  NFS_V4_SLOT_KUNIT_TEST, which depends on NFS_V4 only and is enabled as
+  a module.  The svcsock receive KUnit cases run on a real service and
+  svc_rqst, and the topic's KUnit suites pass
+
 * Thu Dec 10 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary.1]
 - Add 10M-IOPS-canary, built on NFS-NFSD-XFS-IO500-ior-hard-canary: the
   SUNRPC, NFS and NFSD patches of David Flynn's
