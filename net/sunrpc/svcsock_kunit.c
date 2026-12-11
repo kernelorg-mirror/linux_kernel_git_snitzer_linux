@@ -350,6 +350,22 @@ svcsock_rx_real_fixture(struct kunit *test, unsigned int bufsize)
 	return fixture;
 }
 
+/*
+ * svcsock_rx_real_fixture() whose request holds @pages pages: a service's
+ * requests hold sv_max_mesg in pages plus three, and sv_max_mesg is the
+ * payload plus a page.  The smallest real request holds five.
+ */
+static struct svcsock_rx_fixture *
+svcsock_rx_real_fixture_pages(struct kunit *test, unsigned int pages)
+{
+	struct svcsock_rx_fixture *fixture;
+
+	KUNIT_ASSERT_GE(test, pages, 5U);
+	fixture = svcsock_rx_real_fixture(test, (pages - 4) * PAGE_SIZE);
+	KUNIT_ASSERT_EQ(test, fixture->rqstp->rq_maxpages, (unsigned long)pages);
+	return fixture;
+}
+
 static void svcsock_rx_fill_body(u8 *body, unsigned int len, u32 direction,
 				 u32 auth)
 {
@@ -1632,7 +1648,7 @@ static void svcsock_rx_mixed_geometry_lifetime_test(struct kunit *test)
 			   CHILD_LEN + GRANDCHILD_LEN,
 	};
 	struct svcsock_rx_fixture *fixture =
-		svcsock_rx_alloc_fixture(test, 16);
+		svcsock_rx_real_fixture_pages(test, 16);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -1729,7 +1745,7 @@ static void svcsock_rx_back_to_back_locked_heads_test(struct kunit *test)
 		BODY_LEN = 7 * XDR_UNIT + FIRST_LEN + SECOND_LEN + BORROWED_LEN,
 	};
 	struct svcsock_rx_fixture *fixture =
-		svcsock_rx_alloc_fixture(test, 16);
+		svcsock_rx_real_fixture_pages(test, 16);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct svcsock_rx_actor_state actor = {};
@@ -3470,7 +3486,7 @@ static void svcsock_rx_bounce_region_multi_test(struct kunit *test)
 		OFFSET = 200 * S, LEN = HEAD - OFFSET + FRAG0 + 1000 * S,
 		ALIGN = 3500 * S,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 8);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 8);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	u8 *record = kunit_kzalloc(test, RECORD_LEN, GFP_KERNEL);
 	u8 *copy = kunit_kzalloc(test, LEN, GFP_KERNEL);
@@ -3680,7 +3696,7 @@ static void svcsock_rx_bounce_locked_head_test(struct kunit *test)
 		BODY_LEN = 7 * XDR_UNIT + HEAD + LOCKED + TAIL,
 		RECORD_LEN = sizeof(rpc_fraghdr) + BODY_LEN,
 	};
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 8);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 8);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	const unsigned int head_len = sizeof(rpc_fraghdr) + 7 * XDR_UNIT + HEAD;
 	u8 record[RECORD_LEN];
@@ -10483,7 +10499,7 @@ static void svcsock_rx_region_default_off_test(struct kunit *test)
 	rx_loan_region_carve();
 	KUNIT_EXPECT_FALSE(test, page_pool_rx_region_exists());
 
-	fixture = svcsock_rx_alloc_fixture(test, 8);
+	fixture = svcsock_rx_real_fixture_pages(test, 8);
 	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_read(fixture->rqstp, 2), 0);
 	KUNIT_EXPECT_FALSE(test, svc_rqst_rx_region_held(fixture->rqstp));
 	KUNIT_EXPECT_FALSE(test, page_pool_rx_region_exists());
