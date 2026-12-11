@@ -500,6 +500,19 @@ worktree add`, no worktree tool, no agent run in a worktree.
 - **Check `df -h /` before anything that writes much to root**, and
   remove a build's objects (`*.o`, `.*.cmd`) once its modules are
   installed.
+- **When root runs short, archive the old run logs with
+  `NFSD_TCP_WRITE_ZEROCOPY/xeu-rig/archive-runlogs.sh [days]`** (Mike,
+  11 December, keeping 4 days, the default).  Nothing is deleted: it
+  moves each entry of `/var/tmp/zc-run-logs` older than `days` into a
+  weekly zstd tarball in `/var/tmp/zc-run-logs-archive` (with a
+  `.list` of its entries beside it), and removes the originals only
+  after the tarball tests good.  It leaves in place every entry that
+  this file, a tracked file under `NFSD_TCP_WRITE_ZEROCOPY` or a
+  `CLAUDE.md` names as `/var/tmp/zc-run-logs/X` or `$L/X`, so a path a
+  handoff cites still works: **cite a run's directory by that path if
+  it must stay.**  To get an archived entry back, grep the `.list`
+  files for its week, then
+  `cd /var/tmp/zc-run-logs && zstd -dc ../zc-run-logs-archive/zc-run-logs-<week>.tar.zst | tar -xf - <entry>`.
 
 ## Never find a process by a pattern your own command contains (hard rule)
 
