@@ -11508,7 +11508,7 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_k20_claim_recheck_test),
 	KUNIT_CASE(slot_k22_lower_raise_one_claim_test),
 	KUNIT_CASE_SLOW(slot_k16_lower_vs_claim_test),
-	KUNIT_CASE(slot_k16_lower_parked_test),
+	KUNIT_CASE_SLOW(slot_k16_lower_parked_test),
 	KUNIT_CASE(slot_top_shrink_rule_test),
 	KUNIT_CASE(slot_top_lowest_tend_test),
 	KUNIT_CASE(slot_pk_off_test),
@@ -11589,7 +11589,7 @@ static struct kunit_case nfs4_slot_table_test_cases[] = {
 	KUNIT_CASE(slot_tb_flush_rate4_test),
 	KUNIT_CASE(slot_tb_flush_rate4_few_test),
 	KUNIT_CASE(slot_tb_flush_rate8_test),
-	KUNIT_CASE(slot_tb_lockdep_nws_max_test),
+	KUNIT_CASE_SLOW(slot_tb_lockdep_nws_max_test),
 	KUNIT_CASE(slot_k04b_claim_in_own_section_test),	/* keep last: it checks debug_locks at the suite end */
 	{}
 };
