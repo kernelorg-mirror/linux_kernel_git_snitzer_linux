@@ -599,11 +599,6 @@ static void svcsock_rx_release_socket(void *data)
 	sock_release(owner->sock);
 }
 
-static void svcsock_rx_destroy_pool_counter(void *data)
-{
-	percpu_counter_destroy(data);
-}
-
 /*
  * svc_xprt_received() asks a transport left with XPT_DATA whether it has
  * write space.  The outer-receive tests expect XPT_CLOSE, which is queued
@@ -620,24 +615,16 @@ static const struct svc_xprt_ops svcsock_rx_test_xprt_ops = {
 	.xpo_has_wspace	= svcsock_rx_test_has_wspace,
 };
 
-/* The one pool the transport enqueues on, empty. */
+/*
+ * The one pool the transport enqueues on, empty: the service's own, the
+ * one svc_xprt_enqueue() picks for it.
+ */
 static struct svc_pool *svcsock_rx_test_pool(struct kunit *test,
 					     struct svcsock_rx_fixture *fixture)
 {
-	struct svc_pool *pool;
-	int ret;
+	struct svc_pool *pool = &fixture->rqstp->rq_server->sv_pools[0];
 
-	pool = kunit_kzalloc(test, sizeof(*pool), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, pool);
-	lwq_init(&pool->sp_xprts);
-	init_llist_head(&pool->sp_idle_threads);
-	ret = percpu_counter_init(&pool->sp_sockets_queued, 0, GFP_KERNEL);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	ret = kunit_add_action_or_reset(test,
-					svcsock_rx_destroy_pool_counter,
-					&pool->sp_sockets_queued);
-	KUNIT_ASSERT_EQ(test, ret, 0);
-	fixture->rqstp->rq_server->sv_pools = pool;
+	KUNIT_ASSERT_TRUE(test, lwq_empty(&pool->sp_xprts));
 	return pool;
 }
 
@@ -1539,7 +1526,7 @@ static void svcsock_rx_append_fault_outer_close_test(struct kunit *test)
 {
 	const struct svcsock_rx_fault_param *param = test->param_value;
 	enum { FRAG_LEN = 8, BODY_LEN = 7 * XDR_UNIT + 3 * FRAG_LEN };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct page *pages[3];
 	unsigned int refs[3];
@@ -1590,14 +1577,12 @@ static void svcsock_rx_materialize_fault_outer_close_test(struct kunit *test)
 	const struct svcsock_rx_fault_param *param = test->param_value;
 	enum { FRAG_LEN = 8 };
 	/*
-	 * The loan table holds svc_pages_to_bvecs() entries, which grows
-	 * with PAGE_SIZE: take the fewest arena pages whose table holds
-	 * the three loans the fault parameters release, then overflow
-	 * it by one fragment to force the materialize fallback.
+	 * The smallest real request's loan table holds the three loans the
+	 * fault parameters release: overflow it by one fragment to force
+	 * the materialize fallback.
 	 */
 	struct svcsock_rx_fixture *fixture =
-		svcsock_rx_alloc_fixture(test,
-					 DIV_ROUND_UP(3, PAGE_SIZE / SZ_4K));
+		svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	unsigned int nfrags = state->lt.capacity + 1;
 	unsigned int body_len = 7 * XDR_UNIT + nfrags * FRAG_LEN;
@@ -1612,6 +1597,7 @@ static void svcsock_rx_materialize_fault_outer_close_test(struct kunit *test)
 	u8 *record;
 	int ret;
 
+	KUNIT_ASSERT_GE(test, state->lt.capacity, 3U);
 	if (nfrags > MAX_SKB_FRAGS)
 		kunit_skip(test, "needs %u fragments in one skb, MAX_SKB_FRAGS is %u",
 			   nfrags, (unsigned int)MAX_SKB_FRAGS);
