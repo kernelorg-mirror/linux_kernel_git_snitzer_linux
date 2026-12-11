@@ -60,7 +60,8 @@ adds to `redhat/configs` are the 13 marked "new, 10M".
 | `nfs_fsync_commit_kunit` | `NFS_FSYNC_COMMIT_KUNIT_TEST` | nfs-fsync-commit | 16 | new, 10M |
 | `nfs_fsync_deleg_time_kunit` | `NFS_FSYNC_DELEG_TIME_KUNIT_TEST` | nfs-fsync-deleg-time | 6 | new, 10M |
 | `nfs_direct_wcc_kunit` | `NFS_DIRECT_WCC_KUNIT_TEST` | nfs-direct-write-wcc | 3 | new, 10M |
-| `localio_cpu_kunit` | `NFS_LOCALIO_KUNIT_TEST` | nfs-localio-completion-cpu, -write-stable, -copies, nfs-client-grow, nfs4-slot-table, nfs4-slot-table-stress | 210 | |
+| `localio_cpu_kunit` | `NFS_LOCALIO_KUNIT_TEST` | nfs-localio-completion-cpu, -write-stable, -copies, nfs-client-grow | 50 | |
+| `nfs4_slot_kunit` | `NFS_V4_SLOT_KUNIT_TEST` | nfs4-slot-table, nfs4-slot-table-stress | 161 | new: split out of `localio_cpu_kunit` on 11 December |
 | `xprt_kunit` | `SUNRPC_XPRT_KUNIT_TEST` | sunrpc_xprt_tcp_send, sunrpc_inline_first_leg, sunrpc_xprt_tcp_recv | 89 | new, 10M |
 | `nfsd_bvec_kunit` | `NFSD_BVEC_KUNIT_TEST` | nfsd-receive-bvec | 20 | |
 | `nfsd4_bvec_kunit` | `NFSD4_BVEC_KUNIT_TEST` | nfsd4-receive-bvec | 10 | |
@@ -724,3 +725,25 @@ failure gone; the cause above does.
 
 These changes are in test modules and nfsd.ko only; the installed c10m
 still has the old ones until the next kernel build.
+
+### The slot table's suites in a module of their own (11 December)
+
+Mike: "split the slot-table suites into their own module".  The two
+suites test `nfs4session.c`, not LOCALIO, and built only with
+`NFS_LOCALIO_KUNIT_TEST` (`depends on NFS_LOCALIO`).
+
+- "NFSv4.1: move the slot table's KUnit suites to a module of their own"
+  (KUnit tests): `fs/nfs/nfs4_slot_kunit.c`, the block moved unchanged
+  but for the stress parameter's name, now
+  `nfs4_slot_kunit.slot_stress_seconds`; `NFS_V4_SLOT_KUNIT_TEST`,
+  `depends on NFS_V4 && KUNIT`.  `localio_cpu_kunit.c` keeps the LOCALIO
+  and nfs-client-grow suites; the latter's NFSv4 cases build a session,
+  so it keeps `nfs4session.h`.
+- "configs: enable the NFSv4.1 slot table KUnit tests":
+  `redhat/configs/common/generic/CONFIG_NFS_V4_SLOT_KUNIT_TEST=m`, so the
+  next c10m build has the module.
+- `run.sh` runs `nfs4_slot_kunit` after `localio_cpu_kunit`.
+
+Both build with W=1 and no warning in the build tree, which has
+`CONFIG_NFS_V4_SLOT_KUNIT_TEST=m` set in its `.config`; the installed
+c10m has neither module's new form until the next build.

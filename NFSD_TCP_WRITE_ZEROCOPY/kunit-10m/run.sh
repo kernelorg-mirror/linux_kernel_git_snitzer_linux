@@ -99,6 +99,7 @@ run_mod fsynccommit nfs_fsync_commit_kunit
 run_mod delegtime nfs_fsync_deleg_time_kunit
 run_mod directwcc nfs_direct_wcc_kunit
 run_mod localio localio_cpu_kunit
+run_mod nfs4slot nfs4_slot_kunit
 # Real sockets on lo.
 run_mod xprt xprt_kunit
 run_mod nfsdbvec nfsd_bvec_kunit
