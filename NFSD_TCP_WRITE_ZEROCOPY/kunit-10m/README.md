@@ -590,3 +590,42 @@ allocated and gave to KUnit.  On a real request they come from
 hand-built pool), the spare cases (`svcsock_rx_spare_park()` places
 `rq_pages[0]` by hand), the region cases and the cases that build a
 second request.
+
+### Batches D, E and F (11 December): clean
+
+Each moved after a scan of the case and every helper it reaches, at any
+depth, for a write to the request or the service, a `kunit_remove_action()`
+for the request's pages, or a replaced pool; each run alone with
+`svcsock-one.sh`: sunrpc-svcsock-rx 282/283, no warning, no `W` taint.
+
+| batch | cases | commit |
+|---|---|---|
+| D | `bounce_arena`, `bounce_region_credit`, `bounce_consumer`, `bounce_credit_short`, `bounce_region_short` | "SUNRPC: move five bounce cases to a real svc_rqst" |
+| E | `bounce_reserve` (both fixtures), `exclusion_table`, `locked_head_then_materialize`, `bounce_stocked`, `gate_tiled_write_loaned` | "SUNRPC: move five more receive cases to a real svc_rqst" |
+| F | `credit_collapsed_unwaits` | "SUNRPC: move the collapsed-credit case to a real svc_rqst" |
+
+26 functions now build their request with `svcsock_rx_real_fixture()`.
+18 still use the hand-built one, each for a reason found in review:
+
+- replaced or hand-placed pages: `svcsock_rx_spare_none_test`,
+  `svcsock_rx_spare_kept_test` (`svcsock_rx_spare_park()` sets
+  `rq_pages[0]`), `svcsock_rx_park_loaned_test`,
+  `svcsock_rx_multifragment_fresh_request_test` (`rq_pages`);
+- KUnit's ownership of the request's pages:
+  `svcsock_rx_socket_owned_clear_test`;
+- a hand-built pool: `svcsock_rx_append_fault_outer_close_test`,
+  `svcsock_rx_materialize_fault_outer_close_test`;
+- a second request built by hand: `svcsock_rx_two_records_one_skb_test`,
+  `svcsock_rx_park_copied_test`, `svcsock_rx_region_park_other_thread_test`,
+  `svcsock_rx_complete_arrival_test`;
+- the region helper and its cases (`svcsock_region_alloc()`,
+  `svcsock_rx_region_share_rule_test`, `svcsock_rx_region_share_conns_test`):
+  the request's region arrays and response pages replaced;
+- a size no real request has: `svcsock_rx_capacity_plus_one_test` (2
+  pages); a table sized by hand: `svcsock_rx_loan_1m_mtu9000_test`;
+- helpers whose callers are still to be read: `svcsock_rx_tcp_init`,
+  `svcsock_rx_empty_alloc`.
+
+Each needs rework rather than a swap: pages and second requests from
+`svc_alloc_arg()` and `svc_rqst_alloc()` on the fixture's service, the
+service's own pool, and no hand-replaced request arrays.
