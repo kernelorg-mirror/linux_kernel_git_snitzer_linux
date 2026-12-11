@@ -677,3 +677,28 @@ Every request in the svcsock suite now comes from `svc_rqst_alloc()` and
 `svc_alloc_arg()` on a real service.  What is still built by hand: the
 `svc_sock` (no socket behind most cases, or a socket with test proto
 ops), and, for the region cases, the transport's `svc_xprt_ops`.
+
+### The other failing suites (11 December)
+
+Mike: "start on the other failing suites".  Each run alone on c10m, no
+crash, no warning; the test modules with `kunit-one.sh`, the suites
+linked into nfsd.ko with `nfsd-suite.sh` (the build tree's nfsd.ko, the
+NFS server stopped).
+
+| suite | cause | fix | now |
+|---|---|---|---|
+| sunrpc_xprt_tcp_send | five `nowait` cases need `CONFIG_FAILSLAB` (`current->fail_nth`), off in the non-debug config | skip with the reason ("SUNRPC: skip the xprt fail_nth cases without CONFIG_FAILSLAB"); Mike: no fault injection in our configs | 54/59, 5 skip |
+| nfsd-receive-bvec | three `dio_segments` params and `rx_target_place` took a sector inside a shmem block to be aligned: the block rule of "nfs_common: keep a direct write's middle on block boundaries" | expectations to the rule, params renamed ("NFSD: test the WRITE split and placement against block-aligned ends") | 19/19 |
+| nfsd4-receive-bvec | `nfsd4_q35_session_replay_test` needs nfsd running | skip without it ("NFSD: skip the q35 session replay case when nfsd is not up"); `run.sh` starts nfs-server around the module | 10/10 with nfsd up, 9/10 + 1 skip without |
+| sunrpc-nfsd-rtc-lru | the test file's blocks are a page, its writes in 512-byte units: the block rule again | the file declares 512-byte blocks, its alignment ("NFSD: give the rtc LRU test file blocks of its alignment unit") | 9/9 |
+| sunrpc-nfsd-rtc-v4-slot | `force_expire_race`, `courtesy_count_force`: `NFS4ERR_STALE_CLIENTID`.  Chuck's "NFSD: Serialize forced client expiry with state shutdown" (a fix, by design) has `force_expire_client()` proceed only while `NFSD_NET_UP` is set; `nfsd4_kunit_state_up()` made the state without it, so the expiry left the client hashed | the KUnit state helpers set and clear `NFSD_NET_UP` as `nfsd_startup_net()` and `nfsd_shutdown_net()` do ("nfsd: set NFSD_NET_UP in the KUnit state helpers for the KUnit suites", `Fixes:` David's commit that added them, to fold at the restack) | 92/92 |
+
+Every nfsd.ko suite from the new nfsd.ko: fs-locations 11/11,
+export-borrow 52/52, rtc 51/51, rtc-lru 9/9, rtc-v4 4/4, rtc-v4-slot
+92/92, threads 9/9.
+
+Left from run 3: `slot_top_lowest_tend_test` in nfs4-slot-table (failed in
+run 3 only, passed in run 2).
+
+These changes are in test modules and nfsd.ko only; the installed c10m
+still has the old ones until the next kernel build.
