@@ -5923,11 +5923,10 @@ static void svcsock_rx_park_finish(struct kunit *test,
 /* A loaned record trades its first page and leaves the thread the others. */
 static void svcsock_rx_park_loaned_test(struct kunit *test)
 {
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 8);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 8);
 	struct svc_rqst *rqstp = fixture->rqstp;
 	struct page *first = rqstp->rq_pages[0];
 	struct page *second = rqstp->rq_pages[1];
-	struct page *own;
 
 	svcsock_rx_park_partial(test, fixture);
 	KUNIT_ASSERT_EQ(test, svc_tcp_save_pages(fixture->svsk, rqstp), 0);
@@ -5937,10 +5936,9 @@ static void svcsock_rx_park_loaned_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, fixture->svsk->sk_pages[1]);
 	KUNIT_EXPECT_EQ(test, rqstp->rq_pages_nfree, 1UL);
 
-	own = alloc_page(GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, own);
-	rqstp->rq_pages[0] = own;
-	rqstp->rq_pages_nfree = 0;
+	/* The thread refills the page it traded, as before its next call. */
+	KUNIT_ASSERT_TRUE(test, svc_alloc_arg(rqstp));
+	KUNIT_EXPECT_NOT_NULL(test, rqstp->rq_pages[0]);
 	KUNIT_ASSERT_EQ(test, svc_tcp_restore_pages(fixture->svsk, rqstp), 0);
 	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_pages[0], first);
 	KUNIT_EXPECT_PTR_EQ(test, rqstp->rq_pages[1], second);
