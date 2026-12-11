@@ -11352,13 +11352,13 @@ static void svcsock_rx_region_share_small_test(struct kunit *test)
 }
 
 /*
- * S5.  A small partition over many connections: 12 pages over 4 is 3,
- * under R, so B is R (5); over 2 it is 6.  One connection never holds
+ * S5.  A small partition over many connections: 24 pages over 4 is 6,
+ * under R, so B is R (10); over 2 it is 12.  One connection never holds
  * less than one largest READ.
  */
 static void svcsock_rx_region_share_many_conns_test(struct kunit *test)
 {
-	struct svcsock_region *r = svcsock_region_alloc(test, 12, 12);
+	struct svcsock_region *r = svcsock_region_alloc(test, 24, 24);
 	struct svc_sock *svsk = r->fx->svsk;
 	struct ubuf_info *a, *b = NULL, *c;
 	struct socket *ssock[4];
@@ -11369,26 +11369,26 @@ static void svcsock_rx_region_share_many_conns_test(struct kunit *test)
 	svcsock_rx_loopback_conns(test, ssock, NULL, ARRAY_SIZE(ssock));
 	for (i = 0; i < ARRAY_SIZE(conn); i++)
 		conn[i] = svcsock_rx_tcp_init(test, ssock[i]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 5U);
-	a = svcsock_region_admit_send(test, r, 3);
-	svcsock_region_conn_waits(test, r, 3);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 24), 10U);
+	a = svcsock_region_admit_send(test, r, 6);
+	svcsock_region_conn_waits(test, r, 6);
 
-	/* Two close: B is 6, and the waiter fits beside a new 3-page READ. */
+	/* Two close: B is 12, and the waiter fits beside a new 6-page READ. */
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[0]);
 	kunit_release_action(test, svcsock_rx_tcp_detach, conn[1]);
-	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 12), 6U);
+	KUNIT_EXPECT_EQ(test, svc_rx_region_share(svsk, 24), 12U);
 	svcsock_region_complete(a);
 	if (!list_empty(&svsk->sk_xprt.xpt_deferred)) {
 		dr = svcsock_region_replay(test, r);
-		b = svcsock_region_admit_send(test, r, 3);
+		b = svcsock_region_admit_send(test, r, 6);
 		svcsock_region_free_dr(r, dr);
 	}
-	c = svcsock_region_admit_send(test, r, 3);
-	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 6);
+	c = svcsock_region_admit_send(test, r, 6);
+	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 12);
 	svcsock_region_complete(b);
 	svcsock_region_complete(c);
 	KUNIT_EXPECT_EQ(test, atomic_read(&svsk->sk_rx_region_inflight), 0);
-	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 12U);
+	KUNIT_EXPECT_EQ(test, svc_tcp_rx_region_kunit_read_free(), 24U);
 }
 
 /* S6.  A manual conn_share keeps its meaning: 7 pages for every READ. */
