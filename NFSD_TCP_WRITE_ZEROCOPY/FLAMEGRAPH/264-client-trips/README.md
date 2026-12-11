@@ -843,3 +843,121 @@ Stopped after two passes (Mike: "stop after the t2-r2237 test
 No new kernel warning.  H259 read 79.06 ten minutes after its 83.69
 (t2-r2235), below H265's 80.87 beside it.  The client back on H265
 from `updates/`; `settled.sh audit rest`: the settled setting.
+
+### One more READ pass on H265 before tardis2's reboot (5 December)
+
+Mike, 5 December: "nvme7 was reused for a different test framework.
+please re-run READ pass using H265 before I reboot shortly".  The
+drives had been unmounted and nfs-server stopped the day before;
+nvme7 now holds that framework's files at its root (8.1 GB of `f.*`,
+left alone: the pass writes only `zcbudget/`), and no `zcbudget/` of
+its own, so the pass refilled every drive.  The eight drives mounted
+again (`noatime,lazytime`), nfs-server started, both ports pinged,
+`settled.sh apply` ended in the settled setting; the client on H265
+from its `updates/` (nfs 9836).
+
+- **t2-r2238, H265: 81.68 GB/s, PASS**, no new kernel warning, no
+  drive stepped down; port a's drives 9.6 to 9.7 GB/s each, port b's
+  10.6 to 10.7, the busiest 99 and 100% busy.
+- **t2-r2239, H265 again (Mike: "run the READ pass again"): 80.83
+  GB/s, RERUN**, no new kernel warning, no drive stepped down; port a's
+  drives 9.4 to 9.5 GB/s each, port b's 10.7 to 10.8, the busiest 98
+  and 100% busy.  Port a's drives gave up 0.2 GB/s each against
+  t2-r2238, port b's held.
+- **t2-r2240, H265 once more (Mike: "run the READ pass once more"):
+  79.05 GB/s, FAIL**, no new kernel warning, no drive stepped down;
+  port a's drives 9.7 to 9.8 GB/s each, port b's 10.0 to 10.1, the
+  busiest 98 and 99% busy.  This time port a's drives gained and port
+  b's gave up 0.7 GB/s each.
+
+The three passes ran back to back, five minutes apart, with nothing
+changed: 81.68, 80.83, 79.05.  Each lower than the one before, as
+H259's 83.69 then 79.06 (t2-r2235, r2237), and the loss moved from one
+port's drives to the other's between passes.
+
+Beside round 264's passes on H265 (77.87 to 80.94, t2-r2225 to
+r2236) and H259's (77.13 to 83.69), it is in the same spread: the mesh
+carrying NVMe and network DMA at once, not the client's stack, decides
+where a pass lands.
+
+### The READ pass after tardis2's reboot into build 564 (5 December)
+
+Mike, 5 December: "system is back up after reboot, see if ports are
+up, and if so do full bringup and a READ pass".  tardis2 came up on
+build 564 (`7.3.7-20.hs.564.canary.el10.aarch64+16k`), its own
+sunrpc (`1C5FB3C91D182CDB1D122B9`) and nfsd, nothing in `updates/`,
+xeu 472A from kmod-xsight.  Its source is the tree through
+`94fa98495a538` (Mike: "all of 564's changes are reflected in the tree
+through commit 94fa98495a538"), which carries FEAD's prefetch
+(`5b5f5b991513`), A70F's discard-mark skip (`22b9e7f87e9b`) and the rtc
+pool's floor (`089ff2626632`), so 564's own sunrpc is the stack 558
+ran from `updates/`; beyond it, the xfs IOCB_NOSERIAL commits
+(`a61a8d24aac0`, `6cde00265b7c`, the A/B knob `noserial_mode`, at its
+default 2, range) and `30055414a5b4` (nfs_common: a direct write's
+middle on block boundaries).  Both ports pinged; `bringup.sh 32768 256`
+armed kdump (1 GiB) and mounted the eight drives; `settled.sh apply`
+ended in the settled setting; `fstrim.timer` disabled.  The client
+stays on build 559 with H265 from its `updates/` (nfs 9836).
+
+- **t2-r2241, build 564 with H265: 82.33 GB/s, PASS**, no new kernel
+  warning, no drive stepped down; port a 42.20 GB/s, its drives 10.5 to
+  10.7 GB/s each; port b 40.13, its drives 10.1 to 10.2; the busiest
+  100% busy on both.
+- **t2-r2242, WRITE pass on build 564 with H265 (Mike: "yes, run the
+  WRITE pass"), for 564's xfs and nfs_common changes to the write path:
+  78.97 GB/s, PASS**, no new kernel warning, no drive stepped down;
+  port a 39.47 GB/s and port b 39.50 (wire 39.85 and 39.87), the
+  drives 9.8 to 9.9 GB/s each, the busiest 99% busy; ring drops 61 and
+  68, as build 558's passes (t2-r2186 to r2188: 56 to 84).  Beside 558
+  with FEAD from `updates/` (t2-r2186 to r2188, 78.75 to 78.98; H265's
+  t2-r2215 and r2231, 78.90 each), the same.
+- **t2-r2243, build 564 with H265 again (Mike: "run the READ pass
+  again"), after the WRITE pass: 81.73 GB/s, PASS**, no new kernel
+  warning, no drive stepped down; port a 40.32 GB/s, its drives 10.1 to
+  10.2 GB/s each; port b 41.41, its drives 10.3 to 10.4; the busiest
+  100% busy on both.  0.6 GB/s below t2-r2241, the loss on port a's
+  drives this time (port b's gained 0.2 each); on 558 the second pass
+  of three had fallen 0.85 (t2-r2238, r2239).
+- **After a power reset (5 December, 15:46), build 564 again with
+  H265: both ports answered 3 of 3 both ways before `bringup.sh`.  The
+  boot numbered the NVMe drives differently: the Micron root drive is
+  now `nvme7n1` (`nvme8n1` before) and the eighth data drive
+  `nvme8n1`, so `bringup.sh 32768 256` left `/hs/nvme7` unmounted and
+  the first READ pass, t2-r2244, stopped before fio on "/hs/nvme7 is
+  not mounted".  Its end audit's two BAD client items (workqueue scope
+  numa, irqbalance inactive) were read before twoport.sh had put the
+  client back; the client was at rest ten seconds later.  With
+  `nvme8n1` (the only unmounted data XFS, holding `zcbudget` as the
+  others) mounted `noatime,lazytime` at `/hs/nvme7` and `settled.sh
+  apply` ending in "the settled setting":**
+- **t2-r2245, build 564 with H265 after the reset: 81.38 GB/s, PASS**,
+  no new kernel warning, no drive stepped down; port a 38.70 GB/s, its
+  drives 9.4 to 9.5 GB/s each; port b 42.68, its drives 10.6 to 10.8;
+  the busiest 98% and 100% busy.  Beside t2-r2241 and r2243 (82.33,
+  81.73), the same within the run-to-run spread.
+- **Correction (Mike: "in previous runs it was nvme7"): t2-r2245 ran
+  with `/hs/nvme6` and `/hs/nvme7` swapped.**  The reset renumbered
+  three drives, not two: the Micron became `nvme7n1`, `/hs/nvme6`'s
+  drive (serial RS6U68B25600669Q, XFS `982a77ca`) `nvme8n1`, and
+  `/hs/nvme7`'s (RS6U68B25600665W, the drive the other test framework
+  also uses; its last XFS of 76 on 5 December, `4e2322dd`, made at
+  05:43 and holding its 8.1 GB `f`) `nvme6n1`.  `bringup.sh` mounted
+  `nvme6n1` on `/hs/nvme6`, and the drive "only unmounted" above was
+  `/hs/nvme6`'s, mounted on `/hs/nvme7`.  Both are port b's, so
+  t2-r2245 read the same four drives a port, and its figure stands;
+  t2-r2244 and r2245 left a 4.1 GB `zcbudget/` beside the framework's
+  `f` on 665W (`f` left alone).  With nfs-server stopped and no NFS
+  connection, the two were mounted again as in every boot before the
+  reset (669Q on `/hs/nvme6`, 665W on `/hs/nvme7`), and `settled.sh
+  apply` ended in the settled setting.  `common.sh` now finds each
+  data drive by its serial (`5ef4b0faf003`; Mike: the passes keep
+  using 665W), not by filesystem UUID, which the framework changes.
+- **t2-r2246, build 564 with H265, `/hs/nvme6` and `/hs/nvme7` on
+  their own drives again (Mike: "run the READ pass again"): 78.72
+  GB/s, FAIL**, no new kernel warning, no drive stepped down; port a
+  38.69 GB/s, its drives 9.6 to 9.7 GB/s each; port b 40.03, its drives
+  10.0 to 10.2 (against 10.6 to 10.8 in t2-r2245); the busiest 98 and
+  99% busy, rings 25%, no ring or FIFO drops.  Nothing in the kernel,
+  sunrpc, client or setting changed since t2-r2245 (81.38): port b's
+  drives gave up 0.6 GB/s each, as in the falls of back-to-back passes
+  before the reset (81.68, 80.83, 79.05, t2-r2238 to r2240).

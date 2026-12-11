@@ -43,6 +43,7 @@
 #endif /* CONFIG_NFSD_V4 */
 
 #include "nfsd.h"
+#include "auth.h"
 #include "nfserr.h"
 #include "nfs4ctl.h"
 #include "netns.h"
@@ -137,14 +138,13 @@ nfserrno(int errno)
 }
 
 /*
- * Called from nfsd_lookup and encode_dirent. Check if we have crossed
- * a mount point.
+ * Check if we have crossed a mount point.
  * Returns an nfs error leaving *dpp and *expp unchanged,
  *  or nfs_ok having possibly changed *dpp and *expp
  */
 __be32
 nfsd_cross_mnt(struct svc_rqst *rqstp, struct dentry **dpp,
-	       struct svc_export **expp)
+	       struct svc_export **expp, int access)
 {
 	struct svc_export *exp = *expp, *exp2 = NULL;
 	struct dentry *dentry = *dpp;
@@ -182,7 +182,7 @@ nfsd_cross_mnt(struct svc_rqst *rqstp, struct dentry **dpp,
 			err = 0;
 	} else if (nfsd_v4client(rqstp) ||
 		(exp->ex_flags & NFSEXP_CROSSMOUNT) || EX_NOHIDE(exp2)) {
-		nfserr = check_nfsd_access(exp2, rqstp);
+		nfserr = check_nfsd_access(exp2, rqstp, access);
 		if (nfserr == nfs_ok) {
 			/* successfully crossed mount point */
 			/*
@@ -218,7 +218,8 @@ static void follow_to_parent(struct path *path)
 }
 
 static __be32 nfsd_lookup_parent(struct svc_rqst *rqstp, struct dentry *dparent,
-				 struct svc_export **exp, struct dentry **dentryp)
+				 struct svc_export **exp, struct dentry **dentryp,
+				 int access)
 {
 	struct svc_export *exp2;
 	struct path path = {.mnt = mntget((*exp)->ex_path.mnt),
@@ -233,7 +234,7 @@ static __be32 nfsd_lookup_parent(struct svc_rqst *rqstp, struct dentry *dparent,
 	} else if (IS_ERR(exp2)) {
 		nfserr = nfserrno(PTR_ERR(exp2));
 	} else {
-		nfserr = check_nfsd_access(exp2, rqstp);
+		nfserr = check_nfsd_access(exp2, rqstp, access);
 		if (nfserr != nfs_ok) {
 			exp_put(exp2);
 		} else {
@@ -274,7 +275,8 @@ int nfsd_mountpoint(struct dentry *dentry, struct svc_export *exp)
 __be32
 nfsd_lookup_dentry(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		   const char *name, unsigned int len,
-		   struct svc_export **exp_ret, struct dentry **dentry_ret)
+		   struct svc_export **exp_ret, struct dentry **dentry_ret,
+		   int access)
 {
 	struct svc_export	*exp;
 	struct dentry		*dparent;
@@ -297,7 +299,7 @@ nfsd_lookup_dentry(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		else {
 			/* checking mountpoint crossing is very different when stepping up */
 			__be32 nfserr = nfsd_lookup_parent(rqstp, dparent,
-							   &exp, &dentry);
+							   &exp, &dentry, access);
 
 			if (nfserr) {
 				exp_put(exp);
@@ -311,7 +313,8 @@ nfsd_lookup_dentry(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		if (IS_ERR(dentry))
 			goto out_nfserr;
 		if (nfsd_mountpoint(dentry, exp)) {
-			__be32 nfserr = nfsd_cross_mnt(rqstp, &dentry, &exp);
+			__be32 nfserr = nfsd_cross_mnt(rqstp, &dentry, &exp,
+						       access);
 
 			if (nfserr) {
 				dput(dentry);
@@ -330,46 +333,49 @@ out_nfserr:
 }
 
 /**
- * nfsd_lookup - look up a single path component for nfsd
+ * __nfsd_lookup - look up a single path component for nfsd
  *
  * @rqstp:   the request context
  * @fhp:     the file handle of the directory
  * @name:    the component name, or %NULL to look up parent
  * @len:     length of name to examine
  * @resfh:   pointer to pre-initialised filehandle to hold result.
+ * @access:  NFSD_MAY_* flags for the fh_verify() of @fhp; adding
+ *	     NFSD_MAY_BYPASS_FLAVOR skips the export security flavor checks,
+ *	     NFSD_MAY_BYPASS_PORT the export's secure-port check
  *
- * Look up one component of a pathname.
- * N.B. After this call _both_ fhp and resfh need an fh_put
- *
- * If the lookup would cross a mountpoint, and the mounted filesystem
- * is exported to the client with NFSEXP_NOHIDE, then the lookup is
- * accepted as it stands and the mounted directory is
- * returned. Otherwise the covered directory is returned.
- * NOTE: this mountpoint crossing is not supported properly by all
- *   clients and is explicitly disallowed for NFSv3
- *
+ * Variant of nfsd_lookup() that takes the fh_verify() access flags.
+ * The filehandle and mountpoint crossing rules are documented there.
  */
 __be32
-nfsd_lookup(struct svc_rqst *rqstp, struct svc_fh *fhp, const char *name,
-	    unsigned int len, struct svc_fh *resfh)
+__nfsd_lookup(struct svc_rqst *rqstp, struct svc_fh *fhp, const char *name,
+	      unsigned int len, struct svc_fh *resfh, int access)
 {
 	struct svc_export	*exp;
 	struct dentry		*dentry;
+	bool crossed;
 	__be32 err;
 
-	err = fh_verify(rqstp, fhp, S_IFDIR, NFSD_MAY_EXEC);
+	err = fh_verify(rqstp, fhp, S_IFDIR, access);
 	if (err)
 		return err;
-	err = nfsd_lookup_dentry(rqstp, fhp, name, len, &exp, &dentry);
+	err = nfsd_lookup_dentry(rqstp, fhp, name, len, &exp, &dentry, access);
 	if (err)
 		return err;
 	/*
 	 * Note: we compose the file handle now, but as the
 	 * dentry may be negative, it may need to be updated.
 	 */
+	crossed = exp != fhp->fh_export;
 	err = fh_compose(resfh, exp, dentry, fhp);
 	if (!err && d_really_is_negative(dentry))
 		err = nfserr_noent;
+	/*
+	 * The crossing checked exp but did not install exp's creds, and
+	 * an NFSv4 stateid op uses the new filehandle without fh_verify().
+	 */
+	if (!err && crossed && nfsd_v4client(rqstp))
+		err = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred, exp));
 
 	dput(dentry);
 	exp_put(exp);
@@ -1453,14 +1459,14 @@ int nfsd_write_io_mode(struct svc_export *exp)
  *
  * Some filesystems or situations cannot use nfsd_splice_read. This
  * function is the slightly less-performant fallback for those cases.
- * File data lands in @rqstp->rq_res.pages at the offset .page_len
- * records. On return, @rqstp->rq_next_page points past the last page
+ * File data lands in @rqstp->rq_res.pages at offset .page_base +
+ * .page_len. On return, @rqstp->rq_next_page points past the last page
  * offered to the read.
  *
  * A direct read leaves its alignment pad at the front of the pages and
- * records the pad length in @rqstp->rq_res.page_base. The xdr_stream
- * encoder does not account for page_base, so pass @dio_ok false when
- * more XDR items follow the payload in the pages.
+ * records the pad length in @rqstp->rq_res.page_base. A caller whose
+ * reply-space accounting ignores page_base passes @dio_ok false when more
+ * XDR items follow the payload in the pages.
  *
  * Returns nfs_ok on success, otherwise an nfserr stat value is
  * returned.
@@ -1470,8 +1476,9 @@ __be32 nfsd_iter_read(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		      u32 *eof, bool dio_ok)
 {
 	struct xdr_buf *buf = &rqstp->rq_res;
-	struct page **page = buf->pages + (buf->page_len >> PAGE_SHIFT);
-	unsigned int base = buf->page_len & ~PAGE_MASK;
+	unsigned int next = buf->page_base + buf->page_len;
+	struct page **page = buf->pages + (next >> PAGE_SHIFT);
+	unsigned int base = next & ~PAGE_MASK;
 	struct file *file = nf->nf_file;
 	u64 storage_start = nfsd_storage_read_bytes();
 	unsigned long v, total;
@@ -1754,16 +1761,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		struct iov_iter saved_iter = seg->iter;
 		loff_t saved_pos = kiocb->ki_pos;
 
-		kiocb->ki_flags = seg->flags & ~sync_flags;
-		if (kiocb->ki_flags & IOCB_DONTCACHE) {
-			/*
-			 * Briefly keep a page this segment may share with a
-			 * subsequent WRITE, so that WRITE need not read it back.
-			 */
-			kiocb->ki_flags |= IOCB_DONTCACHE_DELAYED;
-			if (sync_flags)
-				kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
-		}
+		kiocb->ki_flags = nfs_dio_dontcache_flags(seg->flags & ~sync_flags,
+							  sync_flags);
 		if ((kiocb->ki_flags & IOCB_DIRECT) && is_sync_kiocb(kiocb) &&
 		    !(kiocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC | IOCB_NOWAIT)) &&
 		    !(file->f_flags & O_APPEND))
@@ -1820,12 +1819,10 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 					     IOCB_DONTCACHE_DELAYED |
 					     IOCB_DONTCACHE_NOKICK |
 					     IOCB_DIO_GEOMETRY);
-			if (split.dontcache) {
-				kiocb->ki_flags |= IOCB_DONTCACHE |
-						   IOCB_DONTCACHE_DELAYED;
-				if (sync_flags)
-					kiocb->ki_flags |= IOCB_DONTCACHE_NOKICK;
-			}
+			if (split.dontcache)
+				kiocb->ki_flags = nfs_dio_dontcache_flags(
+					kiocb->ki_flags | IOCB_DONTCACHE,
+					sync_flags);
 			trace_nfsd_write_dontcache(rqstp, fhp, kiocb->ki_pos,
 						   expected, kiocb->ki_flags);
 			trace_nfsd_write_vector(rqstp, fhp, kiocb->ki_pos,
@@ -1961,17 +1958,18 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 			kiocb.ki_flags |= IOCB_DONTCACHE;
 		fallthrough;
 	case NFSD_IO_BUFFERED:
-		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
-					   kiocb.ki_flags);
-		trace_nfsd_write_vector(rqstp, fhp, offset, *cnt,
-					kiocb.ki_flags);
 		/*
 		 * Copy into the page cache without waiting for storage,
 		 * return the request's receive buffers, then make the
 		 * written range stable if the client asked for that.
 		 */
 		sync = kiocb.ki_flags & (IOCB_DSYNC | IOCB_SYNC);
-		kiocb.ki_flags &= ~(IOCB_DSYNC | IOCB_SYNC);
+		kiocb.ki_flags = nfs_dio_dontcache_flags(
+			kiocb.ki_flags & ~(IOCB_DSYNC | IOCB_SYNC), sync);
+		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
+					   kiocb.ki_flags | sync);
+		trace_nfsd_write_vector(rqstp, fhp, offset, *cnt,
+					kiocb.ki_flags | sync);
 		iov_iter_bvec(&iter, ITER_SOURCE, rqstp->rq_bvec, nvecs, *cnt);
 		host_err = vfs_iocb_iter_write(file, &kiocb, &iter);
 		if (host_err < 0)
@@ -2578,10 +2576,14 @@ nfsd_link(struct svc_rqst *rqstp, struct svc_fh *ffhp,
 
 	trace_nfsd_vfs_link(rqstp, ffhp, tfhp, name, len);
 
-	err = fh_verify(rqstp, ffhp, S_IFDIR, NFSD_MAY_CREATE);
+	/*
+	 * Verify @ffhp last so that the credentials of its export are in
+	 * effect for vfs_link() and after return.
+	 */
+	err = fh_verify(rqstp, tfhp, 0, NFSD_MAY_NOP);
 	if (err)
 		goto out;
-	err = fh_verify(rqstp, tfhp, 0, NFSD_MAY_NOP);
+	err = fh_verify(rqstp, ffhp, S_IFDIR, NFSD_MAY_CREATE);
 	if (err)
 		goto out;
 	err = nfserr_isdir;

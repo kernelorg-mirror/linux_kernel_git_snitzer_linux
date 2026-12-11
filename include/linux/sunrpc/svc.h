@@ -261,6 +261,9 @@ enum {
 	RPCSVC_MAXPAYLOAD_UDP	= 32 * 1024,
 };
 
+/* rq_bvec entries a transport can fill ahead of the Reply message */
+#define RPCSVC_BVEC_HEADROOM	1
+
 extern u32 svc_max_payload(const struct svc_rqst *rqstp);
 
 /*
@@ -424,6 +427,8 @@ struct svc_rqst {
 	struct page *		*rq_page_end;  /* one past the last reply page */
 
 	struct folio_batch	rq_fbatch;
+
+	/* Scratch array: ->xpo_recvfrom and ->xpo_sendto overwrite it */
 	struct bio_vec		*rq_bvec;
 	unsigned long		rq_maxbvecs;	/* entries in rq_bvec */
 	struct svc_tcp_rx_state	*rq_tcp_rx;
@@ -702,6 +707,14 @@ struct svc_serv *svc_create(struct svc_program *, unsigned int,
 bool		   svc_rqst_replace_page(struct svc_rqst *rqstp,
 					 struct page *page);
 void		   svc_rqst_release_pages(struct svc_rqst *rqstp);
+int		   svc_rqst_res_to_bvec(struct svc_rqst *rqstp,
+					unsigned int skip);
+int		   svc_rqst_arg_iter_init(struct svc_rqst *rqstp,
+					  struct iov_iter *iter,
+					  size_t offset, size_t len);
+void		   svc_rqst_arg_flush(struct svc_rqst *rqstp, size_t len);
+bool		   svc_rqst_set_arg_len(struct svc_rqst *rqstp,
+					unsigned int len);
 void		   svc_rqst_release_payload(struct svc_rqst *rqstp);
 int		   svc_rqst_bounce_payload(struct svc_rqst *rqstp,
 					   const struct xdr_buf *payload,
@@ -951,7 +964,8 @@ static inline void svcxdr_encode_opaque_pages(struct svc_rqst *rqstp,
  * Return:
  *   %true: Success
  *   %false: The reply head cannot hold the length prefix and XDR
- *   padding, or the transport could not accommodate the result payload
+ *   padding, or the transport could not accommodate the result
+ *   payload. The page_len of @xdr->buf is reset to zero.
  */
 static inline bool svcxdr_encode_opaque_payload(struct xdr_stream *xdr, u32 len)
 {
@@ -965,13 +979,21 @@ static inline bool svcxdr_encode_opaque_payload(struct xdr_stream *xdr, u32 len)
 	 * pad word does not fit.
 	 */
 	if ((xdr->end - xdr->p) * XDR_UNIT < XDR_UNIT + xdr_pad_size(len))
-		return false;
+		goto out_err;
 	if (xdr_stream_encode_u32(xdr, len) < 0)
-		return false;
-	svcxdr_encode_opaque_pages(rqstp, xdr, buf->pages, buf->page_base, len);
+		goto out_err;
 	if (svc_encode_result_payload(rqstp, buf->head->iov_len, len) < 0)
-		return false;
+		goto out_err;
+	svcxdr_encode_opaque_pages(rqstp, xdr, buf->pages, buf->page_base, len);
 	return true;
+
+out_err:
+	/*
+	 * A splice read sets page_len but not buf->len. Clear page_len, or
+	 * xdr_truncate_encode() takes the page branch.
+	 */
+	buf->page_len = 0;
+	return false;
 }
 
 /**
@@ -1008,12 +1030,14 @@ static inline bool svcxdr_decode_opaque_payload(struct xdr_stream *xdr,
 }
 
 /**
- * svcxdr_set_auth_slack -
+ * svcxdr_set_auth_slack - Set aside space for the security flavor's trailer
  * @rqstp: RPC transaction
  * @slack: buffer space to reserve for the transaction's security flavor
  *
- * Set the request's slack space requirement, and set aside that much
- * space in the rqstp's rq_res.head for use when the auth wraps the Reply.
+ * Record the slack in @rqstp and take it off rq_res.buflen and the end
+ * of the head, so the Reply leaves room for the flavor's trailer. A
+ * flavor that encodes its trailer through rq_res_stream calls
+ * svcxdr_restore_auth_slack() first to get the space back.
  */
 static inline void svcxdr_set_auth_slack(struct svc_rqst *rqstp, int slack)
 {
@@ -1028,6 +1052,46 @@ static inline void svcxdr_set_auth_slack(struct svc_rqst *rqstp, int slack)
 
 	WARN_ON(xdr->iov != resv);
 	WARN_ON(xdr->p > xdr->end);
+}
+
+/**
+ * svcxdr_restore_auth_slack - Return the auth slack to the Reply buffer
+ * @rqstp: RPC transaction
+ *
+ * Give back the space svcxdr_set_auth_slack() set aside, so the
+ * security flavor can encode its trailer after the Reply.
+ *
+ * Context: Process context. Call at most once per Reply, after the
+ * Reply has been encoded.
+ */
+static inline void svcxdr_restore_auth_slack(struct svc_rqst *rqstp)
+{
+	struct xdr_stream *xdr = &rqstp->rq_res_stream;
+	struct xdr_buf *buf = &rqstp->rq_res;
+	void *page_end, *end;
+	int left;
+
+	buf->buflen += rqstp->rq_auth_slack;
+
+	/*
+	 * A zero-byte xdr_reserve_space_vec() leaves iov NULL with end == p
+	 * in the head. Extending end here would put the trailer in the head
+	 * but charge it to page_len.
+	 */
+	if (!xdr->iov && !buf->page_len)
+		return;
+
+	/* The head and the tail both sit in the head page */
+	if (xdr->iov) {
+		xdr->end += XDR_QUADLEN(rqstp->rq_auth_slack);
+		return;
+	}
+
+	/* p on a page boundary still belongs to *page_ptr */
+	page_end = page_address(*xdr->page_ptr) + PAGE_SIZE;
+	left = buf->buflen - buf->len;
+	end = (void *)xdr->p + max(left, 0);
+	xdr->end = end < page_end ? end : page_end;
 }
 
 /**

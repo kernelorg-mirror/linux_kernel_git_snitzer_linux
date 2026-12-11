@@ -1,4 +1,4 @@
-* Sun Dec 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-21.canary]
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24.canary]
 - Add nfsd-testing-canary-nfs_common-XFS-IOLOCK-and-async-DIO-middle,
   built on nfsd-testing-canary-dontcache-LOCALIO: NFSD issues the direct
   middle of a split WRITE as an async kiocb, LOCALIO lets a direct
@@ -13,7 +13,7 @@
   waits out a buffered write in progress, and a buffered write that finds
   one in flight takes the IOLOCK exclusive
 - Add nfs-localio-performance-canary, built on that topic as merged
-  into 7.3.7-21: the NFS LOCALIO patches of the hammerspace-7.3-performance
+  into 7.3.8-24: the NFS LOCALIO patches of the hammerspace-7.3-performance
   series.  LOCALIO admits each I/O through a per-CPU reference instead of
   shared locks, completes I/O on the waiting task or a NUMA-local CPU
   without the nfsiod hop (nfs.localio_optimized_completion, default Y),
@@ -105,7 +105,7 @@
   project's notes and rig scripts
 - Add NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS, built on
   NFSD_TCP_WRITE_ZEROCOPY-canary-part3: the rest of hs-gitlab's
-  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP9, the NFSv3
+  kernel-7.3/canary-WIP and its canary-WIP3 to canary-WIP10, the NFSv3
   4 KiB IOPS work, each commit cherry-picked, its NFS client and client
   SUNRPC commits at its front in
   NFSD_TCP_WRITE_ZEROCOPY-canary-part4-IOPS-client.  NFSD lends each
@@ -217,13 +217,105 @@
   size, so the direct middle covers whole blocks, and XFS with blocks
   larger than the device's sectors no longer reads a block back to zero
   its tail
-- The topics are adapted to 7.3.7-21 where it changed under them, each
-  such commit saying so.  v14 of the DONTCACHE series adds
-  IOCB_DONTCACHE_DELAYED at bit 25, so IOCB_NOSERIAL moves to bit 26 and
-  IOCB_DIO_GEOMETRY to bit 27, which the geometry KUnit test expects;
-  the geometry refusal's buffered retry sets IOCB_DONTCACHE_DELAYED, and
-  for a synced WRITE IOCB_DONTCACHE_NOKICK, again only when it is
-  DONTCACHE, as NFSD's other DONTCACHE segments get them
+- Add NFS-NFSD-XFS-IO500-ior-hard-canary, built on
+  xfs-IOLOCK-NFSD_DIRECT-canary: hs-gitlab's kernel-7.3/canary-WIP10
+  from "mm, iomap: queue the DONTCACHE pass and trim work on
+  system_dfl_wq" on, the work for IO500's ior-hard, where many writers
+  extend one file at once; that commit and "nfsd: make every DONTCACHE
+  WRITE IOCB_DONTCACHE_DELAYED" are left out, 7.3.8-24 and the topics
+  already carrying their changes.  An O_DSYNC O_DIRECT write by NFS no
+  longer waits for the other direct I/O on the file.  XFS lets an
+  IOCB_NOSERIAL buffered write past EOF take the IOLOCK shared, so the
+  misaligned ends of NFSD's split WRITEs to a file many writers extend
+  no longer wait for every synchronous direct write in flight on it: one
+  that starts within EOF and ends past it holds the new i_noserial_eof
+  across the write, which a direct write's completion also takes to move
+  i_size, so i_size only grows, and one that starts past EOF skips
+  zeroing the gap from EOF, which holds nothing to zero, taking the
+  IOLOCK exclusive only when the file has a shared writable mapping.
+  XFS also logs lazy timestamps and a lazytime iversion bump under the
+  shared ILOCK, and lists an IOCB_NOSERIAL buffered write's own folio
+  rather than the largest the mapping allows.  Two TEST commits, off by
+  default, allocate zeroed written extents for direct-write holes
+  (xfs.extsz_zero_alloc) and zero ahead of the writes to a file with an
+  extent size hint (xfs.zero_ahead_mb).  With them come round 266's
+  notes
+- The topics are adapted to 7.3.8-24 where it changed under them, each
+  such commit saying so.  The TCP receive loans map a copy with
+  svc_rqst_arg_iter_init() and trim a copied record with
+  svc_rqst_set_arg_len(), keep their own flush of the pages they do not
+  borrow, and release a loan in TCP's own svc_tcp_release_ctxt(), UDP
+  keeping the release's empty one; rq_bvec also counts the release's
+  leading slot.  The flat-combined TCP sends lay every record out in the
+  connection's sk_bvec, which a TCP connection gets back,
+  svc_serv_maxpages() + 1 entries, since a combiner sends records of
+  other senders and backchannel Calls; the rtc send FIFO and region
+  sends go the same way.  nfsd-next's new nfsd_setuser() callers pass
+  their rqstp, nvmet's file backend keeps v7.3.8's short-transfer and
+  overflow-safe range checks, and every DONTCACHE write NFSD issues, the
+  geometry refusal's buffered retry and the buffered path included,
+  takes its flags from nfs_dio_dontcache_flags(), a stable buffered
+  WRITE with IOCB_DONTCACHE_NOKICK.  The SUNRPC XDR KUnit suite builds
+  beside nfsd-next's own
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24]
+- Rebase all branches on kernel-7.3.8-0
+- baseline-reverts also reverts 7 of v7.3.8's stable backports: 4 whose
+  upstream commits the topics carry themselves (2 in nfs-for-7.4-1, 2 in
+  nfs-for-7.4-2), and "fuse: preserve ENOTCONN after failed
+  initialization and disconnect" and the two ksmbd SMB2 CREATE ACL
+  fixes, "ksmbd: pin parent dentries in SMB2 CREATE ACL path" and
+  "ksmbd: let the parent's DACL grant DELETE and FILE_READ_ATTRIBUTES",
+  which collide with vfs-7.4-rc1.idmap-and-misc;
+  fixes-from-stable-baseline carries those three as their upstream
+  commits
+- Every topic commit is unchanged; in the NFS, NFSD, SUNRPC, LOCALIO,
+  iomap, mm/filemap.c and xfs code the topics carry, the release differs
+  from 7.3.7-23 only by v7.3.8's xfs and mm/filemap.c fixes
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-0]
+- Linux v7.3.8
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-23]
+- trond-nfs-next takes the 11 commits trond-nfs/testing has added, each
+  cherry-picked with -xs: pNFS layout header use-after-free and DS
+  connect signal fixes, an nr_active_delegations underflow fix, four GSS
+  reply checks in SUNRPC, the 'nosoftreval' mount option, an open
+  context fix in nfs_redirty_request(), a blocklayout include, and Jeff
+  Layton's "NFS/localio: complete a write outside of
+  file_start_write()", which nfs-testing-canary no longer carries; the
+  topics built on it are rebased, code unchanged, and the
+  nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+- Add nfsd-7.4-3: Chuck Lever's third v7.4-rc fixes pull, cherry-picked
+  with -xs, on nfsd-7.4-2: "nfsd: don't block on a file lease while
+  holding the parent lock"
+- nfsd-next is all of cel/nfsd-next after its v7.4-rc6 base, on
+  nfsd-7.4-3: 43 commits new to this tree, among them PUTFH, SECINFO
+  and secure-port export security checks, READ payload placement in the
+  reply pages and the Write chunk, random client, session and
+  COPY_NOTIFY identifiers, and TCP and UDP replies sent from rq_bvec.
+  It now carries "NFSD: Refuse a direct READ whose aligned range exceeds
+  the reply pages", so nfsd-testing has no commits of its own, and the
+  topics built on nfsd-next are rebased, code unchanged
+- configs leaves NFSD_STATE_KUNIT_TEST and SUNRPC_KUNIT_TEST, the KUnit
+  suites nfsd-next adds, unset
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-22]
+- nfsd-testing-canary-dontcache: the DONTCACHE pass and trim work is
+  queued on system_dfl_wq rather than the deprecated system_unbound_wq,
+  which had warned once per boot; NFSD sets IOCB_DONTCACHE_DELAYED, and
+  IOCB_DONTCACHE_NOKICK where it syncs the WRITE itself, on every
+  DONTCACHE WRITE through nfsd_dontcache_flags(), so an io_cache_write=1
+  (NFSD_IO_DONTCACHE) WRITE also keeps the pages it shares with a
+  subsequent WRITE briefly, and a WRITE that fully writes a waiting
+  folio ends its wait; nfsd-io-modes.rst says so; and three of the
+  series' commits carry Jeff Layton's Reviewed-by
+- nfsd-testing-canary-dontcache-LOCALIO is rebased on it: the nfs_common
+  split lifts the flag helper to <linux/nfs_dio.h> as
+  nfs_dio_dontcache_flags(), which NFSD and LOCALIO's direct writes both
+  use; its base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
 
 * Sun Dec 06 2026 Mike Snitzer <snitzer@kernel.org> [7.3.7-21]
 - nfsd-testing-canary-dontcache is v14 of the series: a plain

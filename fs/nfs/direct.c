@@ -2107,8 +2107,18 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 		if (result > 0) {
 			requested -= result;
 			iocb->ki_pos = pos + result;
-			/* XXX: should check the generic_write_sync retval */
-			generic_write_sync(iocb, result);
+			/*
+			 * XXX: should check the sync's retval.  O_DSYNC
+			 * alone needs no barrier on other direct I/O: see
+			 * nfs_file_fsync_direct().
+			 */
+			if ((iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) ==
+			    IOCB_DSYNC && !IS_SYNC(inode))
+				nfs_file_fsync_direct(file,
+						      iocb->ki_pos - result,
+						      iocb->ki_pos - 1);
+			else
+				generic_write_sync(iocb, result);
 		}
 		/* See nfs_file_direct_read(): @iter may be gone by now */
 		if (result != -EIOCBQUEUED)

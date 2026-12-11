@@ -8,7 +8,8 @@ D=${D:-enp161s0f0}
 # tardis1: the card, eight data drives nvme0 to nvme7, .211 on each port.
 # tardis2: the same card and CPUs, eight data drives (from 2026-11-02:
 # nvme0 to nvme7 all DapuStor DPRP5 15.36 TB with SGLs; the boot drive, a
-# Micron, is nvme8), .213 on each port, and both ports cabled.
+# Micron, nvme7 or nvme8 as the boot numbers it: DATA_SERIAL below), .213
+# on each port, and both ports cabled.
 HOST=$(hostname -s)
 case $HOST in
 tardis2) SRVHOST=213; DATA_DRIVES="0 1 2 3 4 5 6 7"; PORTS=${PORTS:-a b} ;;
@@ -82,18 +83,52 @@ which_ok() {
 # nvmeNn1 is left out if it is absent or in use, as it is after a boot that
 # found fewer drives (tardis2 on 2 November: two SN8100s gone, the DPRP5s
 # nvme2 to nvme5 mounted at /hs/nvme4 to 7, and the Micron nvme6).
+# The data drives' serial numbers, /hs/nvme0 to /hs/nvme7 (Mike, 5
+# December): the drive for /hs/nvmeN is found by its serial, not its
+# name, since a boot can number the drives differently (tardis2 on 5
+# December: the Micron came up as nvme7, the drive of /hs/nvme6 as nvme8
+# and that of /hs/nvme7 as nvme6, and bringup.sh left /hs/nvme7
+# unmounted).  Not by filesystem UUID: /hs/nvme7's drive, 665W, is also
+# another test framework's, which makes a new XFS on it (76 times on 5
+# December); the passes keep using it (Mike).  A host with no serials
+# here (tardis1) keeps nvmeNn1.
+declare -A DATA_SERIAL=()
+case $HOST in
+tardis2) DATA_SERIAL=([0]=RS6U68B25600665T [1]=RS6U68B256006630
+		[2]=RS6U68B256006635 [3]=RS6U68B25600663N
+		[4]=RS6U68B25600669J [5]=RS6U68B25600669K
+		[6]=RS6U68B25600669Q [7]=RS6U68B25600665W) ;;
+esac
+# drive_serial <dev>: the serial of a drive (nvme6n1 or /dev/nvme6n1)
+drive_serial() { lsblk -dno SERIAL "/dev/${1#/dev/}" 2>/dev/null | tr -d ' '; }
+# data_drive <N>: the block device of /hs/nvmeN while nothing is mounted
+# there: the drive with serial DATA_SERIAL[N], or nvmeNn1 on a host with
+# no serial for it; nothing if that drive is absent or anything of it is
+# mounted.
+data_drive() {
+	local n=$1 d s=${DATA_SERIAL[$1]:-}
+	if [ -n "$s" ]; then
+		d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$s" '$2 == s {print $1; exit}')
+		[ -n "$d" ] || return 0
+	else
+		d=nvme${n}n1
+	fi
+	[ -b /dev/$d ] || return 0
+	lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -q . && return 0
+	echo $d
+}
 data_drives() {
 	local n d
 	for n in $DATA_DRIVES; do
 		d=$(findmnt -rno SOURCE -M /hs/nvme$n 2>/dev/null | head -1)
 		if [ -z "$d" ]; then
-			d=nvme${n}n1
-			[ -b /dev/$d ] || continue
-			lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -q . && continue
-			echo $d
+			data_drive $n
 			continue
 		fi
 		d=${d#/dev/}
+		[ -n "${DATA_SERIAL[$n]:-}" ] &&
+			[ "$(drive_serial $d)" != "${DATA_SERIAL[$n]}" ] &&
+			{ echo "$d on /hs/nvme$n is not drive ${DATA_SERIAL[$n]}" >&2; return 1; }
 		findmnt -rno TARGET -S /dev/$d 2>/dev/null | grep -qvx "/hs/nvme$n" &&
 			{ echo "$d is mounted outside /hs/nvme$n: not a data drive" >&2; return 1; }
 		lsblk -nro MOUNTPOINT /dev/$d 2>/dev/null | grep -qE '^/(boot.*)?$' &&

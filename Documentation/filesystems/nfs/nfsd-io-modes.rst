@@ -111,6 +111,10 @@ For more context on DONTCACHE, please see these Linux commit headers:
 NFSD_IO_DONTCACHE will fall back to NFSD_IO_BUFFERED if the underlying
 filesystem doesn't indicate support by setting FOP_DONTCACHE.
 
+If the filesystem does its buffered writes through iomap, as XFS does,
+a page that an NFSD_IO_DONTCACHE WRITE shares with a subsequent WRITE is
+kept briefly, so that WRITE need not read it back.
+
 NFSD DIRECT
 ===========
 
@@ -307,8 +311,19 @@ Tracing:
                                   than the reply has. An NFSv4 READ
                                   that also meets one of the conditions
                                   below reports that condition instead.
-      nfsd_read_dio_not_last_op   an NFSv4 READ that is not the last
-                                  operation of its COMPOUND
+      nfsd_read_dio_head_full     an NFSv4 READ whose offset is not a
+                                  multiple of four bytes, when the XDR
+                                  stream has left the reply's head or
+                                  the head has no room for the payload's
+                                  XDR pad
+      nfsd_read_dio_reply_full    an NFSv4 READ whose offset is a
+                                  multiple of four bytes, when its
+                                  payload and alignment pad would not
+                                  fit in the reply's pages
+      nfsd_read_dio_not_last_op   an NFSv4 READ whose offset is not a
+                                  multiple of four bytes and that is
+                                  not the last operation of its
+                                  COMPOUND
 
     This combination of trace events is useful for READs::
 

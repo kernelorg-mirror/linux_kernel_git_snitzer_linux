@@ -171,6 +171,7 @@ struct svc_sock {
 		};
 	};
 
+	/* For sends (protected by xpt_mutex) */
 	struct page_frag_cache  sk_frag_cache;
 
 	struct completion	sk_handshake_done;
