@@ -377,3 +377,22 @@ Installed for the next boot only (dcv11 stays the default): sunrpc
    all four checks passing.
 2. Run 3: `run.sh` (with `rmmod` unloads), then `dsync-real.sh` again,
    on the same boot.
+
+### The fix checked: `dsync-real.sh` passes on c10m (11 December)
+
+On the c10m with "SUNRPC: size an rqst's TCP receive table as its
+connection's" (sunrpc `2A7CC6C0C5444303C555FB3`), fresh boot, no KUnit:
+`rx-exchange.bt` saw 24 exchanges and 0 failures, and no warning.
+
+The first run (`/var/tmp/dsync-real-fixed/`) passed "good sync returns
+the count" but set up no writeback error: the 1 MiB fill left 1 MiB
+free, and the 1 MiB extension fitted.  "kunit-10m: fill the export to
+4 KiB" fills to 4 KiB chunks and extends by 8 MiB.  Then
+(`/var/tmp/dsync-real-fixed2/`, 20480 bytes free after the fill):
+
+| check | dcv11 | c10m with the fix |
+|---|---|---|
+| good sync returns the count | PASS | PASS |
+| failed sync fails the write | FAIL (returned 65536) | PASS (ENOSPC) |
+| the error is reported once | PASS | PASS |
+| the failed write's data is on the server | PASS | PASS |
