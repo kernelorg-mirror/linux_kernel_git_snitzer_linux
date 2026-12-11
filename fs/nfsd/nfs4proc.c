@@ -39,6 +39,7 @@
 #include <linux/kthread.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
+#include <kunit/visibility.h>
 
 #include <linux/sunrpc/addr.h>
 #include <linux/nfsd_ssc.h>
@@ -871,7 +872,7 @@ nfsd4_putrootfh(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	if (status)
 		return status;
 	/* RESTOREFH and COPY assume current_fh's credentials are installed. */
-	return nfserrno(nfsd_setuser(&rqstp->rq_cred,
+	return nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 				     cstate->current_fh.fh_export));
 }
 
@@ -891,7 +892,7 @@ nfsd4_restorefh(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		SET_CSTATE_FLAG(cstate, CURRENT_STATE_ID_FLAG);
 	}
 	/* RFC 8881 Section 18.27.3 does not permit NFS4ERR_DELAY here. */
-	if (crossed && nfsd_setuser(&rqstp->rq_cred, cstate->current_fh.fh_export))
+	if (crossed && nfsd_setuser(rqstp, &rqstp->rq_cred, cstate->current_fh.fh_export))
 		return nfserr_serverfault;
 	return nfs_ok;
 }
@@ -1510,6 +1511,36 @@ static void nfsd4_file_mark_deleg_written(struct nfs4_file *fi)
 	spin_unlock(&fi->fi_lock);
 }
 
+/*
+ * May an operation after the current one still read the request's receive
+ * buffer?  The whole COMPOUND is decoded before any operation runs, and
+ * svcxdr_savemem() leaves file handles, names and opaques pointing into
+ * rq_arg, which for a TCP receive loan is the loaned pages.  Only
+ * operations whose decoded arguments are plain values are known not to;
+ * any other later operation keeps the payload.
+ */
+VISIBLE_IF_KUNIT bool nfsd4_payload_shared(struct svc_rqst *rqstp)
+{
+	struct nfsd4_compoundargs *args = rqstp->rq_argp;
+	struct nfsd4_compoundres *resp = rqstp->rq_resp;
+	u32 i;
+
+	/* the reply's tag is copied from rq_arg once every operation has run */
+	if (args->taglen)
+		return true;
+	for (i = resp->opcnt; i < args->opcnt; i++) {
+		switch (args->ops[i].opnum) {
+		case OP_GETATTR:	/* a copied bitmap */
+		case OP_COMMIT:		/* an offset and a count */
+			continue;
+		default:
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_payload_shared);
+
 static __be32
 nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	    union nfsd4_op_u *u)
@@ -1539,10 +1570,13 @@ nfsd4_write(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 	}
 
 	write->wr_how_written = write->wr_stable_how;
+	if (nfsd4_payload_shared(rqstp))
+		set_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags);
 	status = nfsd_vfs_write(rqstp, &cstate->current_fh, nf,
 				write->wr_offset, &write->wr_payload,
 				&cnt, nfsd4_iocb_flags(write->wr_how_written),
 				(__be32 *)write->wr_verifier.data);
+	clear_bit(RQ_PAYLOAD_SHARED, &rqstp->rq_flags);
 	nfsd_file_put(nf);
 
 	write->wr_bytes_written = cnt;
@@ -1568,7 +1602,7 @@ nfsd4_verify_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 		return status == nfserr_wrongsec ? nfserr_acces : status;
 	crossed = cstate->save_fh.fh_export != cstate->current_fh.fh_export;
 	if (crossed) {
-		status = nfserrno(nfsd_setuser(&rqstp->rq_cred,
+		status = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 					       cstate->save_fh.fh_export));
 		if (status)
 			return status;
@@ -1581,7 +1615,7 @@ nfsd4_verify_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
 
 	/* The destination export was checked when current_fh was set. */
 	if (crossed) {
-		status = nfserrno(nfsd_setuser(&rqstp->rq_cred,
+		status = nfserrno(nfsd_setuser(rqstp, &rqstp->rq_cred,
 					       cstate->current_fh.fh_export));
 		if (status)
 			goto out_put_src;
@@ -4509,10 +4543,22 @@ static const struct svc_procedure nfsd_procedures4[2] = {
 		.pc_ressize = sizeof(struct nfsd4_compoundres),
 		.pc_release = nfsd4_release_compoundargs,
 		.pc_cachetype = RC_NOCACHE,
+		.pc_xdr_bvec = true,
 		.pc_xdrressize = 3+NFSSVC_MAXBLKSIZE/4,
 		.pc_name = "COMPOUND",
 	},
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+const struct svc_procedure *
+nfsd4_procedure(unsigned int procedure)
+{
+	if (procedure >= ARRAY_SIZE(nfsd_procedures4))
+		return NULL;
+	return &nfsd_procedures4[procedure];
+}
+EXPORT_SYMBOL_IF_KUNIT(nfsd4_procedure);
+#endif
 
 const struct svc_version nfsd_version4 = {
 	.vs_vers		= 4,
