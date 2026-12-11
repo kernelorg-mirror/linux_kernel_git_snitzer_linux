@@ -387,3 +387,16 @@ What would decide it:
   choice is Mike's.
 - **N reads as Y:** the switch is not the cause, and the fall is in code
   with no switch.
+
+### Placement during the A/B
+
+Mike, 11 December: "capture rtc_stats during the next READ pass".  The
+first A/B pass accepted 128 connections, not the 32 first assumed.  At
+2 or 3 connections a CPU on the 48 CPUs in 8-55, 558's busy-time
+rebalance rule, gone since `8df2104de6ac`, could act.
+[rtcsnap.sh](rtcsnap.sh) runs beside t2-r2277 (N) and t2-r2278 (Y),
+from the load's 20th second.  It takes `rtc_stats` three times 4 s
+apart, each CPU's busy over 5 s, and the connection count.  The
+summary gives connections a CPU, connections moved, and each CPU's busy
+against the connections it holds.  It only reads.  t2-r2276 had ended
+before it started.
