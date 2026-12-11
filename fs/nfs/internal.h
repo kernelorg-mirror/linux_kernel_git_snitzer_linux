@@ -662,6 +662,7 @@ static inline __u32 nfs_access_xattr_mask(const struct nfs_server *server)
 
 /* file.c */
 int nfs_file_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+int nfs_file_fsync_direct(struct file *file, loff_t start, loff_t end);
 loff_t nfs_file_llseek(struct file *, loff_t, int);
 ssize_t nfs_file_read(struct kiocb *, struct iov_iter *);
 ssize_t nfs_file_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_info *pipe,
