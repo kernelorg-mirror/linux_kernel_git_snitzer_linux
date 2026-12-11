@@ -566,3 +566,27 @@ path; which one, the dump does not tell.  "SUNRPC: move the third svcsock batch
 back to the hand-built rqst" puts the file back as it was
 after batch B (identical to `df62dbd964d38`), which ran clean.  Next: that
 state run again to confirm it, then the four moved one per run.
+
+### Batch C, one case per run (11 December)
+
+On batch B's state, run again: 282/283, clean (`/var/tmp/svcsock-B2/`).
+Then each batch-C case moved and run on its own, all clean (282/283, no
+warning, no `W` taint):
+
+| run | case moved | commit |
+|---|---|---|
+| C1 | `svcsock_rx_gate_midpage_joint_copied_test` | "SUNRPC: move the mid-page joint gate case to a real svc_rqst" |
+| C2 | `svcsock_rx_actor_split_test` | "SUNRPC: move the actor split case to a real svc_rqst" |
+| C3 | `svcsock_rx_prefix_only_then_loan_test` | "SUNRPC: move the prefix-then-loan case to a real svc_rqst" |
+
+So `svcsock_rx_socket_owned_clear_test` is the batch-C case that broke the
+outer-close case.  It is not run on the real request: after the save it
+calls `kunit_remove_action(test, svcsock_rx_free_page, sk_pages[i])` for
+the record's pages, taking them to be pages the hand-built fixture
+allocated and gave to KUnit.  On a real request they come from
+`svc_alloc_arg()`; the saved pages belong to the connection and
+`svc_tcp_clear_pages()` releases them.  It joins the rework list with
+`svcsock_rx_append_fault_outer_close_test` (the outer-receive helpers'
+hand-built pool), the spare cases (`svcsock_rx_spare_park()` places
+`rq_pages[0]` by hand), the region cases and the cases that build a
+second request.
