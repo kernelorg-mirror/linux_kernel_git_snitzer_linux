@@ -5618,7 +5618,7 @@ static void svcsock_rx_listener_wscale_test(struct kunit *test)
 static void svcsock_rx_capacity_plus_one_test(struct kunit *test)
 {
 	enum { FRAG_LEN = 8 };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 2);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
 	struct svc_tcp_rx_state *state = fixture->rqstp->rq_tcp_rx;
 	/*
 	 * One loaned fragment more than the table holds.  An skb takes
