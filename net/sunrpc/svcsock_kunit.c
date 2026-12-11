@@ -1513,7 +1513,7 @@ static void svcsock_rx_append_fault_outer_close_test(struct kunit *test)
 {
 	const struct svcsock_rx_fault_param *param = test->param_value;
 	enum { FRAG_LEN = 8, BODY_LEN = 7 * XDR_UNIT + 3 * FRAG_LEN };
-	struct svcsock_rx_fixture *fixture = svcsock_rx_real_fixture_pages(test, 5);
+	struct svcsock_rx_fixture *fixture = svcsock_rx_alloc_fixture(test, 4);
 	u8 record[sizeof(rpc_fraghdr) + BODY_LEN];
 	struct page *pages[3];
 	unsigned int refs[3];
