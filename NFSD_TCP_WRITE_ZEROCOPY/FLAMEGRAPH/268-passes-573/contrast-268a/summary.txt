@@ -1,0 +1,1 @@
+268a (fio): drives 104.48 GB/s, wire 0.00 GB/s; memory 103.4 GB/s (0.99 a byte of the larger), cache fills 106.5 GB/s; cycles 7 G/s, 71 a KiB of the larger

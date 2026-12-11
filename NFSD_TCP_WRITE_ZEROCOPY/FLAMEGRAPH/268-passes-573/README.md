@@ -243,3 +243,48 @@ What would decide it:
   `bio_split_io_at`'s callers say where.
 - **The drives alone well under 104:** the drives' own state on this
   boot is part of the shortfall.
+
+### Results (fourth part)
+
+`passes268d.sh 2274`, 22:58 to 23:04.  Summaries are in this directory
+([passes268d.log](passes268d.log), [read-2274.log](read-2274.log),
+`t2-r2274/cmds.txt` and `rq.txt`, and `contrast-268a/cmds.txt`, `rq.txt`
+and `summary.txt`).  The full logs are on the client.
+
+| | t2-r2274, NFS READ | contrast-268a, drives alone |
+|---|---|---|
+| rate | **74.81 GB/s FAIL** (75.88 over the 11 s counted) | **104.48 GB/s** |
+| each drive, GB/s | 9.33 to 9.64 | 12.95 to 13.09 |
+| each drive, commands a second | 35,602 to 36,769 | 49,383 to 49,951 |
+| KiB a command | **256.0** (every command 256 KiB) | **256.0** (every command 256 KiB) |
+| drives busy | 97 to 98% | 100% |
+
+- **READs are not split.**  Every read command the drives got in both
+  runs was exactly 256 KiB.  So `bio_split_io_at`'s extra cost is
+  checking, not splitting, and that lead is ruled out.
+- **The drives are well.**  Alone they read 104.48 GB/s: round 266's
+  104.69, rounds 264's and 232's 104.67 and 104.71.
+- **Under NFS the same 256 KiB command takes about a third longer.**
+  At 97 to 98% busy a drive completes about 36,300 commands a second,
+  against about 49,800 at 100% alone.  The queue is about as deep
+  (15.7 in flight in t2-r2272, 16 for fio), so each command takes about
+  430 µs against about 320 µs.  Nothing in the commands differs; what
+  differs is what else the host does while the drives DMA: the NIC
+  reads the same bytes out (DMA 153 GB/s in t2-r2272, against the
+  drives' 104 alone), with nfsd's and the rings' work beside it.
+- **This is the contention round 104 measured** with `contrast.sh
+  both` (local fio and iperf3 `-Z` at once, no NFS): c3 read the drives
+  at 77.34 GB/s with the wire at 38.80, c5 at 60.00 with the wire at
+  88.03.  NFS READ needs both at once, and the drives are what slows.
+
+Where that leaves the 81 mark, for Mike to choose:
+1. **`contrast.sh both` on this boot:** the drives and the NIC together
+   with no NFS.  If they now cap near 77, the ceiling is the host's
+   contention under any load, and READ is at it.  If they read well
+   above 77 together, NFS adds contention of its own, and the profile's
+   TCP send growth (`skb_splice_from_iter`, `xeu_tx_tso`) is where to
+   look.
+2. **The drives' per-command time under NFS against DMA placement:**
+   which memory the drives' DMA writes and the NIC's DMA reads land in,
+   and whether the drives' reads and the NIC's sends share the mesh's busiest
+   nodes.

@@ -1,0 +1,25 @@
+23:03:54 READ t2-r2274: t2-r2274 read check: FAIL | total 74.81 GB/s | new kernel warnings 0
+    window 11.4 s
+    drive    GB/s  cmds/s  KiB/cmd  busy%  sizes issued (KiB: share)
+    nvme0n1   9.59   36590    256.0     98  256:100%
+    nvme1n1   9.54   36400    256.0     98  256:100%
+    nvme2n1   9.58   36530    256.0     97  256:100%
+    nvme3n1   9.64   36769    256.0     98  256:100%
+    nvme4n1   9.41   35897    256.0     98  256:100%
+    nvme5n1   9.39   35802    256.0     97  256:100%
+    nvme6n1   9.40   35866    256.0     98  256:100%
+    nvme7n1   9.33   35602    256.0     98  256:100%
+    all       75.88  289457    256.0
+23:04:46 drives alone: 268a (fio): drives 104.48 GB/s, wire 0.00 GB/s; memory 103.4 GB/s (0.99 a byte of the larger), cache fills 106.5 GB/s; cycles 7 G/s, 71 a KiB of the larger
+    window 11.2 s
+    drive    GB/s  cmds/s  KiB/cmd  busy%  sizes issued (KiB: share)
+    nvme0n1  13.08   49879    256.0    100  256:100%
+    nvme1n1  13.09   49951    256.0    100  256:100%
+    nvme2n1  13.05   49787    256.0    100  256:100%
+    nvme3n1  13.07   49855    256.0    100  256:100%
+    nvme4n1  13.08   49897    256.0    100  256:100%
+    nvme5n1  13.09   49939    256.0    100  256:100%
+    nvme6n1  13.06   49816    256.0    100  256:100%
+    nvme7n1  12.95   49383    256.0    100  256:100%
+    all      104.47  398507    256.0
+23:04:49 passes268d all done; settled.sh audit rest: the settled setting
