@@ -7135,13 +7135,11 @@ static void svcsock_rx_vfree(void *data)
 static void svcsock_rx_loan_1m_mtu9000_test(struct kunit *test)
 {
 	enum { FRAME = 8948, FIRST_LEN = 596 };
-	struct svc_serv serv = { .sv_max_mesg = SZ_1M + PAGE_SIZE };
 	const unsigned int body_len = 7 * XDR_UNIT + SZ_1M;
 	const unsigned int record_len = sizeof(rpc_fraghdr) + body_len;
 	const unsigned int head_len = sizeof(rpc_fraghdr) + 7 * XDR_UNIT;
 	struct svcsock_rx_fixture *fixture =
-		svcsock_rx_alloc_fixture_sized(test, svc_serv_maxbvecs(&serv),
-					       svc_serv_maxpages(&serv));
+		svcsock_rx_real_fixture(test, SZ_1M);
 	struct svc_rqst *rqstp = fixture->rqstp;
 	struct svc_tcp_rx_state *state = rqstp->rq_tcp_rx;
 	struct svcsock_rx_actor_state actor = {};
