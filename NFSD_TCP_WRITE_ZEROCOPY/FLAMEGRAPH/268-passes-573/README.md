@@ -587,3 +587,11 @@ found sampling lifts nothing, so this separates the length: t2-r2282 is
 `frame.sh` (no perf sampling) with `RUNTIME=55`, at the settled setting
 (`svc_reply_tx_volatile` N), logs in `/dev/shm/zc-run-logs`, copied to
 the client.
+
+### Result (eighth part): t2-r2282, 77.44 FAIL
+
+Framed READ at N, 55 s, no sampling: **77.44 GB/s FAIL**, 1.17 memory
+bytes a byte sent, DMA 154.9, 15.3 reads in flight; port a's drives read
+9.9 to 10.0 GB/s each at 99% busy, b's 9.2 to 9.3 at 98%.  The length
+does not explain t2-r2280's 82.07.  Plain passes at N on build 573:
+79.50, 76.34, 75.28, 77.44 (mean 77.14); the profiled one 82.07.

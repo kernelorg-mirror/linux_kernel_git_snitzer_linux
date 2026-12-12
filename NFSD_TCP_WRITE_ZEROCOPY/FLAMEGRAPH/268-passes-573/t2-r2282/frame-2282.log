@@ -1,0 +1,9 @@
+00:58:53 t2-r2282 read check: FAIL | total 77.44 GB/s | new kernel warnings 0
+    port a enp161s0f0: 40.56 GB/s (fio, after the warm-up); in the 10 s window: wire 0.05 GB/s, FIFO drops 0, ring drops 0, rings 25/25/25/25%
+      read: 40.56 GB/s, 38.7k IOPS, completion 6.62 ms mean, 8.36 ms at the 99th percentile
+    port b enp164s0f0: 36.88 GB/s (fio, after the warm-up); in the 10 s window: wire 0.05 GB/s, FIFO drops 0, ring drops 0, rings 25/25/25/25%
+      read: 36.88 GB/s, 35.2k IOPS, completion 7.28 ms mean, 8.72 ms at the 99th percentile
+    drives of a (/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3): 4, each writing 0.0 to 0.0 GB/s and reading 9.9 to 10.0, busiest 99% busy
+    drives of b (/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7): 4, each writing 0.0 to 0.0 GB/s and reading 9.2 to 9.3, busiest 98% busy
+00:58:57 after: settled.sh audit rest: the settled setting
+t2-r2282: 77.44 GB/s | DMA 154.9 | memory 90.7 GB/s, 1.17 a byte | cache fills 88.7 | below TCP 0.12 MB, Send-Q 0.32 MB, not sent 0.10 MB a socket | drives' reads in flight 15.3 on average (seconds with any)
