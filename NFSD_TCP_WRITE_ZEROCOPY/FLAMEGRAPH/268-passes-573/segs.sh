@@ -5,7 +5,9 @@
 # segments and bytes, and summarises the data drives' read-sized
 # commands: segments a command (a 256 KiB command on 16 KiB pages has 1
 # when its pages are physically adjacent, 16 when none are).  Into
-# <dir>/segs.txt and segs-summary.txt.  Only reads.
+# <dir>/segs.txt and segs-summary.txt.  <dir> must not be inside the
+# run's own directory, which frame.sh and prof-read.sh want absent.
+# Only reads.
 set -u
 O=${1:?dir}; W=${2:?wire-sec.tsv}
 mkdir -p $O

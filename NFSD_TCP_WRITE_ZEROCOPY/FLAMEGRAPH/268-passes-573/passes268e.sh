@@ -34,7 +34,7 @@ mkdir -p $G/s0-$n
 cat /sys/kernel/debug/nfsd/rtc_stats > $G/s0-$n/rtc_stats.before
 cat $P/svc_reply_recycle_stats > $G/s0-$n/recycle.before; cat $P/svc_reply_tx_volatile_stats > $G/s0-$n/volatile.before
 echo 1 > $P/svc_s0_stats
-$R/segs.sh $L/t2-r$n/segs $L/t2-r$n/run/wire-sec.tsv > $G/segs-$n.log 2>&1 &
+$R/segs.sh $G/segs-$n $L/t2-r$n/run/wire-sec.tsv > $G/segs-$n.log 2>&1 &
 L=$L $R/rtcsnap.sh $n > $G/rtcsnap-$n.log 2>&1 &
 ../FLAMEGRAPH/186-read-pass-profile/frame.sh $n > $G/frame-$n.log 2>&1
 wait
@@ -45,7 +45,7 @@ say "t2-r$n Y, S-0 counters on: $(grep 'check:' $G/frame-$n.log | sed 's/.*check
 say "t2-r$n: $(grep ' DMA ' $G/frame-$n.log | sed 's/^t2-r[0-9]*: //')"
 say "t2-r$n S-0 drain counters, after minus before:"
 paste <(grep -E '^(drain|s0)_' $G/s0-$n/rtc_stats.before) <(grep -E '^(drain|s0)_' $G/s0-$n/rtc_stats.after) | awk '{printf "    %s %d\n", $1, $4 - $2}'
-say "t2-r$n segments a 256 KiB command: $(tail -1 $L/t2-r$n/segs/segs-summary.txt)"
+say "t2-r$n segments a 256 KiB command: $(tail -1 $G/segs-$n/segs-summary.txt)"
 say "t2-r$n recycle: before $(cat $G/s0-$n/recycle.before) | after $(cat $G/s0-$n/recycle.after)"
 say "t2-r$n volatile: before $(cat $G/s0-$n/volatile.before) | after $(cat $G/s0-$n/volatile.after)"
 keep t2-r$n passes-268 || say "copy of t2-r$n to the client failed"
@@ -55,12 +55,12 @@ sleep 30
 ./step.sh $G vol-$m-N sh -c "echo N > $P/svc_reply_tx_volatile" || exit 1
 export EXP_REPLY_TX_VOLATILE=N
 [ "$(cat $P/svc_reply_tx_volatile)" = N ] || { say "svc_reply_tx_volatile not N"; exit 1; }
-$R/segs.sh $L/t2-r$m/segs $L/t2-r$m/run/wire-sec.tsv > $G/segs-$m.log 2>&1 &
+$R/segs.sh $G/segs-$m $L/t2-r$m/run/wire-sec.tsv > $G/segs-$m.log 2>&1 &
 ./prof-read.sh $m "round 268: build 573's READ at N" > $G/prof-$m.log 2>&1
 wait
 echo Y > $P/svc_reply_tx_volatile; unset EXP_REPLY_TX_VOLATILE
 say "t2-r$m N, profiled: $(grep -E 'PASS|RERUN|FAIL' $G/prof-$m.log | head -1 | sed 's/^[0-9:]* //')"
 grep -E '^[0-9:]+ (server|client|k cycles)' $G/prof-$m.log | sed 's/^[0-9:]* /    /'
-say "t2-r$m segments a 256 KiB command: $(tail -1 $L/t2-r$m/segs/segs-summary.txt)"
+say "t2-r$m segments a 256 KiB command: $(tail -1 $G/segs-$m/segs-summary.txt)"
 keep t2-r$m passes-268 || say "copy of t2-r$m to the client failed"
 say "passes268e all done"
