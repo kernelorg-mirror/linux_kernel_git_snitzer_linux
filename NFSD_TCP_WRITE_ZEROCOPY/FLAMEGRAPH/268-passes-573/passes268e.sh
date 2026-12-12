@@ -37,6 +37,7 @@ echo 1 > $P/svc_s0_stats
 $R/segs.sh $G/segs-$n $L/t2-r$n/run/wire-sec.tsv > $G/segs-$n.log 2>&1 &
 L=$L $R/rtcsnap.sh $n > $G/rtcsnap-$n.log 2>&1 &
 ../FLAMEGRAPH/186-read-pass-profile/frame.sh $n > $G/frame-$n.log 2>&1
+sleep 15; kill $(jobs -p) 2> /dev/null	# a sampler still waiting: the pass never reached full rate
 wait
 echo 0 > $P/svc_s0_stats
 cat /sys/kernel/debug/nfsd/rtc_stats > $G/s0-$n/rtc_stats.after
@@ -57,6 +58,7 @@ export EXP_REPLY_TX_VOLATILE=N
 [ "$(cat $P/svc_reply_tx_volatile)" = N ] || { say "svc_reply_tx_volatile not N"; exit 1; }
 $R/segs.sh $G/segs-$m $L/t2-r$m/run/wire-sec.tsv > $G/segs-$m.log 2>&1 &
 ./prof-read.sh $m "round 268: build 573's READ at N" > $G/prof-$m.log 2>&1
+sleep 15; kill $(jobs -p) 2> /dev/null
 wait
 echo Y > $P/svc_reply_tx_volatile; unset EXP_REPLY_TX_VOLATILE
 say "t2-r$m N, profiled: $(grep -E 'PASS|RERUN|FAIL' $G/prof-$m.log | head -1 | sed 's/^[0-9:]* //')"
