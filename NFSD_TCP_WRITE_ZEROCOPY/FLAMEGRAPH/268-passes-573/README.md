@@ -639,3 +639,11 @@ iodepth 96, 4 KiB); an earlier answer here said 4 a port, wrongly.  So
 the small step up is 5 a filesystem: `read-check.sh` takes `JOBS` now,
 and t2-r2284 is a framed READ at N with `JOBS=20`.  A diagnostic: 558's
 84.32 ran 16.
+
+### Result (tenth part): t2-r2284, 20 jobs a port, 76.76 FAIL
+
+Framed READ at N, `JOBS=20`: **76.76 GB/s FAIL**, 1.15 memory bytes a
+byte sent, DMA 153.5, drives' reads in flight 16.2 (against 15.3 to
+15.7 at 16 jobs); port a's drives 9.9 GB/s each at 100% busy, b's 9.5
+at 98%.  Within the 16-job passes at N (75.28 to 79.50): more client
+jobs neither lift the rate nor put many more reads on the drives.
