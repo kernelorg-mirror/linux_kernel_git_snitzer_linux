@@ -454,3 +454,46 @@ sunrpc and nfsd from this tree with suspect commits taken out, one
 suspect set at a time, and frame a READ pass with each.  Candidates are
 the changes to the reply's send path (the profile's TCP send growth:
 `skb_splice_from_iter`, `xeu_tx_tso`).
+
+## Seventh part: the S-0 drain counters, segments a command, and a profile at N
+
+Another session listed the send-path changes since 558 and ranked
+suspects: A the S-0 drain (`ebaf5c306936`), B placement (`8df2104de6ac`
+and three after it), C the head copy (`5ad93ffd6112`), D the rtc pool's
+growth, E the recycle default.  Its idea: if the recycle FIFO runs
+dry, refills fall back to `alloc_pages_bulk()`, so the pages the drives
+and the NIC DMA are more scattered.  `bio_split_io_at` costing more
+without splitting would fit that.
+
+Against what this round has already measured:
+- **E is out:** `svc_reply_recycle` reads 128.
+- **The FIFO does not run dry at Y:** 2,090,747,297 of 2,091,259,048
+  pages sent were reused (99.98%, the A/B's stats).  At N the FIFO
+  reused 515,634,012 of 515,635,119 kept.
+- **B's stated mechanism is not what this boot shows:** `napi_cpus`
+  is empty in `rtc_stats`, and in both kernels the work items stay in
+  8-55 while the rings' receives run on 0-7 and 56-63.
+- **The profile comparison mixed settings:** t2-r2273 ran at Y,
+  t2-r2189 at N (its default then).  So part of the TCP-send and
+  `bio_split_io_at` growth may be the setting, not the code.
+
+Mike, 12 December: "yes, run both passes".  [passes268e.sh](passes268e.sh)
+`2279`:
+
+1. **t2-r2279:** a framed READ at Y with `svc_s0_stats=1` for its
+   length (the S-0 drain counters `drain_miss` and the rest, read from
+   `rtc_stats` before and after; 0 again after).  Beside it:
+   [segs.sh](segs.sh), which counts physical segments for each 256 KiB
+   NVMe command (kprobe `nvme_queue_rq`, 10 s at full rate; 1 when its
+   16 KiB pages are adjacent, 16 when none are), `rtcsnap.sh`, and the
+   recycle and volatile stats.
+2. **t2-r2280:** `prof-read.sh` at N, `segs.sh` beside it, to compare
+   like for like with t2-r2189.  Y again after, and on any exit.
+
+What would decide it:
+- **`drain_miss` well above 0:** S-0 drains are missed, and replies go
+  out from another CPU; A stays first.  Near 0 rules A out.
+- **Segments a command near 16:** the READ pages are scattered.  If N
+  and Y differ, the page source (FIFO against LIFO) matters.
+- **t2-r2280's profile against t2-r2189 at the same setting:** the
+  stages that still grow are the code's.
