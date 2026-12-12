@@ -1,0 +1,22 @@
+READs in the window 2508469; us a READ from counted cycles at 2.0 GHz: nfsd CPUs 25.40, rings 19.05, all 44.45
+k cycles a READ: nfsd CPUs 50.80, rings 38.09, all 88.89 (period 2000000); in the idle loop, not staged: nfsd CPUs 24.19, rings 12.53
+
+stage                         nfsd us rings us   all us  share
+TCP/IP send                      5.39     3.09     8.48  19.1%
+NIC driver (xeu)                 1.29     4.22     5.50  12.4%
+sunrpc (rtc, dispatch)           3.31     0.78     4.08   9.2%
+block, NVMe, iomap               3.83     0.00     3.83   8.6%
+softirq (other)                  0.23     3.21     3.44   7.7%
+TCP/IP receive                   0.24     2.70     2.95   6.6%
+skb and page free                0.36     2.48     2.84   6.4%
+nfsd READ and XDR                2.65     0.00     2.65   6.0%
+RPC receive (socket)             2.61     0.01     2.61   5.9%
+TCP ACK processing               0.27     1.70     1.98   4.4%
+workqueue                        0.54     0.69     1.24   2.8%
+XFS                              1.12     0.00     1.12   2.5%
+auth and creds                   1.09     0.00     1.09   2.4%
+scheduler, wakeups               0.84     0.01     0.85   1.9%
+fh_verify, export, DRC           0.77     0.00     0.77   1.7%
+other                            0.60     0.15     0.75   1.7%
+RPC send (socket)                0.26     0.00     0.26   0.6%
+IRQ, IPI, timer                  0.00     0.00     0.00   0.0%

@@ -1,0 +1,1 @@
+t2-r2279: 76.99 GB/s | DMA 154.0 | memory 79.3 GB/s, 1.03 a byte | cache fills 88.1 | below TCP 0.11 MB, Send-Q 0.30 MB, not sent 0.09 MB a socket | drives' reads in flight 15.6 on average (seconds with any)

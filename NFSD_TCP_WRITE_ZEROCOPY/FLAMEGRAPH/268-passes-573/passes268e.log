@@ -1,0 +1,24 @@
+00:37:12 t2-r2279 Y, S-0 counters on: FAIL | total 76.99 GB/s | new kernel warnings 0
+00:37:12 t2-r2279: 76.99 GB/s | DMA 154.0 | memory 79.3 GB/s, 1.03 a byte | cache fills 88.1 | below TCP 0.11 MB, Send-Q 0.30 MB, not sent 0.09 MB a socket | drives' reads in flight 15.6 on average (seconds with any)
+00:37:12 t2-r2279 S-0 drain counters, after minus before:
+    drain_0 12310511
+    drain_1 13431346
+    drain_2_3 617029
+    drain_4_6 473
+    drain_7_up 0
+    drain_miss 8
+    drain_self_clear 0
+    drain_recheck_hit 8
+    drain_second_win 1
+    drain_rx_hold 0
+    drain_batch_max 5
+00:37:12 t2-r2279 segments a 256 KiB command: all: 1 commands, segments mean 0.00, 
+00:37:12 t2-r2279 recycle: before kept 515635119 reused 515634012 evicted 1107 busy 330 held 0 | after kept 515635119 reused 515634012 evicted 1107 busy 330 held 0
+00:37:12 t2-r2279 volatile: before sent 2091259048 reused 2090747297 evicted 506934 held 4817 sent_evicted 0 | after sent 2346513588 reused 2345936808 evicted 572043 held 4737 sent_evicted 0
+00:43:22 t2-r2280 N, profiled: t2-r2280: PASS | total 82.07 GB/s | new kernel warnings 0 | drives a 10.4 to 10.5,b 10.2 to 10.3
+    server: us a READ from counted cycles at 2.0 GHz: nfsd CPUs 25.40, rings 19.05, all 44.45
+    client: us a READ from counted cycles at 3.6 GHz: all 83.66 (fio 1.72, kworker 64.76, idle CPUs' interrupts 8.74, other 8.43); k cycles a READ 301.17, in the idle loop, not staged 248.91
+    k cycles a READ, profile staged + idle loop = all / perf stat: server nfsd CPUs 50.80 + 24.19 = 74.99 / 75.18, rings 38.09 + 12.53 = 50.62 / 50.64; client 301.17 + 248.91 = 550.08 / 549.96
+00:43:22 t2-r2280 segments a 256 KiB command: all: 1 commands, segments mean 0.00, 
+00:43:22 passes268e all done
+00:43:29 on exit: svc_s0_stats 0, svc_reply_tx_volatile Y, settled.sh audit rest: the settled setting

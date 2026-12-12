@@ -509,3 +509,39 @@ which started with the old probe.  While the fixed probe was tested, a
 64 MiB direct read of nvme0 ran during t2-r2280's profiled pass (about
 5 ms of one drive).  [passes268f.sh](passes268f.sh) `2281` repeats
 t2-r2279 at N, with the fixed probe, after t2-r2280 ends.
+
+### Results (seventh part): t2-r2279 at Y, t2-r2280 at N
+
+[passes268e.log](passes268e.log); `t2-r2280/stages.txt` and the leaf
+lists are in this directory, and the full logs are on the client.
+
+- **t2-r2279 (Y, S-0 counters on): 76.99 FAIL**, 1.03 memory a byte,
+  DMA 154.0, 15.6 reads in flight.  S-0 drains over the pass: about
+  26.4 M, with **8 misses** (`drain_miss` 8, `drain_recheck_hit` 8,
+  `drain_second_win` 1).  Suspect A, the S-0 drain, is ruled out.  The
+  segment count caught nothing (old probe).
+- **t2-r2280 (N, profiled): 82.07 PASS**, the drives at 10.2 to 10.5
+  GB/s each, no new kernel warnings.  This is the first READ pass of the
+  boot, at the setting of t2-r2189.
+
+The server a READ, at the same setting as t2-r2189 (µs, counted cycles):
+
+| stage | t2-r2189 N (84.32) | t2-r2280 N (82.07) | change | t2-r2273 Y (78.58) |
+|---|---|---|---|---|
+| all | 43.46 | 44.45 | +0.99 | 44.31 |
+| TCP/IP send | 8.01 | 8.48 | +0.47 | 8.82 |
+| block, NVMe, iomap | 3.46 | 3.83 | +0.37 | 3.94 |
+| other | 0.21 | 0.75 | +0.54 | 0.28 |
+| skb and page free | 3.13 | 2.84 | -0.29 | 2.78 |
+| sunrpc (rtc, dispatch) | 4.28 | 4.08 | -0.20 | 3.91 |
+
+Leaves: `skb_splice_from_iter` 1.023, then 1.066 at N, against 1.301 at
+Y; `xeu_tx_tso` 0.572, then 0.787 (N), 0.848 (Y);
+`svc_reply_recycle_take` 0.448, then 0.385 at N (gone from Y's top);
+`bio_split_io_at` 0.145, then 0.250 (N), 0.252 (Y).
+
+- **Most of t2-r2273's TCP-send growth was the setting:**
+  `skb_splice_from_iter` is back near t2-r2189's at N.  The
+  `bio_split_io_at` growth is the code's: the same at N and Y.
+- "other" +0.54 µs may include the 64 MiB fio test read that ran
+  during this pass's profile.

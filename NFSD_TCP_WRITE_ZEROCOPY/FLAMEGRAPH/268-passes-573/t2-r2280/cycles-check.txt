@@ -1,0 +1,2 @@
+k cycles a READ, profile staged + idle loop = all / perf stat: server nfsd CPUs 50.80 + 24.19 = 74.99 / 75.18, rings 38.09 + 12.53 = 50.62 / 50.64; client 301.17 + 248.91 = 550.08 / 549.96
+server perf: 
