@@ -628,3 +628,14 @@ whole time.  The difference is in how long each 256 KiB command takes,
 which a cycles profile cannot see.  contrast-268b already showed the
 drives at 77.54 GB/s with iperf on the NICs and no NFS at all, against
 104.48 alone.
+
+## Tenth part: 5 fio jobs a filesystem
+
+Mike, 12 December: "how many threads are used for READ vs IOPS runs?
+might increasing thread count on client slightly help?", then "yes, add
+the override and run 5 jobs per port".  READ runs 16 jobs a port, 4 on
+each filesystem, iodepth 16, 1 MiB (IOPS: 24 a port, 6 a filesystem,
+iodepth 96, 4 KiB); an earlier answer here said 4 a port, wrongly.  So
+the small step up is 5 a filesystem: `read-check.sh` takes `JOBS` now,
+and t2-r2284 is a framed READ at N with `JOBS=20`.  A diagnostic: 558's
+84.32 ran 16.

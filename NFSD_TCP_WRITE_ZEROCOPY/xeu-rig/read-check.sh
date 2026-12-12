@@ -27,7 +27,10 @@
 # stripes, which are gone), the client's rsize 256 KiB, the drives'
 # largest command (MDTS 6, max_hw_sectors_kb 256).  Build 534 read
 # 63.50 at rsize 1 MiB (t2-r734), 67.59 at 512 KiB (r736) and 73.47 at
-# 256 KiB (r737).  WARM, RUNTIME, REST, BS and RSIZE override.
+# 256 KiB (r737).  WARM, RUNTIME, REST, BS and RSIZE override, and JOBS:
+# fio jobs a port (16, twoport.sh's default: 4 on each of the port's 4
+# filesystems, at iodepth 16), which build 558's 84.32 ran at; a pass at
+# another JOBS does not compare with it (FLAMEGRAPH round 268).
 #
 # The files are kept from one read check to the next (twoport.sh's
 # KEEP_FILES, Mike, 17 November: reproducibility between read checks):
@@ -75,7 +78,7 @@ TRIM=${TRIM:-0} TWO_TRIM=${TWO_TRIM:-0}
 sync; [ "$TRIM" = 0 ] || for d in 0 1 2 3 4 5 6 7; do fstrim /hs/nvme$d; done; sleep ${REST:-120}
 dmesg > $O/dmesg.0
 env FS_A="/hs/nvme0 /hs/nvme1 /hs/nvme2 /hs/nvme3" FS_B="/hs/nvme4 /hs/nvme5 /hs/nvme6 /hs/nvme7" \
-	WARM=${WARM:-10} RUNTIME=${RUNTIME:-40} RW=read BS=${BS:-1M} RSIZE=${RSIZE:-262144} KEEP_FILES=${KEEP_FILES:-1} RWTSV=$O/rw.tsv TAG=read-check \
+	WARM=${WARM:-10} RUNTIME=${RUNTIME:-40} JOBS=${JOBS:-16} RW=read BS=${BS:-1M} RSIZE=${RSIZE:-262144} KEEP_FILES=${KEEP_FILES:-1} RWTSV=$O/rw.tsv TAG=read-check \
 	TRIM=$TWO_TRIM WRITES=$TWO_WRITES BUDGET_PAGES=8198 ./twoport.sh $O/run ab > $O/run.log 2>&1 ||
 	{ say "run failed: $(grep -E 'BAD|FAILED|no answer|not free' $O/run.log | head -3)"; exit 1; }
 dmesg > $O/dmesg.1
