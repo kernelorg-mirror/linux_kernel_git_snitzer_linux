@@ -595,3 +595,11 @@ bytes a byte sent, DMA 154.9, 15.3 reads in flight; port a's drives read
 9.9 to 10.0 GB/s each at 99% busy, b's 9.2 to 9.3 at 98%.  The length
 does not explain t2-r2280's 82.07.  Plain passes at N on build 573:
 79.50, 76.34, 75.28, 77.44 (mean 77.14); the profiled one 82.07.
+
+## Ninth part: prof-read.sh again at N
+
+Mike, 12 December: "run prof-read.sh again at N, and actually show the
+result of the profile. something has to explain these lower results."
+t2-r2283: `prof-read.sh` at the settled setting (N), its stages and
+leaves compared with t2-r2280 (82.07, profiled at N) and t2-r2189
+(84.32, build 558 at N).
