@@ -679,14 +679,22 @@ replaced by real loopback TCP connections (`kernel-7.3/canary` through
 `d779b259ddb9`).  It is built but not yet run: the run, its fixes and
 its results are that round's.
 
+**`svc_reply_tx_volatile` is settled at N on tardis2 again since 12
+December (Mike: "I think we need to switch settled to N for
+svc_reply_tx_volatile"),** after FLAMEGRAPH round 268's READs on build
+573: N 79.50, 76.34 and 82.07 PASS, Y 75.26 and 75.44, at 1.12 to 1.16
+memory bytes a byte sent at N against 1.01 to 1.03 at Y.  Round 268 is
+the latest round:
+[`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/268-passes-573/README.md`](NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/268-passes-573/README.md);
+the next is 269.
+
 **The latest FLAMEGRAPH round (11 December) is 267: build 573's IOPS
 drop and its fix, in
 [`NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/267-rtc-active-percpu/README.md`](NFSD_TCP_WRITE_ZEROCOPY/FLAMEGRAPH/267-rtc-active-percpu/README.md).**
 Build 573 read 1.56 M IOPS (t2-r2263), against build 565's 4.56 to
 4.64 M.  The cause was the rtc KUnit counter `sv_rtc_active`: one
 shared atomic, in any kernel built with the KUnit suites as modules.
-Made per-CPU (`682c0b2ade13`), the two-port run read 4.59 M.  The next
-FLAMEGRAPH round is 268.
+Made per-CPU (`682c0b2ade13`), the two-port run read 4.59 M.
 
 **After tardis2's boot into build 558 (1 December, evening; Mike: "ok,
 going to reboot tardis2 in new kernel now"), the gitlab build rebased

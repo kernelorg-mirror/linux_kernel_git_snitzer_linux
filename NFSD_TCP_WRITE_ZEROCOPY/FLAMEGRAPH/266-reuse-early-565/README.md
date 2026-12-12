@@ -96,6 +96,11 @@ t2-r2254.
 
 ## Settled at Y (Mike, 10 December)
 
+**Undone on 12 December:** N again on tardis2 (Mike: "I think we need
+to switch settled to N for svc_reply_tx_volatile"), after round 268's
+READs on build 573 (N 79.50, 76.34, 82.07 PASS; Y 75.26, 75.44).  See
+[round 268](../268-passes-573/README.md).
+
 "make sunrpc.svc_reply_tx_volatile settled at Y, its memory savings
 are worthwhile": `settled.sh` holds it at Y on tardis2 since
 `3befe0b758b5` (N elsewhere; min age 0 and discard N everywhere), and

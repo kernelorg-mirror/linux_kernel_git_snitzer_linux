@@ -529,10 +529,15 @@ REPLY_RECYCLE_SETTLED=$REPLY_RECYCLE
 # worthwhile"), after FLAMEGRAPH round 266 on build 565: READ 78.21 and
 # 79.00 GB/s at 0.98 and 1.00 memory bytes a byte sent, against N's
 # 77.15 and 77.69 at 1.18 and 1.16 (t2-r2251 to r2254), WRITE 78.78 PASS
-# (t2-r2255), IOPS 4.64 M at both (t2-r2256, r2257).  It is read as a
-# connection is accepted.  N elsewhere; the other two off everywhere.
+# (t2-r2255), IOPS 4.64 M at both (t2-r2256, r2257).  It is N again on
+# tardis2 since 12 December (Mike: "I think we need to switch settled to
+# N for svc_reply_tx_volatile"), after FLAMEGRAPH round 268 on build 573:
+# READ at N 79.50, 76.34 and 82.07 PASS (t2-r2275, r2277, r2280; at 1.12
+# and 1.16 memory bytes a byte sent), at Y 75.26 and 75.44 in the same
+# A/B (t2-r2276, r2278; at 1.01 and 1.02), and no Y pass of that boot
+# above 78.58.  It is read as a connection is accepted.  N everywhere;
+# the other two off everywhere.
 REPLY_TX_VOLATILE=N
-[ $HOST = tardis2 ] && REPLY_TX_VOLATILE=Y
 REPLY_TX_VOLATILE_SETTLED=$REPLY_TX_VOLATILE
 [ -n "${EXP_REPLY_TX_VOLATILE:-}" ] && REPLY_TX_VOLATILE=$EXP_REPLY_TX_VOLATILE
 REPLY_TX_MIN_AGE_US=0

@@ -545,3 +545,16 @@ Y; `xeu_tx_tso` 0.572, then 0.787 (N), 0.848 (Y);
   `bio_split_io_at` growth is the code's: the same at N and Y.
 - "other" +0.54 µs may include the 64 MiB fio test read that ran
   during this pass's profile.
+
+## Settled at N again (Mike, 12 December)
+
+"ok, so I think we need to switch settled to N for
+svc_reply_tx_volatile": `settled.sh` holds `svc_reply_tx_volatile` at N
+on tardis2 again, as everywhere else.  The reason is this round's READs
+on build 573.  At N: 79.50, 76.34 and 82.07 PASS (t2-r2275, r2277,
+r2280).  At Y: 75.26 and 75.44 in the same A/B (t2-r2276, r2278), and
+no Y pass of the boot above 78.58.  The cost is memory: 1.12 to 1.16
+bytes a byte sent at N against 1.01 to 1.03 at Y.  t2-r2280 differs
+from t2-r2279 (Y, 76.99) in that setting only.  The switch is read as a
+connection is accepted, so it takes effect at each pass's mount, after
+that pass's `settled.sh apply`.
