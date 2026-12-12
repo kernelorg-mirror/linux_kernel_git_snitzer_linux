@@ -647,3 +647,14 @@ byte sent, DMA 153.5, drives' reads in flight 16.2 (against 15.3 to
 15.7 at 16 jobs); port a's drives 9.9 GB/s each at 100% busy, b's 9.5
 at 98%.  Within the 16-job passes at N (75.28 to 79.50): more client
 jobs neither lift the rate nor put many more reads on the drives.
+
+## Eleventh part: each NVMe command's time, NFS against the drives alone
+
+Mike, 12 December: "time each NVMe command under NFS vs drives alone".
+[lat.sh](lat.sh) times every 256 KiB command on nvme0-7 from
+`block_rq_issue` (the driver is handed it) to `block_rq_complete`, for
+10 s at full rate; on an idle nvme0, 1024 commands at depth 16 averaged
+313 us.  [lat268.sh](lat268.sh) `2285`: t2-r2285, a framed READ at the
+settled setting (N, 16 jobs a port), then contrast-268c, `contrast.sh
+fio` (the drives read locally, one reader a drive 16 deep), each with
+lat.sh beside it.
