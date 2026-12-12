@@ -497,3 +497,15 @@ What would decide it:
   and Y differ, the page source (FIFO against LIFO) matters.
 - **t2-r2280's profile against t2-r2189 at the same setting:** the
   stages that still grow are the code's.
+
+**t2-r2279 ran at the wrong setting.**  Build 558 ran at
+`svc_reply_tx_volatile` N, the 84.32 pass's setting, and once that was
+established the passes compared with 558 were to be at N (Mike, 12
+December: "you were supposed to have that at N").  t2-r2279 ran at Y,
+the settled value, so its S-0 counters and placement do not compare
+with 558.  Its segment count also failed (the probe missed the batched
+`nvme_queue_rqs()` path; fixed in `segs.sh`), and so will t2-r2280's,
+which started with the old probe.  While the fixed probe was tested, a
+64 MiB direct read of nvme0 ran during t2-r2280's profiled pass (about
+5 ms of one drive).  [passes268f.sh](passes268f.sh) `2281` repeats
+t2-r2279 at N, with the fixed probe, after t2-r2280 ends.
