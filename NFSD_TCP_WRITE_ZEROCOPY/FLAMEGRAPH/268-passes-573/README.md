@@ -558,3 +558,22 @@ bytes a byte sent at N against 1.01 to 1.03 at Y.  t2-r2280 differs
 from t2-r2279 (Y, 76.99) in that setting only.  The switch is read as a
 connection is accepted, so it takes effect at each pass's mount, after
 that pass's `settled.sh apply`.
+
+### Results: t2-r2281, framed READ at N with the S-0 counters
+
+[passes268f.log](passes268f.log), `t2-r2281/`.
+
+- **75.28 FAIL**, DMA 150.6, memory 92.0 GB/s, 1.22 bytes a byte sent
+  (above the A/B's 1.12 and 1.16 at N), 15.7 reads in flight, no new
+  kernel warnings.  At N this kernel has now read 79.50, 76.34, 82.07
+  and 75.28: the spread is wide, and N alone does not hold 81.
+- **S-0 drain at N:** about 25.8 M drains, 12 misses (all
+  `drain_recheck_hit`).  With t2-r2279's 8 at Y, the S-0 drain is out.
+- **Segments a 256 KiB command: 16.00 on every drive, 100%** (2.87 M
+  commands in 10 s, about 35,800 a second a drive).  No 16 KiB page of
+  a READ is physically next to the one before it.  A direct `fio` read
+  of nvme0 from user memory gave 16 as well, so this is the normal
+  layout here, not a sign that the FIFO went dry; whether 558 gave
+  fewer is not known (no count from it).
+- **Placement:** 32 connections on 32 CPUs in 8-55, none moved; those
+  CPUs 22-29% busy; rings 19-23% on average, 40% at most.

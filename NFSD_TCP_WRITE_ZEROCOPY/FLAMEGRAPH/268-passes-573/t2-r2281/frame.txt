@@ -1,0 +1,1 @@
+t2-r2281: 75.28 GB/s | DMA 150.6 | memory 92.0 GB/s, 1.22 a byte | cache fills 88.7 | below TCP 0.10 MB, Send-Q 0.30 MB, not sent 0.11 MB a socket | drives' reads in flight 15.7 on average (seconds with any)

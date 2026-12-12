@@ -1,0 +1,9 @@
+nvme0n1: 356940 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme1n1: 356416 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme2n1: 357478 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme3n1: 358917 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme4n1: 360649 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme5n1: 359745 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme6n1: 360953 commands of 256 KiB, segments mean 16.00, 16:100%
+nvme7n1: 356617 commands of 256 KiB, segments mean 16.00, 16:100%
+all: 2867715 commands, segments mean 16.00, 16:100.0%

@@ -1,0 +1,36 @@
+00:50:16 t2-r2281 N, S-0 counters on: FAIL | total 75.28 GB/s | new kernel warnings 0
+00:50:16 t2-r2281: 75.28 GB/s | DMA 150.6 | memory 92.0 GB/s, 1.22 a byte | cache fills 88.7 | below TCP 0.10 MB, Send-Q 0.30 MB, not sent 0.11 MB a socket | drives' reads in flight 15.7 on average (seconds with any)
+00:50:16 t2-r2281 S-0 drain counters, after minus before:
+    drain_0 12056030
+    drain_1 13145463
+    drain_2_3 592045
+    drain_4_6 468
+    drain_7_up 0
+    drain_miss 12
+    drain_self_clear 0
+    drain_recheck_hit 12
+    drain_second_win 0
+    drain_rx_hold 0
+    drain_batch_max 0
+00:50:16 t2-r2281 segments a 256 KiB command:
+    nvme0n1: 356940 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme1n1: 356416 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme2n1: 357478 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme3n1: 358917 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme4n1: 360649 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme5n1: 359745 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme6n1: 360953 commands of 256 KiB, segments mean 16.00, 16:100%
+    nvme7n1: 356617 commands of 256 KiB, segments mean 16.00, 16:100%
+    all: 2867715 commands, segments mean 16.00, 16:100.0%
+00:50:16 t2-r2281 placement:
+    t2-r2281: 32 connections placed on 32 CPUs (16 CPUs hold 0, 32 CPUs hold 1); outside 8-55: none
+    connections moved by the rebalance in the 8 s: 0 (total 1)
+    NFS connections: 32 32 32
+    CPUs holding 0: busy mean 1%, min 0%, max 6%, 0 at 95% or more
+    CPUs holding 1: busy mean 25%, min 22%, max 29%, 0 at 95% or more
+    busiest in 8-55: cpu 18 29% (1 conns), cpu 38 29% (1 conns), cpu 11 28% (1 conns), cpu 17 28% (1 conns), cpu 12 28% (1 conns), cpu 49 27% (1 conns), cpu 28 27% (1 conns), cpu 15 26% (1 conns)
+    rings of a: mean 19%, max 40%
+    rings of b: mean 23%, max 38%
+00:50:16 t2-r2281 recycle: before kept 867016831 reused 867009835 evicted 1740 busy 520 held 5256 | after kept 1116588072 reused 1116580361 evicted 2215 busy 678 held 5496
+00:50:16 passes268f done
+00:50:23 on exit: svc_s0_stats 0, svc_reply_tx_volatile N, settled.sh audit rest: the settled setting
