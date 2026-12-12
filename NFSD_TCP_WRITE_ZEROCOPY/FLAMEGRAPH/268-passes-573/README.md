@@ -577,3 +577,13 @@ that pass's `settled.sh apply`.
   fewer is not known (no count from it).
 - **Placement:** 32 connections on 32 CPUs in 8-55, none moved; those
   CPUs 22-29% busy; rings 19-23% on average, 40% at most.
+
+## Eighth part: a framed READ at 55 s, at N
+
+Mike, 12 December: "keep it at N, do framed for 55s".  t2-r2280's 82.07
+was `prof-read.sh`'s pass, which runs 55 s rather than 40 and samples
+for 8 s; the plain passes at N read 79.50, 76.34 and 75.28.  Round 254
+found sampling lifts nothing, so this separates the length: t2-r2282 is
+`frame.sh` (no perf sampling) with `RUNTIME=55`, at the settled setting
+(`svc_reply_tx_volatile` N), logs in `/dev/shm/zc-run-logs`, copied to
+the client.
