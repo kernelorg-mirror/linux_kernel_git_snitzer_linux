@@ -1,0 +1,19 @@
+READs in the window 2311889; us a READ from counted cycles at 3.6 GHz: all 81.26 (fio 1.64, kworker 61.16, idle CPUs' interrupts 10.69, other 7.77); k cycles a READ 292.53, in the idle loop, not staged 304.08
+
+stage                            fio kworker idleirq   other  all us  share
+TCP/IP receive                  0.02   46.59    1.88    0.29   48.78  60.0%
+NIC driver (mlx5)               0.06    3.96    4.28    0.61    8.91  11.0%
+sunrpc client                   0.02    2.37    0.07    2.49    4.95   6.1%
+skb and page free               0.04    2.03    2.33    0.22    4.62   5.7%
+scheduler, wakeups              0.46    2.21    0.22    1.31    4.19   5.2%
+TCP/IP send                     0.00    1.14    0.07    1.11    2.32   2.9%
+NFS client                      0.01    0.75    0.00    0.78    1.54   1.9%
+IRQ, IPI, timer                 0.01    0.47    0.92    0.06    1.47   1.8%
+softirq (other)                 0.01    0.45    0.54    0.09    1.09   1.3%
+workqueue                       0.00    0.76    0.14    0.02    0.92   1.1%
+io_uring                        0.33    0.04    0.00    0.30    0.67   0.8%
+iov and pages                   0.00    0.10    0.00    0.38    0.48   0.6%
+user space (fio, liburing)      0.45    0.00    0.00    0.02    0.47   0.6%
+TCP ACK processing              0.00    0.19    0.10    0.02    0.32   0.4%
+other                           0.00    0.07    0.13    0.07    0.27   0.3%
+syscall entry, exit             0.23    0.00    0.00    0.03    0.25   0.3%

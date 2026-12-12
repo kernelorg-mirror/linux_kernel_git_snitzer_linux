@@ -603,3 +603,28 @@ result of the profile. something has to explain these lower results."
 t2-r2283: `prof-read.sh` at the settled setting (N), its stages and
 leaves compared with t2-r2280 (82.07, profiled at N) and t2-r2189
 (84.32, build 558 at N).
+
+### Result (ninth part): t2-r2283, 75.83 FAIL, and the server's cost a READ is unchanged
+
+`prof-read.sh` at N: **75.83 GB/s FAIL**, drives a 9.5 to 9.6 GB/s
+each, b 9.3 to 9.4, no new kernel warnings.
+
+| µs a READ (server, counted cycles) | t2-r2189 558 N 84.32 | t2-r2280 N 82.07 | t2-r2283 N 75.83 |
+|---|---|---|---|
+| nfsd CPUs | 23.67 | 25.40 | 24.96 |
+| rings | 19.79 | 19.05 | 19.33 |
+| all | 43.46 | 44.45 | 44.29 |
+
+No stage moves more than 0.3 µs between t2-r2280 and t2-r2283 (the
+largest: "other" -0.48, the 64 MiB test read in t2-r2280; softirq
+(other) +0.27), and the leaves that change are each under 0.25 µs.
+The client too spends less a READ in the slow pass (81.26 µs against
+83.66), more of it idle.
+
+So the 8% between the two passes is not CPU time on either host.  The
+server does the same work a READ and does fewer of them, and the drives
+deliver 9.3 to 9.6 GB/s each instead of 10.2 to 10.5 while busy the
+whole time.  The difference is in how long each 256 KiB command takes,
+which a cycles profile cannot see.  contrast-268b already showed the
+drives at 77.54 GB/s with iperf on the NICs and no NFS at all, against
+104.48 alone.
