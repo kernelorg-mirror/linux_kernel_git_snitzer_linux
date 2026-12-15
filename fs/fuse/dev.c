@@ -938,16 +938,13 @@ out_fallback:
 static int fuse_ref_page(struct fuse_copy_state *cs, struct page *page,
 			 unsigned offset, unsigned count)
 {
-	struct folio *folio = page_folio(page);
 	struct pipe_buffer *buf;
 	int err;
 
 	if (cs->nr_segs >= cs->pipe->max_usage)
 		return -EIO;
 
-	if (!folio_get_checked(folio))
-		return -EFAULT;
-
+	get_page(page);
 	err = unlock_request(cs->req);
 	if (err) {
 		put_page(page);
