@@ -1,3 +1,26 @@
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-10]
+- nfs-next takes Ben Coddington's "pNFS/flexfiles: read the layout hdr
+  under i_lock in pg_get_mirror_count_write", staged in Trond
+  Myklebust's NFS linux-next: a write with no layout segment no longer
+  reads a layout header that can be freed under it
+- Add nfs-next-localio, built on nfs-next, and merged before
+  nfs-testing-canary, which is now built on it: the commits of
+  nfs-testing-canary that the NFS maintainers have taken or staged
+  since -- the LOCALIO fixes, the WRITE, COMMIT and LAYOUTCOMMIT releases
+  kept out of the submitter, Jeff Layton's "NFS/localio: complete a
+  write outside of file_start_write()" and the workqueue fix they need
+- nfs-next-localio takes Chuck Lever's "SUNRPC: Set WQ_SYSFS on rpciod
+  and xprtiod", which Trond Myklebust has staged in his NFS linux-next,
+  in place of "SUNRPC: Make rpciod and xprtiod visible in sysfs": both
+  workqueues are created with WQ_SYSFS as before
+- nfs-next-localio also takes Ben Coddington's "pNFS/flexfiles: don't
+  delay or restart an rpc_task that LOCALIO never ran", staged in Trond
+  Myklebust's NFS linux-next: a flexfiles read, write or commit LOCALIO
+  completed with NFS4ERR_DELAY no longer puts an rpc_task never
+  activated, and a local commit that has to be redone resends its writes
+- nfs-testing-canary keeps one commit, "SUNRPC: Splice a request's pages
+  into the TCP socket"
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-9]
 - Rebase all branches on kernel-6.12.121-0, every topic commit unchanged
 - redhat/configs: enable CONFIG_ARM64_ERRATUM_2738461, new in 6.12.121, as

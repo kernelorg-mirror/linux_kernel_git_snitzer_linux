@@ -1222,6 +1222,10 @@ static unsigned int
 ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 				    struct nfs_page *req)
 {
+	struct inode *inode = pgio->pg_inode;
+	struct pnfs_layout_hdr *lo;
+	bool no_fallback;
+
 	if (!pgio->pg_lseg) {
 		pgio->pg_lseg =
 			pnfs_update_layout(pgio->pg_inode, nfs_req_openctx(req),
@@ -1240,8 +1244,13 @@ ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 			0, NFS4_MAX_UINT64, IOMODE_RW,
 			NFS_I(pgio->pg_inode)->layout,
 			pgio->pg_lseg);
-	if (NFS_I(pgio->pg_inode)->layout &&
-	    ff_layout_hdr_no_fallback_to_mds(NFS_I(pgio->pg_inode)->layout)) {
+
+	/* No lseg pins the layout hdr, and it is detached under i_lock */
+	spin_lock(&inode->i_lock);
+	lo = NFS_I(inode)->layout;
+	no_fallback = lo && ff_layout_hdr_no_fallback_to_mds(lo);
+	spin_unlock(&inode->i_lock);
+	if (no_fallback) {
 		/*
 		 * FF_FLAGS_NO_IO_THRU_MDS: no current lseg but the server's
 		 * policy forbids MDS fallback.  Surface -EAGAIN so writeback
@@ -1364,6 +1373,13 @@ static void ff_layout_reset_read(struct nfs_pgio_header *hdr)
 	}
 }
 
+/* LOCALIO completes I/O without ever running the rpc_task */
+static void ff_layout_rpc_delay(struct rpc_task *task, unsigned long delay)
+{
+	if (RPC_IS_ACTIVATED(task))
+		rpc_delay(task, delay);
+}
+
 static int ff_layout_async_handle_error_v4(struct rpc_task *task,
 					   u32 op_status,
 					   struct nfs4_state *state,
@@ -1402,7 +1418,7 @@ static int ff_layout_async_handle_error_v4(struct rpc_task *task,
 		nfs_inc_stats(lseg->pls_layout->plh_inode, NFSIOS_DELAY);
 		fallthrough;
 	case NFS4ERR_GRACE:
-		rpc_delay(task, FF_LAYOUT_POLL_RETRY_MAX);
+		ff_layout_rpc_delay(task, FF_LAYOUT_POLL_RETRY_MAX);
 		goto out_retry;
 	case NFS4ERR_RETRY_UNCACHED_REP:
 		goto out_retry;
@@ -1545,7 +1561,7 @@ out_reset_to_pnfs:
 out_retry:
 	task->tk_status = 0;
 	rpc_restart_call_prepare(task);
-	rpc_delay(task, NFS_JUKEBOX_RETRY_TIME);
+	ff_layout_rpc_delay(task, NFS_JUKEBOX_RETRY_TIME);
 	return -EAGAIN;
 }
 
@@ -1957,6 +1973,11 @@ static int ff_layout_commit_done_cb(struct rpc_task *task,
 		pnfs_generic_prepare_to_resend_writes(data);
 		return -EAGAIN;
 	case -EAGAIN:
+		/* A LOCALIO commit can't be restarted */
+		if (!RPC_IS_ACTIVATED(task)) {
+			pnfs_generic_prepare_to_resend_writes(data);
+			return -EAGAIN;
+		}
 		rpc_restart_call_prepare(task);
 		return -EAGAIN;
 	case -NFS4ERR_FATAL_IOERROR:
