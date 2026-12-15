@@ -1,3 +1,17 @@
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-11]
+- nfsd-testing-canary-dontcache goes back to v13 of the series, as
+  6.12.116-7 carried it, on the current nfsd-testing-canary: v14's
+  IOCB_DONTCACHE_DELAYED is gone, and iomap again keeps a folio that a
+  DONTCACHE write covers only partially until a write completes it;
+  from v14 it keeps "mm: add folio_mark_dropbehind()", which also leaves
+  a pinned folio unmarked, and iomap leaves a folio of a mapping with
+  buffer heads alone
+- nfsd-testing-canary-dontcache-LOCALIO goes back to its 6.12.116-7
+  commits, unchanged, on that: nfs_common shares NFSD's direct I/O write
+  split without nfs_dio_dontcache_flags(), and LOCALIO sets
+  IOCB_DONTCACHE_NOKICK on the segments of a synchronous write it
+  persists once, after all of them; its base merge is rebuilt
+
 * Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-10]
 - nfs-next takes Ben Coddington's "pNFS/flexfiles: read the layout hdr
   under i_lock in pg_get_mirror_count_write", staged in Trond
