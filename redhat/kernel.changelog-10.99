@@ -1,6 +1,31 @@
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-0]
 - Linux v7.3.9
 
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-25]
+- nfsd-testing-canary-dontcache adds "mm: serialize and batch the
+  DONTCACHE_DELAYED trim": the periodic pass and the trim work no longer
+  trim at once, a trim that took nothing no longer scans again without
+  rescheduling, which held a CPU past the soft lockup threshold with
+  many files waiting, and each scan takes from the 32 files that fill
+  least; the nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+  on it, code unchanged
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24]
+- Rebase all branches on kernel-7.3.8-0
+- baseline-reverts also reverts 7 of v7.3.8's stable backports: 4 whose
+  upstream commits the topics carry themselves (2 in nfs-for-7.4-1, 2 in
+  nfs-for-7.4-2), and "fuse: preserve ENOTCONN after failed
+  initialization and disconnect" and the two ksmbd SMB2 CREATE ACL
+  fixes, "ksmbd: pin parent dentries in SMB2 CREATE ACL path" and
+  "ksmbd: let the parent's DACL grant DELETE and FILE_READ_ATTRIBUTES",
+  which collide with vfs-7.4-rc1.idmap-and-misc;
+  fixes-from-stable-baseline carries those three as their upstream
+  commits
+- Every topic commit is unchanged; in the NFS, NFSD, SUNRPC, LOCALIO,
+  iomap, mm/filemap.c and xfs code the topics carry, the release differs
+  from 7.3.7-23 only by v7.3.8's xfs and mm/filemap.c fixes
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-0]
 - Linux v7.3.8
 
