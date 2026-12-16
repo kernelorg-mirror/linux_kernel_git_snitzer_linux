@@ -233,6 +233,10 @@ struct export_operations {
 	int (*commit_metadata)(struct inode *inode);
 
 	int (*get_uuid)(struct super_block *sb, u8 *buf, u32 *len, u64 *offset);
+	/*
+	 * The mapping returned must contain @offset. It may start before
+	 * @offset and may end before or after @offset + @len.
+	 */
 	int (*map_blocks)(struct inode *inode, loff_t offset,
 			  u64 len, struct iomap *iomap,
 			  bool write, u32 *device_generation);
