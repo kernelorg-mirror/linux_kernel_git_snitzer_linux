@@ -1,3 +1,13 @@
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-25]
+- nfsd-testing-canary-dontcache adds "mm: serialize and batch the
+  DONTCACHE_DELAYED trim": the periodic pass and the trim work no longer
+  trim at once, a trim that took nothing no longer scans again without
+  rescheduling, which held a CPU past the soft lockup threshold with
+  many files waiting, and each scan takes from the 32 files that fill
+  least; the nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+  on it, code unchanged
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [7.3.8-24]
 - Rebase all branches on kernel-7.3.8-0
 - baseline-reverts also reverts 7 of v7.3.8's stable backports: 4 whose
