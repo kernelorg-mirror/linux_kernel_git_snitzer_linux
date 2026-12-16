@@ -224,6 +224,20 @@ void __filemap_remove_folio(struct folio *folio, void *shadow)
 	page_cache_delete(mapping, folio, shadow);
 }
 
+void filemap_free_folio(struct address_space *mapping, struct folio *folio)
+{
+	void (*free_folio)(struct folio *);
+	int refs = 1;
+
+	free_folio = mapping->a_ops->free_folio;
+	if (free_folio)
+		free_folio(folio);
+
+	if (folio_test_large(folio))
+		refs = folio_nr_pages(folio);
+	folio_put_refs(folio, refs);
+}
+
 /**
  * filemap_remove_folio - Remove folio from page cache.
  * @folio: The folio.
@@ -235,7 +249,6 @@ void __filemap_remove_folio(struct folio *folio, void *shadow)
 void filemap_remove_folio(struct folio *folio)
 {
 	struct address_space *mapping = folio->mapping;
-	void (*free_folio)(struct folio *folio);
 
 	BUG_ON(!folio_test_locked(folio));
 	spin_lock(&mapping->host->i_lock);
@@ -244,12 +257,9 @@ void filemap_remove_folio(struct folio *folio)
 	xa_unlock_irq(&mapping->i_pages);
 	if (mapping_shrinkable(mapping))
 		inode_add_lru(mapping->host);
-	free_folio = mapping->a_ops->free_folio;
 	spin_unlock(&mapping->host->i_lock);
 
-	if (free_folio)
-		free_folio(folio);
-	folio_put_refs(folio, folio_nr_pages(folio));
+	filemap_free_folio(mapping, folio);
 }
 
 /*
@@ -309,7 +319,6 @@ static void page_cache_delete_batch(struct address_space *mapping,
 void delete_from_page_cache_batch(struct address_space *mapping,
 				  struct folio_batch *fbatch)
 {
-	void (*free_folio)(struct folio *folio);
 	int i;
 
 	if (!folio_batch_count(fbatch))
@@ -327,16 +336,10 @@ void delete_from_page_cache_batch(struct address_space *mapping,
 	xa_unlock_irq(&mapping->i_pages);
 	if (mapping_shrinkable(mapping))
 		inode_add_lru(mapping->host);
-	free_folio = mapping->a_ops->free_folio;
 	spin_unlock(&mapping->host->i_lock);
 
-	for (i = 0; i < folio_batch_count(fbatch); i++) {
-		struct folio *folio = fbatch->folios[i];
-
-		if (free_folio)
-			free_folio(folio);
-		folio_put_refs(folio, folio_nr_pages(folio));
-	}
+	for (i = 0; i < folio_batch_count(fbatch); i++)
+		filemap_free_folio(mapping, fbatch->folios[i]);
 }
 
 int filemap_check_errors(struct address_space *mapping)
@@ -2848,11 +2851,10 @@ generic_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 EXPORT_SYMBOL(generic_file_read_iter);
 
 /*
- * Splice subpages from a folio into a pipe. Return the number of bytes spliced,
- * or -EFAULT if we cannot splice from the folio.
+ * Splice subpages from a folio into a pipe.
  */
-ssize_t splice_folio_into_pipe(struct pipe_inode_info *pipe,
-			       struct folio *folio, loff_t fpos, size_t size)
+size_t splice_folio_into_pipe(struct pipe_inode_info *pipe,
+			      struct folio *folio, loff_t fpos, size_t size)
 {
 	struct page *page;
 	size_t spliced = 0, offset = offset_in_folio(folio, fpos);
@@ -2866,15 +2868,13 @@ ssize_t splice_folio_into_pipe(struct pipe_inode_info *pipe,
 		struct pipe_buffer *buf = pipe_head_buf(pipe);
 		size_t part = min_t(size_t, PAGE_SIZE - offset, size - spliced);
 
-		if (!folio_get_checked(folio))
-			return spliced ? spliced : -EFAULT;
-
 		*buf = (struct pipe_buffer) {
 			.ops	= &page_cache_pipe_buf_ops,
 			.page	= page,
 			.offset	= offset,
 			.len	= part,
 		};
+		folio_get(folio);
 		pipe->head++;
 		page++;
 		spliced += part;
@@ -2899,10 +2899,9 @@ ssize_t splice_folio_into_pipe(struct pipe_inode_info *pipe,
  * Return: On success, the number of bytes read will be returned and *@ppos
  * will be updated if appropriate; 0 will be returned if there is no more data
  * to be read; -EAGAIN will be returned if the pipe had no space, and some
- * other negative error code will be returned on error; -EFAULT will be returned
- * if acquiring a folio reference fails and no data has been spliced.
- * A short read may occur if the pipe has insufficient space, we reach the
- * end of the data, hit a hole or hit a folio refcount limit.
+ * other negative error code will be returned on error.  A short read may occur
+ * if the pipe has insufficient space, we reach the end of the data or we hit a
+ * hole.
  */
 ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 			    struct pipe_inode_info *pipe,
@@ -2960,7 +2959,7 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 
 		for (i = 0; i < folio_batch_count(&fbatch); i++) {
 			struct folio *folio = fbatch.folios[i];
-			ssize_t n;
+			size_t n;
 
 			if (folio_pos(folio) >= end_offset)
 				goto out;
@@ -2976,16 +2975,13 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
 
 			n = min_t(loff_t, len, isize - *ppos);
 			n = splice_folio_into_pipe(pipe, folio, *ppos, n);
-			if (n <= 0) {
-				error = n;
+			if (!n)
 				goto out;
-			}
 			len -= n;
 			total_spliced += n;
 			*ppos += n;
 			in->f_ra.prev_pos = *ppos;
-			if (pipe_full(pipe->head, pipe->tail, pipe->max_usage) ||
-			    *ppos < folio_next_pos(folio))
+			if (pipe_full(pipe->head, pipe->tail, pipe->max_usage))
 				goto out;
 		}
 
@@ -3513,8 +3509,6 @@ static struct folio *next_uptodate_folio(struct xa_state *xas,
 			continue;
 		if (!folio_try_get(folio))
 			continue;
-		if (unlikely(folio_ref_count_over_limit(folio)))
-			goto skip;
 		/* Has the page moved or been split? */
 		if (unlikely(folio != xas_reload(xas)))
 			goto skip;
