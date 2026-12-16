@@ -1,3 +1,18 @@
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-16]
+- Rebase all branches on kernel-6.12.122-0, every topic commit unchanged
+- baseline-reverts also reverts 8 of the stable backports in v6.12.122,
+  whose upstream commits the topics carry themselves: "fs: Introduce
+  FOP_ASYNC_LOCK", "gfs2/ocfs2: set FOP_ASYNC_LOCK", "NLM/NFSD: Fix lock
+  notifications for async-capable filesystems" and four NFSD callback
+  commits, in nfs-thru-nfs-for-6.17-1, and "nfsd: fix FL_SLEEP being
+  set unconditionally for all LOCK types", in nfsd-7.3-fixes; the
+  topics' copies are kept, so nothing is reapplied on top
+- In the code the topics carry, the release differs from 6.12.121-15
+  only by the v6.12.122 fixes that apply onto it as they are
+
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-0]
+- Linux v6.12.122
+
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-15]
 - Add net-ixgbe-E610-support, merged after mm and built on
   baseline-reverts: Intel E610 support in ixgbe from Linux 6.14, with
