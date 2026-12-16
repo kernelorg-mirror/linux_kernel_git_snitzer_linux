@@ -1,6 +1,163 @@
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-0]
 - Linux v6.12.122
 
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-15]
+- Add net-ixgbe-E610-support, merged after mm and built on
+  baseline-reverts: Intel E610 support in ixgbe from Linux 6.14, with
+  the later E610 work through Linux 6.16 (PTP, thermal sensor events,
+  devlink version info, flash update, reload and regions, the firmware
+  API version check, firmware recovery and rollback modes, E610 ethtool
+  ops, ACPI WOL, flow control rules, port identify and 2.5G/5G
+  autonegotiation) and every upstream fix to them, each cherry-picked
+  from Linus's tree in upstream commit order; it also takes "devlink:
+  let driver opt out of automatic phys_port_name generation", which
+  ixgbe uses so that registering its devlink ports does not rename its
+  interfaces; ixgbe now selects NET_DEVLINK and PLDMFW
+
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-14]
+- nfsd-testing-canary-dontcache goes back to v14 of the series, as
+  6.12.121-9 and -10 carried it, its commits unchanged on the current
+  nfsd-testing-canary: a plain RWF_DONTCACHE write again drops every
+  folio at writeback; IOCB_DONTCACHE_DELAYED lets a caller keep a folio
+  that a write only partially writes until a subsequent write fully
+  writes it, and NFSD sets it on its DONTCACHE WRITEs; a kept folio that
+  no write fully writes is dropped after two passes at the periodic
+  writeback interval, the kept folios bounded by the background dirty
+  threshold; it adds "mm: serialize and batch the DONTCACHE_DELAYED
+  trim": the periodic pass and the trim work no longer trim at once, a
+  trim that took nothing no longer scans again without rescheduling,
+  which held a CPU past the soft lockup threshold with many files
+  waiting, and each scan takes from the 32 files that fill least
+- nfsd-testing-canary-dontcache-LOCALIO goes back to its 6.12.121-9
+  commits, unchanged, on that: the nfs_common split gives LOCALIO's
+  DONTCACHE segments IOCB_DONTCACHE_DELAYED too, through
+  nfs_dio_dontcache_flags(); its base merge is rebuilt
+
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-13]
+- Add nfsd-7.3-fixes and nfsd-7.4-fixes, merged after nfsd-7.2, each
+  built on the one before: the NFSD commits 6.12 carries that are now in
+  Linus's tree through the nfsd-7.3 and nfsd-7.4 pulls, moved out of
+  nfsd-next and nfsd-testing, with the fixes those pulls make to code
+  the 6.12 topics carry, 10 in nfsd-7.3-fixes, among them session slot,
+  async COPY, POSIX ACL and LOCK fixes, and 2 in nfsd-7.4-fixes, each
+  topic in upstream commit order
+- nfsd-next, now built on nfsd-7.4-fixes, holds what Chuck Lever has
+  staged in cel/nfsd-next and not yet sent to Linus, among them
+  nfsd-testing's direct-mode commits, all of which he has since taken
+  there, and takes 46 cel/nfsd-next fixes: 9 to code the 6.12 topics
+  carry, among them the direct READ reply-page and page_base fixes, and
+  37 to 6.12's own code that apply to it as they are; nfsd-testing, now
+  empty, is not merged, and nfsd-testing-canary is built on nfsd-next
+- nfsd-fixes-from-stable-baseline, fixes-from-stable-baseline and the
+  canary topics are rebuilt on nfsd-next, the reapplied "NFSD: Guard
+  admin state-revocation walks with NFSD_NET_UP" and "nfsd: convert
+  nfsd_net boolean flags to unsigned long flags word" adapted to the
+  unlock_filesystem fix nfsd-7.3-fixes takes
+
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-12]
+- Add nfs-for-7.3-fixes and nfs-for-7.4-fixes, merged after
+  nfs-for-7.2-fixes, each built on the one before: the NFS client
+  commits 6.12 carries that are now in Linus's tree through the
+  nfs-for-7.3-1, nfs-for-7.4-1 and nfs-for-7.4-2 pulls, with the
+  workqueue fix the LOCALIO inline I/O commits need, moved out of
+  nfs-next and nfs-next-localio, each topic in upstream commit order
+- nfs-for-7.3-fixes takes the two fixes of nfs-for-7.3-1 to code the
+  6.12 topics carry: "NFS: Fix delayed delegation return list
+  handling" and "NFS: fix delegation_hash_table leak when
+  nfs4_server_common_setup() fails"
+- nfs-for-7.4-fixes takes six of nfs-for-7.4-1 and nfs-for-7.4-2:
+  "NFSv4: Fix a regression in the handling of CB_RECALL_ANY", the
+  flexfiles fixes that use the full 64-bit stripe_unit and read offset
+  and bound page coalescing on the absolute stripe offset, "nfs/localio:
+  pin UUIDs during global invalidation" and "SUNRPC: preserve fatal
+  network errors during RPC binding"
+- nfs-next, now built on nfs-for-7.4-fixes, takes in nfs-next-localio
+  and holds the NFS client commits the maintainers have staged in
+  trond-nfs/linux-next and not yet sent to Linus, now with every fix
+  there that applies to 6.12: 40 more, among them NFSv4.1 callback
+  decoding and reply-size checks, pNFS layout and blocklayout
+  LAYOUTCOMMIT fixes, flexfiles error handling, and xprtrdma and rpcrdma
+  connect and device-removal fixes
+- Add nfs-testing, merged between nfs-next and nfs-testing-canary, which
+  is now built on it: the fixes in trond-nfs/testing not yet in
+  linux-next, Jeff Layton's "NFS/localio: complete a write outside of
+  file_start_write()", moved from nfs-next-localio, and seven more,
+  among them four GSS reply verification fixes and a use-after-free of
+  the layout header in pnfs_update_layout(); the base merge of
+  nfsd-testing-canary-dontcache-LOCALIO is rebuilt on it
+- Add nfs-fixes-from-nfsd, built on a merge of nfs-for-7.3-fixes and
+  nfsd-next-thru-nfsd-7.0-2 and merged after the latter: nfsd-7.3's
+  "SUNRPC: close backchannel before destroying callback service", a fix
+  to the client backchannel code the NFS topics carry, which conflicts
+  with the NFSD topics if carried in the NFS chain
+- nfs4_acl-passthru is renamed nfs4_acl-passthru-canary, its commits
+  unchanged
+
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-11]
+- nfsd-testing-canary-dontcache goes back to v13 of the series, as
+  6.12.116-7 carried it, on the current nfsd-testing-canary: v14's
+  IOCB_DONTCACHE_DELAYED is gone, and iomap again keeps a folio that a
+  DONTCACHE write covers only partially until a write completes it;
+  from v14 it keeps "mm: add folio_mark_dropbehind()", which also leaves
+  a pinned folio unmarked, and iomap leaves a folio of a mapping with
+  buffer heads alone
+- nfsd-testing-canary-dontcache-LOCALIO goes back to its 6.12.116-7
+  commits, unchanged, on that: nfs_common shares NFSD's direct I/O write
+  split without nfs_dio_dontcache_flags(), and LOCALIO sets
+  IOCB_DONTCACHE_NOKICK on the segments of a synchronous write it
+  persists once, after all of them; its base merge is rebuilt
+
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-10]
+- nfs-next takes Ben Coddington's "pNFS/flexfiles: read the layout hdr
+  under i_lock in pg_get_mirror_count_write", staged in Trond
+  Myklebust's NFS linux-next: a write with no layout segment no longer
+  reads a layout header that can be freed under it
+- Add nfs-next-localio, built on nfs-next, and merged before
+  nfs-testing-canary, which is now built on it: the commits of
+  nfs-testing-canary that the NFS maintainers have taken or staged
+  since -- the LOCALIO fixes, the WRITE, COMMIT and LAYOUTCOMMIT releases
+  kept out of the submitter, Jeff Layton's "NFS/localio: complete a
+  write outside of file_start_write()" and the workqueue fix they need
+- nfs-next-localio takes Chuck Lever's "SUNRPC: Set WQ_SYSFS on rpciod
+  and xprtiod", which Trond Myklebust has staged in his NFS linux-next,
+  in place of "SUNRPC: Make rpciod and xprtiod visible in sysfs": both
+  workqueues are created with WQ_SYSFS as before
+- nfs-next-localio also takes Ben Coddington's "pNFS/flexfiles: don't
+  delay or restart an rpc_task that LOCALIO never ran", staged in Trond
+  Myklebust's NFS linux-next: a flexfiles read, write or commit LOCALIO
+  completed with NFS4ERR_DELAY no longer puts an rpc_task never
+  activated, and a local commit that has to be redone resends its writes
+- nfs-testing-canary keeps one commit, "SUNRPC: Splice a request's pages
+  into the TCP socket"
+
+* Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-9]
+- Rebase all branches on kernel-6.12.121-0, every topic commit unchanged
+- redhat/configs: enable CONFIG_ARM64_ERRATUM_2738461, new in 6.12.121, as
+  every other arm64 erratum workaround is
+- baseline-reverts also reverts 24 of the stable backports in v6.12.117
+  through v6.12.121: 3 whose upstream commits the topics carry
+  themselves, and 21 that collide with the later upstream code the
+  topics carry, or are built on one that does; improvements, nvme and mm
+  are built on baseline-reverts now, and merged after it
+- The reverted fixes are reapplied on top of the topics, as their
+  upstream commits where those apply and as the stable backports where
+  upstream's need later code: nfs-fixes-from-stable-baseline takes 3,
+  among them "pNFS: avoid repeatedly cancelling I/O for the same lseg";
+  nfsd-fixes-from-stable-baseline takes 8: the CB_RECALL_ANY and
+  delegation recall fixes, the rpc_status dump and flex file layout ID
+  fixes, and upstream's "nfsd: convert nfsd_net boolean flags to
+  unsigned long flags word", which baseline-reverts reverts from
+  v6.12.114, with the somebody_reclaimed lost-update fix built on it
+- Add fixes-from-stable-baseline, on a merge of
+  nfsd-fixes-from-stable-baseline with improvements, mm and
+  block-DIO-alignment-fixes, after nfsd-fixes-from-stable-baseline: the
+  other 11 reverted fixes, among them the mm pagecache folio refcount
+  limits, the inode LRU rotation and free_folio fixes, two RCU fixes and
+  a blk-mq keyslot fix
+- In the code the topics carry, the release differs from 6.12.116-8 only
+  by the v6.12.117 through v6.12.121 fixes that apply onto it as they
+  are, and the fixes reapplied on top
+
 * Wed Dec 09 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-0]
 - Linux v6.12.121
 
