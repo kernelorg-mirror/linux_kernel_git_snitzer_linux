@@ -19,6 +19,16 @@
 #include <linux/migrate.h>
 #include "trace.h"
 
+/*
+ * What a DONTCACHE write does with an edge folio, one that bridges two
+ * misaligned writes.
+ */
+enum {
+	IOMAP_DC_NONE,
+	IOMAP_DC_MARK,
+	IOMAP_DC_DELAY,
+};
+
 #include "../internal.h"
 
 #define IOEND_BATCH_SIZE	4096
@@ -624,9 +634,8 @@ bool iomap_is_partially_uptodate(struct folio *folio, size_t from, size_t count)
 EXPORT_SYMBOL_GPL(iomap_is_partially_uptodate);
 
 /*
- * Have the other writes written the parts of this edge folio that this write
- * does not cover?  The unit the writes share is the smallest folio the mapping
- * allows.  Call before the write, while i_size does not include it yet.
+ * Is the rest of this edge folio, outside this write, written?  Call before
+ * the write, while i_size does not include it yet.
  */
 static bool iomap_dontcache_edge_written(struct folio *folio, loff_t pos,
 					 size_t len)
@@ -640,9 +649,9 @@ static bool iomap_dontcache_edge_written(struct folio *folio, loff_t pos,
 	if (folio_nr_pages(folio) != mapping_min_folio_nrpages(folio->mapping))
 		return false;
 	/*
-	 * Past EOF the folio holds zeroes, not the data of the other writes.  An
-	 * appending write makes it uptodate with those zeroes, so the next
-	 * append would find it uptodate.
+	 * Past EOF the folio holds zeroes, not written data.  An appending write
+	 * makes it uptodate with those zeroes, so the next append would find it
+	 * uptodate.
 	 */
 	if ((pos > fpos && pos > isize) ||
 	    (pos + len < fpos + size && fpos + size > isize))
@@ -652,7 +661,6 @@ static bool iomap_dontcache_edge_written(struct folio *folio, loff_t pos,
 
 	/*
 	 * With blocks smaller than the folio, the edge is not uptodate yet.
-	 * The blocks this write covers in full are [from, to).
 	 */
 	bs = i_blocksize(inode);
 	from = offset_in_folio(folio, pos);
@@ -667,20 +675,21 @@ static bool iomap_dontcache_edge_written(struct folio *folio, loff_t pos,
 }
 
 /*
- * For a DONTCACHE write: the bytes it covers of the unit at @pos if it
- * covers that unit only partially, else 0.  A mapping with buffer heads
- * has no edge: mark_buffer_dirty() dirties a folio without the folio lock.
+ * Return the bytes that a DONTCACHE_DELAYED write of @len bytes at @pos
+ * writes in a partially written folio unit, or 0 if it writes the whole unit.
  */
-static size_t iomap_dontcache_edge(const struct iomap_iter *iter, loff_t pos)
+static size_t iomap_dontcache_edge(const struct iomap_iter *iter, loff_t pos,
+				   u64 len)
 {
-	size_t unit = mapping_min_folio_nrpages(iter->inode->i_mapping) <<
-		      PAGE_SHIFT;
-	size_t offset = pos & (unit - 1);
-	/* iter->pos moves only once a mapping is done: the bytes left at @pos */
-	u64 len = iter->pos + iter->len - pos;
+	size_t unit, offset;
 
+	if (!(iter->flags & IOMAP_DONTCACHE_DELAYED))
+		return 0;
 	if (iomap_iter_srcmap(iter)->flags & IOMAP_F_BUFFER_HEAD)
 		return 0;
+
+	unit = mapping_min_folio_nrpages(iter->inode->i_mapping) << PAGE_SHIFT;
+	offset = pos & (unit - 1);
 	if (!offset && len >= unit)
 		return 0;
 	return min_t(u64, len, unit - offset);
@@ -697,28 +706,36 @@ static size_t iomap_dontcache_edge(const struct iomap_iter *iter, loff_t pos)
  */
 struct folio *iomap_get_folio(struct iomap_iter *iter, loff_t pos, size_t len)
 {
+	struct address_space *mapping = iter->inode->i_mapping;
 	fgf_t fgp = FGP_WRITEBEGIN | FGP_NOFS;
 
 	if (iter->flags & IOMAP_NOWAIT)
 		fgp |= FGP_NOWAIT;
 	if (iter->flags & IOMAP_DONTCACHE) {
-		size_t edge = iomap_dontcache_edge(iter, pos);
+		size_t edge = iomap_dontcache_edge(iter, pos, len);
+		struct folio *folio;
 
-		/*
-		 * Other writes may cover the rest of this unit.  Look it up
-		 * without FGP_DONTCACHE, as one unit, so that a new folio is
-		 * not marked.  If this write completes it, iomap_write_iter()
-		 * marks it once the write has written its part.
-		 */
-		if (edge)
-			len = min(len, edge);
-		else
+		if (!edge) {
 			fgp |= FGP_DONTCACHE;
+			goto get;
+		}
+		/*
+		 * This write only partially writes the folio unit: leave the
+		 * dropbehind flag of a cached folio as it is, or create a new
+		 * folio without it so that it can wait for subsequent writes to
+		 * write the rest.
+		 */
+		folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT,
+					    (fgp & ~FGP_CREAT) | FGP_DONTCACHE, 0);
+		if (!IS_ERR(folio) || PTR_ERR(folio) != -ENOENT)
+			return folio;
+		len = min(len, edge);
 	}
+get:
 	fgp |= fgf_set_order(len);
 
-	return __filemap_get_folio(iter->inode->i_mapping, pos >> PAGE_SHIFT,
-			fgp, mapping_gfp_mask(iter->inode->i_mapping));
+	return __filemap_get_folio(mapping, pos >> PAGE_SHIFT, fgp,
+			mapping_gfp_mask(mapping));
 }
 EXPORT_SYMBOL_GPL(iomap_get_folio);
 
@@ -890,12 +907,11 @@ static int iomap_write_begin_inline(const struct iomap_iter *iter,
 }
 
 /*
- * If @pdontcache_edge is not NULL, it is set to whether this DONTCACHE write
- * completes a folio it covers only partially, which the caller then marks
- * dropbehind once it has written its part.
+ * If @pdontcache_edge is not NULL, it is set to what the caller does with an
+ * edge folio that this DONTCACHE write only partially writes.
  */
 static int iomap_write_begin(struct iomap_iter *iter, loff_t pos,
-		size_t len, struct folio **foliop, bool *pdontcache_edge)
+		size_t len, struct folio **foliop, int *pdontcache_edge)
 {
 	const struct iomap_folio_ops *folio_ops = iter->iomap.folio_ops;
 	const struct iomap *srcmap = iomap_iter_srcmap(iter);
@@ -939,14 +955,21 @@ static int iomap_write_begin(struct iomap_iter *iter, loff_t pos,
 	if (pos + len > folio_pos(folio) + folio_size(folio))
 		len = folio_pos(folio) + folio_size(folio) - pos;
 
-	/*
-	 * Decide now, before __iomap_write_begin() reads or zeroes the rest of
-	 * the folio, whether this write completes a folio it shares with other
-	 * writes.
-	 */
-	if (pdontcache_edge)
-		*pdontcache_edge = iomap_dontcache_edge(iter, pos) &&
-				   iomap_dontcache_edge_written(folio, pos, len);
+	if (pdontcache_edge) {
+		/* iter->pos moves only once a mapping is done: the bytes left */
+		size_t edge = iomap_dontcache_edge(iter, pos,
+						   iter->pos + iter->len - pos);
+
+		*pdontcache_edge = IOMAP_DC_NONE;
+		if (edge && len == edge) {
+			if (iomap_dontcache_edge_written(folio, pos, len))
+				*pdontcache_edge = IOMAP_DC_MARK;
+			else if (!folio_test_uptodate(folio) &&
+				 !folio_get_private(folio))
+				/* a new folio: no iomap state, not uptodate */
+				*pdontcache_edge = IOMAP_DC_DELAY;
+		}
+	}
 
 	if (srcmap->type == IOMAP_INLINE)
 		status = iomap_write_begin_inline(iter, folio);
@@ -1051,7 +1074,7 @@ static loff_t iomap_write_iter(struct iomap_iter *iter, struct iov_iter *i)
 		size_t bytes;		/* Bytes to write to folio */
 		size_t copied;		/* Bytes copied from user */
 		size_t written;		/* Bytes have been written */
-		bool dontcache_edge = false; /* completes a shared folio? */
+		int dontcache_edge = IOMAP_DC_NONE;
 
 		bytes = iov_iter_count(i);
 retry:
@@ -1101,11 +1124,13 @@ retry:
 		written = iomap_write_end(iter, pos, bytes, copied, folio) ?
 			  copied : 0;
 		/*
-		 * Mark a folio this write completes only now, with the folio
-		 * still locked: a stale mapping or a short copy can make the
-		 * write give the folio up without writing its part.
+		 * Mark only now: a stale mapping or a short copy can give the
+		 * folio up unwritten.
 		 */
-		if (dontcache_edge && written == bytes)
+		if (dontcache_edge == IOMAP_DC_MARK && written == bytes)
+			folio_mark_dropbehind(folio);
+		if (dontcache_edge == IOMAP_DC_DELAY && written == bytes &&
+		    !folio_delay_dropbehind(folio))
 			folio_mark_dropbehind(folio);
 
 		/*
@@ -1169,6 +1194,8 @@ iomap_file_buffered_write(struct kiocb *iocb, struct iov_iter *i,
 		iter.flags |= IOMAP_NOWAIT;
 	if (iocb->ki_flags & IOCB_DONTCACHE)
 		iter.flags |= IOMAP_DONTCACHE;
+	if (iocb->ki_flags & IOCB_DONTCACHE_DELAYED)
+		iter.flags |= IOMAP_DONTCACHE_DELAYED;
 
 	while ((ret = iomap_iter(&iter, ops)) > 0)
 		iter.processed = iomap_write_iter(&iter, i);
