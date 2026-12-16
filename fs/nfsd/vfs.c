@@ -1435,6 +1435,20 @@ no_dio:
 	return 1;
 }
 
+/*
+ * A DONTCACHE WRITE may share its first and last page with a subsequent
+ * WRITE.  Briefly keep such a page, so that WRITE need not read it back.
+ */
+static int nfsd_dontcache_flags(int iocb_flags, bool nokick)
+{
+	if (!(iocb_flags & IOCB_DONTCACHE))
+		return iocb_flags;
+	iocb_flags |= IOCB_DONTCACHE_DELAYED;
+	if (nokick)
+		iocb_flags |= IOCB_DONTCACHE_NOKICK;
+	return iocb_flags;
+}
+
 static noinline_for_stack int
 nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		  struct nfsd_file *nf, unsigned int nvecs,
@@ -1455,7 +1469,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 * Sync a split WRITE once, after its last segment, instead of after
 	 * each segment that carries IOCB_DSYNC. A single segment keeps the
 	 * flag so a direct overwrite can complete with FUA instead of a cache
-	 * flush.
+	 * flush. The sync writes back the buffered DONTCACHE segments, so
+	 * they do not kick DONTCACHE writeback.
 	 */
 	sync_flags = kiocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC);
 	if (nsegs == 1)
@@ -1463,7 +1478,8 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 
 	*cnt = 0;
 	for (i = 0; i < nsegs; i++) {
-		kiocb->ki_flags = segments[i].flags & ~sync_flags;
+		kiocb->ki_flags = nfsd_dontcache_flags(segments[i].flags &
+							~sync_flags, sync_flags);
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					segments[i].iter.count,
 					kiocb->ki_flags);
@@ -1574,7 +1590,9 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
-			kiocb.ki_flags |= IOCB_DONTCACHE;
+			kiocb.ki_flags = nfsd_dontcache_flags(kiocb.ki_flags |
+							      IOCB_DONTCACHE,
+							      false);
 		fallthrough;
 	case NFSD_IO_BUFFERED:
 		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,
