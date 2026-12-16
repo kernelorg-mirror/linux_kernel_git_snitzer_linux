@@ -1,3 +1,16 @@
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-15]
+- Add net-ixgbe-E610-support, merged after mm and built on
+  baseline-reverts: Intel E610 support in ixgbe from Linux 6.14, with
+  the later E610 work through Linux 6.16 (PTP, thermal sensor events,
+  devlink version info, flash update, reload and regions, the firmware
+  API version check, firmware recovery and rollback modes, E610 ethtool
+  ops, ACPI WOL, flow control rules, port identify and 2.5G/5G
+  autonegotiation) and every upstream fix to them, each cherry-picked
+  from Linus's tree in upstream commit order; it also takes "devlink:
+  let driver opt out of automatic phys_port_name generation", which
+  ixgbe uses so that registering its devlink ports does not rename its
+  interfaces; ixgbe now selects NET_DEVLINK and PLDMFW
+
 * Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-14]
 - nfsd-testing-canary-dontcache goes back to v14 of the series, as
   6.12.121-9 and -10 carried it, its commits unchanged on the current
