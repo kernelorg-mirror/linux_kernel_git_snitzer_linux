@@ -1,3 +1,24 @@
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-13]
+- Add nfsd-7.3-fixes and nfsd-7.4-fixes, merged after nfsd-7.2, each
+  built on the one before: the NFSD commits 6.12 carries that are now in
+  Linus's tree through the nfsd-7.3 and nfsd-7.4 pulls, moved out of
+  nfsd-next and nfsd-testing, with the fixes those pulls make to code
+  the 6.12 topics carry, 10 in nfsd-7.3-fixes, among them session slot,
+  async COPY, POSIX ACL and LOCK fixes, and 2 in nfsd-7.4-fixes, each
+  topic in upstream commit order
+- nfsd-next, now built on nfsd-7.4-fixes, holds what Chuck Lever has
+  staged in cel/nfsd-next and not yet sent to Linus, among them
+  nfsd-testing's direct-mode commits, all of which he has since taken
+  there, and takes 46 cel/nfsd-next fixes: 9 to code the 6.12 topics
+  carry, among them the direct READ reply-page and page_base fixes, and
+  37 to 6.12's own code that apply to it as they are; nfsd-testing, now
+  empty, is not merged, and nfsd-testing-canary is built on nfsd-next
+- nfsd-fixes-from-stable-baseline, fixes-from-stable-baseline and the
+  canary topics are rebuilt on nfsd-next, the reapplied "NFSD: Guard
+  admin state-revocation walks with NFSD_NET_UP" and "nfsd: convert
+  nfsd_net boolean flags to unsigned long flags word" adapted to the
+  unlock_filesystem fix nfsd-7.3-fixes takes
+
 * Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-12]
 - Add nfs-for-7.3-fixes and nfs-for-7.4-fixes, merged after
   nfs-for-7.2-fixes, each built on the one before: the NFS client
