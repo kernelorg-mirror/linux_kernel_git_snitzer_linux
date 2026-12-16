@@ -1,3 +1,22 @@
+* Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-14]
+- nfsd-testing-canary-dontcache goes back to v14 of the series, as
+  6.12.121-9 and -10 carried it, its commits unchanged on the current
+  nfsd-testing-canary: a plain RWF_DONTCACHE write again drops every
+  folio at writeback; IOCB_DONTCACHE_DELAYED lets a caller keep a folio
+  that a write only partially writes until a subsequent write fully
+  writes it, and NFSD sets it on its DONTCACHE WRITEs; a kept folio that
+  no write fully writes is dropped after two passes at the periodic
+  writeback interval, the kept folios bounded by the background dirty
+  threshold; it adds "mm: serialize and batch the DONTCACHE_DELAYED
+  trim": the periodic pass and the trim work no longer trim at once, a
+  trim that took nothing no longer scans again without rescheduling,
+  which held a CPU past the soft lockup threshold with many files
+  waiting, and each scan takes from the 32 files that fill least
+- nfsd-testing-canary-dontcache-LOCALIO goes back to its 6.12.121-9
+  commits, unchanged, on that: the nfs_common split gives LOCALIO's
+  DONTCACHE segments IOCB_DONTCACHE_DELAYED too, through
+  nfs_dio_dontcache_flags(); its base merge is rebuilt
+
 * Tue Dec 15 2026 Mike Snitzer <snitzer@kernel.org> [6.12.121-13]
 - Add nfsd-7.3-fixes and nfsd-7.4-fixes, merged after nfsd-7.2, each
   built on the one before: the NFSD commits 6.12 carries that are now in
