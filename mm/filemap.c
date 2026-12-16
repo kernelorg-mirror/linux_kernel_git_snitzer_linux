@@ -1724,6 +1724,8 @@ static void dontcache_pass_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(dontcache_pass_work, dontcache_pass_workfn);
 static void dontcache_trim_workfn(struct work_struct *work);
 static DECLARE_WORK(dontcache_trim_work, dontcache_trim_workfn);
+/* One trim at a time: the pass and the trim work would pick the same files. */
+static DEFINE_MUTEX(dontcache_trim_lock);
 
 static unsigned long dontcache_file_key(struct address_space *mapping)
 {
@@ -1847,36 +1849,52 @@ static bool dontcache_fills_less(struct dontcache_file *a,
 	return fa * ab < fb * aa;
 }
 
+/* The files a trim scan collects, the ones that fill least first. */
+#define DONTCACHE_TRIM_BATCH	32
+
 static void dontcache_trim(void)
 {
+	struct dontcache_file *f, *worst[DONTCACHE_TRIM_BATCH];
 	unsigned long max = READ_ONCE(dontcache_wait_max);
-	struct dontcache_file *f, *worst;
 	struct dontcache_wait *dw;
 	unsigned long key;
 	LIST_HEAD(list);
 	s64 excess;
+	int nr, i;
 
+	/* A trim already running drops what this one would. */
+	if (!mutex_trylock(&dontcache_trim_lock))
+		return;
 	while ((excess = percpu_counter_sum(&dontcache_pages) - max) > 0) {
-		worst = NULL;
+		nr = 0;
 		rcu_read_lock();
-		xa_for_each(&dontcache_files, key, f)
-			if (!worst || dontcache_fills_less(f, worst))
-				worst = f;
-		if (worst) {
-			spin_lock(&worst->lock);
-			while (!worst->dead && excess > 0) {
-				dw = list_first_entry(&worst->folios,
+		xa_for_each(&dontcache_files, key, f) {
+			if (nr == DONTCACHE_TRIM_BATCH &&
+			    !dontcache_fills_less(f, worst[nr - 1]))
+				continue;
+			i = nr < DONTCACHE_TRIM_BATCH ? nr++ : nr - 1;
+			for (; i > 0 && dontcache_fills_less(f, worst[i - 1]); i--)
+				worst[i] = worst[i - 1];
+			worst[i] = f;
+		}
+		for (i = 0; i < nr && excess > 0; i++) {
+			f = worst[i];
+			spin_lock(&f->lock);
+			while (!f->dead && excess > 0) {
+				dw = list_first_entry(&f->folios,
 						      struct dontcache_wait, file_list);
 				excess -= folio_nr_pages(dw->folio);
 				dontcache_take(dw, &list);
 			}
-			spin_unlock(&worst->lock);
+			spin_unlock(&f->lock);
 		}
 		rcu_read_unlock();
-		if (!worst)
+		if (!nr)
 			break;
 		dontcache_drop_list_run(&list);
+		cond_resched();
 	}
+	mutex_unlock(&dontcache_trim_lock);
 }
 
 static void dontcache_trim_workfn(struct work_struct *work)
