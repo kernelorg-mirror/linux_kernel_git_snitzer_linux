@@ -39,6 +39,7 @@ struct nfs_local_kiocb {
 	struct nfs_pgio_header	*hdr;
 	struct work_struct	work;
 	void (*aio_complete_work)(struct work_struct *);
+	struct delayed_work	restart_work;
 	struct nfsd_file	*localio;
 	/* Begin mostly DIO-specific members */
 	size_t                  end_len;
@@ -693,6 +694,15 @@ static void nfs_local_pgio_restart(struct nfs_local_kiocb *iocb,
 	}
 }
 
+static void nfs_local_pgio_restart_work(struct work_struct *work)
+{
+	struct nfs_local_kiocb *iocb = container_of(to_delayed_work(work),
+						    struct nfs_local_kiocb,
+						    restart_work);
+
+	nfs_local_pgio_restart(iocb, iocb->hdr);
+}
+
 static void nfs_local_pgio_release(struct nfs_local_kiocb *iocb)
 {
 	struct nfs_pgio_header *hdr = iocb->hdr;
@@ -704,6 +714,16 @@ static void nfs_local_pgio_release(struct nfs_local_kiocb *iocb)
 	if (task->tk_action == NULL) {
 		nfs_local_iocb_release(iocb);
 		task->tk_ops->rpc_release(hdr);
+	} else if (hdr->res.op_status == NFS4ERR_DELAY) {
+		/*
+		 * The task never runs, so rpc_delay() cannot make it wait.
+		 * Wait here instead, and retry from a work item so that
+		 * each retry does not nest in the completion of the last.
+		 */
+		INIT_DELAYED_WORK(&iocb->restart_work,
+				  nfs_local_pgio_restart_work);
+		queue_delayed_work(nfslocaliod_workqueue, &iocb->restart_work,
+				   NFS_JUKEBOX_RETRY_TIME);
 	} else
 		nfs_local_pgio_restart(iocb, hdr);
 }
