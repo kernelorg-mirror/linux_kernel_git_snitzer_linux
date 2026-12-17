@@ -289,12 +289,30 @@ wake_connect_worker:
 	return 0;
 }
 
-static void rpcrdma_ep_removal_done(struct rpcrdma_notification *rn)
+/* Drop the reference acquired by rpcrdma_ep_removal_done() outside the mutex. */
+static void rpcrdma_xprt_removal_put(void *data)
+{
+	xprt_put(data);
+}
+
+static void rpcrdma_ep_removal_done(struct rpcrdma_notification *rn,
+				    struct rpcrdma_notification_release *release)
 {
 	struct rpcrdma_ep *ep = container_of(rn, struct rpcrdma_ep, re_rn);
+	struct rpc_xprt *xprt;
 
 	trace_xprtrdma_device_removal(ep->re_id);
-	xprt_force_disconnect(ep->re_xprt);
+	/*
+	 * Pin the transport while the removal callback runs. Release the
+	 * reference outside rpcrdma_device_mutex: a final xprt_put() can wait
+	 * for the connect worker, which may need the mutex to unregister.
+	 */
+	xprt = xprt_get(ep->re_xprt);
+	if (!xprt)
+		return;
+	release->release = rpcrdma_xprt_removal_put;
+	release->data = xprt;
+	rpcrdma_force_disconnect(ep);
 }
 
 static struct rdma_cm_id *rpcrdma_create_id(struct rpcrdma_xprt *r_xprt,
@@ -758,6 +776,18 @@ out_emptyq:
 	 */
 	xprt_wait_for_buffer_space(&r_xprt->rx_xprt);
 	r_xprt->rx_stats.empty_sendctx_q++;
+
+	/* Recheck: a Send completion between the ring-empty test
+	 * and the set_bit could cause its xprt_write_space() to
+	 * miss, leaving XPRT_WRITE_SPACE set with a non-full ring.
+	 * The smp_mb__after_atomic() pairs with smp_store_release()
+	 * in rpcrdma_sendctx_put_locked().
+	 */
+	smp_mb__after_atomic();
+	next_head = rpcrdma_sendctx_next(buf, buf->rb_sc_head);
+	if (next_head != READ_ONCE(buf->rb_sc_tail))
+		xprt_write_space(&r_xprt->rx_xprt);
+
 	return NULL;
 }
 
@@ -815,7 +845,10 @@ static void rpcrdma_sendctx_put_locked(struct rpcrdma_xprt *r_xprt,
 
 	} while (buf->rb_sc_ctxs[next_tail] != sc);
 
-	/* Paired with READ_ONCE */
+	/* Paired with READ_ONCE in rpcrdma_sendctx_get_locked():
+	 * both the fast-path ring-full test and the post-set_bit
+	 * recheck in the slow path depend on this store-release.
+	 */
 	smp_store_release(&buf->rb_sc_tail, next_tail);
 
 	xprt_write_space(&r_xprt->rx_xprt);
@@ -1489,7 +1522,7 @@ void rpcrdma_post_recvs(struct rpcrdma_xprt *r_xprt, int needed)
 	if (likely(ep->re_receive_count > needed))
 		goto out;
 	needed -= ep->re_receive_count;
-	needed += RPCRDMA_MAX_RECV_BATCH;
+	needed += ep->re_recv_batch;
 
 	if (atomic_inc_return(&ep->re_receiving) > 1)
 		goto out_dec;
