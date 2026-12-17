@@ -1,3 +1,17 @@
+* Thu Dec 17 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-18]
+- nfsd-testing-canary takes "NFSD: Fix a dentry reference leak in
+  nfsd_unlink()": a REMOVE whose pre-operation attributes cannot be
+  collected no longer leaks the entry's dentry, which ended in a BUG
+  at unmount
+- nfsd-testing-canary-dontcache reverts "mm: serialize and batch the
+  DONTCACHE_DELAYED trim" and "mm, iomap: drop a DONTCACHE_DELAYED folio
+  that is never fully written": that drop code is too complex and is to
+  be overhauled; until then a folio that a DONTCACHE_DELAYED write
+  leaves partially written stays cached until it is fully written or
+  reclaimed
+- The nfsd-testing-canary-dontcache-LOCALIO base merge is rebuilt on
+  nfsd-testing-canary-dontcache
+
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-17]
 - nfs-testing-canary takes v2 of "SUNRPC: Splice a request's pages into
   the TCP socket", revised for Anna Schumaker's review: the comments
