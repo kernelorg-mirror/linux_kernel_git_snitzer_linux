@@ -213,12 +213,6 @@ static int xprt_send_rm_and_kvec(struct socket *sock, struct msghdr *msg,
  * @sock: open socket to send on
  * @msg: socket message metadata
  * @xdr: xdr_buf containing this request
- *
- * With %MSG_SPLICE_PAGES set in @msg->msg_flags, the pages of @xdr are
- * spliced into the socket rather than copied, and the caller must leave
- * them unchanged until the socket has sent them.  The head and the tail
- * are always copied.
- *
  * @base: starting position in the buffer
  * @marker: stream record marker field
  * @sent_p: return the total number of bytes successfully queued for sending
@@ -242,9 +236,6 @@ int xprt_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 	if (unlikely(!sock))
 		return -ENOTSOCK;
 
-	/* The head and tail are kvecs over memory the socket may not
-	 * hold a reference to, so only the page array is spliced.
-	 */
 	msg->msg_flags &= ~MSG_SPLICE_PAGES;
 	msg->msg_flags |= MSG_MORE;
 	want = xdr->head[0].iov_len + rmsize;
