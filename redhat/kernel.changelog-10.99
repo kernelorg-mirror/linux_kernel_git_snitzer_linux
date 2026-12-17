@@ -1,3 +1,19 @@
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-27]
+- snitzer-nfs-fixes-canary takes v2 of "SUNRPC: Splice a request's
+  pages into the TCP socket", revised for Anna Schumaker's review: the
+  comments that only described the code are dropped and the one on why
+  a retransmission is copied is shortened, the code unchanged
+- snitzer-nfs-fixes-canary takes "NFS/localio: wait before a retry of
+  an I/O that failed with DELAY" and "pNFS/flexfiles: restart a write
+  that the NFSv4 error handler retries": LOCALIO retries an I/O that
+  fails with NFS4ERR_DELAY after NFS_JUKEBOX_RETRY_TIME from delayed
+  work, not at once and nested in the failed I/O's completion, and a
+  WRITE to an NFSv4 data server that fails with NFS4ERR_DELAY is sent
+  again instead of ending as if it succeeded
+- The topics built on snitzer-nfs-fixes-canary are restacked, the
+  nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge rebuilt
+
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-26]
 - Rebase all branches on kernel-7.3.9-0
 - No stable backport in v7.3.9 collides with the topics: none duplicates
