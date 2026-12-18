@@ -1672,10 +1672,12 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  * keeps the folio from being freed, split or migrated, so the pfn stays
  * its own while it waits.  The xarray's lock protects the list too.
  *
- * A folio that no write fully writes gets dropped, oldest first, by a
- * pass at the periodic writeback interval, the second pass after it was
- * added.  The waiting folios hold at most the background dirty threshold's
- * pages: past it a folio does not wait, and is marked dropbehind at once.
+ * A folio that no write fully writes gets dropped, oldest first:
+ * - by a pass at the periodic writeback interval, the second pass after it
+ *   was added.
+ * - when the waiting folios hold more pages than the background dirty
+ *   threshold.  A work then drops them to a sixteenth below it, so that
+ *   it is queued again only after that many more pages wait.
  */
 struct dontcache_wait {
 	struct list_head	list;		/* dontcache_oldest, then a drop list */
@@ -1690,6 +1692,8 @@ static unsigned long dontcache_passes;		/* passes run */
 static unsigned long dontcache_wait_max;	/* pages */
 static void dontcache_pass_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(dontcache_pass_work, dontcache_pass_workfn);
+static void dontcache_trim_workfn(struct work_struct *work);
+static DECLARE_WORK(dontcache_trim_work, dontcache_trim_workfn);
 
 static unsigned long dontcache_wait_interval(void)
 {
@@ -1767,18 +1771,20 @@ static void dontcache_drop_list_run(struct list_head *list)
 /* Folios dropped at a time, between reschedules. */
 #define DONTCACHE_DROP_BATCH	32
 
-/* Count a pass, then drop the folios that have waited two passes. */
-static void dontcache_pass_workfn(struct work_struct *work)
+/*
+ * Drop the oldest folios that have waited two passes, and while the
+ * folios hold more pages than a sixteenth below the threshold, the oldest
+ * of the rest.  Drop no more of those than the excess seen on entry:
+ * folios added meanwhile queue the trim again.
+ */
+static void dontcache_drop(void)
 {
+	unsigned long max = READ_ONCE(dontcache_wait_max);
+	long target = max - max / 16;
+	long excess = atomic_long_read(&dontcache_pages) - target;
 	struct dontcache_wait *dw;
-	unsigned long interval;
 	LIST_HEAD(list);
 	int nr;
-
-	dontcache_wait_set_max();
-	xa_lock(&dontcache_waits);
-	dontcache_passes++;
-	xa_unlock(&dontcache_waits);
 
 	do {
 		nr = 0;
@@ -1787,8 +1793,12 @@ static void dontcache_pass_workfn(struct work_struct *work)
 		       !list_empty(&dontcache_oldest)) {
 			dw = list_first_entry(&dontcache_oldest,
 					      struct dontcache_wait, list);
-			if (dw->pass + 2 > dontcache_passes)
+			/* A trim running at once may have dropped the excess. */
+			if ((excess <= 0 ||
+			     atomic_long_read(&dontcache_pages) <= target) &&
+			    dw->pass + 2 > dontcache_passes)
 				break;
+			excess -= folio_nr_pages(dw->folio);
 			dontcache_take(dw, &list);
 			nr++;
 		}
@@ -1796,6 +1806,22 @@ static void dontcache_pass_workfn(struct work_struct *work)
 		dontcache_drop_list_run(&list);
 		cond_resched();
 	} while (nr == DONTCACHE_DROP_BATCH);
+}
+
+static void dontcache_trim_workfn(struct work_struct *work)
+{
+	dontcache_drop();
+}
+
+static void dontcache_pass_workfn(struct work_struct *work)
+{
+	unsigned long interval;
+
+	dontcache_wait_set_max();
+	xa_lock(&dontcache_waits);
+	dontcache_passes++;
+	xa_unlock(&dontcache_waits);
+	dontcache_drop();
 
 	interval = dontcache_wait_interval();
 	if (!xa_empty(&dontcache_waits))
@@ -1811,8 +1837,7 @@ static void dontcache_pass_workfn(struct work_struct *work)
  * the page cache.  The write that leaves it fully written marks it dropbehind.
  *
  * Return: false if the folio cannot wait: periodic writeback is off, or the
- * waiting folios would hold more pages than the threshold, or memory is
- * short.
+ * folio alone is larger than the threshold, or memory is short.
  * The caller then marks it dropbehind at once.
  */
 bool folio_delay_dropbehind(struct folio *folio)
@@ -1826,8 +1851,7 @@ bool folio_delay_dropbehind(struct folio *folio)
 		return false;
 	if (!READ_ONCE(dontcache_wait_max))
 		dontcache_wait_set_max();
-	if (atomic_long_read(&dontcache_pages) + nr >
-	    READ_ONCE(dontcache_wait_max))
+	if (nr > READ_ONCE(dontcache_wait_max))
 		return false;
 	dw = kmalloc_obj(*dw, GFP_NOWAIT | __GFP_NOWARN);
 	if (!dw)
@@ -1850,6 +1874,9 @@ bool folio_delay_dropbehind(struct folio *folio)
 		return err == -EBUSY;
 	}
 
+	if (atomic_long_read(&dontcache_pages) > READ_ONCE(dontcache_wait_max) &&
+	    !work_pending(&dontcache_trim_work))
+		queue_work(system_dfl_wq, &dontcache_trim_work);
 	if (!delayed_work_pending(&dontcache_pass_work))
 		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
 				   interval);
