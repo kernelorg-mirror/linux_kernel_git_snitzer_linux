@@ -1383,6 +1383,7 @@ nfsd_direct_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		struct nfs_dio_seg *seg = &split.segs[i];
 
 		kiocb->ki_flags = nfs_dio_dontcache_flags(seg->flags & ~sync_flags,
+							  !split.whole_file,
 							  sync_flags);
 		trace_nfsd_write_direct(rqstp, fhp, kiocb->ki_pos,
 					seg->iter.count, kiocb->ki_flags);
@@ -1491,9 +1492,10 @@ nfsd_vfs_write(struct svc_rqst *rqstp, struct svc_fh *fhp,
 		break;
 	case NFSD_IO_DONTCACHE:
 		if (file->f_op->fop_flags & FOP_DONTCACHE)
-			kiocb.ki_flags = nfs_dio_dontcache_flags(kiocb.ki_flags |
-								 IOCB_DONTCACHE,
-								 false);
+			kiocb.ki_flags = nfs_dio_dontcache_flags(
+				kiocb.ki_flags | IOCB_DONTCACHE,
+				!nfs_dio_write_whole_file(file, offset, *cnt),
+				false);
 		fallthrough;
 	case NFSD_IO_BUFFERED:
 		trace_nfsd_write_dontcache(rqstp, fhp, offset, *cnt,

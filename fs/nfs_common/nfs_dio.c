@@ -7,9 +7,9 @@
  * of a misaligned write goes to the device as O_DIRECT and only the
  * misaligned start and end are buffered.  Those buffered pages may be marked
  * DONTCACHE so they are dropped once written back; with
- * IOCB_DONTCACHE_DELAYED, which the callers set, the page cache briefly keeps
- * a page that such a write only partially writes, until a subsequent write
- * fully writes it.
+ * IOCB_DONTCACHE_DELAYED, which the callers set unless the write is the whole
+ * file, the page cache briefly keeps a page that such a write only partially
+ * writes, until a subsequent write fully writes it.
  * This is that split, once, for both callers.
  */
 #include <linux/module.h>
@@ -225,6 +225,8 @@ out:
 	split->nsegs = nsegs;
 	split->disposition = disposition;
 	split->dontcache = !!buffered_flags;
+	split->whole_file = direction == ITER_SOURCE &&
+			    nfs_dio_write_whole_file(file, pos, total);
 	split->prefix = prefix;
 	split->middle = middle;
 	split->suffix = suffix;
