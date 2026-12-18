@@ -439,7 +439,7 @@ int filemap_fdatawrite_range(struct address_space *mapping, loff_t start,
 EXPORT_SYMBOL(filemap_fdatawrite_range);
 
 /**
- * filemap_fdatawrite_range_kick - start writeback on a range
+ * filemap_flush_range - start writeback on a range
  * @mapping:	target address_space
  * @start:	index to start writeback on
  * @end:	last (inclusive) index for writeback
@@ -449,12 +449,12 @@ EXPORT_SYMBOL(filemap_fdatawrite_range);
  *
  * Return: %0 on success, negative error code otherwise.
  */
-int filemap_fdatawrite_range_kick(struct address_space *mapping, loff_t start,
+int filemap_flush_range(struct address_space *mapping, loff_t start,
 				  loff_t end)
 {
 	return __filemap_fdatawrite_range(mapping, start, end, WB_SYNC_NONE);
 }
-EXPORT_SYMBOL_GPL(filemap_fdatawrite_range_kick);
+EXPORT_SYMBOL_GPL(filemap_flush_range);
 
 /**
  * filemap_flush - mostly a non-blocking flush
@@ -1637,7 +1637,7 @@ static void filemap_end_dropbehind(struct folio *folio)
  * completes. Do that now. If we fail, it's likely because of a big folio -
  * just reset dropbehind for that case and latter completions should invalidate.
  */
-static void filemap_end_dropbehind_write(struct folio *folio)
+void folio_end_dropbehind(struct folio *folio)
 {
 	if (!folio_test_dropbehind(folio))
 		return;
@@ -1654,6 +1654,269 @@ static void filemap_end_dropbehind_write(struct folio *folio)
 		folio_unlock(folio);
 	}
 }
+EXPORT_SYMBOL_GPL(folio_end_dropbehind);
+
+/*
+ * Delayed drop for IOCB_DONTCACHE_DELAYED writes.
+ *
+ * An IOCB_DONTCACHE_DELAYED write that leaves a new folio partially
+ * written does not mark it dropbehind.  To benefit from subsequent writes
+ * that write the rest of a folio, the folio waits, with a reference, until
+ * a write fully writes it and marks it.
+ *
+ * A waiting folio has a struct dontcache_wait, in dontcache_waits under
+ * the folio's pfn and on dontcache_oldest, oldest first.  The reference
+ * keeps the folio from being freed, split or migrated, so the pfn stays
+ * its own while it waits.  The xarray's lock protects the list too.
+ *
+ * A folio that no write fully writes gets dropped, oldest first:
+ * - by a pass at the periodic writeback interval, the second pass after it
+ *   was added.
+ * - when the waiting folios hold more pages than the background dirty
+ *   threshold.  A work then drops them to a sixteenth below it, so that
+ *   it is queued again only after that many more pages wait.
+ */
+struct dontcache_wait {
+	struct list_head	list;		/* dontcache_oldest, then a drop list */
+	struct folio		*folio;
+	unsigned long		pass;		/* dontcache_passes when added */
+};
+
+static DEFINE_XARRAY(dontcache_waits);		/* folio pfn -> dontcache_wait */
+static LIST_HEAD(dontcache_oldest);		/* waiting folios, oldest first */
+static atomic_long_t dontcache_pages;		/* pages of the waiting folios */
+static unsigned long dontcache_passes;		/* passes run */
+static unsigned long dontcache_wait_max;	/* pages */
+static void dontcache_pass_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(dontcache_pass_work, dontcache_pass_workfn);
+static void dontcache_trim_workfn(struct work_struct *work);
+static DECLARE_WORK(dontcache_trim_work, dontcache_trim_workfn);
+
+static unsigned long dontcache_wait_interval(void)
+{
+	return msecs_to_jiffies(READ_ONCE(dirty_writeback_interval) * 10);
+}
+
+static void dontcache_wait_set_max(void)
+{
+	unsigned long background, dirty;
+
+	global_dirty_limits(&background, &dirty);
+	WRITE_ONCE(dontcache_wait_max, background);
+}
+
+/* Move @dw to @list, or just off dontcache_oldest if @list is NULL. */
+static void dontcache_take(struct dontcache_wait *dw, struct list_head *list)
+{
+	lockdep_assert_held(&dontcache_waits.xa_lock);
+	__xa_erase(&dontcache_waits, folio_pfn(dw->folio));
+	atomic_long_sub(folio_nr_pages(dw->folio), &dontcache_pages);
+	if (list)
+		list_move_tail(&dw->list, list);
+	else
+		list_del(&dw->list);
+}
+
+static void dontcache_wait_remove(struct folio *folio)
+{
+	unsigned long pfn = folio_pfn(folio);
+	struct dontcache_wait *dw;
+
+	/* No race for this folio: it is added only with its lock held. */
+	if (!xa_load(&dontcache_waits, pfn))
+		return;
+	xa_lock(&dontcache_waits);
+	dw = xa_load(&dontcache_waits, pfn);
+	if (dw) {
+		VM_WARN_ON_ONCE_FOLIO(dw->folio != folio, folio);
+		dontcache_take(dw, NULL);
+	}
+	xa_unlock(&dontcache_waits);
+	if (dw) {
+		folio_put(folio);
+		kfree(dw);
+	}
+}
+
+static void dontcache_wait_expire(struct folio *folio)
+{
+	folio_lock(folio);
+	if (!folio->mapping || folio_test_dropbehind(folio))
+		goto out;
+	if (folio_test_dirty(folio) || folio_test_writeback(folio))
+		/* The writeback that cleans the folio drops it. */
+		folio_mark_dropbehind(folio);
+	else if (!folio_mapped(folio))
+		folio_unmap_invalidate(folio->mapping, folio, 0);
+out:
+	folio_unlock(folio);
+}
+
+static void dontcache_drop_list_run(struct list_head *list)
+{
+	struct dontcache_wait *dw, *next;
+
+	list_for_each_entry_safe(dw, next, list, list) {
+		dontcache_wait_expire(dw->folio);
+		folio_put(dw->folio);
+		kfree(dw);
+		cond_resched();
+	}
+	INIT_LIST_HEAD(list);
+}
+
+/* Folios dropped at a time, between reschedules. */
+#define DONTCACHE_DROP_BATCH	32
+
+/*
+ * Drop the oldest folios that have waited two passes, and while the
+ * folios hold more pages than a sixteenth below the threshold, the oldest
+ * of the rest.  Drop no more of those than the excess seen on entry:
+ * folios added meanwhile queue the trim again.
+ */
+static void dontcache_drop(void)
+{
+	unsigned long max = READ_ONCE(dontcache_wait_max);
+	long target = max - max / 16;
+	long excess = atomic_long_read(&dontcache_pages) - target;
+	struct dontcache_wait *dw;
+	LIST_HEAD(list);
+	int nr;
+
+	do {
+		nr = 0;
+		xa_lock(&dontcache_waits);
+		while (nr < DONTCACHE_DROP_BATCH &&
+		       !list_empty(&dontcache_oldest)) {
+			dw = list_first_entry(&dontcache_oldest,
+					      struct dontcache_wait, list);
+			/* A trim running at once may have dropped the excess. */
+			if ((excess <= 0 ||
+			     atomic_long_read(&dontcache_pages) <= target) &&
+			    dw->pass + 2 > dontcache_passes)
+				break;
+			excess -= folio_nr_pages(dw->folio);
+			dontcache_take(dw, &list);
+			nr++;
+		}
+		xa_unlock(&dontcache_waits);
+		dontcache_drop_list_run(&list);
+		cond_resched();
+	} while (nr == DONTCACHE_DROP_BATCH);
+}
+
+static void dontcache_trim_workfn(struct work_struct *work)
+{
+	dontcache_drop();
+}
+
+static void dontcache_pass_workfn(struct work_struct *work)
+{
+	unsigned long interval;
+
+	dontcache_wait_set_max();
+	xa_lock(&dontcache_waits);
+	dontcache_passes++;
+	xa_unlock(&dontcache_waits);
+	dontcache_drop();
+
+	interval = dontcache_wait_interval();
+	if (!xa_empty(&dontcache_waits))
+		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
+				   interval ? interval : HZ);
+}
+
+/**
+ * folio_delay_dropbehind - drop a partially written folio later
+ * @folio: the folio, locked by the caller
+ *
+ * Keep @folio so that subsequent writes that write the rest of it find it in
+ * the page cache.  The write that leaves it fully written marks it dropbehind.
+ *
+ * Return: false if the folio cannot wait: periodic writeback is off, or the
+ * folio alone is larger than the threshold, or memory is short.
+ * The caller then marks it dropbehind at once.
+ */
+bool folio_delay_dropbehind(struct folio *folio)
+{
+	unsigned long interval = dontcache_wait_interval();
+	long nr = folio_nr_pages(folio);
+	struct dontcache_wait *dw;
+	int err;
+
+	if (!interval)
+		return false;
+	if (!READ_ONCE(dontcache_wait_max))
+		dontcache_wait_set_max();
+	if (nr > READ_ONCE(dontcache_wait_max))
+		return false;
+	dw = kmalloc_obj(*dw, GFP_NOWAIT | __GFP_NOWARN);
+	if (!dw)
+		return false;
+	dw->folio = folio;
+
+	xa_lock(&dontcache_waits);
+	err = __xa_insert(&dontcache_waits, folio_pfn(folio), dw,
+			  GFP_NOWAIT | __GFP_NOWARN);
+	if (!err) {
+		folio_get(folio);
+		dw->pass = dontcache_passes;
+		list_add_tail(&dw->list, &dontcache_oldest);
+		atomic_long_add(nr, &dontcache_pages);
+	}
+	xa_unlock(&dontcache_waits);
+	if (err) {
+		kfree(dw);
+		/* -EBUSY: it waits already. */
+		return err == -EBUSY;
+	}
+
+	if (atomic_long_read(&dontcache_pages) > READ_ONCE(dontcache_wait_max) &&
+	    !work_pending(&dontcache_trim_work))
+		queue_work(system_dfl_wq, &dontcache_trim_work);
+	if (!delayed_work_pending(&dontcache_pass_work))
+		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
+				   interval);
+	return true;
+}
+EXPORT_SYMBOL_GPL(folio_delay_dropbehind);
+
+/**
+ * folio_mark_dropbehind - mark an existing folio dropbehind
+ * @folio: the folio, locked by the caller
+ *
+ * Mark @folio so that the writeback that cleans it drops it.  If the folio
+ * is already counted as dirty, which with the i_pages lock held means both
+ * PG_dirty and the dirty tag are set, add it to WB_DONTCACHE_DIRTY so that
+ * the clean that subtracts it leaves the counter balanced.  A mapped or
+ * pinned folio is left unmarked: a page table, or the holder of a pin such as
+ * a direct read into the folio, can dirty it without the folio lock.
+ */
+void folio_mark_dropbehind(struct folio *folio)
+{
+	struct address_space *mapping = folio->mapping;
+	unsigned long flags;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+
+	dontcache_wait_remove(folio);
+	if (folio_test_dropbehind(folio))
+		return;
+	if (folio_mapped(folio) || folio_maybe_dma_pinned(folio))
+		return;
+	if (!mapping || !mapping_can_writeback(mapping)) {
+		folio_set_dropbehind(folio);
+		return;
+	}
+	xa_lock_irqsave(&mapping->i_pages, flags);
+	folio_set_dropbehind(folio);
+	if (folio_test_dirty(folio) &&
+	    xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
+		wb_stat_mod(inode_to_wb(mapping->host), WB_DONTCACHE_DIRTY,
+			    folio_nr_pages(folio));
+	xa_unlock_irqrestore(&mapping->i_pages, flags);
+}
+EXPORT_SYMBOL_GPL(folio_mark_dropbehind);
 
 /**
  * folio_end_writeback - End writeback against a folio.
@@ -1689,7 +1952,7 @@ void folio_end_writeback(struct folio *folio)
 	if (__folio_end_writeback(folio))
 		folio_wake_bit(folio, PG_writeback);
 
-	filemap_end_dropbehind_write(folio);
+	folio_end_dropbehind(folio);
 	acct_reclaim_writeback(folio);
 	folio_put(folio);
 }
@@ -1920,6 +2183,38 @@ out:
 	return folio;
 }
 
+/*
+ * Clear the dropbehind flag of a folio that a cached lookup found, and take
+ * the folio off WB_DONTCACHE_DIRTY if it is counted there.  With the folio
+ * locked and the i_pages lock held, the folio is counted if both PG_dirty and
+ * the dirty tag are set.  A folio that another task has locked keeps the flag.
+ */
+static void filemap_clear_dropbehind(struct address_space *mapping,
+				     struct folio *folio, bool locked)
+{
+	unsigned long flags;
+
+	if (!locked) {
+		if (!folio_trylock(folio))
+			return;
+		if (unlikely(folio->mapping != mapping))
+			goto out;
+	}
+	if (!mapping_can_writeback(mapping)) {
+		folio_clear_dropbehind(folio);
+		goto out;
+	}
+	xa_lock_irqsave(&mapping->i_pages, flags);
+	if (folio_test_clear_dropbehind(folio) && folio_test_dirty(folio) &&
+	    xa_get_mark(&mapping->i_pages, folio->index, PAGECACHE_TAG_DIRTY))
+		wb_stat_mod(inode_to_wb(mapping->host), WB_DONTCACHE_DIRTY,
+			    -(long)folio_nr_pages(folio));
+	xa_unlock_irqrestore(&mapping->i_pages, flags);
+out:
+	if (!locked)
+		folio_unlock(folio);
+}
+
 /**
  * __filemap_get_folio - Find and get a reference to a folio.
  * @mapping: The address_space to search.
@@ -2050,8 +2345,8 @@ no_page:
 	if (!folio)
 		return ERR_PTR(-ENOENT);
 	/* not an uncached lookup, clear uncached if set */
-	if (folio_test_dropbehind(folio) && !(fgp_flags & FGP_DONTCACHE))
-		folio_clear_dropbehind(folio);
+	if (!(fgp_flags & FGP_DONTCACHE) && folio_test_dropbehind(folio))
+		filemap_clear_dropbehind(mapping, folio, fgp_flags & FGP_LOCK);
 	return folio;
 }
 EXPORT_SYMBOL(__filemap_get_folio);
