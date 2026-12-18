@@ -1,3 +1,19 @@
+* Fri Dec 18 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-19]
+- nfsd-testing-canary-dontcache takes back the drop of a kept folio
+  that no write fills, reworked as in 7.3.9-28, in place of the two
+  reverts: "mm, iomap: drop a DONTCACHE_DELAYED folio that is never
+  fully written" has a kept folio wait on one list for the whole system
+  instead of one per file, dropped after two passes at the periodic
+  writeback interval, and "mm: trim the oldest DONTCACHE_DELAYED folios
+  past the threshold" drops the oldest waiting folios to make room past
+  the background dirty threshold, instead of new folios not waiting
+- nfsd-testing-canary-dontcache-LOCALIO takes "nfs_common: drop a
+  whole-file write's DONTCACHE pages at once": NFSD and LOCALIO leave
+  IOCB_DONTCACHE_DELAYED off a write that starts at offset 0 and reaches
+  EOF, since no later write is left to fill its last page
+- The nfsd-testing-canary-dontcache-LOCALIO base merge is rebuilt on
+  nfsd-testing-canary-dontcache
+
 * Thu Dec 17 2026 Mike Snitzer <snitzer@kernel.org> [6.12.122-18]
 - nfsd-testing-canary takes "NFSD: Fix a dentry reference leak in
   nfsd_unlink()": a REMOVE whose pre-operation attributes cannot be

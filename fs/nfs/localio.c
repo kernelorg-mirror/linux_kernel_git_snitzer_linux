@@ -1028,6 +1028,7 @@ static void nfs_local_call_write(struct work_struct *work)
 		if (!iocb->sync)
 			iocb->kiocb.ki_flags |= stable;
 		iocb->kiocb.ki_flags = nfs_dio_dontcache_flags(iocb->kiocb.ki_flags,
+							       !iocb->split.whole_file,
 							       iocb->sync);
 		/* write_iter() advances the iterator: measure it beforehand */
 		expected = iov_iter_count(&seg->iter);
