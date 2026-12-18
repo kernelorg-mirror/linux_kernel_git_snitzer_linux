@@ -1,3 +1,22 @@
+* Fri Dec 18 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-28]
+- nfsd-testing-canary-dontcache takes a reworked "mm, iomap: drop a
+  DONTCACHE_DELAYED folio that is never fully written" in place of the
+  one before and of "mm: serialize and batch the DONTCACHE_DELAYED
+  trim": a kept folio that no write fills waits on one list for the
+  whole system instead of one per file, and is dropped after two passes
+  at the periodic writeback interval, so a folio costs the same however
+  many files have folios waiting
+- nfsd-testing-canary-dontcache takes "mm: trim the oldest
+  DONTCACHE_DELAYED folios past the threshold": past the background
+  dirty threshold the oldest waiting folios are dropped to make room,
+  instead of new folios not waiting
+- nfsd-testing-canary-dontcache-LOCALIO takes "nfs_common: drop a
+  whole-file write's DONTCACHE pages at once": NFSD and LOCALIO leave
+  IOCB_DONTCACHE_DELAYED off a write that starts at offset 0 and reaches
+  EOF, since no later write is left to fill its last page
+- The nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-27]
 - snitzer-nfs-fixes-canary takes v2 of "SUNRPC: Splice a request's
   pages into the TCP socket", revised for Anna Schumaker's review: the

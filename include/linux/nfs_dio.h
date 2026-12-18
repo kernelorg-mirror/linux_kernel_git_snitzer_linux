@@ -56,6 +56,8 @@ struct nfs_dio_split {
 	enum nfs_dio_disposition	disposition;
 	/* the buffered segments carry IOCB_DONTCACHE */
 	bool			dontcache;
+	/* the write was the whole file, see nfs_dio_write_whole_file() */
+	bool			whole_file;
 	/* the three candidate segments' byte counts, for tracing */
 	size_t			prefix, middle, suffix;
 	/*
@@ -112,6 +114,20 @@ static inline bool nfs_dio_write_shares_page(loff_t pos, size_t len)
 	return ((pos | (pos + len)) & ~PAGE_MASK) != 0;
 }
 
+/*
+ * A write that starts at offset 0 and reaches EOF writes the whole file, as
+ * a small file is written by one WRITE.  No other write is left to fill the
+ * rest of its last page, so the page cache has no reason to keep that page.
+ * Test it before any of the write is done: a direct middle moves i_size.
+ *
+ * True if a write of @len bytes at @pos into @file writes the whole file.
+ */
+static inline bool nfs_dio_write_whole_file(struct file *file, loff_t pos,
+					    size_t len)
+{
+	return pos == 0 && len >= i_size_read(file_inode(file));
+}
+
 void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 		   unsigned int direction, struct bio_vec *bvec,
 		   unsigned int nvecs, loff_t pos, unsigned long total,
@@ -120,16 +136,20 @@ void nfs_dio_split(struct file *file, const struct nfs_dio_policy *policy,
 /**
  * nfs_dio_dontcache_flags - complete the DONTCACHE flags of a write
  * @iocb_flags: the kiocb flags of the write or of one of its segments
+ * @delay: the write is not the whole file, see nfs_dio_write_whole_file()
  * @nokick: the caller makes the bytes written stable itself afterwards
  *
- * Return: @iocb_flags with IOCB_DONTCACHE_DELAYED, and IOCB_DONTCACHE_NOKICK
- * if @nokick, added if it carries IOCB_DONTCACHE; else @iocb_flags.
+ * Return: @iocb_flags with IOCB_DONTCACHE_DELAYED if @delay, and
+ * IOCB_DONTCACHE_NOKICK if @nokick, added if it carries IOCB_DONTCACHE; else
+ * @iocb_flags.
  */
-static inline int nfs_dio_dontcache_flags(int iocb_flags, bool nokick)
+static inline int nfs_dio_dontcache_flags(int iocb_flags, bool delay,
+					  bool nokick)
 {
 	if (!(iocb_flags & IOCB_DONTCACHE))
 		return iocb_flags;
-	iocb_flags |= IOCB_DONTCACHE_DELAYED;
+	if (delay)
+		iocb_flags |= IOCB_DONTCACHE_DELAYED;
 	if (nokick)
 		iocb_flags |= IOCB_DONTCACHE_NOKICK;
 	return iocb_flags;

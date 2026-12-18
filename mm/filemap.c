@@ -46,7 +46,6 @@
 #include <linux/pipe_fs_i.h>
 #include <linux/splice.h>
 #include <linux/rcupdate_wait.h>
-#include <linux/percpu_counter.h>
 #include <linux/sched/mm.h>
 #include <linux/sysctl.h>
 #include <linux/pgalloc.h>
@@ -1091,9 +1090,6 @@ static const struct ctl_table filemap_sysctl_table[] = {
 	}
 };
 
-/* Pages of the folios that folio_delay_dropbehind() keeps waiting */
-static struct percpu_counter dontcache_pages;
-
 void __init pagecache_init(void)
 {
 	int i;
@@ -1103,8 +1099,6 @@ void __init pagecache_init(void)
 
 	page_writeback_init();
 	register_sysctl_init("vm", filemap_sysctl_table);
-	if (percpu_counter_init(&dontcache_pages, 0, GFP_KERNEL))
-		pr_warn("%s: no memory for dontcache_pages\n", __func__);
 }
 
 /*
@@ -1669,131 +1663,74 @@ EXPORT_SYMBOL_GPL(folio_end_dropbehind);
  * that write the rest of a folio, the folio waits, with a reference, until
  * a write fully writes it and marks it.
  *
- * Each file with waiting folios has a struct dontcache_file.  Its lock
- * protects an xarray from folio index to struct dontcache_wait, and a list
- * of them, oldest first.  dontcache_files maps a mapping to its
- * dontcache_file.
- * Lookups there use RCU, and the xarray changes only on a file's first and
- * last waiting folio.  So an add or a removal takes only the file's lock.
+ * A waiting folio has a struct dontcache_wait, in dontcache_waits under
+ * the folio's pfn and on dontcache_oldest, oldest first.  The reference
+ * keeps the folio from being freed, split or migrated, so the pfn stays
+ * its own while it waits.  The xarray's lock protects the list too.
  *
- * A folio that no write fully writes gets dropped:
- * - by a pass at the periodic writeback interval, per file.  A file that
- *   got new folios since the last pass is active, and loses the folios
- *   that waited through a whole active pass.  A file with no new folios
- *   and no dirty or writeback pages is stopped, and loses all its folios.
- *   Else it is held: its writers wait on throttling, I/O or a lock, and it
- *   loses none.
+ * A folio that no write fully writes gets dropped, oldest first:
+ * - by a pass at the periodic writeback interval, the second pass after it
+ *   was added.
  * - when the waiting folios hold more pages than the background dirty
- *   threshold.  A work, and each pass, then drop the oldest folios of the
- *   file whose waiting folios get fully written least often.
- *
- * Age counts a file's active passes, not time.  A pass does not count
- * while dirty and writeback pages are at the background threshold,
- * because balance_dirty_pages() then holds the writers.  So waiting
- * writers keep their folios, and under constant writes a folio waits at
- * most two active passes.
+ *   threshold.  A work then drops them to a sixteenth below it, so that
+ *   it is queued again only after that many more pages wait.
  */
-struct dontcache_file {
-	spinlock_t		lock;		/* protects the fields below */
-	struct xarray		waits;		/* folio index -> dontcache_wait */
-	struct list_head	folios;		/* its waiting folios, oldest first */
-	struct address_space	*mapping;	/* the key, without a reference */
-	unsigned long		added;		/* folios added since the last pass */
-	unsigned long		filled;		/* folios fully written since then */
-	unsigned long		active;		/* passes with folios added */
-	bool			dead;		/* out of dontcache_files */
-	struct rcu_head		rcu;
-};
-
 struct dontcache_wait {
-	struct list_head	list;
-	struct list_head	file_list;
+	struct list_head	list;		/* dontcache_oldest, then a drop list */
 	struct folio		*folio;
-	struct dontcache_file	*file;
-	pgoff_t			index;
-	unsigned long		active;		/* its file's active passes then */
+	unsigned long		pass;		/* dontcache_passes when added */
 };
 
-static DEFINE_XARRAY(dontcache_files);		/* mapping -> dontcache_file */
+static DEFINE_XARRAY(dontcache_waits);		/* folio pfn -> dontcache_wait */
+static LIST_HEAD(dontcache_oldest);		/* waiting folios, oldest first */
+static atomic_long_t dontcache_pages;		/* pages of the waiting folios */
+static unsigned long dontcache_passes;		/* passes run */
 static unsigned long dontcache_wait_max;	/* pages */
 static void dontcache_pass_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(dontcache_pass_work, dontcache_pass_workfn);
 static void dontcache_trim_workfn(struct work_struct *work);
 static DECLARE_WORK(dontcache_trim_work, dontcache_trim_workfn);
-/* One trim at a time: the pass and the trim work would pick the same files. */
-static DEFINE_MUTEX(dontcache_trim_lock);
-
-static unsigned long dontcache_file_key(struct address_space *mapping)
-{
-	return (unsigned long)mapping / sizeof(*mapping);
-}
 
 static unsigned long dontcache_wait_interval(void)
 {
 	return msecs_to_jiffies(READ_ONCE(dirty_writeback_interval) * 10);
 }
 
-static unsigned long dontcache_wait_set_max(void)
+static void dontcache_wait_set_max(void)
 {
 	unsigned long background, dirty;
 
 	global_dirty_limits(&background, &dirty);
 	WRITE_ONCE(dontcache_wait_max, background);
-	return background;
 }
 
-/* RCU frees @f, so the caller can still unlock it. */
-static void dontcache_file_release(struct dontcache_file *f)
-{
-	lockdep_assert_held(&f->lock);
-	if (!list_empty(&f->folios))
-		return;
-	f->dead = true;
-	xa_cmpxchg(&dontcache_files, dontcache_file_key(f->mapping), f, NULL, 0);
-	kfree_rcu(f, rcu);
-}
-
+/* Move @dw to @list, or just off dontcache_oldest if @list is NULL. */
 static void dontcache_take(struct dontcache_wait *dw, struct list_head *list)
 {
-	struct dontcache_file *f = dw->file;
-
-	lockdep_assert_held(&f->lock);
-	xa_erase(&f->waits, dw->index);
-	list_del(&dw->file_list);
-	percpu_counter_sub(&dontcache_pages, folio_nr_pages(dw->folio));
+	lockdep_assert_held(&dontcache_waits.xa_lock);
+	__xa_erase(&dontcache_waits, folio_pfn(dw->folio));
+	atomic_long_sub(folio_nr_pages(dw->folio), &dontcache_pages);
 	if (list)
-		list_add_tail(&dw->list, list);
-	dw->file = NULL;
-	dontcache_file_release(f);
+		list_move_tail(&dw->list, list);
+	else
+		list_del(&dw->list);
 }
 
 static void dontcache_wait_remove(struct folio *folio)
 {
-	struct address_space *mapping = folio->mapping;
-	struct dontcache_wait *dw = NULL;
-	struct dontcache_file *f;
+	unsigned long pfn = folio_pfn(folio);
+	struct dontcache_wait *dw;
 
 	/* No race for this folio: it is added only with its lock held. */
-	if (!mapping || xa_empty(&dontcache_files))
+	if (!xa_load(&dontcache_waits, pfn))
 		return;
-	rcu_read_lock();
-	f = xa_load(&dontcache_files, dontcache_file_key(mapping));
-	if (!f) {
-		rcu_read_unlock();
-		return;
+	xa_lock(&dontcache_waits);
+	dw = xa_load(&dontcache_waits, pfn);
+	if (dw) {
+		VM_WARN_ON_ONCE_FOLIO(dw->folio != folio, folio);
+		dontcache_take(dw, NULL);
 	}
-	spin_lock(&f->lock);
-	rcu_read_unlock();
-	if (!f->dead) {
-		dw = xa_load(&f->waits, folio->index);
-		if (dw && dw->folio == folio) {
-			f->filled++;
-			dontcache_take(dw, NULL);
-		} else {
-			dw = NULL;
-		}
-	}
-	spin_unlock(&f->lock);
+	xa_unlock(&dontcache_waits);
 	if (dw) {
 		folio_put(folio);
 		kfree(dw);
@@ -1827,194 +1764,65 @@ static void dontcache_drop_list_run(struct list_head *list)
 	INIT_LIST_HEAD(list);
 }
 
-/* A file with no folios added since the last pass counts as never filled. */
-static bool dontcache_fills_less(struct dontcache_file *a,
-				 struct dontcache_file *b)
+/* Folios dropped at a time, between reschedules. */
+#define DONTCACHE_DROP_BATCH	32
+
+/*
+ * Drop the oldest folios that have waited two passes, and while the
+ * folios hold more pages than a sixteenth below the threshold, the oldest
+ * of the rest.  Drop no more of those than the excess seen on entry:
+ * folios added meanwhile queue the trim again.
+ */
+static void dontcache_drop(void)
 {
-	u64 fa = READ_ONCE(a->filled), aa = READ_ONCE(a->added);
-	u64 fb = READ_ONCE(b->filled), ab = READ_ONCE(b->added);
-
-	if (!aa) {
-		fa = 0;
-		aa = 1;
-	}
-	if (!ab) {
-		fb = 0;
-		ab = 1;
-	}
-	return fa * ab < fb * aa;
-}
-
-/* The files a trim scan collects, the ones that fill least first. */
-#define DONTCACHE_TRIM_BATCH	32
-
-static void dontcache_trim(void)
-{
-	struct dontcache_file *f, *worst[DONTCACHE_TRIM_BATCH];
 	unsigned long max = READ_ONCE(dontcache_wait_max);
+	long target = max - max / 16;
+	long excess = atomic_long_read(&dontcache_pages) - target;
 	struct dontcache_wait *dw;
-	unsigned long key;
 	LIST_HEAD(list);
-	s64 excess;
-	int nr, i;
+	int nr;
 
-	/* A trim already running drops what this one would. */
-	if (!mutex_trylock(&dontcache_trim_lock))
-		return;
-	while ((excess = percpu_counter_sum(&dontcache_pages) - max) > 0) {
+	do {
 		nr = 0;
-		rcu_read_lock();
-		xa_for_each(&dontcache_files, key, f) {
-			if (nr == DONTCACHE_TRIM_BATCH &&
-			    !dontcache_fills_less(f, worst[nr - 1]))
-				continue;
-			i = nr < DONTCACHE_TRIM_BATCH ? nr++ : nr - 1;
-			for (; i > 0 && dontcache_fills_less(f, worst[i - 1]); i--)
-				worst[i] = worst[i - 1];
-			worst[i] = f;
+		xa_lock(&dontcache_waits);
+		while (nr < DONTCACHE_DROP_BATCH &&
+		       !list_empty(&dontcache_oldest)) {
+			dw = list_first_entry(&dontcache_oldest,
+					      struct dontcache_wait, list);
+			/* A trim running at once may have dropped the excess. */
+			if ((excess <= 0 ||
+			     atomic_long_read(&dontcache_pages) <= target) &&
+			    dw->pass + 2 > dontcache_passes)
+				break;
+			excess -= folio_nr_pages(dw->folio);
+			dontcache_take(dw, &list);
+			nr++;
 		}
-		for (i = 0; i < nr && excess > 0; i++) {
-			f = worst[i];
-			spin_lock(&f->lock);
-			while (!f->dead && excess > 0) {
-				dw = list_first_entry(&f->folios,
-						      struct dontcache_wait, file_list);
-				excess -= folio_nr_pages(dw->folio);
-				dontcache_take(dw, &list);
-			}
-			spin_unlock(&f->lock);
-		}
-		rcu_read_unlock();
-		if (!nr)
-			break;
+		xa_unlock(&dontcache_waits);
 		dontcache_drop_list_run(&list);
 		cond_resched();
-	}
-	mutex_unlock(&dontcache_trim_lock);
+	} while (nr == DONTCACHE_DROP_BATCH);
 }
 
 static void dontcache_trim_workfn(struct work_struct *work)
 {
-	dontcache_trim();
-}
-
-/*
- * Read the mapping through one of @f's folios: a truncated folio has none,
- * and RCU keeps the inode while it is read.
- */
-static bool dontcache_file_settled(struct dontcache_file *f)
-{
-	struct dontcache_wait *dw = list_first_entry(&f->folios,
-					struct dontcache_wait, file_list);
-	struct address_space *mapping;
-	bool settled;
-
-	rcu_read_lock();
-	mapping = READ_ONCE(dw->folio->mapping);
-	settled = mapping != f->mapping ||
-		  (!mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) &&
-		   !mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK));
-	rcu_read_unlock();
-	return settled;
-}
-
-static void dontcache_pass_file(struct dontcache_file *f, bool throttled,
-				struct list_head *list)
-{
-	struct dontcache_wait *dw, *next;
-
-	lockdep_assert_held(&f->lock);
-	f->filled = 0;
-	if (f->added) {
-		f->added = 0;
-		if (throttled)
-			return;
-		f->active++;
-		list_for_each_entry_safe(dw, next, &f->folios, file_list) {
-			if (dw->active + 2 > f->active)
-				break;
-			dontcache_take(dw, list);
-		}
-	} else if (dontcache_file_settled(f)) {
-		list_for_each_entry_safe(dw, next, &f->folios, file_list)
-			dontcache_take(dw, list);
-	}
+	dontcache_drop();
 }
 
 static void dontcache_pass_workfn(struct work_struct *work)
 {
-	unsigned long background = dontcache_wait_set_max();
-	struct dontcache_file *f;
-	unsigned long interval, key;
-	LIST_HEAD(list);
-	bool throttled;
+	unsigned long interval;
 
-	/* Dirty pages at the threshold: writers are held, nothing ages. */
-	throttled = global_node_page_state(NR_FILE_DIRTY) +
-		    global_node_page_state(NR_WRITEBACK) >= background;
-	/* The threshold may have fallen.  Trim before the fill counts reset. */
-	dontcache_trim();
-	rcu_read_lock();
-	xa_for_each(&dontcache_files, key, f) {
-		spin_lock(&f->lock);
-		if (!f->dead)
-			dontcache_pass_file(f, throttled, &list);
-		spin_unlock(&f->lock);
-		if (need_resched()) {
-			rcu_read_unlock();
-			cond_resched();
-			rcu_read_lock();
-		}
-	}
-	rcu_read_unlock();
-	dontcache_drop_list_run(&list);
+	dontcache_wait_set_max();
+	xa_lock(&dontcache_waits);
+	dontcache_passes++;
+	xa_unlock(&dontcache_waits);
+	dontcache_drop();
 
 	interval = dontcache_wait_interval();
-	if (!xa_empty(&dontcache_files))
+	if (!xa_empty(&dontcache_waits))
 		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
 				   interval ? interval : HZ);
-}
-
-/*
- * Find or make the dontcache_file of @mapping, and return it locked.  NULL if
- * it is being freed or memory is short: the folio cannot wait then.
- */
-static struct dontcache_file *dontcache_file_lock(struct address_space *mapping)
-{
-	unsigned long key = dontcache_file_key(mapping);
-	struct dontcache_file *f;
-	int err;
-
-again:
-	rcu_read_lock();
-	f = xa_load(&dontcache_files, key);
-	if (f) {
-		spin_lock(&f->lock);
-		rcu_read_unlock();
-		if (!f->dead)
-			return f;
-		spin_unlock(&f->lock);
-		return NULL;
-	}
-	rcu_read_unlock();
-
-	f = kzalloc_obj(*f, GFP_NOWAIT | __GFP_NOWARN);
-	if (!f)
-		return NULL;
-	spin_lock_init(&f->lock);
-	xa_init(&f->waits);
-	INIT_LIST_HEAD(&f->folios);
-	f->mapping = mapping;
-	spin_lock(&f->lock);
-	err = xa_insert(&dontcache_files, key, f, GFP_NOWAIT | __GFP_NOWARN);
-	if (!err)
-		return f;
-	spin_unlock(&f->lock);
-	kfree(f);
-	/* -EBUSY: another write made the dontcache_file first. */
-	if (err == -EBUSY)
-		goto again;
-	return NULL;
 }
 
 /**
@@ -2032,11 +1840,10 @@ bool folio_delay_dropbehind(struct folio *folio)
 {
 	unsigned long interval = dontcache_wait_interval();
 	long nr = folio_nr_pages(folio);
-	struct dontcache_wait *dw, *old;
-	struct dontcache_file *f;
-	bool waits;
+	struct dontcache_wait *dw;
+	int err;
 
-	if (!interval || !percpu_counter_initialized(&dontcache_pages))
+	if (!interval)
 		return false;
 	if (!READ_ONCE(dontcache_wait_max))
 		dontcache_wait_set_max();
@@ -2045,43 +1852,31 @@ bool folio_delay_dropbehind(struct folio *folio)
 	dw = kmalloc_obj(*dw, GFP_NOWAIT | __GFP_NOWARN);
 	if (!dw)
 		return false;
-
-	f = dontcache_file_lock(folio->mapping);
-	if (!f)
-		goto fail;
-	old = xa_load(&f->waits, folio->index);
-	if (old) {
-		/* It waits already, or a truncated folio still holds the index. */
-		waits = old->folio == folio;
-		spin_unlock(&f->lock);
-		kfree(dw);
-		return waits;
-	}
-	if (xa_insert(&f->waits, folio->index, dw, GFP_NOWAIT | __GFP_NOWARN)) {
-		dontcache_file_release(f);
-		spin_unlock(&f->lock);
-		goto fail;
-	}
-	folio_get(folio);
 	dw->folio = folio;
-	dw->file = f;
-	dw->index = folio->index;
-	dw->active = f->active;
-	list_add_tail(&dw->file_list, &f->folios);
-	percpu_counter_add(&dontcache_pages, nr);
-	f->added++;
-	spin_unlock(&f->lock);
 
-	if (percpu_counter_read_positive(&dontcache_pages) >
-	    READ_ONCE(dontcache_wait_max) && !work_pending(&dontcache_trim_work))
+	xa_lock(&dontcache_waits);
+	err = __xa_insert(&dontcache_waits, folio_pfn(folio), dw,
+			  GFP_NOWAIT | __GFP_NOWARN);
+	if (!err) {
+		folio_get(folio);
+		dw->pass = dontcache_passes;
+		list_add_tail(&dw->list, &dontcache_oldest);
+		atomic_long_add(nr, &dontcache_pages);
+	}
+	xa_unlock(&dontcache_waits);
+	if (err) {
+		kfree(dw);
+		/* -EBUSY: it waits already. */
+		return err == -EBUSY;
+	}
+
+	if (atomic_long_read(&dontcache_pages) > READ_ONCE(dontcache_wait_max) &&
+	    !work_pending(&dontcache_trim_work))
 		queue_work(system_dfl_wq, &dontcache_trim_work);
 	if (!delayed_work_pending(&dontcache_pass_work))
 		queue_delayed_work(system_dfl_wq, &dontcache_pass_work,
 				   interval);
 	return true;
-fail:
-	kfree(dw);
-	return false;
 }
 EXPORT_SYMBOL_GPL(folio_delay_dropbehind);
 
