@@ -1725,7 +1725,8 @@ DECLARE_EVENT_CLASS(nfs4_read_event,
 				be32_to_cpu(state->stateid.seqid);
 			__entry->stateid_hash =
 				nfs_stateid_hash(&state->stateid);
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),
@@ -1797,7 +1798,8 @@ DECLARE_EVENT_CLASS(nfs4_write_event,
 				be32_to_cpu(state->stateid.seqid);
 			__entry->stateid_hash =
 				nfs_stateid_hash(&state->stateid);
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),
@@ -1860,7 +1862,8 @@ DECLARE_EVENT_CLASS(nfs4_commit_event,
 			__entry->offset = data->args.offset;
 			__entry->count = data->args.count;
 			__entry->error = error < 0 ? -error : 0;
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),
