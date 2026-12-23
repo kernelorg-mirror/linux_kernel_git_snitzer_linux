@@ -1,6 +1,73 @@
 * Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-0]
 - Linux v7.3.10
 
+* Tue Dec 22 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-29]
+- trond-nfs-next and trond-nfs-next-svc are renamed nfs-for-7.5-1 and
+  nfs-for-7.5-1-svc, after Trond Myklebust's nfs-for-7.5-1 pull: the two
+  carry all of it, nfs-for-7.5-1-svc only "SUNRPC: Bound a backchannel
+  reply by its buffer length"
+- nfsd-next is renamed nfsd-7.5 and becomes Chuck Lever's nfsd-7.5 pull,
+  his v7.5 merge window tag, each commit naming the pull's own commit.
+  The pull does not carry "SUNRPC: Reserve a leading rq_bvec slot and
+  add svc_rqst_res_to_bvec()", "SUNRPC: Send TCP replies from rq_bvec",
+  "SUNRPC: Send UDP replies from rq_bvec" or "SUNRPC: Remove
+  svc_sock::sk_bvec", so they are dropped, and svcsock sends replies as
+  it did before them
+- nfs-testing-canary takes "NFS: Commit O_DIRECT writes to the DS when
+  the layout came late": an O_DIRECT write started before the inode had
+  a layout header took no pNFS commit ops, so the WRITEs it then sent to
+  a data server were committed to the MDS, and resent FILE_SYNC when the
+  verifiers did not match; the commit ops are now copied when a WRITE
+  that used a layout segment completes
+- The topics built on nfsd-7.5 and on nfs-testing-canary are restacked,
+  and the nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge rebuilt
+
+* Fri Dec 18 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-28]
+- nfsd-testing-canary-dontcache takes a reworked "mm, iomap: drop a
+  DONTCACHE_DELAYED folio that is never fully written" in place of the
+  one before and of "mm: serialize and batch the DONTCACHE_DELAYED
+  trim": a kept folio that no write fills waits on one list for the
+  whole system instead of one per file, and is dropped after two passes
+  at the periodic writeback interval, so a folio costs the same however
+  many files have folios waiting
+- nfsd-testing-canary-dontcache takes "mm: trim the oldest
+  DONTCACHE_DELAYED folios past the threshold": past the background
+  dirty threshold the oldest waiting folios are dropped to make room,
+  instead of new folios not waiting
+- nfsd-testing-canary-dontcache-LOCALIO takes "nfs_common: drop a
+  whole-file write's DONTCACHE pages at once": NFSD and LOCALIO leave
+  IOCB_DONTCACHE_DELAYED off a write that starts at offset 0 and reaches
+  EOF, since no later write is left to fill its last page
+- The nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge are rebuilt
+
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-27]
+- snitzer-nfs-fixes-canary takes v2 of "SUNRPC: Splice a request's
+  pages into the TCP socket", revised for Anna Schumaker's review: the
+  comments that only described the code are dropped and the one on why
+  a retransmission is copied is shortened, the code unchanged
+- snitzer-nfs-fixes-canary takes "NFS/localio: wait before a retry of
+  an I/O that failed with DELAY" and "pNFS/flexfiles: restart a write
+  that the NFSv4 error handler retries": LOCALIO retries an I/O that
+  fails with NFS4ERR_DELAY after NFS_JUKEBOX_RETRY_TIME from delayed
+  work, not at once and nested in the failed I/O's completion, and a
+  WRITE to an NFSv4 data server that fails with NFS4ERR_DELAY is sent
+  again instead of ending as if it succeeded
+- The topics built on snitzer-nfs-fixes-canary are restacked, the
+  nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge rebuilt
+
+* Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-26]
+- Rebase all branches on kernel-7.3.9-0
+- No stable backport in v7.3.9 collides with the topics: none duplicates
+  a commit they carry, and the 31 that change files they change apply to
+  their code as they are, so baseline-reverts and
+  fixes-from-stable-baseline are unchanged
+- Every topic commit is unchanged; in the NFS, NFSD, SUNRPC, LOCALIO,
+  iomap, mm/filemap.c and xfs code the topics carry, the release differs
+  from 7.3.8-25 only by v7.3.9's iomap and mm/filemap.c fixes
+
 * Wed Dec 16 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-0]
 - Linux v7.3.9
 
