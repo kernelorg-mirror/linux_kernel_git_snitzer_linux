@@ -1,3 +1,16 @@
+* Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-30]
+- Rebase all branches on kernel-7.3.10-0
+- configs leaves CONFIG_DRM_AST_DISABLE_WRITECOMBINE, new in v7.3.10,
+  unset
+- No stable backport in v7.3.10 collides with the topics: none duplicates
+  a commit they carry, and the 54 that change files they change apply to
+  their code as they are, so baseline-reverts and
+  fixes-from-stable-baseline are unchanged
+- Every topic commit is unchanged; in the NFS, NFSD, SUNRPC, LOCALIO,
+  iomap, mm/filemap.c and xfs code the topics carry, the release differs
+  from 7.3.9-29 only by v7.3.10's "iomap: don't punch delalloc under a
+  dirty EOF block"
+
 * Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-0]
 - Linux v7.3.10
 
