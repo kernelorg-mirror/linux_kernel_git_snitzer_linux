@@ -1,3 +1,25 @@
+* Tue Dec 22 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-29]
+- trond-nfs-next and trond-nfs-next-svc are renamed nfs-for-7.5-1 and
+  nfs-for-7.5-1-svc, after Trond Myklebust's nfs-for-7.5-1 pull: the two
+  carry all of it, nfs-for-7.5-1-svc only "SUNRPC: Bound a backchannel
+  reply by its buffer length"
+- nfsd-next is renamed nfsd-7.5 and becomes Chuck Lever's nfsd-7.5 pull,
+  his v7.5 merge window tag, each commit naming the pull's own commit.
+  The pull does not carry "SUNRPC: Reserve a leading rq_bvec slot and
+  add svc_rqst_res_to_bvec()", "SUNRPC: Send TCP replies from rq_bvec",
+  "SUNRPC: Send UDP replies from rq_bvec" or "SUNRPC: Remove
+  svc_sock::sk_bvec", so they are dropped, and svcsock sends replies as
+  it did before them
+- nfs-testing-canary takes "NFS: Commit O_DIRECT writes to the DS when
+  the layout came late": an O_DIRECT write started before the inode had
+  a layout header took no pNFS commit ops, so the WRITEs it then sent to
+  a data server were committed to the MDS, and resent FILE_SYNC when the
+  verifiers did not match; the commit ops are now copied when a WRITE
+  that used a layout segment completes
+- The topics built on nfsd-7.5 and on nfs-testing-canary are restacked,
+  and the nfsd-testing-canary-dontcache-LOCALIO base merge and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge rebuilt
+
 * Fri Dec 18 2026 Mike Snitzer <snitzer@kernel.org> [7.3.9-28]
 - nfsd-testing-canary-dontcache takes a reworked "mm, iomap: drop a
   DONTCACHE_DELAYED folio that is never fully written" in place of the

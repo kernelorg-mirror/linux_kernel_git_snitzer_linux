@@ -842,6 +842,8 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 			dreq->flags = NFS_ODIRECT_DO_COMMIT;
 		flags = dreq->flags;
 	}
+	if (hdr->lseg && !dreq->ds_cinfo.ops)
+		pnfs_init_ds_commit_info_ops(&dreq->ds_cinfo, inode);
 	end = dreq->io_start + (loff_t)dreq->count;
 	spin_unlock(&dreq->lock);
 

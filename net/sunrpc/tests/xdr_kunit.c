@@ -741,8 +741,7 @@ static struct svc_rqst *xdr_test_arg_iter_rqst(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, pages);
 	for (i = 0; i < XDR_TEST_ARG_MAXPAGES; i++)
 		rqstp->rq_pages[i] = &pages[i];
-	rqstp->rq_bvec = kunit_kcalloc(test, XDR_TEST_ARG_MAXPAGES +
-				       RPCSVC_BVEC_HEADROOM,
+	rqstp->rq_bvec = kunit_kcalloc(test, XDR_TEST_ARG_MAXPAGES,
 				       sizeof(struct bio_vec), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, rqstp->rq_bvec);
 	return rqstp;

@@ -136,9 +136,6 @@ enum {
 	RPCSVC_MAXPAYLOAD_UDP	= 32 * 1024,
 };
 
-/* rq_bvec entries a transport can fill ahead of the Reply message */
-#define RPCSVC_BVEC_HEADROOM	1
-
 extern u32 svc_max_payload(const struct svc_rqst *rqstp);
 
 /*
@@ -232,8 +229,6 @@ struct svc_rqst {
 	struct page *		*rq_page_end;  /* one past the last reply page */
 
 	struct folio_batch	rq_fbatch;
-
-	/* Scratch array: ->xpo_recvfrom and ->xpo_sendto overwrite it */
 	struct bio_vec		*rq_bvec;
 
 	__be32			rq_xid;		/* transmission id */
@@ -469,8 +464,6 @@ struct svc_serv *svc_create(struct svc_program *, unsigned int,
 bool		   svc_rqst_replace_page(struct svc_rqst *rqstp,
 					 struct page *page);
 void		   svc_rqst_release_pages(struct svc_rqst *rqstp);
-int		   svc_rqst_res_to_bvec(struct svc_rqst *rqstp,
-					unsigned int skip);
 int		   svc_rqst_arg_iter_init(struct svc_rqst *rqstp,
 					  struct iov_iter *iter,
 					  size_t offset, size_t len);
