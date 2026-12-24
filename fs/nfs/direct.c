@@ -71,6 +71,8 @@ static const struct nfs_pgio_completion_ops nfs_direct_write_completion_ops;
 static const struct nfs_commit_completion_ops nfs_direct_commit_completion_ops;
 static void nfs_direct_write_complete(struct nfs_direct_req *dreq);
 static void nfs_direct_write_schedule_work(struct work_struct *work);
+static void nfs_direct_write_reschedule_reqs(struct nfs_direct_req *dreq,
+					     struct list_head *head);
 
 static inline void get_dreq(struct nfs_direct_req *dreq)
 {
@@ -219,7 +221,7 @@ static inline struct nfs_direct_req *nfs_direct_req_alloc(void)
 	init_completion(&dreq->completion);
 	INIT_LIST_HEAD(&dreq->mds_cinfo.list);
 	pnfs_init_ds_commit_info(&dreq->ds_cinfo);
-	INIT_WORK(&dreq->work, nfs_direct_write_schedule_work);
+	INIT_DELAYED_WORK(&dreq->work, nfs_direct_write_schedule_work);
 	spin_lock_init(&dreq->lock);
 
 	return dreq;
@@ -304,6 +306,8 @@ static void nfs_direct_read_completion(struct nfs_pgio_header *hdr)
 
 	spin_lock(&dreq->lock);
 	if (test_bit(NFS_IOHDR_REDO, &hdr->flags)) {
+		if (test_bit(NFS_IOHDR_ERROR, &hdr->flags))
+			nfs_direct_count_bytes(dreq, hdr);
 		spin_unlock(&dreq->lock);
 		goto out_put;
 	}
@@ -330,8 +334,31 @@ out_put:
 	hdr->release(hdr);
 }
 
-static void nfs_read_sync_pgio_error(struct list_head *head, int error)
+/*
+ * The requests on @head were counted as started when they were added to
+ * the descriptor, but will now never be sent.  End the dreq at the
+ * lowest offset among them and report @error.
+ */
+static void nfs_direct_pgio_error(struct nfs_direct_req *dreq,
+				  struct list_head *head, int error)
 {
+	struct nfs_page *req;
+
+	if (list_empty(head))
+		return;
+
+	spin_lock(&dreq->lock);
+	list_for_each_entry(req, head, wb_list)
+		nfs_direct_truncate_request(dreq, req);
+	if (!dreq->error)
+		dreq->error = error;
+	spin_unlock(&dreq->lock);
+}
+
+static void nfs_read_sync_pgio_error(struct nfs_pageio_descriptor *desc,
+				     struct list_head *head, int error)
+{
+	nfs_direct_pgio_error(desc->pg_dreq, head, error);
 	nfs_release_request_list(head);
 }
 
@@ -632,6 +659,11 @@ static void nfs_direct_write_reschedule(struct nfs_direct_req *dreq)
 		}
 	}
 
+	spin_lock(&dreq->lock);
+	if (desc.pg_error == -EAGAIN &&
+	    dreq->flags == NFS_ODIRECT_RESCHED_WRITES)
+		dreq->work_delay = HZ;
+	spin_unlock(&dreq->lock);
 	if (put_dreq(dreq))
 		nfs_direct_write_complete(dreq);
 }
@@ -767,10 +799,12 @@ static void nfs_direct_write_finish(struct nfs_direct_req *dreq)
 
 static void nfs_direct_write_schedule_work(struct work_struct *work)
 {
-	struct nfs_direct_req *dreq = container_of(work, struct nfs_direct_req, work);
+	struct nfs_direct_req *dreq = container_of(to_delayed_work(work),
+						   struct nfs_direct_req, work);
 	int flags = dreq->flags;
 
 	dreq->flags = 0;
+	dreq->work_delay = 0;
 	switch (flags) {
 		case NFS_ODIRECT_DO_COMMIT:
 			/* dreq may be freed by a concurrent completion after this */
@@ -813,7 +847,8 @@ static void nfs_direct_write_complete(struct nfs_direct_req *dreq)
 			return;
 		}
 	}
-	queue_work(nfsiod_workqueue, &dreq->work); /* Calls nfs_direct_write_schedule_work */
+	/* Calls nfs_direct_write_schedule_work */
+	queue_delayed_work(nfsiod_workqueue, &dreq->work, dreq->work_delay);
 }
 
 static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
@@ -831,6 +866,8 @@ static void nfs_direct_write_completion(struct nfs_pgio_header *hdr)
 
 	spin_lock(&dreq->lock);
 	if (test_bit(NFS_IOHDR_REDO, &hdr->flags)) {
+		if (test_bit(NFS_IOHDR_ERROR, &hdr->flags))
+			nfs_direct_count_bytes(dreq, hdr);
 		spin_unlock(&dreq->lock);
 		goto out_put;
 	}
@@ -911,10 +948,22 @@ out_put:
 	hdr->release(hdr);
 }
 
-static void nfs_write_sync_pgio_error(struct list_head *head, int error)
+static void nfs_write_sync_pgio_error(struct nfs_pageio_descriptor *desc,
+				      struct list_head *head, int error)
 {
+	struct nfs_direct_req *dreq = desc->pg_dreq;
 	struct nfs_page *req;
 
+	/*
+	 * -EAGAIN asks for the requests to be sent again.  Reschedule them
+	 * instead of dropping WRITEs that were already counted as started.
+	 */
+	if (error == -EAGAIN) {
+		nfs_direct_write_reschedule_reqs(dreq, head);
+		return;
+	}
+
+	nfs_direct_pgio_error(dreq, head, error);
 	while (!list_empty(head)) {
 		req = nfs_list_entry(head->next);
 		nfs_list_remove_request(req);
@@ -922,26 +971,36 @@ static void nfs_write_sync_pgio_error(struct list_head *head, int error)
 	}
 }
 
-static void nfs_direct_write_reschedule_io(struct nfs_pgio_header *hdr)
+/*
+ * Move the requests on @head to the commit list and set
+ * NFS_ODIRECT_RESCHED_WRITES, so that nfs_direct_write_reschedule()
+ * sends them again.
+ */
+static void nfs_direct_write_reschedule_reqs(struct nfs_direct_req *dreq,
+					     struct list_head *head)
 {
-	struct nfs_direct_req *dreq = hdr->dreq;
 	struct nfs_page *req;
 	struct nfs_commit_info cinfo;
-
-	trace_nfs_direct_write_reschedule_io(dreq);
 
 	nfs_init_cinfo_from_dreq(&cinfo, dreq);
 	spin_lock(&dreq->lock);
 	if (dreq->error == 0)
 		dreq->flags = NFS_ODIRECT_RESCHED_WRITES;
-	set_bit(NFS_IOHDR_REDO, &hdr->flags);
 	spin_unlock(&dreq->lock);
-	while (!list_empty(&hdr->pages)) {
-		req = nfs_list_entry(hdr->pages.next);
+	while (!list_empty(head)) {
+		req = nfs_list_entry(head->next);
 		nfs_list_remove_request(req);
 		nfs_unlock_request(req);
 		nfs_mark_request_commit(req, NULL, &cinfo, 0);
 	}
+}
+
+static void nfs_direct_write_reschedule_io(struct nfs_pgio_header *hdr)
+{
+	trace_nfs_direct_write_reschedule_io(hdr->dreq);
+
+	set_bit(NFS_IOHDR_REDO, &hdr->flags);
+	nfs_direct_write_reschedule_reqs(hdr->dreq, &hdr->pages);
 }
 
 static const struct nfs_pgio_completion_ops nfs_direct_write_completion_ops = {
@@ -1016,6 +1075,13 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 			/* Exit on hard errors */
 			if (desc.pg_error < 0 && desc.pg_error != -EAGAIN) {
 				result = desc.pg_error;
+				/* Part of req or a mirror's copy may be sent */
+				spin_lock(&dreq->lock);
+				if (requested_bytes < dreq->max_count)
+					dreq->max_count = requested_bytes;
+				if (requested_bytes < dreq->count)
+					dreq->count = requested_bytes;
+				spin_unlock(&dreq->lock);
 				nfs_unlock_and_release_request(req);
 				nfs_release_request_list(&nfs_page_list);
 				break;
@@ -1074,7 +1140,8 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
 	if (put_dreq(dreq)) {
 		if (dreq->iocb) {
 			trace_nfs_direct_write_complete(dreq);
-			queue_work(nfsiod_workqueue, &dreq->work);
+			queue_delayed_work(nfsiod_workqueue, &dreq->work,
+					   dreq->work_delay);
 		} else
 			nfs_direct_write_complete(dreq);
 	}

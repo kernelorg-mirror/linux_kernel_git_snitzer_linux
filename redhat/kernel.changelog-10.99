@@ -1,3 +1,51 @@
+* Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-31]
+- nfs-testing-canary takes "NFS: Restore O_DIRECT error reporting for a
+  failed pNFS resend", "NFS: Factor nfs_direct_write_reschedule_reqs()
+  out of reschedule_io" and "NFS: Report O_DIRECT requests that a pageio
+  descriptor drops". An O_DIRECT read or write now returns the error
+  when its pNFS resend fails, or when a pageio descriptor drops requests
+  it never sent. Before, it returned 0, which an application takes as
+  EOF, or reported a short count as complete. Write requests that a
+  descriptor refuses with -EAGAIN are now sent again, not released
+- nfs-testing-canary takes "NFS: send every mirror when one of them can
+  take no more" and "pNFS/flexfiles: don't switch a busy mirrored write
+  descriptor to the MDS". When one mirror of a mirrored write falls back
+  to the MDS, the requests queued on the other mirrors are no longer
+  stranded with their folios left in writeback
+- nfs-testing-canary takes "NFS: make the O_DIRECT write work a
+  delayed_work" and "NFS: wait before resending an O_DIRECT write that
+  was refused again". An O_DIRECT write resend that is refused again
+  now waits a second before the next try. Before, nfsiod resent it in
+  a loop until a layout was available
+- nfs-testing-canary takes "pNFS/flexfiles: look for a deviceid in the
+  layout's segments", "pNFS: add a layout segment hold that doesn't keep
+  the layout in use", "pNFS: don't keep a layout in use from an idle
+  pageio descriptor" and "pNFS: don't keep a layout in use from a commit
+  bucket". A pageio descriptor or commit bucket with no I/O in flight
+  now holds its layout segment without keeping the layout in use. A
+  layout recall no longer waits on a writer blocked on a folio lock or
+  in a page fault
+- nfs-testing-canary takes "NFS: wait and resend a folio refused with
+  -EAGAIN in nfs_wb_folio()". A read(2) or write(2) no longer fails with
+  EAGAIN when a layout driver refuses the folio's write, for example
+  while a layout is recalled
+- nfs-testing-canary takes "pNFS: answer a file recall with
+  NFS4ERR_DELAY while I/O drains". A recall of a layout whose stateid
+  was invalidated without a LAYOUTRETURN gets NFS4ERR_DELAY while I/O
+  still uses its segments. Before, the client answered
+  NFS4ERR_NOMATCHING_LAYOUT, and the server took the layout as returned
+- nfs-testing-canary-reduce-i_lock-contention's "pNFS/flexfiles: look up
+  the cached layout segment without inode->i_lock" is adapted to the
+  layout segment hold: the pageio descriptor holds the cached segment
+  the lookup returns, as it holds any other
+- nfs-testing-canary-reduce-ff-layout-contention drops "pNFS: hand the
+  page I/O descriptor's layout segment reference to the header". The
+  descriptor now holds its segment and has no reference to hand over.
+  "NFS: finish stable O_DIRECT writes without the nfsiod round trip" is
+  adapted to the O_DIRECT write work being a delayed_work
+- The topics built on nfs-testing-canary are restacked, and the
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merge is rebuilt
+
 * Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-30]
 - Rebase all branches on kernel-7.3.10-0
 - configs leaves CONFIG_DRM_AST_DISABLE_WRITECOMBINE, new in v7.3.10,

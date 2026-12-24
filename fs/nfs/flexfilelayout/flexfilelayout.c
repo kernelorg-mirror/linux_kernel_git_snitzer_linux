@@ -374,7 +374,7 @@ ff_layout_get_lseg_hint(struct pnfs_layout_hdr *lo, enum pnfs_iomode iomode)
 	return rcu_dereference(FF_LAYOUT_FROM_HDR(lo)->lseg_hint[ff_layout_hint_idx(iomode)]);
 }
 
-/* Caller holds a reference on @lseg, so ff_layout_free_lseg() cannot run */
+/* Caller holds @lseg, so ff_layout_free_lseg() cannot run */
 static void
 ff_layout_set_lseg_hint(struct pnfs_layout_segment *lseg,
 			enum pnfs_iomode iomode)
@@ -401,27 +401,30 @@ ff_layout_clear_lseg_hint(struct nfs4_flexfile_layout *ffl,
 }
 
 /*
- * pnfs_update_layout() for the per-I/O pg_init paths: try the lockless
- * lookup of the cached segment first, fall back to the full thing.
+ * pnfs_pgio_update_layout() for the per-I/O pg_init paths: try the lockless
+ * lookup of the cached segment first, fall back to the full thing.  The
+ * descriptor holds the segment it gets.
  */
-static struct pnfs_layout_segment *
-ff_layout_update_layout(struct nfs_pageio_descriptor *pgio,
-			struct nfs_page *req, enum pnfs_iomode iomode,
-			bool strict_iomode)
+static int
+ff_layout_pgio_update_layout(struct nfs_pageio_descriptor *pgio,
+			     struct nfs_page *req, enum pnfs_iomode iomode,
+			     bool strict_iomode)
 {
-	struct nfs_open_context *ctx = nfs_req_openctx(req);
 	struct pnfs_layout_segment *lseg;
+	int err;
 
-	lseg = pnfs_lookup_cached_lseg(pgio->pg_inode, ctx, req_offset(req),
-				       req->wb_bytes, iomode, strict_iomode);
-	if (lseg)
-		return lseg;
-	lseg = pnfs_update_layout(pgio->pg_inode, ctx, req_offset(req),
-				  req->wb_bytes, iomode, strict_iomode,
-				  nfs_io_gfp_mask());
-	if (!IS_ERR_OR_NULL(lseg))
-		ff_layout_set_lseg_hint(lseg, iomode);
-	return lseg;
+	lseg = pnfs_lookup_cached_lseg(pgio->pg_inode, nfs_req_openctx(req),
+				       req_offset(req), req->wb_bytes, iomode,
+				       strict_iomode);
+	if (lseg) {
+		pgio->pg_lseg = pnfs_lseg_ref_to_hold(lseg);
+		return 0;
+	}
+	err = pnfs_pgio_update_layout(pgio, req, req->wb_bytes, iomode,
+				      strict_iomode);
+	if (!err && pgio->pg_lseg)
+		ff_layout_set_lseg_hint(pgio->pg_lseg, iomode);
+	return err;
 }
 
 static bool
@@ -1059,13 +1062,9 @@ ff_layout_pg_get_read(struct nfs_pageio_descriptor *pgio,
 		      struct nfs_page *req,
 		      bool strict_iomode)
 {
-	pnfs_put_lseg(pgio->pg_lseg);
-	pgio->pg_lseg = ff_layout_update_layout(pgio, req, IOMODE_READ,
-						strict_iomode);
-	if (IS_ERR(pgio->pg_lseg)) {
-		pgio->pg_error = PTR_ERR(pgio->pg_lseg);
-		pgio->pg_lseg = NULL;
-	}
+	pnfs_lseg_release(pgio->pg_lseg);
+	pgio->pg_lseg = NULL;
+	ff_layout_pgio_update_layout(pgio, req, IOMODE_READ, strict_iomode);
 }
 
 /*
@@ -1246,6 +1245,22 @@ out_mds:
 	nfs_pageio_reset_read_mds(pgio);
 }
 
+/*
+ * Switching to the MDS discards the mirror array, so it must not happen while
+ * any mirror still holds requests.
+ */
+static bool ff_layout_pg_mirrors_busy(struct nfs_pageio_descriptor *pgio)
+{
+	u32 i;
+
+	if (pgio->pg_mirror_count == 1)
+		return false;
+	for (i = 0; i < pgio->pg_mirror_count; i++)
+		if (!list_empty(&pgio->pg_mirrors[i].pg_list))
+			return true;
+	return false;
+}
+
 static void
 ff_layout_pg_init_write(struct nfs_pageio_descriptor *pgio,
 			struct nfs_page *req)
@@ -1259,13 +1274,8 @@ ff_layout_pg_init_write(struct nfs_pageio_descriptor *pgio,
 retry:
 	pnfs_generic_pg_check_layout(pgio, req);
 	if (!pgio->pg_lseg) {
-		pgio->pg_lseg = ff_layout_update_layout(pgio, req, IOMODE_RW,
-							false);
-		if (IS_ERR(pgio->pg_lseg)) {
-			pgio->pg_error = PTR_ERR(pgio->pg_lseg);
-			pgio->pg_lseg = NULL;
+		if (ff_layout_pgio_update_layout(pgio, req, IOMODE_RW, false))
 			return;
-		}
 	}
 	/* If no lseg, fall back to write through mds */
 	if (pgio->pg_lseg == NULL)
@@ -1318,6 +1328,8 @@ out_eagain:
 	pgio->pg_error = -EAGAIN;
 	return;
 out_mds:
+	if (ff_layout_pg_mirrors_busy(pgio))
+		goto out_eagain;
 	trace_pnfs_mds_fallback_pg_init_write(pgio->pg_inode,
 			0, NFS4_MAX_UINT64, IOMODE_RW,
 			NFS_I(pgio->pg_inode)->layout,
@@ -1336,13 +1348,8 @@ ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 	bool no_fallback;
 
 	if (!pgio->pg_lseg) {
-		pgio->pg_lseg = ff_layout_update_layout(pgio, req, IOMODE_RW,
-							false);
-		if (IS_ERR(pgio->pg_lseg)) {
-			pgio->pg_error = PTR_ERR(pgio->pg_lseg);
-			pgio->pg_lseg = NULL;
+		if (ff_layout_pgio_update_layout(pgio, req, IOMODE_RW, false))
 			goto out;
-		}
 	}
 	if (pgio->pg_lseg) {
 		/*
@@ -1356,13 +1363,10 @@ ff_layout_pg_get_mirror_count_write(struct nfs_pageio_descriptor *pgio,
 		 * (which re-checks the count), by the NULL case above
 		 * (whose result nfs_pageio_setup_mirroring() immediately
 		 * makes pg_mirror_count) or dropped, and pg_mirror_count
-		 * only changes to what this function returns.  The segment
-		 * reference moved to the last pgio header by
-		 * pnfs_pg_hdr_lseg() leaves pg_lseg NULL, with every list
-		 * empty, so that takes the slow path too.  Answer from the
-		 * descriptor
-		 * and leave the segment's cacheline, which shares a line
-		 * with pls_refcount, alone for pages 2..n of an RPC.
+		 * only changes to what this function returns.  Answer from
+		 * the descriptor and leave the segment's cacheline, which
+		 * shares a line with pls_refcount, alone for pages 2..n of
+		 * an RPC.
 		 */
 		if (pgio->pg_mirror_idx < pgio->pg_mirror_count &&
 		    !list_empty(&pgio->pg_mirrors[pgio->pg_mirror_idx].pg_list))
@@ -2559,6 +2563,7 @@ ff_layout_write_pagelist(struct nfs_pgio_header *hdr, int sync)
 	u32 idx = hdr->pgio_mirror_idx;
 	u32 dss_id;
 	bool ds_fatal_error = false;
+	bool ds_clnt_error = false;
 
 	mirror = FF_LAYOUT_COMP(lseg, idx);
 	dss_id = nfs4_ff_layout_calc_dss_id(
@@ -2575,8 +2580,10 @@ ff_layout_write_pagelist(struct nfs_pgio_header *hdr, int sync)
 
 	ds_clnt = nfs4_ff_find_or_create_ds_client(mirror_ds, ds->ds_clp,
 						   hdr->inode);
-	if (IS_ERR(ds_clnt))
+	if (IS_ERR(ds_clnt)) {
+		ds_clnt_error = true;
 		goto out_failed;
+	}
 
 	ds_cred = ff_layout_get_ds_cred(mirror, &lseg->pls_range, hdr->cred,
 					mirror_ds, dss_id);
@@ -2629,21 +2636,30 @@ ff_layout_write_pagelist(struct nfs_pgio_header *hdr, int sync)
 
 out_failed:
 	nfs4_ff_layout_put_deviceid(mirror_ds);
-	if (ff_layout_avoid_mds_available_ds(lseg) && !ds_fatal_error)
+	/*
+	 * The DS is already prepared when its RPC client can't be created,
+	 * so a retry on this layout would fail the same way at once.
+	 */
+	if (ff_layout_avoid_mds_available_ds(lseg) && !ds_fatal_error &&
+	    !ds_clnt_error)
 		return PNFS_TRY_AGAIN;
-	if (ff_layout_no_fallback_to_mds(lseg)) {
-		/*
-		 * FF_FLAGS_NO_IO_THRU_MDS: force fresh LAYOUTGET,
-		 * never fall through to MDS I/O.
-		 */
+	if (!ff_layout_no_fallback_to_mds(lseg) &&
+	    FF_LAYOUT_MIRROR_COUNT(lseg) == 1) {
+		trace_pnfs_mds_fallback_write_pagelist(hdr->inode,
+				hdr->args.offset, hdr->args.count,
+				IOMODE_RW, NFS_I(hdr->inode)->layout, lseg);
+		return PNFS_NOT_ATTEMPTED;
+	}
+	/*
+	 * FF_FLAGS_NO_IO_THRU_MDS forbids MDS I/O, and
+	 * pnfs_write_through_mds() cannot switch a mirrored descriptor, so
+	 * retry.  A fatal error is no evidence against the DS: keep the
+	 * layout then, and let pg_init of the retry prepare the DS again.
+	 */
+	if (!ds_fatal_error)
 		pnfs_error_mark_layout_for_return(hdr->inode, lseg,
 						  &mirror->dss[dss_id].devid);
-		return PNFS_TRY_AGAIN;
-	}
-	trace_pnfs_mds_fallback_write_pagelist(hdr->inode,
-			hdr->args.offset, hdr->args.count,
-			IOMODE_RW, NFS_I(hdr->inode)->layout, lseg);
-	return PNFS_NOT_ATTEMPTED;
+	return PNFS_TRY_AGAIN;
 }
 
 static struct nfs_fh *
@@ -2815,19 +2831,35 @@ next:
 	}
 }
 
-/* Called under @lo's inode i_lock. */
-static bool ff_layout_references_deviceid(struct pnfs_layout_hdr *lo,
-					  const struct nfs4_deviceid *id)
+static bool ff_lseg_references_deviceid(struct pnfs_layout_segment *lseg,
+					const struct nfs4_deviceid *id)
 {
-	struct nfs4_flexfile_layout *flo = FF_LAYOUT_FROM_HDR(lo);
 	struct nfs4_ff_layout_mirror *mirror;
-	u32 dss_id;
+	u32 idx, dss_id;
 
-	list_for_each_entry(mirror, &flo->mirrors, mirrors)
+	for (idx = 0; idx < FF_LAYOUT_MIRROR_COUNT(lseg); idx++) {
+		mirror = FF_LAYOUT_COMP(lseg, idx);
 		for (dss_id = 0; dss_id < mirror->dss_count; dss_id++)
 			if (memcmp(&mirror->dss[dss_id].devid, id,
 				   sizeof(*id)) == 0)
 				return true;
+	}
+	return false;
+}
+
+/* Called under @lo's inode i_lock. */
+static bool ff_layout_references_deviceid(struct pnfs_layout_hdr *lo,
+					  const struct nfs4_deviceid *id)
+{
+	struct pnfs_layout_segment *lseg;
+
+	list_for_each_entry(lseg, &lo->plh_segs, pls_list)
+		if (ff_lseg_references_deviceid(lseg, id))
+			return true;
+	/* The server has these until their LAYOUTRETURN is done */
+	list_for_each_entry(lseg, &lo->plh_return_segs, pls_list)
+		if (ff_lseg_references_deviceid(lseg, id))
+			return true;
 	return false;
 }
 
