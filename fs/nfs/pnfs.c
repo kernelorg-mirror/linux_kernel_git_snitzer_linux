@@ -2152,9 +2152,15 @@ pnfs_find_lseg(struct pnfs_layout_hdr *lo,
  * to the MDS or over pNFS
  *
  * The nfs_inode read_io and write_io fields are cumulative counters reset
- * when there are no layout segments. Note that in pnfs_update_layout iomode
- * is set to IOMODE_READ for a READ request, and set to IOMODE_RW for a
- * WRITE request.
+ * when there are no layout segments.  They are only maintained once an open
+ * context of the inode has received an I/O-size threshold (see
+ * NFS_INO_MDSTHRESHOLD_IO), which is the only case in which they are read
+ * below; I/O issued before any open of the inode received such a threshold
+ * is not counted, so the totals read here can be smaller than the I/O the
+ * inode has really done, which keeps them below the threshold, and so keeps
+ * this test returning true, for longer.  Note that in pnfs_update_layout
+ * iomode is set to IOMODE_READ for a READ request, and set to IOMODE_RW
+ * for a WRITE request.
  *
  * A return of true means use MDS I/O, so for a file whose layout forbids
  * that (see NFS_INO_NO_IO_THRU_MDS) the hint is not evaluated at all:
@@ -4014,14 +4020,23 @@ pnfs_set_layoutcommit(struct inode *inode, struct pnfs_layout_segment *lseg,
 	bool mark_as_dirty = false;
 
 	spin_lock(&inode->i_lock);
-	if (!test_and_set_bit(NFS_INO_LAYOUTCOMMIT, &nfsi->flags)) {
+	/*
+	 * Every write completion lands here.  NFS_INO_LAYOUTCOMMIT and
+	 * NFS_LSEG_LAYOUTCOMMIT are only ever set or cleared under
+	 * inode->i_lock, which we hold, so a plain test_bit() is exact and
+	 * spares the shared nfs_inode and lseg cachelines a locked RMW when
+	 * the bits are already set (the common case under sustained I/O).
+	 */
+	if (!test_bit(NFS_INO_LAYOUTCOMMIT, &nfsi->flags)) {
+		set_bit(NFS_INO_LAYOUTCOMMIT, &nfsi->flags);
 		nfsi->layout->plh_lwb = end_pos;
 		mark_as_dirty = true;
 		dprintk("%s: Set layoutcommit for inode %llu ",
 			__func__, inode->i_ino);
 	} else if (end_pos > nfsi->layout->plh_lwb)
 		nfsi->layout->plh_lwb = end_pos;
-	if (!test_and_set_bit(NFS_LSEG_LAYOUTCOMMIT, &lseg->pls_flags)) {
+	if (!test_bit(NFS_LSEG_LAYOUTCOMMIT, &lseg->pls_flags)) {
+		set_bit(NFS_LSEG_LAYOUTCOMMIT, &lseg->pls_flags);
 		/* references matched in nfs4_layoutcommit_release */
 		pnfs_get_lseg(lseg);
 	}
