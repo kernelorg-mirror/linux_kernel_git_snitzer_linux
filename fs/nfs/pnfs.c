@@ -378,7 +378,9 @@ pnfs_clear_layoutreturn_info(struct pnfs_layout_hdr *lo)
 	lo->plh_return_seq = 0;
 	clear_bit(NFS_LAYOUT_RETURN_REQUESTED, &lo->plh_flags);
 	list_for_each_entry(lseg, &lo->plh_segs, pls_list) {
-		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags))
+		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags) ||
+		    !nfs4_stateid_match_other(&lseg->pls_stateid,
+					      &lo->plh_stateid))
 			continue;
 		pnfs_set_plh_return_info(lo, lseg->pls_range.iomode, 0);
 	}

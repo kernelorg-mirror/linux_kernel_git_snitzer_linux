@@ -1681,7 +1681,7 @@ DEFINE_NFS4_IDMAP_EVENT(nfs4_map_uid_to_name);
 DEFINE_NFS4_IDMAP_EVENT(nfs4_map_gid_to_group);
 
 #define NFS4_LSEG_LAYOUT_STATEID_HASH(lseg) \
-	(lseg ? nfs_stateid_hash(&lseg->pls_layout->plh_stateid) : 0)
+	(lseg ? nfs_stateid_hash(&lseg->pls_stateid) : 0)
 
 DECLARE_EVENT_CLASS(nfs4_read_event,
 		TP_PROTO(
