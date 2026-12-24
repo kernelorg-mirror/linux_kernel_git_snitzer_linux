@@ -378,7 +378,9 @@ pnfs_clear_layoutreturn_info(struct pnfs_layout_hdr *lo)
 	lo->plh_return_seq = 0;
 	clear_bit(NFS_LAYOUT_RETURN_REQUESTED, &lo->plh_flags);
 	list_for_each_entry(lseg, &lo->plh_segs, pls_list) {
-		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags))
+		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags) ||
+		    !nfs4_stateid_match_other(&lseg->pls_stateid,
+					      &lo->plh_stateid))
 			continue;
 		pnfs_set_plh_return_info(lo, lseg->pls_range.iomode, 0);
 	}
@@ -604,7 +606,7 @@ pnfs_init_lseg(struct pnfs_layout_hdr *lo, struct pnfs_layout_segment *lseg,
 	set_bit(NFS_LSEG_VALID, &lseg->pls_flags);
 	lseg->pls_layout = lo;
 	lseg->pls_range = *range;
-	lseg->pls_seq = be32_to_cpu(stateid->seqid);
+	nfs4_stateid_copy(&lseg->pls_stateid, stateid);
 }
 
 /*
@@ -720,8 +722,13 @@ static bool
 pnfs_cache_lseg_for_layoutreturn(struct pnfs_layout_hdr *lo,
 		struct pnfs_layout_segment *lseg)
 {
+	/*
+	 * An lseg from an earlier layout stateid can't be returned with this
+	 * one: its seqid never matches, and we'd retry the return forever.
+	 */
 	if (test_and_clear_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags) &&
-	    pnfs_layout_is_valid(lo)) {
+	    pnfs_layout_is_valid(lo) &&
+	    nfs4_stateid_match_other(&lseg->pls_stateid, &lo->plh_stateid)) {
 		pnfs_set_plh_return_info(lo, lseg->pls_range.iomode, 0);
 		list_move_tail(&lseg->pls_list, &lo->plh_return_segs);
 		return true;
@@ -824,7 +831,7 @@ pnfs_match_lseg_recall(const struct pnfs_layout_segment *lseg,
 		const struct pnfs_layout_range *recall_range,
 		u32 seq)
 {
-	if (seq != 0 && pnfs_seqid_is_newer(lseg->pls_seq, seq))
+	if (seq != 0 && pnfs_seqid_is_newer(be32_to_cpu(lseg->pls_stateid.seqid), seq))
 		return false;
 	if (recall_range == NULL)
 		return true;
@@ -864,7 +871,7 @@ pnfs_mark_matching_lsegs_invalid(struct pnfs_layout_hdr *lo,
 		if (pnfs_match_lseg_recall(lseg, recall_range, seq)) {
 			dprintk("%s: freeing lseg %p iomode %d seq %u "
 				"offset %llu length %llu\n", __func__,
-				lseg, lseg->pls_range.iomode, lseg->pls_seq,
+				lseg, lseg->pls_range.iomode, be32_to_cpu(lseg->pls_stateid.seqid),
 				lseg->pls_range.offset, lseg->pls_range.length);
 			if (mark_lseg_invalid(lseg, tmp_list))
 				continue;

@@ -1,3 +1,20 @@
+* Thu Dec 24 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-32]
+- nfs-for-7.5-1's "SUNRPC: Split recv_lock out of xprt->queue_lock"
+  takes the fix Linus made when he merged nfs-for-7.5-1 (86d355d34e65).
+  xprt_mark_matching_reqs_disconnect_on_release() now walks the receive
+  queue under recv_lock. Before, it walked it under queue_lock, which no
+  longer protects the receive queue
+- nfs-testing-canary takes Linus's "pNFS: Don't queue lsegs from an old
+  layout stateid for return" and "pNFS: Don't request a return for an
+  lseg from an old layout stateid", which has the two changes Trond
+  asked for in his review. A layout segment from an earlier layout
+  stateid is no longer queued for, or asked to be in, a LAYOUTRETURN.
+  Before, the client could send LAYOUTRETURNs in a loop and all I/O to
+  the file waited behind them
+- The topics built on nfs-for-7.5-1 and nfs-testing-canary are
+  restacked, and the nfsd-testing-canary-dontcache-LOCALIO and
+  nfs-testing-canary-reduce-i_lock-contention-LOCALIO merges are rebuilt
+
 * Wed Dec 23 2026 Mike Snitzer <snitzer@kernel.org> [7.3.10-31]
 - nfs-testing-canary takes "NFS: Restore O_DIRECT error reporting for a
   failed pNFS resend", "NFS: Factor nfs_direct_write_reschedule_reqs()

@@ -1471,7 +1471,6 @@ xprt_request_matches(const struct rpc_rqst *req,
 static void
 xprt_request_mark_disconnect_on_release(struct rpc_xprt *xprt,
 					struct rpc_rqst *req)
-	__must_hold(&xprt->queue_lock)
 {
 	spin_lock(&xprt->transport_lock);
 	req->rq_disconnect_on_release = true;
@@ -1488,15 +1487,16 @@ xprt_request_mark_disconnect_on_release(struct rpc_xprt *xprt,
  * @data: caller data forwarded to @fnmatch
  *
  * @fnmatch must not sleep and must be safe to call while xprt->queue_lock
- * is held.
+ * or xprt->recv_lock is held.
  *
- * Walks the transmit queue (including per-owner rq_xmit2 chains) and the
- * receive tree under xprt->queue_lock and marks each matching rpc_rqst so
- * that xprt_release() will conditionally disconnect the transport against
- * that request's rq_connect_cookie. Requests remain eligible for marking
- * while they are present on a transport queue. The marker is set under
- * xprt->transport_lock, nested inside xprt->queue_lock, and xprt_release()
- * consumes it with xprt->transport_lock held after removing queue membership.
+ * Walks the transmit queue (including per-owner rq_xmit2 chains) under
+ * xprt->queue_lock and the receive tree under xprt->recv_lock, and marks
+ * each matching rpc_rqst so that xprt_release() will conditionally
+ * disconnect the transport against that request's rq_connect_cookie.
+ * Requests remain eligible for marking while they are present on a
+ * transport queue. The marker is set under xprt->transport_lock, nested
+ * inside the lock of the queue being walked, and xprt_release() consumes it
+ * with xprt->transport_lock held after removing queue membership.
  *
  * The @clnt qualification preserves the selection domain of
  * rpc_cancel_tasks(). An rpc_xprt may be shared by multiple rpc_clnt
@@ -1522,12 +1522,15 @@ xprt_mark_matching_reqs_disconnect_on_release(struct rpc_xprt *xprt,
 									pos);
 		}
 	}
+	spin_unlock(&xprt->queue_lock);
+
+	spin_lock(&xprt->recv_lock);
 	for (n = rb_first(&xprt->recv_queue); n; n = rb_next(n)) {
 		req = rb_entry(n, struct rpc_rqst, rq_recv);
 		if (xprt_request_matches(req, clnt, fnmatch, data))
 			xprt_request_mark_disconnect_on_release(xprt, req);
 	}
-	spin_unlock(&xprt->queue_lock);
+	spin_unlock(&xprt->recv_lock);
 }
 
 /**

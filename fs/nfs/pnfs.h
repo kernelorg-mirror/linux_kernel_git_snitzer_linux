@@ -79,7 +79,7 @@ struct pnfs_layout_segment {
 	struct pnfs_layout_range pls_range;
 	refcount_t pls_refcount;
 	refcount_t pls_hold;
-	u32 pls_seq;
+	nfs4_stateid pls_stateid;	/* from the LAYOUTGET reply */
 	unsigned long pls_flags;
 	struct pnfs_layout_hdr *pls_layout;
 };
