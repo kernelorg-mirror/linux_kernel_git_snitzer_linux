@@ -34,7 +34,8 @@
 		{ NFS_ATTR_FATTR_OWNER_NAME, "OWNER_NAME" }, \
 		{ NFS_ATTR_FATTR_GROUP_NAME, "GROUP_NAME" }, \
 		{ NFS_ATTR_FATTR_BTIME, "BTIME" }, \
-		{ NFS_ATTR_FATTR_UNCACHEABLE_FILE_DATA, "UNCACHEABLE_FILE_DATA" })
+		{ NFS_ATTR_FATTR_UNCACHEABLE_FILE_DATA, "UNCACHEABLE_FILE_DATA" }, \
+		{ NFS_ATTR_FATTR_UNCACHEABLE_DIRENT_METADATA, "UNCACHEABLE_DIRENT_METADATA" })
 
 DECLARE_EVENT_CLASS(nfs4_clientid_event,
 		TP_PROTO(
@@ -1680,7 +1681,7 @@ DEFINE_NFS4_IDMAP_EVENT(nfs4_map_uid_to_name);
 DEFINE_NFS4_IDMAP_EVENT(nfs4_map_gid_to_group);
 
 #define NFS4_LSEG_LAYOUT_STATEID_HASH(lseg) \
-	(lseg ? nfs_stateid_hash(&lseg->pls_layout->plh_stateid) : 0)
+	(lseg ? nfs_stateid_hash(&lseg->pls_stateid) : 0)
 
 DECLARE_EVENT_CLASS(nfs4_read_event,
 		TP_PROTO(
@@ -1724,7 +1725,8 @@ DECLARE_EVENT_CLASS(nfs4_read_event,
 				be32_to_cpu(state->stateid.seqid);
 			__entry->stateid_hash =
 				nfs_stateid_hash(&state->stateid);
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),
@@ -1796,7 +1798,8 @@ DECLARE_EVENT_CLASS(nfs4_write_event,
 				be32_to_cpu(state->stateid.seqid);
 			__entry->stateid_hash =
 				nfs_stateid_hash(&state->stateid);
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),
@@ -1859,7 +1862,8 @@ DECLARE_EVENT_CLASS(nfs4_commit_event,
 			__entry->offset = data->args.offset;
 			__entry->count = data->args.count;
 			__entry->error = error < 0 ? -error : 0;
-			__entry->layoutstateid_seq = lseg ? lseg->pls_seq : 0;
+			__entry->layoutstateid_seq = lseg ?
+				be32_to_cpu(lseg->pls_stateid.seqid) : 0;
 			__entry->layoutstateid_hash =
 				NFS4_LSEG_LAYOUT_STATEID_HASH(lseg);
 		),

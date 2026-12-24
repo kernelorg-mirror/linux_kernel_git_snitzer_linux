@@ -378,7 +378,9 @@ pnfs_clear_layoutreturn_info(struct pnfs_layout_hdr *lo)
 	lo->plh_return_seq = 0;
 	clear_bit(NFS_LAYOUT_RETURN_REQUESTED, &lo->plh_flags);
 	list_for_each_entry(lseg, &lo->plh_segs, pls_list) {
-		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags))
+		if (!test_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags) ||
+		    !nfs4_stateid_match_other(&lseg->pls_stateid,
+					      &lo->plh_stateid))
 			continue;
 		pnfs_set_plh_return_info(lo, lseg->pls_range.iomode, 0);
 	}
@@ -595,18 +597,101 @@ pnfs_init_lseg(struct pnfs_layout_hdr *lo, struct pnfs_layout_segment *lseg,
 	INIT_LIST_HEAD(&lseg->pls_lc_list);
 	INIT_LIST_HEAD(&lseg->pls_commits);
 	refcount_set(&lseg->pls_refcount, 1);
+	refcount_set(&lseg->pls_hold, 1);
 	set_bit(NFS_LSEG_VALID, &lseg->pls_flags);
 	lseg->pls_layout = lo;
 	lseg->pls_range = *range;
-	lseg->pls_seq = be32_to_cpu(stateid->seqid);
+	nfs4_stateid_copy(&lseg->pls_stateid, stateid);
 }
 
+/*
+ * pls_refcount keeps a segment on its layout, where a recall or a return
+ * has to wait for it.  pls_hold only keeps the memory: the pls_refcount
+ * references share one hold between them.
+ */
 static void pnfs_free_lseg(struct pnfs_layout_segment *lseg)
 {
-	if (lseg != NULL) {
-		struct inode *inode = lseg->pls_layout->plh_inode;
-		NFS_SERVER(inode)->pnfs_curr_ld->free_lseg(lseg);
+	struct inode *inode;
+
+	if (!lseg || !refcount_dec_and_test(&lseg->pls_hold))
+		return;
+	inode = lseg->pls_layout->plh_inode;
+	NFS_SERVER(inode)->pnfs_curr_ld->free_lseg(lseg);
+}
+
+/**
+ * pnfs_lseg_hold - keep a layout segment allocated without keeping it in use
+ * @lseg: segment the caller has a reference to or holds
+ *
+ * A held segment and its layout header stay allocated, but the hold doesn't
+ * delay a recall or a return of the layout.
+ *
+ * Return: @lseg
+ */
+struct pnfs_layout_segment *pnfs_lseg_hold(struct pnfs_layout_segment *lseg)
+{
+	if (lseg) {
+		refcount_inc(&lseg->pls_hold);
+		pnfs_get_layout_hdr(lseg->pls_layout);
 	}
+	return lseg;
+}
+EXPORT_SYMBOL_GPL(pnfs_lseg_hold);
+
+/**
+ * pnfs_lseg_release - release a hold on a layout segment
+ * @lseg: held segment, or NULL
+ *
+ * Frees the segment if this was the last hold and it has no references.
+ * Takes the inode's i_lock, and can send a LAYOUTRETURN asynchronously.
+ */
+void pnfs_lseg_release(struct pnfs_layout_segment *lseg)
+{
+	struct pnfs_layout_hdr *lo;
+
+	if (!lseg)
+		return;
+	lo = lseg->pls_layout;
+	pnfs_free_lseg(lseg);
+	pnfs_put_layout_hdr(lo);
+}
+EXPORT_SYMBOL_GPL(pnfs_lseg_release);
+
+/**
+ * pnfs_lseg_ref_to_hold - trade a reference on a layout segment for a hold
+ * @lseg: result of pnfs_update_layout()
+ *
+ * Return: @lseg, to be released with pnfs_lseg_release() unless it is NULL
+ * or an error.
+ */
+struct pnfs_layout_segment *
+pnfs_lseg_ref_to_hold(struct pnfs_layout_segment *lseg)
+{
+	if (!IS_ERR_OR_NULL(lseg)) {
+		pnfs_lseg_hold(lseg);
+		pnfs_put_lseg(lseg);
+	}
+	return lseg;
+}
+EXPORT_SYMBOL_GPL(pnfs_lseg_ref_to_hold);
+
+/*
+ * Take a reference on a held segment to do I/O with, unless the segment
+ * has been invalidated.  NFS_LSEG_VALID is cleared before the layout's
+ * reference is dropped, so a recall either finds this reference or keeps
+ * it from being used.
+ */
+struct pnfs_layout_segment *
+pnfs_lseg_get_io(struct pnfs_layout_segment *lseg)
+{
+	if (!lseg || !refcount_inc_not_zero(&lseg->pls_refcount))
+		return NULL;
+	/* Pairs with the test_and_clear_bit() in mark_lseg_invalid() */
+	smp_mb();
+	if (pnfs_is_valid_lseg(lseg))
+		return lseg;
+	pnfs_put_lseg(lseg);
+	return NULL;
 }
 
 static void
@@ -632,8 +717,13 @@ static bool
 pnfs_cache_lseg_for_layoutreturn(struct pnfs_layout_hdr *lo,
 		struct pnfs_layout_segment *lseg)
 {
+	/*
+	 * An lseg from an earlier layout stateid can't be returned with this
+	 * one: its seqid never matches, and we'd retry the return forever.
+	 */
 	if (test_and_clear_bit(NFS_LSEG_LAYOUTRETURN, &lseg->pls_flags) &&
-	    pnfs_layout_is_valid(lo)) {
+	    pnfs_layout_is_valid(lo) &&
+	    nfs4_stateid_match_other(&lseg->pls_stateid, &lo->plh_stateid)) {
 		pnfs_set_plh_return_info(lo, lseg->pls_range.iomode, 0);
 		list_move_tail(&lseg->pls_list, &lo->plh_return_segs);
 		return true;
@@ -731,7 +821,7 @@ pnfs_match_lseg_recall(const struct pnfs_layout_segment *lseg,
 		const struct pnfs_layout_range *recall_range,
 		u32 seq)
 {
-	if (seq != 0 && pnfs_seqid_is_newer(lseg->pls_seq, seq))
+	if (seq != 0 && pnfs_seqid_is_newer(be32_to_cpu(lseg->pls_stateid.seqid), seq))
 		return false;
 	if (recall_range == NULL)
 		return true;
@@ -771,7 +861,7 @@ pnfs_mark_matching_lsegs_invalid(struct pnfs_layout_hdr *lo,
 		if (pnfs_match_lseg_recall(lseg, recall_range, seq)) {
 			dprintk("%s: freeing lseg %p iomode %d seq %u "
 				"offset %llu length %llu\n", __func__,
-				lseg, lseg->pls_range.iomode, lseg->pls_seq,
+				lseg, lseg->pls_range.iomode, be32_to_cpu(lseg->pls_stateid.seqid),
 				lseg->pls_range.offset, lseg->pls_range.length);
 			if (mark_lseg_invalid(lseg, tmp_list))
 				continue;
@@ -2809,6 +2899,41 @@ pnfs_mark_matching_lsegs_return(struct pnfs_layout_hdr *lo,
 	return -ENOENT;
 }
 
+/**
+ * pnfs_invalid_layout_busy - check for I/O on segments of an invalid layout
+ * @lo: pointer to the invalid layout header
+ * @recall_range: range being recalled
+ * @seq: seqid of the recall
+ * @cancel_io: cancel I/O on the matching segments
+ *
+ * A recall that is answered NFS4ERR_DELAY is sent again, so with @cancel_io
+ * the layout driver is asked to cancel the I/O on every pass until the
+ * segments are freed.
+ *
+ * Context: the caller holds the inode's i_lock.
+ * Return: true if any segment matching the recall is still in use.
+ */
+bool pnfs_invalid_layout_busy(struct pnfs_layout_hdr *lo,
+			      const struct pnfs_layout_range *recall_range,
+			      u32 seq, bool cancel_io)
+{
+	struct nfs_server *server = NFS_SERVER(lo->plh_inode);
+	struct pnfs_layout_segment *lseg;
+	bool busy = false;
+
+	assert_spin_locked(&lo->plh_inode->i_lock);
+
+	list_for_each_entry(lseg, &lo->plh_segs, pls_list) {
+		if (!pnfs_match_lseg_recall(lseg, recall_range, seq))
+			continue;
+		busy = true;
+		if (!cancel_io)
+			break;
+		pnfs_lseg_cancel_io(server, lseg, NULL);
+	}
+	return busy;
+}
+
 static void
 pnfs_mark_layout_for_return(struct inode *inode,
 			    const struct pnfs_layout_range *range,
@@ -3279,10 +3404,32 @@ pnfs_generic_pg_check_layout(struct nfs_pageio_descriptor *pgio,
 	    (test_bit(NFS_LSEG_VALID, &pgio->pg_lseg->pls_flags) &&
 	    pnfs_lseg_request_intersecting(pgio->pg_lseg, req)))
 		return;
-	pnfs_put_lseg(pgio->pg_lseg);
+	pnfs_lseg_release(pgio->pg_lseg);
 	pgio->pg_lseg = NULL;
 }
 EXPORT_SYMBOL_GPL(pnfs_generic_pg_check_layout);
+
+/*
+ * The descriptor holds the segment it gets.  Returns zero, with pg_lseg NULL
+ * if there is no segment to use, or the error it set pg_error to.
+ */
+int pnfs_pgio_update_layout(struct nfs_pageio_descriptor *pgio,
+			    struct nfs_page *req, u64 count,
+			    enum pnfs_iomode iomode, bool strict_iomode)
+{
+	struct pnfs_layout_segment *lseg;
+
+	lseg = pnfs_update_layout(pgio->pg_inode, nfs_req_openctx(req),
+				  req_offset(req), count, iomode,
+				  strict_iomode, nfs_io_gfp_mask());
+	if (IS_ERR(lseg)) {
+		pgio->pg_error = PTR_ERR(lseg);
+		return pgio->pg_error;
+	}
+	pgio->pg_lseg = pnfs_lseg_ref_to_hold(lseg);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pnfs_pgio_update_layout);
 
 void
 pnfs_generic_pg_init_read(struct nfs_pageio_descriptor *pgio, struct nfs_page *req)
@@ -3297,16 +3444,9 @@ pnfs_generic_pg_init_read(struct nfs_pageio_descriptor *pgio, struct nfs_page *r
 			rd_size = nfs_dreq_bytes_left(pgio->pg_dreq,
 						      req_offset(req));
 
-		pgio->pg_lseg =
-			pnfs_update_layout(pgio->pg_inode, nfs_req_openctx(req),
-					   req_offset(req), rd_size,
-					   IOMODE_READ, false,
-					   nfs_io_gfp_mask());
-		if (IS_ERR(pgio->pg_lseg)) {
-			pgio->pg_error = PTR_ERR(pgio->pg_lseg);
-			pgio->pg_lseg = NULL;
+		if (pnfs_pgio_update_layout(pgio, req, rd_size, IOMODE_READ,
+					    false))
 			return;
-		}
 	}
 	/* If no lseg, fall back to read through mds */
 	if (pgio->pg_lseg == NULL)
@@ -3320,17 +3460,9 @@ pnfs_generic_pg_init_write(struct nfs_pageio_descriptor *pgio,
 			   struct nfs_page *req, u64 wb_size)
 {
 	pnfs_generic_pg_check_layout(pgio, req);
-	if (pgio->pg_lseg == NULL) {
-		pgio->pg_lseg =
-			pnfs_update_layout(pgio->pg_inode, nfs_req_openctx(req),
-					   req_offset(req), wb_size, IOMODE_RW,
-					   false, nfs_io_gfp_mask());
-		if (IS_ERR(pgio->pg_lseg)) {
-			pgio->pg_error = PTR_ERR(pgio->pg_lseg);
-			pgio->pg_lseg = NULL;
-			return;
-		}
-	}
+	if (!pgio->pg_lseg &&
+	    pnfs_pgio_update_layout(pgio, req, wb_size, IOMODE_RW, false))
+		return;
 	/* If no lseg, fall back to write through mds */
 	if (pgio->pg_lseg == NULL)
 		nfs_pageio_reset_write_mds(pgio);
@@ -3341,7 +3473,7 @@ void
 pnfs_generic_pg_cleanup(struct nfs_pageio_descriptor *desc)
 {
 	if (desc->pg_lseg) {
-		pnfs_put_lseg(desc->pg_lseg);
+		pnfs_lseg_release(desc->pg_lseg);
 		desc->pg_lseg = NULL;
 	}
 }
@@ -3494,6 +3626,35 @@ pnfs_do_write(struct nfs_pageio_descriptor *desc,
 	}
 }
 
+/*
+ * The segment was invalidated after pg_init.  Coalescing again sends the
+ * requests in this pass, but it runs pg_init, which replaces the segment for
+ * every mirror, and an O_DIRECT request that pg_init refuses isn't sent again.
+ */
+static bool pnfs_pgio_recoalesce_write(struct nfs_pageio_descriptor *desc)
+{
+	if (!desc->pg_lseg || desc->pg_mirror_count != 1 || desc->pg_dreq)
+		return false;
+	nfs_pgio_current_mirror(desc)->pg_recoalesce = 1;
+	return true;
+}
+
+static void pnfs_write_reschedule(struct nfs_pgio_header *hdr)
+{
+	struct nfs_open_context *ctx;
+
+	/*
+	 * The caller may be writeback, which must not release the context,
+	 * and reschedule_io lets go of the requests that keep it.
+	 */
+	ctx = get_nfs_open_context(hdr->args.context);
+	if (!test_and_set_bit(NFS_IOHDR_REDO, &hdr->flags))
+		hdr->completion_ops->reschedule_io(hdr);
+	hdr->completion_ops->completion(hdr);
+	if (ctx)
+		put_nfs_open_context_async(ctx);
+}
+
 static void pnfs_writehdr_free(struct nfs_pgio_header *hdr)
 {
 	pnfs_put_ds_dev(hdr->ds_dev);
@@ -3504,22 +3665,30 @@ static void pnfs_writehdr_free(struct nfs_pgio_header *hdr)
 int
 pnfs_generic_pg_writepages(struct nfs_pageio_descriptor *desc)
 {
+	struct pnfs_layout_segment *lseg;
 	struct nfs_pgio_header *hdr;
 	int ret;
 
+	lseg = pnfs_lseg_get_io(desc->pg_lseg);
+	if (!lseg && pnfs_pgio_recoalesce_write(desc))
+		return 0;
 	hdr = nfs_pgio_header_alloc(desc->pg_rw_ops);
 	if (!hdr) {
+		pnfs_put_lseg(lseg);
 		desc->pg_error = -ENOMEM;
 		return desc->pg_error;
 	}
 	nfs_pgheader_init(desc, hdr, pnfs_writehdr_free);
 
-	hdr->lseg = pnfs_get_lseg(desc->pg_lseg);
+	hdr->lseg = lseg;
 	ret = nfs_generic_pgio(desc, hdr);
-	if (!ret)
+	if (ret)
+		return ret;
+	if (hdr->lseg)
 		pnfs_do_write(desc, hdr, desc->pg_ioflags);
-
-	return ret;
+	else
+		pnfs_write_reschedule(hdr);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(pnfs_generic_pg_writepages);
 
@@ -3650,16 +3819,27 @@ static void pnfs_readhdr_free(struct nfs_pgio_header *hdr)
 int
 pnfs_generic_pg_readpages(struct nfs_pageio_descriptor *desc)
 {
+	struct pnfs_layout_segment *lseg;
 	struct nfs_pgio_header *hdr;
 	int ret;
 
+	if (WARN_ON_ONCE(!desc->pg_lseg)) {
+		desc->pg_error = -EIO;
+		return desc->pg_error;
+	}
+	lseg = pnfs_lseg_get_io(desc->pg_lseg);
+	if (!lseg) {
+		nfs_pgio_current_mirror(desc)->pg_recoalesce = 1;
+		return 0;
+	}
 	hdr = nfs_pgio_header_alloc(desc->pg_rw_ops);
 	if (!hdr) {
+		pnfs_put_lseg(lseg);
 		desc->pg_error = -ENOMEM;
 		return desc->pg_error;
 	}
 	nfs_pgheader_init(desc, hdr, pnfs_readhdr_free);
-	hdr->lseg = pnfs_get_lseg(desc->pg_lseg);
+	hdr->lseg = lseg;
 	ret = nfs_generic_pgio(desc, hdr);
 	if (!ret)
 		pnfs_do_read(desc, hdr);
